@@ -135,6 +135,12 @@ struct janas_llm_params {
      * own choice and stand whatever this says.
      */
     int32_t min_quality;
+    /* 1: no multi-token prediction at all, not even the block a model's
+       own file carries (Ternary-Bonsai-2.5-27B's -mtp files, the Qwen3.5
+       and Qwen3.6 mixtures), which is otherwise loaded with it; mtp_path
+       is then left alone too. 0: mtp_path's block, or the file's own
+       (default) */
+    int32_t no_mtp;
 };
 
 /*

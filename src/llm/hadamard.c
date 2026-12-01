@@ -55,7 +55,8 @@ static uint64_t rd64(const uint8_t *p)
 }
 
 int janas_hadamard_open(struct janas_hadamard *h, const struct janas_jns *j,
-                        uint32_t n_folded, char *err, size_t err_len)
+                        uint32_t n_layer, uint32_t n_folded, char *err,
+                        size_t err_len)
 {
     memset(h, 0, sizeof(*h));
     uint32_t version = 0, block = 0;
@@ -104,7 +105,7 @@ int janas_hadamard_open(struct janas_hadamard *h, const struct janas_jns *j,
     for (uint64_t i = 0; i < nw; i++) {
         names[i] = s;
         uint64_t len = rd64(s);
-        if (!foldable((const char *)s + 8, len, j->h.n_layer)) {
+        if (!foldable((const char *)s + 8, len, n_layer)) {
             snprintf(err, err_len,
                      "prism.hadamard folds %.*s, whose input this engine "
                      "does not turn",

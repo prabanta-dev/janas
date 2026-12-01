@@ -2649,6 +2649,7 @@ int main(int argc, char **argv)
     /* no drafting, no prediction file or draft to load */
     if (!cp.speculate)
         no_mtp = 1;
+    mp.no_mtp = no_mtp; /* the block inside the model's file too */
     if (!mp.mtp_path && !mp.draft_path && !no_mtp &&
         (mp.draft_path =
              janas_model_pick_draft(&cm, draft_found, sizeof(draft_found))))

@@ -2681,6 +2681,28 @@ void janas_axpy_f32(float *y, float a, const float *x, size_t n)
     axpy_f32_ref(y, a, x, n);
 }
 
+/* PTQ1_P where no kernel of the machine's reads the panels (ARM, macOS, an
+   x86 without AVX2): each row taken out of its panel as PTQ1_0 (the same
+   trits, qh and d) and computed as one - the same sums, the same bits.
+   w is a panel's first row, rows a multiple of eight. */
+static void ptq1p_rows_any(const void *w, const struct janas_block_q8k *x,
+                           size_t x_stride, size_t nv, size_t nb, size_t rows,
+                           float *y, size_t y_stride)
+{
+    size_t cols = nb * JANAS_QK;
+    struct janas_block_ptq1_0 *row =
+        malloc(cols / 128 * sizeof(struct janas_block_ptq1_0));
+    if (!row)
+        abort();
+    for (size_t r = 0; r < rows; r++) {
+        janas_ptq1_p_row(w, cols, r, row);
+        for (size_t v = 0; v < nv; v++)
+            y[v * y_stride + r] =
+                janas_dot(JANAS_PTQ1_0, row, x + v * x_stride, nb);
+    }
+    free(row);
+}
+
 void janas_dot_rows(int type, const void *w, size_t row_bytes,
                     const struct janas_block_q8k *x, size_t nb, size_t rows,
                     float *y)
@@ -2759,6 +2781,10 @@ void janas_dot_rows(int type, const void *w, size_t row_bytes,
         }
     }
 #endif
+    if (type == JANAS_PTQ1_P) {
+        ptq1p_rows_any(w, x, 0, 1, nb, rows, y, 0);
+        return;
+    }
     for (size_t r = 0; r < rows; r++)
         y[r] = janas_dot(type, (const char *)w + r * row_bytes, x, nb);
 }
@@ -2923,6 +2949,10 @@ void janas_dot_multi_rows(int type, const void *w, size_t row_bytes,
         rows -= r8;
     }
 #endif
+    if (type == JANAS_PTQ1_P) {
+        ptq1p_rows_any(w, x, x_stride, nv, nb, rows, y, y_stride);
+        return;
+    }
     for (size_t r = 0; r < rows; r++)
         janas_dot_multi(type, (const char *)w + r * row_bytes, x, x_stride, nv,
                         nb, y + r, y_stride);

@@ -73,6 +73,8 @@ type janas_llm_params
                               '' (faster, less exact); 0 or 6: as in the file
     min_quality as long      '' JANAS_LLM_QUALITY_* (0: low, the engine's
                               '' choice); expert_bits and head_bits win
+    no_mtp      as long      '' 1: no multi-token prediction, not even the
+                              '' block inside the model's file
 end type
 
 type janas_llm_chat_params

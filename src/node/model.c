@@ -95,6 +95,8 @@ static int open_options(napi_env env, napi_value o, struct open_job *oj)
             bool on = false;
             napi_get_value_bool(env, v, &on);
             oj->find_mtp = on;
+            /* false: none at all, not even the block inside the file */
+            oj->p.no_mtp = !on;
         } else if (janas_node_opt_string(env, o, w, "mtp", &oj->mtp) < 0)
             return -1;
     }

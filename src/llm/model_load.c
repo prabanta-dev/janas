@@ -1117,15 +1117,16 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     if (m->n_ctx_train && m->n_ctx > m->n_ctx_train)
         m->n_ctx = m->n_ctx_train;
     /* Gemma 4's assistant is opened last, over the caches it reads */
-    int assist = o->mtp_path && janas_m_assist_is(o->mtp_path);
+    int assist = o->mtp_path && !o->no_mtp && janas_m_assist_is(o->mtp_path);
     /* the draft head's lowest token ids: the caller's, JANAS_DRAFT_VOCAB
        (to experiment), or 32768 */
     uint32_t dvocab = o->draft_vocab ? o->draft_vocab : 32768;
     if (getenv("JANAS_DRAFT_VOCAB") && atol(getenv("JANAS_DRAFT_VOCAB")) > 0)
         dvocab = (uint32_t)atol(getenv("JANAS_DRAFT_VOCAB"));
-    if (o->mtp_path && !assist && load_mtp(m, o->mtp_path, err, err_len) != 0)
+    if (o->mtp_path && !assist && !o->no_mtp &&
+        load_mtp(m, o->mtp_path, err, err_len) != 0)
         goto fail;
-    if (!m->mtp && m->j.h.n_layer > m->n_layer &&
+    if (!m->mtp && !o->no_mtp && m->j.h.n_layer > m->n_layer &&
         load_mtp_internal(m, err, err_len) != 0)
         goto fail;
     {
@@ -1580,26 +1581,30 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             goto fail;
     }
     /* weights in a rotated basis (prism.hadamard, the ternary Bonsai):
-       qwen3.5's dense layers only, every product's input turned on the CPU
-       before it is quantized (janas_m_hd_quant); the token on the GPU whole and
-       the NPU's layers and feed-forward, which quantize on their side, left off
+       qwen3.5's dense layers only, an MTP block (its own file, or the
+       file's last layer as in Bonsai 2.5) never rotated: its products run
+       with hd_off and the model's head turns its output (model.c), every
+       product's input turned on the CPU before it is quantized
+       (janas_m_hd_quant); the token on the GPU whole and the NPU's layers and
+       feed-forward, which quantize on their side, left off
      */
     {
         uint32_t nf = 1; /* the head */
         for (uint32_t l = 0; l < m->n_layer; l++)
             nf += (m->layers[l].rec ? 3 : 4) + 3;
-        if (janas_hadamard_open(&m->hd, &m->j, nf, err, err_len) != 0)
+        if (janas_hadamard_open(&m->hd, &m->j, m->n_layer, nf, err, err_len) !=
+            0)
             goto fail;
         if (m->hd.block) {
-            int bad = m->a->rec != JANAS_REC_Q35 || !m->a->attn_gate ||
-                      m->n_expert != 1 || (m->mtp && !m->mtp_open) ||
-                      m->output == m->tok_embd || !m->hd.inverse_embd ||
-                      janas_hadamard_width_ok(&m->hd, dm) ||
-                      janas_hadamard_width_ok(&m->hd, ff) ||
-                      janas_hadamard_width_ok(&m->hd, m->d_inner) ||
-                      (m->vmap_mod ? janas_hadamard_gdn(&m->hd, m->d_inner,
-                                                        m->n_vh, m->n_kh)
-                                   : 0);
+            int bad =
+                m->a->rec != JANAS_REC_Q35 || !m->a->attn_gate ||
+                m->n_expert != 1 || m->output == m->tok_embd ||
+                !m->hd.inverse_embd || janas_hadamard_width_ok(&m->hd, dm) ||
+                janas_hadamard_width_ok(&m->hd, ff) ||
+                janas_hadamard_width_ok(&m->hd, m->d_inner) ||
+                (m->vmap_mod
+                     ? janas_hadamard_gdn(&m->hd, m->d_inner, m->n_vh, m->n_kh)
+                     : 0);
             for (uint32_t l = 0; l < m->n_layer && !bad; l++)
                 bad = !m->layers[l].rec &&
                       janas_hadamard_width_ok(&m->hd,

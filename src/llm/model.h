@@ -65,6 +65,7 @@ struct janas_llm_options {
                         overrides) */
     uint32_t min_block; /* the prefill block at least this (a picture whose
                            tokens attend both ways goes in one pass) */
+    int no_mtp;         /* 1: no MTP block, not even the one inside the file */
 };
 
 struct janas_llm_model;

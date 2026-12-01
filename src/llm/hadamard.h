@@ -40,11 +40,15 @@ struct janas_hadamard {
 /*
  * Reads prism.hadamard.* from the file. No such keys: h->block = 0 and 0.
  * n_folded is the number of products the model makes with its weights
- * (the head included): the file must name exactly that many folded weights,
- * every one of a kind this engine turns the input of. -1 and err otherwise.
+ * (the head included), in its first n_layer layers: the file must name
+ * exactly that many folded weights, every one of a kind this engine turns
+ * the input of and none past those layers (an MTP block in the same file,
+ * as Bonsai 2.5's, is not rotated: its inputs are not turned). -1 and err
+ * otherwise.
  */
 int janas_hadamard_open(struct janas_hadamard *h, const struct janas_jns *j,
-                        uint32_t n_folded, char *err, size_t err_len);
+                        uint32_t n_layer, uint32_t n_folded, char *err,
+                        size_t err_len);
 void janas_hadamard_close(struct janas_hadamard *h);
 
 /* 0 if inputs of n values can be turned: a whole number of blocks, and

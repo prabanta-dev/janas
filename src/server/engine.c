@@ -1027,6 +1027,7 @@ struct srv_engine *srv_engine_start(const struct srv_config *cfg, char *err,
        it that fits */
     static char mtp_found[4096];
     struct janas_llm_params lp = cfg->llm;
+    lp.no_mtp = cfg->no_mtp; /* the block inside the model's file too */
     if (!lp.mtp_path && !cfg->no_mtp &&
         janas_llm_find_mtp(cfg->model_path, mtp_found, sizeof(mtp_found)) ==
             JANAS_LLM_OK) {

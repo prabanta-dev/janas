@@ -52,7 +52,7 @@ export interface OpenOptions {
     cacheGiB?: number;
     /** Memory left to other programs when the cache takes the rest, GiB (a fifth of the machine's, 2 at least). */
     reserveGiB?: number;
-    /** The model's multi-token prediction block, for faster replies: its path, or true to look beside the model. */
+    /** The model's multi-token prediction block, for faster replies: its path, true to look beside the model, false for none at all (not even the block inside the model's file). Absent: the block inside the file, if any. */
     mtp?: string | boolean;
     /** A small model of the same family that guesses the next tokens (Qwen3-0.6B for Qwen3-4B). */
     draft?: string;

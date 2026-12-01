@@ -24,11 +24,12 @@ end sub
 
 '' the parameter blocks as llm.h lays them out on x86-64
 #ifdef __FB_64BIT__
-#assert sizeof(janas_llm_params) = 64
+#assert sizeof(janas_llm_params) = 72
 #assert sizeof(janas_llm_chat_params) = 520
 #assert sizeof(janas_llm_chat_stats) = 232
 #assert offsetof(janas_llm_params, reserve_bytes) = 48
 #assert offsetof(janas_llm_params, min_quality) = 60
+#assert offsetof(janas_llm_params, no_mtp) = 64
 #assert offsetof(janas_llm_chat_params, max_reasoning) = 72
 #assert offsetof(janas_llm_chat_params, repeat_penalty) = 76
 #assert offsetof(janas_llm_chat_params, repeat_last_n) = 80

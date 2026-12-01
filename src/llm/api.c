@@ -821,7 +821,8 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
                            : p.min_quality,
         .no_npu = no_npu,
         .ple_ram = table_ram,
-        .min_block = pic_block};
+        .min_block = pic_block,
+        .no_mtp = p.no_mtp};
     llm->path = strdup(path);
     llm->m = janas_llm_model_load(path, &mo, err, sizeof(err));
     if (!llm->m) {

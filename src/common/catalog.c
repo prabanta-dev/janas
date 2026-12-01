@@ -174,6 +174,24 @@ const struct janas_model_entry janas_catalog[] = {
          "545d3f8ec51764452f59f51391b081f278a41d97d3aa3908ac1e3c568e2b42a0",
      .ram_gb = 8,
      .panels = 1},
+    /* its agentic release (Apache 2.0): the same architecture and ternary
+       format, PrismML's own MTP block inside the file (blk.64, Q4_0, not
+       rotated) */
+    {.name = "bonsai-2.5-27b",
+     .what = "Ternary-Bonsai-2.5-27B, PrismML's agentic ternary Qwen3.8-27B, "
+             "with its own MTP block",
+     .repo = "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+     .parts = {"Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"},
+     .part_sha =
+         {"e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431"},
+     .gguf_gb = 6.23,
+     .out = "bonsai-2.5-27b-ptq1_p.jns",
+     .jns_repo = "prabanta-dev/Ternary-Bonsai-2.5-27B-JNS",
+     .jns_gb = 6.23,
+     .flat_sha =
+         "49d5ddddda13f5d5dba17f93faeadc04c8cf70849c9405f04fe11a54b5ac86dc",
+     .ram_gb = 8,
+     .panels = 1},
     /* Qwen Community License 1.0 (MODELS.md): converted files may be
        published with its notice, which the repository carries */
     {.name = "qwen3.8-flash-next",
