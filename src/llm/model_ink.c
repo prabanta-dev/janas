@@ -663,12 +663,7 @@ static int att_avx2(void)
     }
     return v;
 }
-#else
-static int att_avx2(void)
-{
-    return 0;
-}
-#endif
+#endif /* elsewhere the plain loops below, att_avx2 never asked */
 
 /* dot_lanes(a, b[k], n) for k < cnt (b[cnt..7] may be anything readable) */
 static void dot8(const float *a, const float *const *b, int cnt, uint32_t n,
