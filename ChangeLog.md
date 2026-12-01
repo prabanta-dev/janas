@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+- **Fixed: a view's list of the whole world**: the strongest earthquakes in the world could be listed as none (*None in this time*) beside their map: with the map wider than one world, its edges taken round to -180..180 fell side by side, and nothing was in sight; a map a world wide or more now has every longitude in sight (Janas's maps, the earthquakes, Wikipedia's places)
+- **Fixed: the drop-downs of a model's settings** in the dark theme drew their arrow over and over across the field, and none in the light one
+- **Brebus's pictures made anew**: the guide's and the README's, with a view of the earthquakes and the settings among them
+
 ## [2026-12-01] - PrismML's ternary Bonsai 2 and 2.5 on the CPU, the GPU and the NPU, faster than openset-llm on the CPU; the flights' planes kept and foreseen, the sources' limits said
 
 - **PrismML's Ternary-Bonsai-2.5-27B**, the agentic release of the ternary Bonsai, with its own multi-token prediction block read from inside its file: in the catalog as `bonsai-2.5-27b`, converted in [prabanta-dev/Ternary-Bonsai-2.5-27B-JNS](https://huggingface.co/prabanta-dev/Ternary-Bonsai-2.5-27B-JNS) (Apache 2.0). On openset-llm's `quick.sh` prompts, the CPU alone of a Core Ultra 9 185H, on the same file: a reply at 10.19-10.43 tokens/s (openset-llm 5.33), 12.94-13.70 with drafts (8.75), a prompt at 23.9-27.6 (20.5-21.4); held to 8 GB and 8 threads, 7.82 (5.22), 9.95-10.09 (8.79) and 16.9-18.6 (14.2-14.7). Against llama.cpp's logits on PrismML's Q2_0 file, the most likely token the same at 63 of 64 positions, the other a tie. Its block guesses more often than Qwen3.8-27B's on it: 60% of the drafts taken in a chat, against 46%

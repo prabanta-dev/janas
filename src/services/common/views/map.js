@@ -550,6 +550,10 @@ function MapView(box, opts) {
     bounds() {
       const lon = (x) => ((x * 360 - 180) % 360 + 540) % 360 - 180, lat = (y) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
       const S = scale * W;
+      /* a sight a world wide or more: every longitude in it (both edges
+         taken round to -180..180 could fall anywhere, even side by side,
+         and a world's strongest earthquakes were then none in sight) */
+      if (W / S >= 1) return [lat(Math.min(1, cy + H / 2 / S)), -180, lat(Math.max(0, cy - H / 2 / S)), 180];
       return [lat(Math.min(1, cy + H / 2 / S)), lon(cx - W / 2 / S), lat(Math.max(0, cy - H / 2 / S)), lon(cx + W / 2 / S)];
     },
     center(lon, lat, s) { const p = merc(lon, lat); cx = p[0]; cy = p[1]; if (s) scale = s; paint(); },
