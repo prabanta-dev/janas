@@ -2763,6 +2763,7 @@ void janas_dot_rows(int type, const void *w, size_t row_bytes,
         y[r] = janas_dot(type, (const char *)w + r * row_bytes, x, nb);
 }
 
+#if defined(__x86_64__) /* the tiles' kernels are x86's alone */
 /* the fewest vectors Q2_0 takes in tiles (JANAS_Q20_TILES, a probe) */
 static size_t q20_tiles_min(void)
 {
@@ -2795,6 +2796,7 @@ static size_t ptq1_tiles_min(void)
     }
     return v;
 }
+#endif
 
 void janas_dot_multi_rows(int type, const void *w, size_t row_bytes,
                           const struct janas_block_q8k *x, size_t x_stride,
