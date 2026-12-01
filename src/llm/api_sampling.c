@@ -65,6 +65,13 @@ void janas_api_read_rec(janas_llm *llm, const struct janas_jns *j)
             memcpy((char *)r + F[i].at, &v, sizeof v);
     }
     uint32_t u;
+    /* PrismML's rotated Bonsai models (prism.hadamard) carry temperature,
+       top_p and top_k but not min_p: their model card recommends 0.05,
+       llama.cpp's default, which their files count on (KNOWN_ISSUES:
+       "min_p is not in the GGUF"). A file that says it is still its own. */
+    if (r->min_p < 0 &&
+        janas_jns_meta_u32(j, "prism.hadamard.version", &u) == 0)
+        r->min_p = 0.05f;
     if (janas_jns_meta_u32(j, "general.sampling.top_k", &u) == 0 &&
         u < 1u << 30)
         r->top_k = (int32_t)u;

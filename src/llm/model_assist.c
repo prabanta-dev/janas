@@ -332,7 +332,7 @@ int janas_m_assist_head(struct janas_llm_model *m, uint32_t base)
     const struct janas_assist *a = m->asst;
     return janas_m_init_draft_head(
         m, a->res + (a->embd->offset - a->j.h.resident_offset),
-        a->d / JANAS_QK * janas_qtype_block_size((int)a->embd->type), base);
+        a->d / JANAS_QK * janas_qtype_block_size((int)a->embd->type), base, 0);
 }
 
 /* y = W x, x in Q8_K, on the compute pool */

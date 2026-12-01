@@ -16,6 +16,13 @@
 #define MAX_REDIRECTS 4
 #define MAX_BODY (16u << 20)
 
+static _Thread_local struct janas_https_rate last = {-1, -1, -1, -1, -1};
+
+void janas_https_last_rate(struct janas_https_rate *r)
+{
+    *r = last;
+}
+
 int janas_https_get(const char *url, const char *const *headers,
                     size_t n_headers, struct janas_buf *out, char *err,
                     size_t err_len)
@@ -76,6 +83,13 @@ static int get(const char *url, const char *const *headers, size_t n_headers,
                                timeout_ms, NULL, err, err_len) != 0)
             return -1;
         int status = h.head.status;
+        last = (struct janas_https_rate){
+            .limit = h.head.rl_limit,
+            .left = h.head.rl_left,
+            .reset = h.head.rl_reset,
+            .window = h.head.rl_window,
+            .retry_after = h.head.retry_after,
+        };
         if (status >= 300 && status < 400 && h.head.location[0]) {
             snprintf(where, sizeof where, "%s", h.head.location);
             janas_http_close(&h);

@@ -18,7 +18,9 @@
  * the vectors a product takes (1,2,4,8 by default, 512 at most: a prompt's
  * block): where the prompt's tiles (JANAS_CPU_TILES) pay against the rows'
  * products. Defaults: 256 MiB of weights per type, 12 threads on CPUs 0-11; the
- * single core is first_cpu (default 2).
+ * single core is first_cpu (default 2). BENCH_CPUS=1,3,6,8,10,0,12-19 puts
+ * the threads on the CPUs listed instead (one per performance core and the
+ * efficiency cores, say).
  * The weights are random bytes below 0x7c, so that every fp16 scale is a
  * finite number; the speed of a kernel does not depend on the values.
  */
@@ -76,7 +78,8 @@ static const struct {
              {"Q2_K", JANAS_Q2_K},       {"IQ3_XXS", JANAS_IQ3_XXS},
              {"IQ2_XXS", JANAS_IQ2_XXS}, {"IQ2_XS", JANAS_IQ2_XS},
              {"IQ2_S", JANAS_IQ2_S},     {"IQ1_S", JANAS_IQ1_S},
-             {"IQ1_M", JANAS_IQ1_M}};
+             {"IQ1_M", JANAS_IQ1_M},     {"PTQ1_0", JANAS_PTQ1_0},
+             {"PTQ1_P", JANAS_PTQ1_P}};
 
 /* BENCH_TYPES=Q4_K,Q2_0 measures those types alone (all when unset). */
 static int wanted(const char *name)
@@ -136,6 +139,24 @@ int main(int argc, char **argv)
     int cpus[256];
     for (int i = 0; i < nt; i++)
         cpus[i] = i;
+    /* BENCH_CPUS=1,3,6,12-19: the threads on those CPUs instead */
+    const char *bc = getenv("BENCH_CPUS");
+    if (bc && *bc) {
+        nt = 0;
+        for (const char *c = bc; *c && nt < 256;) {
+            char *e;
+            long a = strtol(c, &e, 10), b = a;
+            if (e == c)
+                break;
+            if (*e == '-')
+                b = strtol(e + 1, &e, 10);
+            for (long k = a; k <= b && nt < 256; k++)
+                cpus[nt++] = (int)k;
+            c = *e == ',' ? e + 1 : e;
+            if (*e != ',')
+                break;
+        }
+    }
     struct janas_pool *many = janas_pool_create(nt, cpus);
     struct janas_pool *single = janas_pool_create(1, &one);
     if (!many || !single) {
@@ -188,7 +209,8 @@ int main(int argc, char **argv)
         if (!wanted(TYPES[k].name))
             continue;
         size_t bs = janas_qtype_block_size(TYPES[k].type);
-        size_t rows = (mib << 20) / (nb * bs), bytes = rows * nb * bs;
+        /* rows of eight (PTQ1_P's panels) */
+        size_t rows = (mib << 20) / (nb * bs) / 8 * 8, bytes = rows * nb * bs;
         unsigned char *w = weights(bytes);
         float *y = malloc(MAX_NV * rows * sizeof(float));
         if (!w || !y) {

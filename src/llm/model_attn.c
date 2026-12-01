@@ -44,7 +44,12 @@ static void norm_quant_tok(struct janas_llm_model *m, const float *w,
 {
     uint32_t dm = m->d_model;
     rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm, w, dm, m->eps);
-    janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * (dm / JANAS_QK), dm);
+    if (m->hd.block && !m->hd_off) /* rotated: xn stays (beta, alpha) */
+        janas_hadamard_quantize(&m->hd, m->xn + (size_t)j * dm,
+                                m->xq + j * (dm / JANAS_QK), dm, 0, 0);
+    else
+        janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * (dm / JANAS_QK),
+                           dm);
 }
 
 static void norm_quant_worker(void *arg, int tid, int n_threads)
@@ -55,9 +60,78 @@ static void norm_quant_worker(void *arg, int tid, int n_threads)
         norm_quant_tok(t->m, t->w, j);
 }
 
+struct hdq_job {
+    struct janas_llm_model *m;
+    float *x;
+    size_t xs;
+    const float *gate;
+    size_t gs;
+    struct janas_block_q8k *y;
+    size_t ys;
+    uint32_t n, nvec;
+    int perm, det;
+};
+
+static void hdq_worker(void *arg, int tid, int n_threads)
+{
+    struct hdq_job *q = arg;
+    uint32_t b = q->m->hd.block, nb = q->n / b, total = q->nvec * nb;
+    for (uint32_t k = (uint32_t)tid; k < total; k += (uint32_t)n_threads) {
+        uint32_t j = k / nb, o = k % nb * b;
+        float *x = q->x + (size_t)j * q->xs;
+        if (q->gate) {
+            const float *g = q->gate + (size_t)j * q->gs;
+            for (uint32_t i = o; i < o + b; i++)
+                x[i] *= sigmoid(g[i]);
+        }
+        janas_hadamard_quantize_part(&q->m->hd, x, q->y + (size_t)j * q->ys,
+                                     q->n, q->perm, q->det, o, o + b);
+    }
+}
+
+/*
+ * A token's activations rotated before a product were the caller's alone,
+ * the other threads waiting: on Ternary-Bonsai-2-27B 39-127 us before each
+ * product of a reply's token (the attention's output gate, 6144 sigmoids,
+ * the longest), now a block of the rotation a thread.
+ */
+void janas_m_hd_quantize(struct janas_llm_model *m, float *x, size_t xs,
+                         const float *gate, size_t gs,
+                         struct janas_block_q8k *y, size_t ys, uint32_t n,
+                         uint32_t nvec, int perm, int det)
+{
+    struct hdq_job q = {.m = m,
+                        .x = x,
+                        .xs = xs,
+                        .gate = gate,
+                        .gs = gs,
+                        .y = y,
+                        .ys = ys,
+                        .n = n,
+                        .nvec = nvec,
+                        .perm = perm,
+                        .det = det};
+    if (n / m->hd.block * nvec < 2)
+        hdq_worker(&q, 0, 1);
+    else
+        janas_pool_run(m->compute, hdq_worker, &q);
+}
+
 void janas_m_norm_quant(struct janas_llm_model *m, const float *w,
                         uint32_t first, uint32_t n)
 {
+    uint32_t dm = m->d_model;
+    if (n - first < 2 && m->hd.block && !m->hd_off) {
+        /* rotated: the norm alone, then the blocks on the threads */
+        for (uint32_t j = first; j < n; j++)
+            rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm, w, dm,
+                     m->eps);
+        if (n > first)
+            janas_m_hd_quantize(m, m->xn + (size_t)first * dm, dm, NULL, 0,
+                                m->xq + first * (dm / JANAS_QK), dm / JANAS_QK,
+                                dm, n - first, 0, 0);
+        return;
+    }
     if (n - first < 2) {
         for (uint32_t j = first; j < n; j++)
             norm_quant_tok(m, w, j);
@@ -166,7 +240,11 @@ static void att_out_tok(struct janas_llm_model *m, const struct layer *ly,
         for (uint32_t i = 0; i < qd; i++)
             a[i] *= sigmoid(g[i]);
     }
-    janas_q8k_quantize(a, m->attq + j * (qd / JANAS_QK), qd);
+    if (m->hd.block && !m->hd_off)
+        janas_hadamard_quantize(&m->hd, a, m->attq + j * (qd / JANAS_QK), qd, 0,
+                                0);
+    else
+        janas_q8k_quantize(a, m->attq + j * (qd / JANAS_QK), qd);
 }
 
 static void att_out_worker(void *arg, int tid, int n_threads)
@@ -265,7 +343,10 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
     double tc = now();
     /* the output gate (qwen3next) goes with the quantization now */
     struct tok_job tj = {.m = m, .ly = ly, .n = n};
-    if (n < 2)
+    if (n < 2 && m->hd.block && !m->hd_off)
+        janas_m_hd_quantize(m, m->att, qd, m->a->attn_gate ? m->qgate : NULL,
+                            qd, m->attq, qd / JANAS_QK, qd, n, 0, 0);
+    else if (n < 2)
         for (uint32_t j = 0; j < n; j++)
             att_out_tok(m, ly, j);
     else

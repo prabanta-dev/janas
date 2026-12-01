@@ -89,6 +89,7 @@ void janas_m_exp_report(void)
 struct act_job {
     struct janas_llm_model *m;
     uint32_t n;
+    uint32_t parts; /* > 0: each pair's blocks of the rotation apart */
 };
 
 #if defined(__x86_64__)
@@ -113,6 +114,71 @@ gelu_mul_avx2(const float *g, const float *u, float *h, uint32_t n)
     return r;
 }
 #endif
+
+/*
+ * A reply's single pair, or a few, on rotated weights (prism.hadamard): the
+ * activation and the rotation block by block, the blocks shared out among
+ * the threads - each block's values, signs, transform and groups are its
+ * own, so the bits are act_worker's. One thread for the whole pair left the
+ * others waiting: 15 ms of a 130 ms token of Ternary-Bonsai-2-27B, the
+ * threads idle 93% of it.
+ */
+static void act_parts_worker(void *arg, int tid, int n_threads)
+{
+    struct act_job *a = arg;
+    struct janas_llm_model *m = a->m;
+    uint32_t stride = m->ff_buf, b = m->hd.block, total = a->n * a->parts;
+    uint32_t k0 = (uint32_t)((uint64_t)total * (uint32_t)tid /
+                             (uint32_t)n_threads),
+             k1 = (uint32_t)((uint64_t)total * (uint32_t)(tid + 1) /
+                             (uint32_t)n_threads);
+    for (uint32_t k = k0; k < k1; k++) {
+        size_t g = m->glist[k / a->parts];
+        uint32_t ff = m->hlen[g], o = k % a->parts * b;
+        if (o >= ff)
+            continue; /* a narrower pair than the widest */
+        const float *gt = m->gate + g * stride + o, *u = m->up + g * stride + o;
+        float *h = m->h + g * stride;
+        uint32_t r = 0;
+        if (m->a->gelu) {
+#if defined(__x86_64__)
+            if (m->avx2)
+                r = gelu_mul_avx2(gt, u, h + o, b);
+#endif
+            for (; r < b; r++)
+                h[o + r] = janas_gelu_mul_det(gt[r], u[r]);
+        } else {
+#if defined(__x86_64__)
+            if (m->avx2)
+                r = silu_mul_avx2(gt, u, h + o, b);
+#endif
+            for (; r < b; r++)
+                h[o + r] = janas_silu_mul_det(gt[r], u[r]);
+        }
+        janas_hadamard_quantize_part(&m->hd, h, m->hq + g * stride / JANAS_QK,
+                                     ff, 0, 1, o, o + b);
+    }
+}
+
+/* the pairs' blocks for act_parts_worker, or 0 where act_worker's other
+   steps are asked for (its scales, clamps, other activations, the probes)
+   or a pair is no whole number of blocks */
+static uint32_t act_parts(const struct janas_llm_model *m, uint32_t n)
+{
+    uint32_t b = m->hd.block, most = 0;
+    if (!b || m->hd_off || m->moe_gu_scale || m->swiglu_limit > 0.0f ||
+        m->a->nh || m->a->ink || m->n_obs || m->ana_tok || m->ana_mode ||
+        m->ana_frame || m->nskipq ||
+        n >= (uint32_t)janas_pool_active(m->compute))
+        return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t ff = m->hlen[m->glist[i]];
+        if (ff % b || ff % JANAS_QK)
+            return 0;
+        most = ff > most ? ff : most;
+    }
+    return most / b;
+}
 
 static void act_worker(void *arg, int tid, int n_threads)
 {
@@ -177,7 +243,11 @@ static void act_worker(void *arg, int tid, int n_threads)
         uint32_t fw = (ff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
         if (fw > ff)
             memset(h + ff, 0, (fw - ff) * sizeof(float));
-        janas_q8k_quantize_det(h, m->hq + g * stride / JANAS_QK, fw);
+        if (m->hd.block && !m->hd_off) /* rotated (fw = ff: whole blocks) */
+            janas_hadamard_quantize(&m->hd, h, m->hq + g * stride / JANAS_QK,
+                                    fw, 0, 1);
+        else
+            janas_q8k_quantize_det(h, m->hq + g * stride / JANAS_QK, fw);
     }
 }
 
@@ -379,8 +449,11 @@ static void run_experts(struct janas_llm_model *m,
             m, runs[r].expert < 0 ? m->n_expert : (uint32_t)runs[r].expert,
             runs[r].base[2] + runs[r].mx[2].offset, runs[r].plane[0],
             runs[r].plane[1], &runs[r].mx[2]);
-    struct act_job aj = {m, ng};
-    EX_T(ex_act, janas_pool_run(m->compute, act_worker, &aj));
+    struct act_job aj = {m, ng, act_parts(m, ng)};
+    if (aj.parts)
+        EX_T(ex_act, janas_pool_run(m->compute, act_parts_worker, &aj));
+    else
+        EX_T(ex_act, janas_pool_run(m->compute, act_worker, &aj));
     if (m->n_obs) /* the observers: the pass's pairs done */
         janas_m_obs_ffn_done(m, ng);
     /* the NPU's calibration (JANAS_NPU_A8=1): a dense model's intermediate */

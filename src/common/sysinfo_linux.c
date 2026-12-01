@@ -260,14 +260,86 @@ static uint64_t meminfo(const char *field)
     return (uint64_t)kb << 10;
 }
 
+/*
+ * The memory limit of this process's control group (cgroup v2) and of its
+ * parents - a container, systemd's MemoryMax, a VM's slice: the tightest
+ * one, and what it leaves (its limit less what the group holds, the
+ * inactive file pages counted as free, as MemAvailable counts them).
+ * UINT64_MAX when there is none. A process in an 8 GB container on a 32 GB
+ * machine sized its caches from the machine's MemAvailable and was killed.
+ */
+static void cgroup_mem(uint64_t *limit, uint64_t *left)
+{
+    *limit = *left = UINT64_MAX;
+    FILE *f = fopen("/proc/self/cgroup", "r");
+    if (!f)
+        return;
+    char line[512], path[600];
+    char *rel = NULL;
+    while (fgets(line, sizeof(line), f))
+        if (strncmp(line, "0::", 3) == 0) {
+            rel = line + 3;
+            rel[strcspn(rel, "\n")] = 0;
+            break;
+        }
+    fclose(f);
+    if (!rel)
+        return;
+    for (;;) {
+        char v[64];
+        snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.max", rel);
+        FILE *m = fopen(path, "r");
+        if (m) {
+            if (fgets(v, sizeof(v), m) && strncmp(v, "max", 3) != 0) {
+                uint64_t mx = strtoull(v, NULL, 10), cur = 0, inact = 0;
+                snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.current",
+                         rel);
+                FILE *c = fopen(path, "r");
+                if (c) {
+                    if (fgets(v, sizeof(v), c))
+                        cur = strtoull(v, NULL, 10);
+                    fclose(c);
+                }
+                snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.stat",
+                         rel);
+                FILE *st = fopen(path, "r");
+                if (st) {
+                    char l2[128];
+                    while (fgets(l2, sizeof(l2), st))
+                        if (strncmp(l2, "inactive_file ", 14) == 0) {
+                            inact = strtoull(l2 + 14, NULL, 10);
+                            break;
+                        }
+                    fclose(st);
+                }
+                uint64_t lf = cur > mx ? 0 : mx - cur;
+                lf = lf + inact > mx ? mx : lf + inact;
+                if (mx < *limit)
+                    *limit = mx;
+                if (lf < *left)
+                    *left = lf;
+            }
+            fclose(m);
+        }
+        char *slash = strrchr(rel, '/');
+        if (!slash || slash == rel)
+            break;
+        *slash = 0;
+    }
+}
+
 uint64_t janas_mem_available(void)
 {
-    return meminfo("MemAvailable");
+    uint64_t a = meminfo("MemAvailable"), lim, left;
+    cgroup_mem(&lim, &left);
+    return left < a ? left : a;
 }
 
 uint64_t janas_mem_total(void)
 {
-    return meminfo("MemTotal");
+    uint64_t t = meminfo("MemTotal"), lim, left;
+    cgroup_mem(&lim, &left);
+    return lim < t ? lim : t;
 }
 
 uint64_t janas_rss_bytes(void)

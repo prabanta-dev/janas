@@ -44,7 +44,12 @@
  * The file written is the one the Python converter it replaced wrote, byte
  * for byte (JNS version 2): the fingerprints in MODELS.md hold for both.
  *
- * Usage: gguf2jns <model.gguf> <model.jns>
+ * --panels (or JANAS_PANELS=1): PTQ1_0's matrices of the products (all
+ * but the token embedding, rows a multiple of eight) written as PTQ1_P,
+ * Janas' panels of eight rows (quant.h, janas_ptq1_0_to_panels): the same
+ * bytes moved, the same bits computed, on the CPU, the GPU and the NPU.
+ *
+ * Usage: gguf2jns [--panels] <model.gguf> <model.jns>
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -237,6 +242,38 @@ static uint32_t crc_zeros(uint32_t crc, uint64_t n)
 
 static uint8_t *obuf; /* rows widened, before they are written */
 
+/* --panels or JANAS_PANELS=1: PTQ1_0's product matrices as PTQ1_P (see
+   the top) */
+static int panels_arg;
+static int panels_on(void)
+{
+    const char *e = getenv("JANAS_PANELS");
+    return panels_arg || (e && atoi(e) > 0);
+}
+
+/* rows rows of PTQ1_0 (rb bytes, cols weights each) at src of t, to dst as
+   PTQ1_P */
+static uint32_t copy_panels(const struct tensor *t, uint64_t src, uint64_t rows,
+                            uint64_t rb, uint64_t cols, uint64_t dst,
+                            uint32_t crc, int with_crc)
+{
+    uint8_t *in = malloc(rows * rb), *out = malloc(rows * rb);
+    if (!in || !out)
+        die("%s", "out of memory");
+    if (pread(parts[t->part].fd, in, rows * rb, (off_t)(t->base + src)) !=
+        (ssize_t)(rows * rb))
+        die("%s", "unexpected end of the GGUF file");
+    janas_ptq1_0_to_panels(in, rows, cols, out);
+    if (with_crc)
+        crc = janas_crc32(crc, out, rows * rb);
+    if (pwrite(out_fd, out, rows * rb, (off_t)dst) != (ssize_t)(rows * rb))
+        die("write failed: %s", strerror(errno));
+    copied += rows * rb;
+    free(in);
+    free(out);
+    return crc;
+}
+
 /*
  * rows rows of rb bytes at src of t, to dst as new_rows rows of new_rb
  * bytes: each row's tail and the extra rows zero (the output is created
@@ -341,8 +378,12 @@ static int by_place(const void *a, const void *b)
 
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "--panels")) {
+        panels_arg = 1;
+        argc--, argv++;
+    }
     if (argc != 3) {
-        fprintf(stderr, "usage: gguf2jns <model.gguf> <model.jns>\n"
+        fprintf(stderr, "usage: gguf2jns [--panels] <model.gguf> <model.jns>\n"
                         "  a model split into name-0000N-of-0000M.gguf is "
                         "read from all its parts: give the first\n");
         return 2;
@@ -491,12 +532,14 @@ int main(int argc, char **argv)
                 die("%s: a row the engine cannot read at this width", key);
             uint64_t new_rb = rb * new_cols / cols;
             off = align_up(off, MATRIX_ALIGN);
-            layers[l].m[p] =
-                (struct janas_jns_matrix){.type = t->t->type,
-                                          .rows = (uint32_t)new_rows,
-                                          .cols = (uint32_t)new_cols,
-                                          .offset = off,
-                                          .bytes = new_rows * new_rb};
+            int pan = panels_on() && t->t->type == JANAS_PTQ1_0 &&
+                      new_rows == rows && new_cols == cols && rows % 8 == 0;
+            layers[l].m[p] = (struct janas_jns_matrix){
+                .type = pan ? JANAS_PTQ1_P : t->t->type,
+                .rows = (uint32_t)new_rows,
+                .cols = (uint32_t)new_cols,
+                .offset = off,
+                .bytes = new_rows * new_rb};
             off += new_rows * new_rb;
             t->expert = 1;
             mats[l][p] =
@@ -547,6 +590,13 @@ int main(int argc, char **argv)
             if (t->t->n_dims != 2 || t->t->dims[1] % (2 * t->unperm) ||
                 t->t->bytes % t->t->dims[1])
                 die("%s: unexpected shape", name);
+        }
+        if (panels_on() && t->t->type == JANAS_PTQ1_0 && t->t->n_dims == 2 &&
+            t->t->dims[1] % 8 == 0 && strcmp(name, "token_embd.weight") &&
+            !(gu || dn) && !llama_heads) {
+            t->new_type = JANAS_PTQ1_P; /* the same bytes, moved */
+            free(name);
+            continue;
         }
         if (t->t->type == GGUF_MXFP4) {
             if (t->t->bytes % MXFP4_BLOCK || t->t->dims[0] % 32 ||
@@ -631,6 +681,10 @@ int main(int argc, char **argv)
         const struct tensor *t = resident[i];
         if (t->unperm)
             copy_unpermuted(t, t->new_offset);
+        else if (t->new_type == JANAS_PTQ1_P)
+            copy_panels(t, t->t->offset, t->t->dims[1],
+                        t->t->bytes / t->t->dims[1], t->t->dims[0],
+                        t->new_offset, 0, 0);
         else if (t->new_type != t->t->type)
             copy_mxfp4(t, t->t->offset, t->t->bytes, t->new_offset);
         else if (t->new_bytes != t->t->bytes)
@@ -656,9 +710,14 @@ int main(int argc, char **argv)
                 if (m->offset > end) /* padding inside the slot is zero */
                     crc = crc_zeros(crc, m->offset - end);
                 const struct src_matrix *s = &mats[l][p];
-                crc = copy_rows(s->t, s->t->t->offset + e * s->per + s->off,
-                                s->rows, s->rb, s->new_rows, s->new_rb,
-                                slot + m->offset, crc, 1);
+                if (m->type == JANAS_PTQ1_P)
+                    crc = copy_panels(
+                        s->t, s->t->t->offset + e * s->per + s->off, s->rows,
+                        s->rb, m->cols, slot + m->offset, crc, 1);
+                else
+                    crc = copy_rows(s->t, s->t->t->offset + e * s->per + s->off,
+                                    s->rows, s->rb, s->new_rows, s->new_rb,
+                                    slot + m->offset, crc, 1);
                 end = m->offset + m->bytes;
             }
             crc = crc_zeros(crc, layers[l].slot_bytes - end);

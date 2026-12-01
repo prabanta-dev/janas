@@ -29,7 +29,7 @@
    threads for Qwen3.5-2B's prompts, which ran faster on 12 (10 Oct 2026) */
 #define JANAS_TUNE_CLASSES 4
 #define JANAS_TUNE_BLOCK 64
-#define JANAS_TUNE_MAX_CANDS 16
+#define JANAS_TUNE_MAX_CANDS 24
 
 struct janas_tune_cand {
     int threads; /* compute threads (a prefix of the pool) */

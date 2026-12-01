@@ -779,7 +779,10 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                                    &g->pipea, 0)) != VK_SUCCESS ||
         (r = janas_g_make_pipeline(g, janas_spv_expert_act,
                                    sizeof(janas_spv_expert_act), &g->sma32,
-                                   &g->pipea32, 1)) != VK_SUCCESS) {
+                                   &g->pipea32, 1)) != VK_SUCCESS ||
+        (r = janas_g_make_pipeline(g, janas_spv_expert_act,
+                                   sizeof(janas_spv_expert_act), &g->smaf,
+                                   &g->pipeaf, 2)) != VK_SUCCESS) {
         set_err(err, err_len, "cannot create the shaders", r);
         goto fail;
     }
@@ -880,6 +883,16 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                       &g->sm_mm20, &g->pipe_mm20, 3, NV_PER_GROUP,
                       g->sg) != VK_SUCCESS)
         g->pipe_mm20 = VK_NULL_HANDLE;
+    /* PrismML's ternary Bonsai models (PTQ1_0, iq4nl_mmq KIND 4) */
+    if (make_pipeline(g, janas_spv_iq4nl_mmq, sizeof(janas_spv_iq4nl_mmq),
+                      &g->sm_mmpt, &g->pipe_mmpt, 4, NV_PER_GROUP,
+                      g->sg) != VK_SUCCESS)
+        g->pipe_mmpt = VK_NULL_HANDLE;
+    /* and Janas' panels of them (PTQ1_P, KIND 5) */
+    if (make_pipeline(g, janas_spv_iq4nl_mmq, sizeof(janas_spv_iq4nl_mmq),
+                      &g->sm_mmpp, &g->pipe_mmpp, 5, NV_PER_GROUP,
+                      g->sg) != VK_SUCCESS)
+        g->pipe_mmpp = VK_NULL_HANDLE;
     for (int i = 0; i < 4; i++)
         if (make_pipeline(g, janas_spv_b32_mmid, sizeof(janas_spv_b32_mmid),
                           &g->sm_idb[i], &g->pipe_idb[i],
@@ -980,7 +993,9 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
             {janas_spv_iq3s_matvec, sizeof(janas_spv_iq3s_matvec), 0},
             {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 4},
             {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 5},
-            {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 6}};
+            {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 6},
+            {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 8},
+            {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 9}};
         for (int i = 0; i < N_PROD; i++)
             if ((r = janas_g_make_pipeline_nv(g, one[i].code, one[i].bytes,
                                               &g->pm1[i], &g->pp1[i],
@@ -1277,6 +1292,14 @@ void janas_gpu_destroy(struct janas_gpu *g)
             g->vkDestroyPipeline(g->dev, g->pipe_mm20, NULL);
         if (g->sm_mm20)
             g->vkDestroyShaderModule(g->dev, g->sm_mm20, NULL);
+        if (g->pipe_mmpt)
+            g->vkDestroyPipeline(g->dev, g->pipe_mmpt, NULL);
+        if (g->sm_mmpt)
+            g->vkDestroyShaderModule(g->dev, g->sm_mmpt, NULL);
+        if (g->pipe_mmpp)
+            g->vkDestroyPipeline(g->dev, g->pipe_mmpp, NULL);
+        if (g->sm_mmpp)
+            g->vkDestroyShaderModule(g->dev, g->sm_mmpp, NULL);
         for (int i = 0; i < 4; i++) {
             if (g->pipe_idb[i])
                 g->vkDestroyPipeline(g->dev, g->pipe_idb[i], NULL);
@@ -1387,6 +1410,10 @@ void janas_gpu_destroy(struct janas_gpu *g)
             g->vkDestroyPipeline(g->dev, g->pipea32, NULL);
         if (g->sma32)
             g->vkDestroyShaderModule(g->dev, g->sma32, NULL);
+        if (g->pipeaf)
+            g->vkDestroyPipeline(g->dev, g->pipeaf, NULL);
+        if (g->smaf)
+            g->vkDestroyShaderModule(g->dev, g->smaf, NULL);
         if (g->sm6)
             g->vkDestroyShaderModule(g->dev, g->sm6, NULL);
         if (g->sm6p)
@@ -2085,6 +2112,10 @@ static const struct region *plane_region(const struct janas_gpu *g,
 
 static int b32_kind(int type);
 
+_Static_assert(JANAS_Q6_K_A != JANAS_PTQ1_P && JANAS_Q4_K_T != JANAS_PTQ1_P &&
+                   JANAS_Q6_K_AT != JANAS_PTQ1_P && JANAS_Q6_K_A > JANAS_PTQ1_P,
+               "the GPU's copies apart from the types of the files");
+
 /* The index of a 256-block type in pipe_iqk, -1 if none. */
 static int iqk_index(int type)
 {
@@ -2143,6 +2174,9 @@ int janas_gpu_can(const struct janas_gpu *g, const struct janas_matvec_task *t)
          (plane_level(t) < 3 || plane_region(g, t->plane[1], t->rows, nb)));
     int ik = iqk_index(t->type);
     typed |= ik >= 0 && g->pipe_iqk[ik] && (uintptr_t)t->w % 4 == 0;
+    /* PTQ1_P: whole panels of eight rows, rows of whole groups */
+    if (t->type == JANAS_PTQ1_P && (t->rows % 8 || t->cols % JANAS_QK))
+        return 0;
     return !g->broken && typed && tail_ok(t) && !janas_g_type_off(g, t->type) &&
            nv * nb * GPU_BLOCK <= X_STAGE_BYTES &&
            t->rows * nv * sizeof(float) <= Y_STAGE_BYTES &&
@@ -2183,6 +2217,8 @@ static int b32_kind(int type)
            : type == JANAS_Q5_0   ? 5
            : type == JANAS_Q2_0   ? 6
            : type == JANAS_NVFP4  ? 7
+           : type == JANAS_PTQ1_0 ? 8
+           : type == JANAS_PTQ1_P ? 9
                                   : -1;
 }
 
@@ -2337,9 +2373,10 @@ void janas_g_push_addr(uint32_t out[2], VkDeviceAddress a)
 static int prod_index(int type)
 {
     static const int types[N_PROD] = {
-        JANAS_Q4_K, JANAS_Q6_K,   JANAS_Q6_K_P, JANAS_Q5_K, JANAS_Q8_0,
-        JANAS_Q4_0, JANAS_IQ4_NL, JANAS_Q4_1,   JANAS_Q5_1, JANAS_IQ4_XS,
-        JANAS_Q3_K, JANAS_IQ3_S,  JANAS_MXFP4,  JANAS_Q5_0, JANAS_Q2_0};
+        JANAS_Q4_K,   JANAS_Q6_K,   JANAS_Q6_K_P, JANAS_Q5_K, JANAS_Q8_0,
+        JANAS_Q4_0,   JANAS_IQ4_NL, JANAS_Q4_1,   JANAS_Q5_1, JANAS_IQ4_XS,
+        JANAS_Q3_K,   JANAS_IQ3_S,  JANAS_MXFP4,  JANAS_Q5_0, JANAS_Q2_0,
+        JANAS_PTQ1_0, JANAS_PTQ1_P};
     for (int i = 0; i < N_PROD; i++)
         if (types[i] == type)
             return i;
@@ -2451,7 +2488,8 @@ static int fast_type(const struct janas_matvec_task *t)
            t->type == JANAS_Q3_K || t->type == JANAS_IQ4_XS ||
            t->type == JANAS_IQ3_S || t->type == JANAS_IQ4_NL ||
            t->type == JANAS_MXFP4 || t->type == JANAS_Q5_0 ||
-           t->type == JANAS_Q2_0 || iqk_index(t->type) >= 0 ||
+           t->type == JANAS_Q2_0 || t->type == JANAS_PTQ1_0 ||
+           t->type == JANAS_PTQ1_P || iqk_index(t->type) >= 0 ||
            (t->type == JANAS_Q6_K_P && plane_level(t) == 3);
 }
 
@@ -2460,11 +2498,13 @@ static int fast_type(const struct janas_matvec_task *t)
    none. */
 static VkPipeline b32_mm_pipe(const struct janas_gpu *g, int type)
 {
-    return type == JANAS_IQ4_NL  ? g->pipe_mmn4
-           : type == JANAS_MXFP4 ? g->pipe_mmmx
-           : type == JANAS_Q5_0  ? g->pipe_mm50
-           : type == JANAS_Q2_0  ? g->pipe_mm20
-                                 : VK_NULL_HANDLE;
+    return type == JANAS_IQ4_NL   ? g->pipe_mmn4
+           : type == JANAS_MXFP4  ? g->pipe_mmmx
+           : type == JANAS_Q5_0   ? g->pipe_mm50
+           : type == JANAS_Q2_0   ? g->pipe_mm20
+           : type == JANAS_PTQ1_0 ? g->pipe_mmpt
+           : type == JANAS_PTQ1_P ? g->pipe_mmpp
+                                  : VK_NULL_HANDLE;
 }
 
 int janas_g_record_task(struct janas_gpu *g, VkPipeline *bound,

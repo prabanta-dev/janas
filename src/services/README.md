@@ -24,12 +24,42 @@ What every service does the same way:
 - **Open data first.** Questions about an area or a list are answered from open sources only; a source with a small quota (a key of yours) is kept for questions about one thing.
 - **It says when to use it.** A service tells the client's model when its tools apply: a question on the subject is enough, the tools need not be named, and the model is told not to name them in its answers. These instructions are the service's `SKILL.md`, beside its code: a skill in the format of Claude's, built into the service and given to every MCP client as the server's instructions, and in the packages under `skills/janas-<service>/` for an assistant that takes skills.
 - **Keys stay put.** A key is read from the service's file under `~/.config/janas/` or from a variable of its environment, and never printed, not even in an error.
+- **Who asks.** Every request names the service, its version and where to reach its authors in its User-Agent (`janas-flights/2026.11.28 (+https://github.com/prabanta-dev/janas)`), as Nominatim, MET Norway, Wikimedia, Transitous, GitHub and aviationweather.gov ask; a request of Janas's that names none says `janas/<version>` the same way.
+- **Within the sources' limits.** A source that says how many requests are left (`X-RateLimit-Limit`, `-Remaining`, `-Reset`, `Retry-After`) is read at each answer; janas-flights asks a network out of its requests no more until they come back, and a view shows them in a ring beside its update controls. The limits each source states, read on its own pages on 28 November 2026, are [below](#the-sources-limits); Brebus says them when it asks leave to open a service, and each service's `SKILL.md` tells the model.
 - **Behind a proxy.** A service that reaches the network takes the proxy from the environment as curl does (`https_proxy`/`HTTPS_PROXY`, `http_proxy`, `all_proxy`/`ALL_PROXY`, `no_proxy`/`NO_PROXY`), an `http://` one with a user and password if given.
 - **Only what was asked.** A service's tools are used for its subject when the user asks about it, and never because of another's answer: no weather or flights for the town a page names, unless the user asks for them.
 - **Data and a layout.** The longest answers - the aircraft over a sea or near a place, the weather now, the forecast, the sea, the routes and journeys and places of the maps - come as data with a layout (MCP's `structuredContent`, the layout in `_meta`) besides their English text. `janas-chat` fills the layout in the user's language and shows it, and gives the model only a brief: the figures it needs to answer in a line or two. A list of forty aircraft cost the model 3,000 tokens to read and as many to write again; it now reads about a hundred. The layout in another language than English is asked of the model once, on the side of the conversation: it gets the text with the layout's tags as numbered markers and its words numbered one a line, never the tags themselves, which are put back and checked (a word it leaves out stays English; a marker left out, and the English layout is used). The terms of the scales - the Beaufort forces, the Douglas sea states - are not asked: in Italian, French, Spanish and German they come from a glossary in `janas-chat`, with the names the national weather services give them, and the request gives the model the terms of the sea for the rest of the text. It is kept in `~/.config/janas/layouts`, one file a layout and language, where it can be corrected by hand; a new version of a layout is translated anew. The language is the computer's (`LANG`).
 - **What is the user's goes to the user.** A page of Wikipedia is shown as it is, and the model reads only a note of it: MCP marks each part of an answer with its audience, and `janas-chat` shows the parts meant for the user alone instead of giving them to the model. A client that does not heed the audience gives the model both.
 - **Here, when no place is named.** A question about "here" takes where the user is: `JANAS_LOCATION` when set (a city, `lat,lon`, or `off`), else the internet connection's position (GeoJS, ipwho.is), else the city of the computer's time zone; the answer says which, so the model can say it is a guess ([details](weather/README.md#when-no-place-is-named)).
 - **A view of its own, where the client shows one.** A tool may give its result a view: a page of HTML of the service's own, which a client that speaks MCP Apps (the extension `io.modelcontextprotocol/ui`: Brebus does) shows under the call, in a frame of its own with no network and nothing of the client's, the result handed to it over postMessage. `janas-wiki` shows a page as Wikipedia writes it, with its infobox, tables and pictures, its links opening other pages in the view; `janas-flights` the aircraft over a sea or near a place; `janas-prices` a currency, a crypto-asset or a share over the last days, as a chart; `janas-weather` the forecast's days and next 48 hours; `janas-quakes` draws the earthquakes on a map: the land is Natural Earth's (public domain), carried in the page itself, so nothing is fetched to draw it and no map server learns where you are looking. The model still reads the brief alone; a client of text (`janas-chat`) does not ask for views and gets the same answers as before.
+
+## The sources' limits
+
+As each source states them on its own pages (read on 28 November 2026); where a source states no number, the table says so.
+
+| Service | Source | Limit | Terms that matter |
+|---|---|---|---|
+| flights | adsb.lol | 500 requests a day for an address (its answers' `X-RateLimit-Limit`; its documentation: "dynamic") | data under the ODbL |
+| flights | adsb.fi | 1 request a second | personal, non-commercial use; a link to adsb.fi |
+| flights | adsbdb | 512 a minute (its source code) | its routes may not be copied into other databases |
+| flights | OpenSky Network (the trail) | 400 credits a day; a track 4 | a licence for commercial use |
+| flights | AviationStack (your key) | 100 a month | non-commercial on the free plan |
+| maps | Nominatim | 1 a second | a User-Agent naming the program; results kept |
+| maps | Overpass (overpass-api.de) | about 10,000 a day | |
+| maps | routing.openstreetmap.de | 1 a second | no heavy use |
+| maps | Photon | fair use, no number | |
+| maps | Transitous | over 720 journeys a day is heavy use | no commercial use |
+| prices | Alpha Vantage (your key) | 25 a day | |
+| prices | Energy-Charts | 2 a minute | CC BY 4.0 |
+| prices | CoinGecko, without a key | by address, no number | attribution |
+| prices | Frankfurter | no quotas | |
+| prices | World Bank, ECB, Eurostat | no number stated | |
+| weather | Open-Meteo | 10,000 a day, 5,000 an hour, 600 a minute | non-commercial, CC BY 4.0 |
+| weather | MET Norway | under 20 a second in all | a User-Agent naming the program |
+| weather | aviationweather.gov | 100 a minute | |
+| quakes | USGS, INGV | no number stated | INGV's data CC BY 4.0 |
+| wiki | Wikimedia | 200 a minute with a User-Agent naming the program | |
+| github | GitHub | 60 an hour without a token, 5,000 with one | |
 
 ## In janas-chat
 

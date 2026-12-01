@@ -15,6 +15,7 @@
 
 #include "common/pool.h"
 #include "llm/bf16.h"
+#include "llm/hadamard.h"
 #include "llm/matvec.h"
 #include "llm/quant.h"
 #include "llm/vmath.h"
@@ -1214,7 +1215,7 @@ static void test_multi_rows_long(void)
         JANAS_Q4_0,    JANAS_Q5_0,    JANAS_IQ4_NL, JANAS_MXFP4, JANAS_Q4_1,
         JANAS_Q5_1,    JANAS_Q3_K,    JANAS_IQ4_XS, JANAS_Q2_K,  JANAS_IQ3_S,
         JANAS_IQ3_XXS, JANAS_IQ2_XXS, JANAS_IQ2_XS, JANAS_IQ2_S, JANAS_IQ1_S,
-        JANAS_IQ1_M};
+        JANAS_IQ1_M,   JANAS_NVFP4};
     for (unsigned ti = 0; ti < sizeof(types) / sizeof(*types); ti++)
         for (unsigned li = 0; li < sizeof(lens) / sizeof(*lens); li++) {
             int t = types[ti];
@@ -1227,8 +1228,17 @@ static void test_multi_rows_long(void)
                 if (t == JANAS_Q2_0 || t == JANAS_Q8_0 || t == JANAS_Q4_0 ||
                     t == JANAS_Q5_0 || t == JANAS_IQ4_NL)
                     random_blocks(t, w + r * rb, n);
-                else if (t == JANAS_MXFP4 || t == JANAS_Q4_1 ||
-                         t == JANAS_Q5_1) {
+                else if (t == JANAS_NVFP4) {
+                    /* four UE4M3 scales a block of 64, from 2^-9 to 2^-2 */
+                    unsigned char *q = w + r * rb;
+                    for (size_t i = 0; i < rb; i++)
+                        q[i] = (unsigned char)rnd();
+                    for (size_t i = 0; i < rb;
+                         i += sizeof(struct janas_block_nvfp4))
+                        for (int k = 0; k < 4; k++)
+                            q[i + k] = (unsigned char)(16 + rnd() % 48);
+                } else if (t == JANAS_MXFP4 || t == JANAS_Q4_1 ||
+                           t == JANAS_Q5_1) {
                     /* blocks of 32: MXFP4's power of two, Q4_1's and
                        Q5_1's d and m, finite */
                     size_t bs = janas_qtype_row_bytes(t, 32);
@@ -1417,6 +1427,304 @@ static void test_dot_q5_0_q2_0(void)
  * it is asked for (one row, rows, 1-17 vectors, the grouped products on a
  * pool); and it is the float product over the n weights.
  */
+/* PTQ1_0 trits t (128 of 0-2) packed as PrismML's quantizer writes them:
+   five to a byte, base 3 most significant first, scaled up to
+   ceil(v 256 / 243); qh's bytes four trits and a zero */
+static void pack_ptq1_0(const uint8_t *t, float d, struct janas_block_ptq1_0 *b)
+{
+    for (int i = 0; i < 26; i++) {
+        int v = 0;
+        for (int n = 0; n < 5; n++) {
+            int e = i < 16   ? i + 16 * n
+                    : i < 24 ? 80 + (i - 16) + 8 * n
+                             : 120 + (i - 24) + 2 * n;
+            v = v * 3 + (i >= 24 && n == 4 ? 0 : t[e]);
+        }
+        uint8_t q = (uint8_t)((v * 256 + 242) / 243);
+        if (i < 24)
+            b->qs[i] = q;
+        else
+            b->qh[i - 24] = q;
+    }
+    b->d = janas_fp32_to_fp16(d);
+}
+
+/*
+ * PTQ1_0: trits packed by hand decode to themselves; its weights are
+ * those of the Q2_0 rows holding the same trits and scales, and its
+ * products their bits (the reference, the AVX2 kernel, 1-17 vectors, rows).
+ */
+static void test_dot_ptq1_0(void)
+{
+    enum { NB = 9, N = NB * JANAS_QK, NV = 17 };
+    struct janas_block_ptq1_0 w[2 * NB];
+    struct janas_block_q2_0 w2[4 * NB];
+    struct janas_block_q8k *x = malloc(NV * NB * sizeof(*x));
+    float *xf = malloc(N * sizeof(float)), *a = malloc(N * sizeof(float)),
+          *b2 = malloc(N * sizeof(float));
+    uint8_t t[N];
+    for (int trial = 0; trial < 100; trial++) {
+        for (int i = 0; i < N; i++)
+            t[i] = (uint8_t)(rnd() % 3);
+        if (trial == 1) /* a block all zeros: its Q2_0 halves keep the d */
+            memset(t, 1, 128);
+        memset(w2, 0, sizeof(w2));
+        for (int k = 0; k < 2 * NB; k++) {
+            float d = rndf(0.001f, 0.05f);
+            pack_ptq1_0(t + 128 * k, d, &w[k]);
+            for (int h = 0; h < 2; h++) {
+                struct janas_block_q2_0 *q = &w2[2 * k + h];
+                q->d = w[k].d;
+                for (int i = 0; i < 64; i++)
+                    q->qs[i / 4] |=
+                        (uint8_t)(t[128 * k + 64 * h + i] << 2 * (i % 4));
+            }
+        }
+        janas_ptq1_0_dequantize(w, a, N);
+        janas_q2_0_dequantize(w2, b2, N);
+        for (int i = 0; i < N; i++)
+            CHECK(a[i] == b2[i], "ptq1_0 weight %d: %g vs q2_0's %g", i, a[i],
+                  b2[i]);
+        for (int v = 0; v < NV; v++) {
+            for (int i = 0; i < N; i++)
+                xf[i] = rndf(-1.0f, 1.0f);
+            janas_q8k_quantize(xf, x + v * NB, N);
+        }
+        /* the reference against the sum of its products in double */
+        float ref = janas_ptq1_0_dot_ref(w, x, NB);
+        double exact = 0, mag = 0;
+        for (int i = 0; i < N; i++) {
+            double p = (double)a[i] * x[i / JANAS_QK].d32[i % JANAS_QK / 32] *
+                       x[i / JANAS_QK].qs32[i % JANAS_QK];
+            exact += p;
+            mag += fabs(p);
+        }
+        CHECK(fabs(ref - exact) <= 1e-5 * mag + 1e-12,
+              "ptq1_0 ref %g vs %g in double", ref, exact);
+        float r2 = janas_q2_0_dot_ref(w2, x, NB);
+        CHECK(ref == r2, "ptq1_0 ref %g vs q2_0's %g", ref, r2);
+        float f2 = janas_dot(JANAS_Q2_0, w2, x, NB);
+        CHECK(f2 == ref, "q2_0 fast %g vs ptq1_0 ref %g", f2, ref);
+        float fast = janas_dot(JANAS_PTQ1_0, w, x, NB);
+        CHECK(fast == ref, "ptq1_0 fast %g vs ref %g", fast, ref);
+        for (int nv = 1; nv <= NV; nv++) {
+            float out[NV];
+            janas_dot_multi(JANAS_PTQ1_0, w, x, NB, (size_t)nv, NB, out, 1);
+            for (int v = 0; v < nv; v++) {
+                float r = janas_ptq1_0_dot_ref(w, x + v * NB, NB);
+                CHECK(out[v] == r, "ptq1_0 multi nv %d v %d: %g vs %g", nv, v,
+                      out[v], r);
+            }
+        }
+        /* rows of 1-NB groups: a chunk whole, or a part of one */
+        size_t gb = janas_qtype_block_size(JANAS_PTQ1_0);
+        for (size_t ng = 1; ng <= NB; ng++)
+            for (int nv = 1; nv <= NV; nv += 4) {
+                float o[NV];
+                janas_dot_multi_rows(JANAS_PTQ1_0, w, ng * gb, x, NB,
+                                     (size_t)nv, ng, 1, o, 1);
+                for (int v = 0; v < nv; v++) {
+                    float r = janas_ptq1_0_dot_ref(w, x + v * NB, ng);
+                    CHECK(o[v] == r, "ptq1_0 %zu groups nv %d v %d: %g vs %g",
+                          ng, nv, v, o[v], r);
+                }
+            }
+        /* three rows of two groups, alone and on 1-17 vectors */
+        float rows[3 * NV];
+        janas_dot_rows(JANAS_PTQ1_0, w, 2 * gb, x, 2, 3, rows);
+        for (int r = 0; r < 3; r++) {
+            float one =
+                janas_dot(JANAS_PTQ1_0, (const char *)w + 2 * gb * r, x, 2);
+            CHECK(rows[r] == one, "ptq1_0 rows %d: %g vs %g", r, rows[r], one);
+        }
+        for (int nv = 1; nv <= NV; nv++) {
+            janas_dot_multi_rows(JANAS_PTQ1_0, w, 2 * gb, x, NB, (size_t)nv, 2,
+                                 3, rows, 3);
+            for (int r = 0; r < 3; r++)
+                for (int v = 0; v < nv; v++) {
+                    float one =
+                        janas_dot(JANAS_PTQ1_0, (const char *)w + 2 * gb * r,
+                                  x + v * NB, 2);
+                    CHECK(rows[r + 3 * v] == one,
+                          "ptq1_0 multi rows nv %d r %d v %d: %g vs %g", nv, r,
+                          v, rows[r + 3 * v], one);
+                }
+        }
+    }
+    CHECK(janas_qtype_block_size(JANAS_PTQ1_0) == 56, "ptq1_0 group bytes");
+    free(x);
+    free(xf);
+    free(a);
+    free(b2);
+}
+
+/* PTQ1_P: random PTQ1_0 rows (random bytes, not only PrismML's) in panels,
+   every row's product on 1-9 vectors the bits of janas_ptq1_0_dot_ref */
+static void test_ptq1p(void)
+{
+    enum { ROWS = 16, NBMAX = 9, NV = 9 };
+    static const size_t nbs[] = {1, 2, 9};
+    size_t rb = NBMAX * 2 * sizeof(struct janas_block_ptq1_0);
+    uint8_t *w = malloc(ROWS * rb), *pw = malloc(ROWS * rb);
+    struct janas_block_q8k *x = malloc(NV * NBMAX * sizeof(*x));
+    float *xf = malloc(NBMAX * JANAS_QK * sizeof(float));
+    float y[ROWS * NV];
+    for (int trial = 0; trial < 20; trial++)
+        for (size_t ni = 0; ni < 3; ni++) {
+            size_t nb = nbs[ni],
+                   rbn = nb * 2 * sizeof(struct janas_block_ptq1_0);
+            for (size_t i = 0; i < ROWS * rbn; i++)
+                w[i] = (uint8_t)rnd();
+            for (size_t b = 0; b < ROWS * nb * 2; b++) {
+                uint16_t d = janas_fp32_to_fp16(rndf(0.001f, 0.05f));
+                memcpy(w + b * sizeof(struct janas_block_ptq1_0) + 26, &d, 2);
+            }
+            for (int v = 0; v < NV; v++) {
+                for (size_t i = 0; i < nb * JANAS_QK; i++)
+                    xf[i] = rndf(-1.0f, 1.0f);
+                janas_q8k_quantize(xf, x + v * NBMAX, nb * JANAS_QK);
+            }
+            janas_ptq1_0_to_panels(w, ROWS, nb * JANAS_QK, pw);
+            for (int nv = 1; nv <= NV; nv++) {
+                janas_dot_multi_rows(JANAS_PTQ1_P, pw, rbn, x, NBMAX,
+                                     (size_t)nv, nb, ROWS, y, ROWS);
+                for (int r = 0; r < ROWS; r++)
+                    for (int v = 0; v < nv; v++) {
+                        float ref = janas_ptq1_0_dot_ref(
+                            (const void *)(w + r * rbn), x + v * NBMAX, nb);
+                        CHECK(y[r + ROWS * v] == ref,
+                              "ptq1_p nb %zu nv %d row %d v %d: %g vs %g", nb,
+                              nv, r, v, y[r + ROWS * v], ref);
+                    }
+            }
+            janas_dot_rows(JANAS_PTQ1_P, pw, rbn, x, nb, ROWS, y);
+            for (int r = 0; r < ROWS; r++) {
+                float ref =
+                    janas_ptq1_0_dot_ref((const void *)(w + r * rbn), x, nb);
+                CHECK(y[r] == ref, "ptq1_p rows nb %zu row %d: %g vs %g", nb, r,
+                      y[r], ref);
+                /* the row taken back out of the panels: the same trits */
+                struct janas_block_ptq1_0 back[2 * NBMAX];
+                janas_ptq1_p_row(pw, nb * JANAS_QK, (size_t)r, back);
+                float got = janas_ptq1_0_dot_ref(back, x, nb);
+                CHECK(got == ref, "ptq1_p row out nb %zu row %d: %g vs %g", nb,
+                      r, got, ref);
+                for (size_t e = 0; e < 2 * nb; e++)
+                    CHECK(!memcmp(back[e].qh,
+                                  w + r * rbn +
+                                      e * sizeof(struct janas_block_ptq1_0) +
+                                      24,
+                                  4),
+                          "ptq1_p row out nb %zu row %d: qh and d", nb, r);
+            }
+        }
+    CHECK(janas_qtype_row_bytes(JANAS_PTQ1_P, 1024) ==
+              janas_qtype_row_bytes(JANAS_PTQ1_0, 1024),
+          "ptq1_p row bytes");
+    free(w);
+    free(pw);
+    free(x);
+    free(xf);
+}
+
+/* the normalized Sylvester-Walsh-Hadamard matrix's entry (r, c) times
+   sqrt(block): +1 or -1 by the parity of r & c */
+static int hd_entry(uint32_t r, uint32_t c)
+{
+    return __builtin_parity(r & c) ? -1 : 1;
+}
+
+/*
+ * The rotation of prism.hadamard against the matrix itself, on inputs whose
+ * rotations are exact (small integers, a power of two's scale): the same Q8_K
+ * blocks as quantizing the matrix's product; the value heads regrouped from
+ * tiled to grouped order; the embedding's inverse D (H z) the same floats.
+ */
+static void test_hadamard(void)
+{
+    enum { N = 3072 };
+    static const uint32_t blocks[] = {256, 1024};
+    float *x = malloc(N * sizeof(float)), *y = malloc(N * sizeof(float)),
+          *g = malloc(N * sizeof(float));
+    struct janas_block_q8k *q1 = malloc(N / JANAS_QK * sizeof(*q1)),
+                           *q2 = malloc(N / JANAS_QK * sizeof(*q2));
+    for (unsigned bi = 0; bi < 2; bi++)
+        for (int perm = 0; perm < 2; perm++)
+            for (int det = 0; det < 2; det++) {
+                uint32_t b = blocks[bi];
+                struct janas_hadamard h = {.block = b,
+                                           .scale = 1.0f / sqrtf((float)b),
+                                           .n_width = 1,
+                                           .width = {N},
+                                           .explicit_signs = 1,
+                                           .perm_hd = perm ? 128 : 0,
+                                           .perm_nk = 8,
+                                           .perm_rep = 3};
+                h.sign[0] = malloc(N);
+                for (int i = 0; i < N; i++) {
+                    h.sign[0][i] = rnd() & 1 ? 1 : -1;
+                    x[i] = (float)((int)(rnd() % 15) - 7);
+                }
+                /* grouped [hd, rep, nk] from tiled [hd, nk, rep] by hand */
+                for (int i = 0; i < N; i++) {
+                    int e = i % 128, rest = i / 128, r = rest % 3, k = rest / 3;
+                    g[i] = perm ? x[e + 128 * (k + 8 * r)] : x[i];
+                }
+                for (uint32_t o = 0; o < N; o += b)
+                    for (uint32_t r = 0; r < b; r++) {
+                        double s = 0.0;
+                        for (uint32_t c = 0; c < b; c++)
+                            s += hd_entry(r, c) * h.sign[0][o + c] * g[o + c];
+                        y[o + r] = (float)(s * h.scale);
+                    }
+                if (det)
+                    janas_q8k_quantize_det(y, q1, N);
+                else
+                    janas_q8k_quantize(y, q1, N);
+                janas_hadamard_quantize(&h, x, q2, N, perm, det);
+                CHECK(!memcmp(q1, q2, N / JANAS_QK * sizeof(*q1)),
+                      "hadamard block %u perm %d det %d: Q8_K differs", b, perm,
+                      det);
+                /* a folded row unfolded (the NPU's graphs): its product with
+                   x as the folded one's with the turned x */
+                if (!det) {
+                    float *wr = malloc(2 * N * sizeof(float)), *u = wr + N;
+                    double d1 = 0, d2 = 0, mag = 0;
+                    for (int i = 0; i < N; i++)
+                        wr[i] = u[i] = rndf(-1.0f, 1.0f);
+                    janas_hadamard_unfold(&h, u, 1, N, perm);
+                    for (int i = 0; i < N; i++) {
+                        d1 += (double)wr[i] * y[i];
+                        d2 += (double)u[i] * x[i];
+                        mag += fabs((double)wr[i] * y[i]);
+                    }
+                    CHECK(fabs(d1 - d2) <= 1e-5 * mag,
+                          "hadamard unfold block %u perm %d: %g vs %g", b, perm,
+                          d1, d2);
+                    free(wr);
+                }
+                /* the inverse of an embedding row: D (H z) */
+                for (uint32_t o = 0; o < N; o += b)
+                    for (uint32_t r = 0; r < b; r++) {
+                        double s = 0.0;
+                        for (uint32_t c = 0; c < b; c++)
+                            s += hd_entry(r, c) * (double)x[o + c];
+                        g[o + r] = (float)(s * h.scale) * h.sign[0][o + r];
+                    }
+                memcpy(y, x, N * sizeof(float));
+                janas_hadamard_inverse(&h, y, N);
+                for (int i = 0; i < N; i++)
+                    CHECK(y[i] == g[i], "hadamard inverse %d: %g vs %g", i,
+                          y[i], g[i]);
+                janas_hadamard_close(&h);
+            }
+    free(x);
+    free(y);
+    free(g);
+    free(q1);
+    free(q2);
+}
+
 static void test_row_tails(void)
 {
     /* 33 vectors and 37 rows: the tiles take 32 of them (from 24 vectors),
@@ -2282,6 +2590,9 @@ int main(void)
     test_dot_nvfp4();
     test_dot_q4_0_q5_1();
     test_dot_q5_0_q2_0();
+    test_dot_ptq1_0();
+    test_hadamard();
+    test_ptq1p();
     test_multi_rows_long();
     test_q6k_tiles();
     test_row_tails();

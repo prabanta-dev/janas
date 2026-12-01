@@ -83,6 +83,8 @@ static void embed(struct janas_llm_model *m, int32_t token, float *x)
     const uint8_t *row =
         (const uint8_t *)data(m, m->tok_embd) + (size_t)token * row_bytes;
     janas_dequantize((int)m->tok_embd->type, (const void *)row, x, dm);
+    if (m->hd.inverse_embd) /* the table's rows stored rotated */
+        janas_hadamard_inverse(&m->hd, x, dm);
     if (m->a->sandwich) { /* Gemma: the embedding scaled by sqrt(d_model) */
         float s = sqrtf((float)dm);
         for (uint32_t i = 0; i < dm; i++)
@@ -1017,6 +1019,7 @@ int janas_llm_model_set_vocab(struct janas_llm_model *m, const int32_t *ids,
     int type = (int)m->output->type;
     if (type == JANAS_Q6_K_P || !janas_qtype_block_size(type))
         return -1;
+    int panels = type == JANAS_PTQ1_P; /* rows taken out as PTQ1_0 */
     size_t row = m->d_model / JANAS_QK * janas_qtype_block_size(type);
     uint8_t *w = realloc(m->vs_w, (size_t)n * row);
     if (!w)
@@ -1031,7 +1034,8 @@ int janas_llm_model_set_vocab(struct janas_llm_model *m, const int32_t *ids,
     for (uint32_t i = 0; i < n; i++) {
         if (ids[i] < 0 || (uint32_t)ids[i] >= m->n_vocab)
             continue;
-        memcpy(m->vs_w + (size_t)k * row, src + (size_t)ids[i] * row, row);
+        janas_m_head_row(src, row, panels, m->d_model, (uint32_t)ids[i],
+                         m->vs_w + (size_t)k * row);
         m->vs_ids[k++] = ids[i];
     }
     m->vs_n = k;
@@ -1084,7 +1088,9 @@ static int head_of_vocab(struct janas_llm_model *m,
 {
     if (vocab_room(m, n) != 0)
         return -1;
-    struct janas_matvec_task t = {.type = (int)m->output->type,
+    struct janas_matvec_task t = {.type = m->output->type == JANAS_PTQ1_P
+                                              ? JANAS_PTQ1_0
+                                              : (int)m->output->type,
                                   .w = m->vs_w,
                                   .x = x,
                                   .y = m->vs_y,
@@ -1110,8 +1116,8 @@ void janas_llm_mtp_note_tokens(struct janas_llm_model *m, const int32_t *tokens,
         if (t < 0 || (uint32_t)t >= m->n_vocab || m->dh_in[t] ||
             m->dh_n == m->dh_cap)
             continue;
-        memcpy(m->dh_w + (size_t)m->dh_n * m->dh_row,
-               m->dh_src + (size_t)t * m->dh_row, m->dh_row);
+        janas_m_head_row(m->dh_src, m->dh_row, m->dh_panels, m->d_model,
+                         (uint32_t)t, m->dh_w + (size_t)m->dh_n * m->dh_row);
         m->dh_ids[m->dh_n++] = t;
         m->dh_in[t] = 1;
     }
@@ -1135,7 +1141,8 @@ int janas_llm_mtp_draft(struct janas_llm_model *m, const int32_t *tokens,
                             1); /* one-row head */
     double td = now();
     size_t nbd = m->d_model / JANAS_QK;
-    struct janas_matvec_task t = {.type = (int)m->output->type,
+    struct janas_matvec_task t = {.type = m->dh_panels ? JANAS_PTQ1_0
+                                                       : (int)m->output->type,
                                   .w = m->dh_w,
                                   .x = m->xq + (n - 1) * nbd,
                                   .y = m->dh_logits,
@@ -1237,21 +1244,30 @@ int janas_llm_mtp_forward(struct janas_llm_model *m, const int32_t *tokens,
                  f32(m, ly->attn_norm), dm, m->eps);
         janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
     }
+    /* a head grafted on a model with rotated weights (Qwen3.8-27B's on
+       PrismML's Bonsai): the block's weights are the head's own */
+    m->hd_off = 1;
     janas_m_attn_layer(m, ly, n, pos0);
     for (uint32_t j = 0; j < n; j++) {
         rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm,
                  f32(m, ly->ffn_norm), dm, m->eps);
         janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
     }
-    if (janas_m_moe_block(m, ly, m->mtp_cache, m->mtp_jl, m->mtp_cl, n,
-                          MOE_ALL) != 0)
+    int moe = janas_m_moe_block(m, ly, m->mtp_cache, m->mtp_jl, m->mtp_cl, n,
+                                MOE_ALL);
+    m->hd_off = 0;
+    if (moe != 0)
         return -1;
     double td = now();
     uint32_t first = all_logits ? 0 : n - 1;
-    for (uint32_t j = 0; j < n; j++) {
+    for (uint32_t j = 0; j < n; j++) { /* for the model's own output head */
         rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm,
                  f32(m, m->mtp_norm), dm, m->eps);
-        janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
+        if (m->hd.block)
+            janas_hadamard_quantize(&m->hd, m->xn + (size_t)j * dm,
+                                    m->xq + j * nbd, dm, 0, 0);
+        else
+            janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
     }
     memcpy(m->mtp_hid, m->xn, (size_t)n * dm * sizeof(float));
     if (!logits) { /* only the KV cache and the hidden states wanted */

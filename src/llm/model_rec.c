@@ -259,8 +259,11 @@ static void gate_worker(void *arg, int tid, int n_threads)
     }
 }
 
-/* Qwen3.5's betas then alphas: item = token, each dot as one thread alone
-   would make it (the same bits whatever the threads) */
+/* Qwen3.5's betas then alphas: item = a token's head, each dot as one
+   thread alone would make it (the same bits whatever the threads). By head,
+   not by token: a reply's single token left the caller reading every
+   head's weights alone - 2 MB of floats a layer, 98 us of each recurrent
+   layer of Ternary-Bonsai-2-27B with the other threads waiting. */
 struct ba_job {
     struct janas_llm_model *m;
     const struct layer *ly;
@@ -274,24 +277,22 @@ static void ba_worker(void *arg, int tid, int n_threads)
     struct janas_llm_model *m = b->m;
     uint32_t dm = m->d_model, nv = m->n_vh;
     const float *wb = b->ly->ssm_beta, *wa = b->ly->ssm_alpha;
-    for (uint32_t j = (uint32_t)tid; j < b->n; j += (uint32_t)n_threads)
-        for (uint32_t h = 0; h < nv; h++) {
-            const float *xj = b->xn + (size_t)j * dm;
-            m->ba[(size_t)j * 2 * nv + h] =
-                janas_dot_f32(wb + (size_t)h * dm, xj, dm);
-            m->ba[(size_t)j * 2 * nv + nv + h] =
-                janas_dot_f32(wa + (size_t)h * dm, xj, dm);
-        }
+    uint32_t total = b->n * nv;
+    for (uint32_t k = (uint32_t)tid; k < total; k += (uint32_t)n_threads) {
+        uint32_t j = k / nv, h = k % nv;
+        const float *xj = b->xn + (size_t)j * dm;
+        m->ba[(size_t)j * 2 * nv + h] =
+            janas_dot_f32(wb + (size_t)h * dm, xj, dm);
+        m->ba[(size_t)j * 2 * nv + nv + h] =
+            janas_dot_f32(wa + (size_t)h * dm, xj, dm);
+    }
 }
 
 void janas_m_rec_ba(struct janas_llm_model *m, const struct layer *ly,
                     const float *xn, uint32_t n)
 {
     struct ba_job b = {m, ly, xn, n};
-    if (n < 2)
-        ba_worker(&b, 0, 1);
-    else
-        janas_pool_run(m->compute, ba_worker, &b);
+    janas_pool_run(m->compute, ba_worker, &b);
 }
 
 /* Gated DeltaNet layer on the normalized block in xn / xq; added to x. */
@@ -388,9 +389,13 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
         m->cur = cur;
     }
     double tc = now();
-    for (uint32_t j = 0; j < n; j++)
-        janas_q8k_quantize(m->att + (size_t)j * m->d_inner, m->attq + j * nbi,
-                           m->d_inner);
+    if (m->hd.block && !m->hd_off) /* rotated: value heads regrouped */
+        janas_m_hd_quantize(m, m->att, m->d_inner, NULL, 0, m->attq, nbi,
+                            m->d_inner, n, 1, 0);
+    else
+        for (uint32_t j = 0; j < n; j++)
+            janas_q8k_quantize(m->att + (size_t)j * m->d_inner,
+                               m->attq + j * nbi, m->d_inner);
     struct janas_matvec_task to = {.type = (int)ly->ssm_out->type,
                                    .w = data(m, ly->ssm_out),
                                    .x = m->attq,

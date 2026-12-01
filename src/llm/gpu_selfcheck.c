@@ -39,8 +39,9 @@
 enum { ROWS = 128, MAXC = 640, NV_MAX = 9, SLOT = 128 << 10 };
 
 /* the types the products take, their block's bytes and where its scales
-   are (offset of d, of a second scale or -1); 640 wide only for the types
-   that sum a tail */
+   are (offset of d, of a second scale or -1; d -2 IQ1_M's nibbles, -3 PTQ1_P's
+   eight at 208 of a panel's block); 640 wide only for the types that sum a tail
+ */
 static const struct kind {
     int type;
     unsigned block, step; /* bytes a block of 256 weights, a block's */
@@ -53,11 +54,12 @@ static const struct kind {
     {JANAS_IQ4_NL, 144, 18, 0, -1, 1},  {JANAS_Q4_1, 160, 20, 0, 2, 1},
     {JANAS_Q5_1, 192, 24, 0, 2, 1},     {JANAS_MXFP4, 136, 17, -1, -1, 1},
     {JANAS_Q5_0, 176, 22, 0, -1, 1},    {JANAS_Q2_0, 72, 18, 0, -1, 1},
-    {JANAS_IQ4_XS, 136, 136, 0, -1, 0}, {JANAS_Q3_K, 110, 110, 108, -1, 0},
-    {JANAS_IQ3_S, 110, 110, 0, -1, 0},  {JANAS_Q2_K, 84, 84, 80, 82, 0},
-    {JANAS_IQ2_XXS, 66, 66, 0, -1, 0},  {JANAS_IQ2_XS, 74, 74, 0, -1, 0},
-    {JANAS_IQ2_S, 82, 82, 0, -1, 0},    {JANAS_IQ3_XXS, 98, 98, 0, -1, 0},
-    {JANAS_IQ1_S, 50, 50, 0, -1, 0},    {JANAS_IQ1_M, 56, 56, -2, -1, 0}};
+    {JANAS_PTQ1_0, 56, 28, 26, -1, 1},  {JANAS_IQ4_XS, 136, 136, 0, -1, 0},
+    {JANAS_Q3_K, 110, 110, 108, -1, 0}, {JANAS_IQ3_S, 110, 110, 0, -1, 0},
+    {JANAS_Q2_K, 84, 84, 80, 82, 0},    {JANAS_IQ2_XXS, 66, 66, 0, -1, 0},
+    {JANAS_IQ2_XS, 74, 74, 0, -1, 0},   {JANAS_IQ2_S, 82, 82, 0, -1, 0},
+    {JANAS_IQ3_XXS, 98, 98, 0, -1, 0},  {JANAS_IQ1_S, 50, 50, 0, -1, 0},
+    {JANAS_IQ1_M, 56, 56, -2, -1, 0},   {JANAS_PTQ1_P, 56, 224, -3, -1, 0}};
 enum { N_KINDS = sizeof(kinds) / sizeof(kinds[0]) };
 
 /* vector counts: one (the row shaders, or the one-vector ones), 2 and 3
@@ -85,6 +87,13 @@ static void fill(const struct kind *k, uint8_t *w, size_t bytes)
         uint16_t d = janas_fp32_to_fp16(0.0005f + (rnd() % 1000) * 1e-6f);
         if (k->type == JANAS_MXFP4) {
             w[b] = (uint8_t)(118 + rnd() % 8);
+        } else if (k->d == -3) {
+            /* PTQ1_P: a panel's block, its eight rows' d at 208 */
+            for (int s = 0; s < 8; s++) {
+                uint16_t ds =
+                    janas_fp32_to_fp16(0.0005f + (rnd() % 1000) * 1e-6f);
+                memcpy(w + b + 208 + 2 * s, &ds, 2);
+            }
         } else if (k->d == -2) {
             /* IQ1_M: d in the top nibbles of its four scale words */
             for (int s = 0; s < 4; s++) {
@@ -256,6 +265,10 @@ static const char *type_name(int type)
         return "Q5_0";
     case JANAS_Q2_0:
         return "Q2_0";
+    case JANAS_PTQ1_0:
+        return "PTQ1_0";
+    case JANAS_PTQ1_P:
+        return "PTQ1_P";
     case JANAS_IQ4_XS:
         return "IQ4_XS";
     case JANAS_Q3_K:

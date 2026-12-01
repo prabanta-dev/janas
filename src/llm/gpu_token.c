@@ -38,6 +38,7 @@
 #include "moe_combine.h" /* janas_spv_moe_combine */
 #include "moe_plan.h"    /* janas_spv_moe_plan */
 #include "silu_mul.h"    /* janas_spv_silu_mul */
+#include "hd_rot.h"      /* janas_spv_hd_rot */
 
 /* The attention's first step in subgroups of 16 where the size may be
    chosen (JANAS_GPU_ATT_SG=n another): twice the lanes a hardware thread
@@ -588,9 +589,36 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         d32 |= janas_g_x_in_32(ne ? md->layers[l].sh_down.type
                                   : md->layers[l].down.type) ||
                janas_g_x_in_32(md->layers[l].dn_down.type); /* Gemma 4's */
-    if (d32) {
+    if (d32 || md->hd_block) {
         t->o_hf = take(&at, nb * t->ffp * 4);
         t->o_h32 = take(&at, nb * t->ffp / JANAS_QK * 320);
+    }
+    /* weights in a rotated basis: a vector before and after its turn, as
+       wide as the widest input of a product */
+    if (md->hd_block) {
+        uint32_t wmax = md->dm > t->ffp ? md->dm : t->ffp;
+        if (md->n_head * md->hd > wmax)
+            wmax = md->n_head * md->hd;
+        if (md->d_inner > wmax)
+            wmax = md->d_inner;
+        t->o_hdx = take(&at, nb * wmax * 4);
+        t->o_hdy = take(&at, nb * wmax * 4);
+        t->hd_block = md->hd_block;
+        t->hd_scale = md->hd_scale;
+        t->hd_phd = md->hd_phd;
+        t->hd_pnk = md->hd_pnk;
+        t->hd_prep = md->hd_prep;
+        for (int i = 0; i < 4; i++) {
+            t->hd_w[i] = md->hd_w[i];
+            t->hd_sg[i] = md->hd_sg[i] ? janas_gt_addr_of(g, md->hd_sg[i],
+                                                          md->hd_w[i] * 4)
+                                       : 0;
+            if (md->hd_sg[i] && !t->hd_sg[i]) {
+                fail(err, err_len, "the rotation's signs not on the GPU");
+                janas_gpu_tok_destroy(g, t);
+                return NULL;
+            }
+        }
     }
     if (md->n_rec || ne) {
         t->par = calloc((size_t)md->n_layer * PAR_N, sizeof(size_t));
@@ -634,6 +662,10 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         janas_g_make_pipeline(g, janas_spv_attn_merge,
                               sizeof(janas_spv_attn_merge), &t->sm_am, &t->p_am,
                               0) != VK_SUCCESS ||
+        (md->hd_block &&
+         (janas_g_make_pipeline(g, janas_spv_hd_rot, sizeof(janas_spv_hd_rot),
+                                &t->sm_hd, &t->p_hd, 0) != VK_SUCCESS ||
+          !g->pipeaf)) ||
         (md->n_rec &&
          (janas_g_make_pipeline(g, janas_spv_gdn_conv,
                                 sizeof(janas_spv_gdn_conv), &t->sm_gc, &t->p_gc,
@@ -836,13 +868,14 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
             }
     if (t->cb_rows)
         g->vkFreeCommandBuffers(g->dev, g->cp, 1, &t->cb_rows);
-    VkPipeline p[18] = {t->p_nq, t->p_qk, t->p_at, t->p_am, t->p_gc,  t->p_gs,
-                        t->p_gl, t->p_gr, t->p_gg, t->p_tk, t->p_ga,  t->p_cb,
-                        t->p_sm, t->p_gb, t->p_gx, t->p_pl, t->p_at2, t->p_pa};
-    VkShaderModule s[18] = {t->sm_nq, t->sm_qk,  t->sm_at, t->sm_am, t->sm_gc,
+    VkPipeline p[19] = {t->p_nq, t->p_qk,  t->p_at, t->p_am, t->p_gc,
+                        t->p_gs, t->p_gl,  t->p_gr, t->p_gg, t->p_tk,
+                        t->p_ga, t->p_cb,  t->p_sm, t->p_gb, t->p_gx,
+                        t->p_pl, t->p_at2, t->p_pa, t->p_hd};
+    VkShaderModule s[19] = {t->sm_nq, t->sm_qk,  t->sm_at, t->sm_am, t->sm_gc,
                             t->sm_gs, t->sm_gl,  t->sm_gr, t->sm_gg, t->sm_tk,
                             t->sm_ga, t->sm_cb,  t->sm_sm, t->sm_gb, t->sm_gx,
-                            t->sm_pl, t->sm_at2, t->sm_pa};
+                            t->sm_pl, t->sm_at2, t->sm_pa, t->sm_hd};
     janas_gt_hc_destroy(g, t);
     janas_gt_qsa_destroy(g, t);
     janas_gt_tier_destroy(g, t);
@@ -851,7 +884,7 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
     free(t->fill);
     free(t->ids);
     free(t->slots);
-    for (int i = 0; i < 18; i++) {
+    for (int i = 0; i < 19; i++) {
         if (p[i])
             g->vkDestroyPipeline(g->dev, p[i], NULL);
         if (s[i])
@@ -1034,7 +1067,7 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
        XN, the two swapped (every block starts from o_x, the same commands) */
     VkDeviceAddress B = t->buf.addr, X = B + t->o_x, XN = B + t->o_x1, SW,
                     YWO = B + t->o_ywo, YD = B + t->o_yd, XNF = B + t->o_xnf,
-                    POST = B + t->o_post;
+                    POST = B + t->o_post, HDX = md->hd_block ? B + t->o_hdx : 0;
     if (g->vkResetCommandBuffer(g->cb, 0) != VK_SUCCESS)
         return -1;
     VkCommandBufferBeginInfo bb = {
@@ -1142,8 +1175,11 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
                 : pl->post_ffn ? POST
                                : YD,
                 janas_gt_addr_of(g, ly->attn_norm, md->dm * 4), l ? XN : 0,
-                ly->rec ? XNF : 0, md->dm, md->eps, n,
+                ly->rec ? XNF : HDX, md->dm, md->eps, n,
                 pl && pl->post_ffn ? pl->out_scale : 0.0f);
+            if (md->hd_block) /* the layer's input turned */
+                janas_gt_rec_hd(g, t, &bound, ly->rec ? XNF : HDX, md->dm, n, 0,
+                                B + t->o_q256, B + t->o_q32, 0);
             janas_gt_stamp(g, t, PH_NORM);
         }
         if (l)
@@ -1155,7 +1191,10 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
             janas_gt_rec_norm_quant(
                 g, t, &bound, X, ly->post_attn ? POST : YWO,
                 janas_gt_addr_of(g, ly->ffn_norm, md->dm * 4), XN,
-                md->n_expert ? XNF : 0, md->dm, md->eps, n);
+                md->n_expert ? XNF : HDX, md->dm, md->eps, n);
+            if (md->hd_block) /* the feed-forward's input turned */
+                janas_gt_rec_hd(g, t, &bound, HDX, md->dm, n, 0, B + t->o_q256,
+                                B + t->o_q32, 0);
             janas_gt_stamp(g, t, PH_NORM);
         }
         SW = X, X = XN, XN = SW;
@@ -1203,8 +1242,11 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
             janas_gt_rec_norm_quant_s(
                 g, t, &bound, X, pl->post_ffn ? POST : YD,
                 janas_gt_addr_of(g, md->out_norm, md->dm * 4), 0,
-                hid ? B + t->o_hid : 0, md->dm, md->eps, n,
+                hid ? B + t->o_hid : HDX, md->dm, md->eps, n,
                 pl->post_ffn ? pl->out_scale : 0.0f);
+            if (md->hd_block) /* the output head's input turned */
+                janas_gt_rec_hd(g, t, &bound, hid ? B + t->o_hid : HDX, md->dm,
+                                n, 0, B + t->o_q256, B + t->o_q32, 0);
         }
         if (first < n) {
             if (janas_gt_rec_product(g, t, &bound, output,

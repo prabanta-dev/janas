@@ -551,6 +551,11 @@ button.get, button.vget { width: 7.5em; min-width: 7.5em; justify-content: cente
 .ctxpop b { display: block; margin-bottom: 6px; }
 .ctxpop .bar { height: 6px; border-radius: 3px; background: var(--line); margin: 8px 0; overflow: hidden; }
 .ctxpop .bar > i { display: block; height: 100%; background: var(--dim); }
+/* Info: a newer version out, said as an alert */
+.card.updinfo.warm { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--panel)); }
+.card.updinfo { margin-top: 12px; }
+.card.updinfo .btnline { display: flex; flex-wrap: wrap; justify-content: flex-start; align-items: center; gap: 8px; }
+.card.updinfo .btnline a { margin-left: 4px; }
 .ctxpop .bar.warm > i { background: var(--warn); } .ctxpop .bar.full > i { background: #c0392b; }
 .ctxpop dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 6px 0; }
 .ctxpop dt { color: var(--dim); } .ctxpop dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }

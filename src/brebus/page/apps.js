@@ -30,6 +30,17 @@ function svcNames() {
     wiki: [T("Wikipedia"), T("Wikipedia's pages, and what there is to see around a place.")],
   };
 }
+/* what a service's sources allow, said where the user lets it open (their
+   own terms, read on 28 November 2026) */
+function svcLimits() {
+  return {
+    flights: T("Its positions come from volunteers' ADS-B networks, which limit requests (adsb.lol by the day, adsb.fi to one a second): to follow a flight, choose it on the map and turn on Auto update, as needed."),
+    prices: T("Some of its sources allow few requests: Alpha Vantage (shares) 25 a day, Energy-Charts (electricity) 2 a minute."),
+    weather: T("Open-Meteo, its forecast, allows 10,000 requests a day, for non-commercial use."),
+    maps: T("Its places and routes come from servers that allow one request a second."),
+    github: T("Without a token GitHub answers 60 requests an hour; with one, 5,000."),
+  };
+}
 /* the services whose tools stay on this computer */
 const SVC_LOCAL = ["docs", "files", "git", "system"];
 const svcLabel = (n) => (svcNames()[n] || [n])[0];
@@ -87,7 +98,8 @@ function approvalText(name, args) {
     const s = a.service, user = !svcNames()[s];
     title = T("The model asks to open {s}", {s: svcLabel(s)});
     html = `<p>${esc(user ? T("A server of yours, from mcp.json.") : svcAbout(s))}</p>` +
-           `<p class="note">${user ? T("Its tools may reach the network.") : SVC_LOCAL.includes(s) ? T("Its tools work on this computer.") : T("Its tools look things up on the network.")}</p>`;
+           `<p class="note">${user ? T("Its tools may reach the network.") : SVC_LOCAL.includes(s) ? T("Its tools work on this computer.") : T("Its tools look things up on the network.")}</p>` +
+           (svcLimits()[s] ? `<p class="note">${esc(svcLimits()[s])}</p>` : "");
   } else {
     const t = tools.tools.find((x) => x.function && x.function.name === name);
     const d = t && t.function.description ? t.function.description.split(/(?<=[.!?])\s/)[0] : "";
@@ -190,10 +202,17 @@ window.addEventListener("message", async (e) => {
   case "tools/call": {
     const p = q.params || {};
     if (typeof p.name !== "string") { no(-32602, "Invalid params"); break; }
-    const r = await fetch("/brebus/tools/call", {method: "POST", body: JSON.stringify(
-      {name: m.view.prefix + p.name, arguments: p.arguments || {}, from_view: m.view.server})});
-    const j = await r.json().catch(() => ({}));
-    ok(j.raw || {content: [{type: "text", text: String(j.result || j.error || "")}], isError: !!j.is_error || !r.ok});
+    /* always answered: Brebus not reached (gone, restarted, the computer
+       asleep) or too slow (a tool's call ends within 120 s) is an error the
+       view shows, never a question left open */
+    try {
+      const r = await fetch("/brebus/tools/call", {method: "POST", signal: AbortSignal.timeout(150000), body: JSON.stringify(
+        {name: m.view.prefix + p.name, arguments: p.arguments || {}, from_view: m.view.server})});
+      const j = await r.json().catch(() => ({}));
+      ok(j.raw || {content: [{type: "text", text: String(j.result || j.error || "")}], isError: !!j.is_error || !r.ok});
+    } catch (x) {
+      ok({content: [{type: "text", text: x && x.name === "TimeoutError" ? "Brebus did not answer in time" : "Brebus could not be reached"}], isError: true});
+    }
     break;
   }
   case "x-brebus/download": {

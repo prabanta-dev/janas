@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// Weights in a rotated basis (prism.hadamard, src/llm/hadamard.c): n
+// vectors of d floats turned as janas_hadamard_quantize turns them before
+// its quantization - the value heads regrouped from tiled to grouped order
+// if prep > 1 (a Gated DeltaNet's output: phd values a head, pnk key
+// groups, prep heads a group), each value times its sign (sg, floats of +1
+// or -1, if set), then the normalized Walsh-Hadamard rotation of each block
+// of b values (b a power of two, 4096 at most): pass after pass of sums and
+// differences of pairs len apart, the same pairs as the CPU's fwht, each
+// value of a pass from its two of the pass before - the same floats in any
+// order - and the scale 1 / sqrt(b) last. One workgroup per block (x) and
+// vector (y); x and y xs and ys floats a vector.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { float v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 x, y, sg;
+    uint d, xs, ys, b;
+    float scale;
+    uint phd, pnk, prep;
+} p;
+
+shared float v[4096];
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x, o = gl_WorkGroupID.x * p.b, j = gl_WorkGroupID.y;
+    R X = R(p.x), S = R(p.sg);
+    W Y = W(p.y);
+    bool sg = p.sg.x != 0u || p.sg.y != 0u;
+    for (uint i = t; i < p.b; i += 256u) {
+        uint q = o + i, src = q;
+        if (p.prep > 1u) { /* grouped [hd, rep, nk] from tiled [hd, nk, rep] */
+            uint e = q % p.phd, tt = q / p.phd;
+            uint r = tt % p.prep, g = tt / p.prep;
+            src = e + p.phd * (g + p.pnk * r);
+        }
+        float a = X.v[j * p.xs + src];
+        v[i] = sg && S.v[q] < 0.0 ? -a : a;
+    }
+    barrier();
+    for (uint len = 1u; len < p.b; len <<= 1) {
+        for (uint k = t; k < p.b / 2u; k += 256u) {
+            uint i = (k / len) * 2u * len + k % len;
+            precise float a = v[i], c = v[i + len];
+            precise float s = a + c, dd = a - c;
+            v[i] = s;
+            v[i + len] = dd;
+        }
+        barrier();
+    }
+    for (uint i = t; i < p.b; i += 256u) {
+        precise float r = v[i] * p.scale;
+        Y.v[j * p.ys + o + i] = r;
+    }
+}

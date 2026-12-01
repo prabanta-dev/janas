@@ -82,6 +82,47 @@ void janas_gt_rec_norm_quant_p(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_compute_barrier(g);
 }
 
+/* Weights in a rotated basis (t->hd_block): n vectors of d floats at x (d
+   apart) turned as hadamard.c's janas_hadamard_quantize turns them (the
+   signs of width d, a Gated DeltaNet's value heads regrouped if perm),
+   into o_hdy, then quantized into q256 and q32 (if set) with norm_quant.comp
+   unnormalized: det 0 janas_q8k_quantize, 1 janas_q8k_quantize_det, as
+   the CPU at the same place. */
+void janas_gt_rec_hd(struct janas_gpu *g, struct janas_gpu_tok *t,
+                     VkPipeline *bound, VkDeviceAddress x, uint32_t d,
+                     uint32_t n, int perm, VkDeviceAddress q256,
+                     VkDeviceAddress q32, int det)
+{
+    VkDeviceAddress Y = t->buf.addr + t->o_hdy, sg = 0;
+    for (int i = 0; i < 4; i++)
+        if (t->hd_w[i] == d)
+            sg = t->hd_sg[i];
+    int rg = perm && t->hd_prep > 1 && t->hd_phd;
+    struct push_hd ph = {.d = d,
+                         .xs = d,
+                         .ys = d,
+                         .b = t->hd_block,
+                         .scale = t->hd_scale,
+                         .phd = rg ? t->hd_phd : 0,
+                         .pnk = rg ? t->hd_pnk : 0,
+                         .prep = rg ? t->hd_prep : 0};
+    janas_g_push_addr(ph.x, x);
+    janas_g_push_addr(ph.y, Y);
+    janas_g_push_addr(ph.sg, sg);
+    janas_gt_bind(g, bound, t->p_hd);
+    janas_gt_push(g, &ph, sizeof(ph));
+    g->vkCmdDispatch(g->cb, d / t->hd_block, n, 1);
+    janas_g_compute_barrier(g);
+    struct push_nq pc = {.d = d, .det = (uint32_t)det};
+    janas_g_push_addr(pc.x, Y);
+    janas_g_push_addr(pc.q256, q256);
+    janas_g_push_addr(pc.q32, q32);
+    janas_gt_bind(g, bound, t->p_nq);
+    janas_gt_push(g, &pc, sizeof(pc));
+    g->vkCmdDispatch(g->cb, d / JANAS_QK, n, 1);
+    janas_g_compute_barrier(g);
+}
+
 /* A product of the task's weights with n quantized vectors (from byte xoff
    of the q256 or q32 layout, cols / 256 blocks apart), into y (ys floats
    apart; 0: rows). */
@@ -243,10 +284,15 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_push_addr(pq.lb, LB);
     janas_g_push_addr(pq.ld, LD);
     janas_g_push_addr(pq.pos, POS);
+    if (t->hd_block) /* the output turned before ssm_out */
+        janas_g_push_addr(pq.xf, B + t->o_hdx);
     janas_gt_bind(g, bound, t->p_gg);
     janas_gt_push(g, &pq, sizeof(pq));
     g->vkCmdDispatch(g->cb, md->d_inner / JANAS_QK, n, 1);
     janas_g_compute_barrier(g);
+    if (t->hd_block)
+        janas_gt_rec_hd(g, t, bound, B + t->o_hdx, md->d_inner, n, 1,
+                        B + t->o_q256, B + t->o_q32, 0);
     janas_gt_stamp(g, t, PH_SSM_GATE);
     if (janas_gt_rec_product(g, t, bound, &ly->ssm_out, 0, YWO, n, 0) != 0)
         return -1;
@@ -397,10 +443,15 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_push_addr(pm.q256, B + t->o_q256);
     janas_g_push_addr(pm.q32, B + t->o_q32);
     janas_g_push_addr(pm.pos, POS);
+    if (t->hd_block) /* the output turned before wo */
+        janas_g_push_addr(pm.xf, B + t->o_hdx);
     janas_gt_bind(g, bound, t->p_am);
     janas_gt_push(g, &pm, sizeof(pm));
     g->vkCmdDispatch(g->cb, qd / JANAS_QK, n, 1);
     janas_g_compute_barrier(g);
+    if (t->hd_block)
+        janas_gt_rec_hd(g, t, bound, B + t->o_hdx, qd, n, 0, B + t->o_q256,
+                        B + t->o_q32, 0);
     janas_gt_stamp(g, t, PH_MERGE);
     /* the output projection */
     if (janas_gt_rec_product(g, t, bound, &ly->wo, 0, YWO, n, 0) != 0)
@@ -540,7 +591,22 @@ int janas_gt_rec_ffn(struct janas_gpu *g, struct janas_gpu_tok *t,
         return -1;
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_GATEUP);
-    if (janas_g_x_in_32(down->type) && getenv("JANAS_GPU_ACT_FLOAT")) {
+    if (t->hd_block) {
+        /* weights in a rotated basis: the CPU's activation as floats,
+           turned, then quantized as the CPU's activation */
+        struct push_ac ac = {.blocks = n * fr / JANAS_QK,
+                             .gelu = (uint32_t)t->gelu};
+        janas_g_push_addr(ac.g, GU);
+        janas_g_push_addr(ac.u, UP);
+        janas_g_push_addr(ac.x, B + t->o_hf);
+        janas_gt_bind(g, bound, g->pipeaf);
+        janas_gt_push(g, &ac, sizeof(ac));
+        g->vkCmdDispatch(g->cb, n * fr / JANAS_QK, 1, 1);
+        janas_g_compute_barrier(g);
+        janas_gt_rec_hd(g, t, bound, B + t->o_hf, fr, n, 0, H, B + t->o_h32, 1);
+        if (janas_g_x_in_32(down->type))
+            XA = B + t->o_h32;
+    } else if (janas_g_x_in_32(down->type) && getenv("JANAS_GPU_ACT_FLOAT")) {
         /* the GPU's own e^x, then quantized (JANAS_GPU_ACT_FLOAT=1: as
            before 26 Oct 2026) */
         struct push_sm ps = {.n = n * fr, .gelu = (uint32_t)t->gelu};

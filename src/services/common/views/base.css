@@ -77,6 +77,23 @@ button.link { background: none; border: 0; padding: 0; color: var(--color-ring-p
 .live { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; font: 12px var(--font-sans, sans-serif); color: var(--color-text-primary); }
 .live .lrow { display: inline-flex; gap: 6px; align-items: center; }
 .live .lwhen { font-size: 11px; white-space: nowrap; }
+/* the source's requests, a ring as Brebus's context's, its card under the pointer */
+.lquota { display: inline-flex; align-items: center; padding: 2px; cursor: default; border-radius: 50%; }
+.lquota[hidden] { display: none; }
+.lquota svg { width: 18px; height: 18px; transform: rotate(-90deg); }
+.lquota circle { fill: none; stroke-width: 3; }
+.lquota .bg { stroke: var(--color-border-primary); }
+.lquota .fg { stroke: var(--color-text-secondary); stroke-dasharray: 53.4; stroke-dashoffset: 53.4; transition: stroke-dashoffset .3s; }
+.lquota.warm .fg { stroke: #e9a23b; } .lquota.full .fg { stroke: #c0392b; }
+.lqpop { position: fixed; z-index: 50; width: 260px; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; font-size: 12px;
+  background: var(--color-background-primary); color: var(--color-text-primary); border: 1px solid var(--color-border-primary); box-shadow: 0 4px 16px #0003; }
+.lqpop b { display: block; margin-bottom: 6px; }
+.lqpop .bar { height: 6px; border-radius: 3px; background: var(--color-border-primary); margin: 8px 0; overflow: hidden; }
+.lqpop .bar > i { display: block; height: 100%; background: var(--color-text-secondary); }
+.lqpop .bar.warm > i { background: #e9a23b; } .lqpop .bar.full > i { background: #c0392b; }
+.lqpop dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 6px 0; }
+.lqpop dt { color: var(--color-text-secondary); } .lqpop dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.lqpop p { margin: 6px 0 0; color: var(--color-text-secondary); }
 .vtools:has(> .live) { align-items: flex-start; }
 .live label { display: inline-flex; gap: 5px; align-items: center; cursor: pointer; }
 .live select { font: inherit; padding: 2px 4px; border-radius: 6px; border: 1px solid var(--color-border-primary); background: var(--color-background-primary); color: var(--color-text-primary); }

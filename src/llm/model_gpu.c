@@ -49,6 +49,10 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
 {
     if (!m->gpu || m->gpu_off)
         return "no GPU";
+    /* weights in a rotated basis: the shaders turn the activations of up to
+       four widths (hd_rot.comp) */
+    if (m->hd.block && m->hd.n_width > 4)
+        return "weights in a rotated basis with more than four widths";
     /* a card with memory of its own: the state copied there and back
        (sync_state); not yet qwen4exp's rings and indexer, which the CPU's
        passes read in between */
@@ -654,6 +658,46 @@ static int split_qkvz(struct janas_llm_model *m, char *err, size_t len)
     return 0;
 }
 
+/* Weights in a rotated basis: the signs of each width as floats, +1 or -1,
+   where the GPU reads them (m->hd_gsg), into md. */
+static int hd_for_gpu(struct janas_llm_model *m, struct janas_gpu_tok_model *md,
+                      char *err, size_t len)
+{
+    size_t tot = 0;
+    for (uint32_t w = 0; w < m->hd.n_width; w++)
+        tot += m->hd.sign[w] ? m->hd.width[w] : 0;
+    if (!m->hd_gsg && tot) {
+        size_t bytes = (tot * sizeof(float) + 4095) / 4096 * 4096;
+        float *s = janas_aligned_alloc(4096, bytes);
+        if (!s) {
+            snprintf(err, len, "out of memory");
+            return -1;
+        }
+        size_t at = 0;
+        for (uint32_t w = 0; w < m->hd.n_width; w++)
+            for (uint32_t i = 0; m->hd.sign[w] && i < m->hd.width[w]; i++)
+                s[at++] = m->hd.sign[w][i] < 0 ? -1.0f : 1.0f;
+        if (janas_gpu_import(m->gpu, s, bytes) != 0) {
+            janas_aligned_free(s);
+            snprintf(err, len, "the rotation's signs cannot reach the GPU");
+            return -1;
+        }
+        m->hd_gsg = s;
+    }
+    md->hd_block = m->hd.block;
+    md->hd_scale = m->hd.scale;
+    md->hd_phd = m->hd.perm_hd;
+    md->hd_pnk = m->hd.perm_nk;
+    md->hd_prep = m->hd.perm_hd ? m->hd.perm_rep : 0;
+    size_t at = 0;
+    for (uint32_t w = 0; w < m->hd.n_width && w < 4; w++) {
+        md->hd_w[w] = m->hd.width[w];
+        md->hd_sg[w] = m->hd.sign[w] ? m->hd_gsg + at : NULL;
+        at += m->hd.sign[w] ? m->hd.width[w] : 0;
+    }
+    return 0;
+}
+
 static int build(struct janas_llm_model *m, char *err, size_t len)
 {
     uint32_t dm = m->d_model;
@@ -959,6 +1003,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .ctx = m,
         .ng_layer = m->n_layer};
     if (m->a->hc && hc_build(m, err, len) != 0)
+        return -1;
+    if (m->hd.block && hd_for_gpu(m, &m->gtok_md, err, len) != 0)
         return -1;
     free(m->gblk_layers);
     m->gblk_layers = NULL;

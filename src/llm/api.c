@@ -750,6 +750,23 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
                                                             : (uint64_t)1 << 30;
             }
         }
+        /*
+         * Every expert in memory before the margin for other programs:
+         * where only the margin keeps them out, it gives way down to 0.75
+         * GiB (the reserve not asked for). In an 8 GB container the margin
+         * of 2 GiB left Bonsai-2-27B's feed-forwards (3.74 GB) a cache of
+         * 3.0-3.5 GiB, the rest read from the disk at every token: 4.3
+         * tokens/s with drafts where llama.cpp's fork wrote 7.9 (1 Dec
+         * 2026).
+         */
+        if (cache < e.experts && p.reserve_bytes == 0) {
+            const uint64_t floor = (uint64_t)3 << 28; /* 0.75 GiB */
+            uint64_t give = reserve > floor ? reserve - floor : 0,
+                     short_by = e.experts - cache;
+            give = give < short_by ? give : short_by;
+            cache += give;
+            reserve -= give;
+        }
         if (cache > e.experts)
             cache = e.experts;
     }

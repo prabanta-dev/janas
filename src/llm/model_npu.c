@@ -365,6 +365,8 @@ static int dequant_type(int type)
     case JANAS_MXFP4:
     case JANAS_Q5_0:
     case JANAS_Q2_0:
+    case JANAS_PTQ1_0:
+    case JANAS_PTQ1_P: /* its rows out of the panels (janas_dequantize_rows) */
     case JANAS_Q2_K:
     case JANAS_IQ3_XXS:
     case JANAS_IQ2_XXS:
@@ -497,7 +499,8 @@ static void prep_worker(void *arg, int tid, int n_threads)
                     janas_fp32_to_fp16(janas_u2f((uint32_t)p->b[k] << 16));
             continue;
         }
-        janas_dequantize(p->type, p->w + r0 * p->row_bytes, p->wf + a, c);
+        janas_dequantize_rows(p->type, p->w + r0 * p->row_bytes, nr, p->cols,
+                              p->wf + a);
         janas_npu_quant_rows(p->wf + a, nr, p->cols, p->q + a, p->s + r0);
     }
 }
@@ -557,7 +560,7 @@ static struct npu_entry *entry(struct janas_llm_model *m, struct janas_m_npu *n,
                     janas_q6kp_dequantize(t->w, t->plane[0], t->plane[1], wf,
                                           rc);
                 else
-                    janas_dequantize(t->type, t->w, wf, rc);
+                    janas_dequantize_rows(t->type, t->w, t->rows, t->cols, wf);
                 janas_npu_quant_rows(wf, t->rows, t->cols, q, s);
             }
             char err[256];
@@ -996,6 +999,17 @@ static float *fbuf(struct janas_m_npu *n, size_t d, int out)
     return out ? y : x;
 }
 
+/* Weights in a rotated basis (prism.hadamard): a folded matrix whose input
+   the graph computes itself, back to the model's basis (W = W_f H D, the
+   GDN output's heads moved back with perm) - not the MTP block's, whose
+   weights are its own (m->hd_off while it runs) */
+static void unfold(const struct janas_llm_model *m, float *f, size_t rows,
+                   size_t cols, int perm)
+{
+    if (f && m->hd.block && !m->hd_off)
+        janas_hadamard_unfold(&m->hd, f, rows, (uint32_t)cols, perm);
+}
+
 /* a matrix of the run as floats: Q6_K_P at the level of its planes */
 static void deq(const struct janas_jns_matrix *mx, const uint8_t *w,
                 const uint8_t *const plane[2], float *f)
@@ -1005,7 +1019,7 @@ static void deq(const struct janas_jns_matrix *mx, const uint8_t *w,
         janas_q6kp_dequantize((const struct janas_block_q6kp *)w, plane[0],
                               plane[1], f, n);
     else
-        janas_dequantize((int)mx->type, w, f, n);
+        janas_dequantize_rows((int)mx->type, w, mx->rows, mx->cols, f);
 }
 
 /* the feed-forward's entry, keyed by its gate's address plus one (no
@@ -1049,6 +1063,8 @@ static struct npu_entry *ffn_entry(struct janas_llm_model *m,
             ok = q[k] && s[k];
             if (ok) {
                 deq(&mx[k], w[k], plane, f);
+                if (k == 2) /* down's input: the graph's own */
+                    unfold(m, f, rows, cols, 0);
                 if (checking()) { /* the weights as floats, finite? */
                     size_t bad = 0;
                     float mxw = 0;
@@ -1186,7 +1202,7 @@ static float *deq_matrix(int type, const void *w, const uint8_t *p1,
     if (f && type == JANAS_Q6_K_P)
         janas_q6kp_dequantize(w, p1, p0, f, rows * cols);
     else if (f)
-        janas_dequantize(type, w, f, rows * cols);
+        janas_dequantize_rows(type, w, rows, cols, f);
     return f;
 }
 
@@ -1229,6 +1245,7 @@ static int deq_ffn(struct janas_llm_model *m, uint32_t l, float *f[3],
                    : NULL;
         if (!f[k])
             return -1;
+        unfold(m, f[k], rows[k], cols[k], 0);
     }
     return 0;
 }
@@ -1307,9 +1324,11 @@ static void qkv_part(struct npu_ir *ir, struct janas_llm_model *m,
     float *f[3] = {NULL, NULL, NULL}, *wn = malloc(sizeof(float) * d),
           *s = NULL;
     int bad = !wn;
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 3; i++) {
         if (t[i] && !(f[i] = deq_tensor(m, t[i], &rows[i], &cols[i])))
             bad = 1;
+        unfold(m, f[i], rows[i], cols[i], 0);
+    }
     if (bad || !f[0]) {
         *ok = 0;
         free(wn);
@@ -1367,6 +1386,8 @@ static void in_part(struct npu_ir *ir, struct janas_llm_model *m,
     size_t d = m->d_model, r1, c1, r2, c2;
     float *f1 = deq_tensor(m, ly->ssm_qkv, &r1, &c1),
           *f2 = deq_tensor(m, ly->ssm_z, &r2, &c2);
+    unfold(m, f1, r1, c1, 0);
+    unfold(m, f2, r2, c2, 0);
     float *f = f1 && f2 && c1 == d && c2 == d && r1 + r2 == (size_t)m->qkvz_dim
                    ? realloc(f1, sizeof(float) * (r1 + r2) * d)
                    : NULL;
@@ -1434,6 +1455,7 @@ static int layer_graph(struct janas_llm_model *m, struct janas_m_npu *n,
     size_t orow, ocol;
     float *fo = deq_tensor(m, ly->rec ? ly->ssm_out : ly->wo, &orow, &ocol),
           *so = NULL, ro = 0;
+    unfold(m, fo, orow, ocol, ly->rec);
     int q_att = mode == 2 && (n->a8_sites & 1 << SITE_ATT),
         q_ffn = mode == 2 && (n->a8_sites & 1 << SITE_FFN),
         q_mid = mode == 2 && (n->a8_sites & 1 << SITE_MID);

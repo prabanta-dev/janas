@@ -17,9 +17,9 @@
 /* The push constants a shader may take: every Vulkan device gives 128. */
 #define JANAS_G_PUSH_BYTES 128
 /* the kinds of product shader (gpu.c's prod_index) */
-#define N_PROD 15
+#define N_PROD 17
 /* the kinds of b32_matvec.comp (gpu.c's b32_kind) */
-#define N_B32 8
+#define N_B32 10
 /* the 256-block types of iq2_matvec, iq3xxs_matvec, iq1_matvec and
    q2k_matvec.comp (gpu.c's iqk_index) */
 #define N_IQK 7
@@ -177,7 +177,7 @@ struct janas_gpu {
     VkDevice dev;
     VkQueue queue;
     VkShaderModule sm, sm6, sm6p, sm5, sm80, sm32[N_B32], smx4, sm3, smi3, sma,
-        sma32;
+        sma32, smaf;
     VkPipelineLayout pl;
     VkPipeline pipe, pipe6, pipe6p, pipe5, pipe80, pipea; /* Q4_K, Q6_K,
                                                              Q6_K_P, Q5_K,
@@ -186,19 +186,21 @@ struct janas_gpu {
     /* the experts' activation in blocks of 32 (expert_act.comp's KIND 1),
        for a down matrix in blocks of 32 (MXFP4) */
     VkPipeline pipea32;
+    /* ... as floats (KIND 2), turned then (prism.hadamard, hd_rot.comp) */
+    VkPipeline pipeaf;
     /* blocks of 32: Q4_0, IQ4_NL, Q4_1, Q5_1, MXFP4 (b32_matvec's KIND) */
     VkPipeline pipe32[N_B32];
     VkPipeline pipex4, pipe3, pipei3; /* IQ4_XS, Q3_K, IQ3_S */
     /* Q4_K on many vectors in tiles (q4k_mm.comp), MM_ROWS x MM_VECS */
     VkShaderModule sm_mm, sm_mm6, sm_mm6s, sm_mm80, sm_mm5, sm_mm3, sm_mmx4,
-        sm_mmi3, sm_mmn4, sm_mmmx, sm_mm50, sm_mm20, sm_dm[3],
+        sm_mmi3, sm_mmn4, sm_mmmx, sm_mm50, sm_mm20, sm_mmpt, sm_mmpp, sm_dm[3],
         sm_dv[3]; /* sm_mmx4 IQ4_XS, mmi3 IQ3_S, mmn4 IQ4_NL,
                      mmmx MXFP4, mm50 Q5_0, mm20 Q2_0; dm f32,
                      bf16 and Q8_0 weights on float vectors, dv
                      the same on a few (optional) */
     VkPipeline pipe_mm, pipe_mm6, pipe_mm6s, pipe_mm80, pipe_mm5, pipe_mm3,
         pipe_mmx4, pipe_mmi3, pipe_mmn4, pipe_mmmx, pipe_mm50, pipe_mm20,
-        pipe_dm[3], pipe_dv[3];
+        pipe_mmpt, pipe_mmpp, pipe_dm[3], pipe_dv[3];
     /* q3k, q4k, q6k, q6kp_matvec and b32_matvec's MXFP4 and Q2_0 with ID:
        a mixture's experts on a few vectors, MVID_NV a workgroup, from
        *_mmid.comp's table (optional) */

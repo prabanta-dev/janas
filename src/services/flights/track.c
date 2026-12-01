@@ -89,7 +89,7 @@ int fl_track(const char *hex, struct janas_buf *out, char *err, size_t err_len)
     char url[128];
     snprintf(url, sizeof url, BASE "%s", hex);
     struct janas_buf body = {0}, pts = {0};
-    int status = janas_https_get(url, NULL, 0, &body, err, err_len);
+    int status = janas_https_get(url, fl_agent, 1, &body, err, err_len);
     if (status == 404) { /* not heard by the network */
         janas_buf_free(&body);
         janas_buf_puts(&pts, "[]");

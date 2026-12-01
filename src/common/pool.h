@@ -48,6 +48,11 @@ void janas_pool_trace_reset(void);
  * be one per physical core, list those CPUs first at creation.
  */
 void janas_pool_set_active(struct janas_pool *p, int n);
+/* The same, but threads [lo, hi) left out too (lo >= 1): one thread per
+   performance core and the efficiency cores, with the siblings listed
+   between them. fn sees n - (hi - lo) threads, numbered 0 on. */
+void janas_pool_set_active_skip(struct janas_pool *p, int n, int lo, int hi);
+/* the threads of the next runs, as fn sees them */
 int janas_pool_active(const struct janas_pool *p);
 
 /*

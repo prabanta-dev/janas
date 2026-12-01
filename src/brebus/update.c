@@ -46,6 +46,9 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t wake;
     int started, check_now, install_now, exiting;
+    /* asked from Info, Download and install: the newer version downloaded
+       whatever the mode, and installed once it is checked */
+    int get_now;
     struct brebus *b;
     struct brebus_up_where w;
     char mode[16];   /* auto, notify, off */
@@ -336,7 +339,7 @@ static void check(void)
     int wanted = janas_rel_newer(tag, brebus_up_version()) &&
                  strcmp(tag, U.failed) && strcmp(tag, U.staged) &&
                  U.w.kind != BREBUS_UP_SYSTEM && U.w.kind != BREBUS_UP_NONE &&
-                 strcmp(U.mode, "off");
+                 (strcmp(U.mode, "off") || U.get_now);
     snprintf(U.phase, sizeof U.phase, "%s", U.staged[0] ? "ready" : "idle");
     save_locked();
     char asset[128];
@@ -483,6 +486,7 @@ static void *thread(void *arg)
         finisher_note_locked();
         int exiting = U.exiting, now = U.check_now, inst = U.install_now;
         U.check_now = U.install_now = 0;
+        int get = U.get_now;
         /* at the start, then once a day; a build between releases only
            when asked (it never calls GitHub by itself) */
         int due = strcmp(U.mode, "off") && U.w.kind != BREBUS_UP_NONE &&
@@ -494,6 +498,10 @@ static void *thread(void *arg)
         if (now || due)
             check();
         pthread_mutex_lock(&U.mu);
+        if (get) { /* downloaded and checked: installed now */
+            U.get_now = 0;
+            inst |= U.staged[0] != 0;
+        }
         int autom = !strcmp(U.mode, "auto") && U.staged[0];
         pthread_mutex_unlock(&U.mu);
         /* without a window the restart is nobody's bother: once idle */
@@ -619,7 +627,8 @@ int brebus_update_action(struct brebus *b, const char *body, size_t n,
     const char *m = janas_json_str(janas_json_get(r, "mode"));
     const struct janas_json *c = janas_json_get(r, "check"),
                             *i = janas_json_get(r, "install"),
-                            *s = janas_json_get(r, "seen");
+                            *s = janas_json_get(r, "seen"),
+                            *g = janas_json_get(r, "get");
     int rc = 0;
     pthread_mutex_lock(&U.mu);
     if (m) {
@@ -631,6 +640,14 @@ int brebus_update_action(struct brebus *b, const char *body, size_t n,
     }
     if (c && c->type == JANAS_JSON_TRUE)
         U.check_now = 1;
+    if (g && g->type == JANAS_JSON_TRUE) {
+        if (U.staged[0]) /* already here: installed */
+            U.install_now = 1;
+        else if (U.w.kind != BREBUS_UP_SYSTEM && U.w.kind != BREBUS_UP_NONE)
+            U.check_now = U.get_now = 1;
+        else
+            rc = -1;
+    }
     if (i && i->type == JANAS_JSON_TRUE) {
         if (U.staged[0])
             U.install_now = 1;

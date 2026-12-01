@@ -731,11 +731,20 @@ static int init_draft_head(struct janas_llm_model *m, uint32_t base)
     return janas_m_init_draft_head(
         m, data(m, m->output),
         m->d_model / JANAS_QK * janas_qtype_block_size((int)m->output->type),
-        base);
+        base, m->output->type == JANAS_PTQ1_P);
+}
+
+void janas_m_head_row(const uint8_t *src, size_t row_bytes, int panels,
+                      size_t cols, uint32_t t, uint8_t *dst)
+{
+    if (panels)
+        janas_ptq1_p_row(src, cols, t, dst);
+    else
+        memcpy(dst, src + (size_t)t * row_bytes, row_bytes);
 }
 
 int janas_m_init_draft_head(struct janas_llm_model *m, const uint8_t *src,
-                            size_t row_bytes, uint32_t base)
+                            size_t row_bytes, uint32_t base, int panels)
 {
     if (base > m->n_vocab)
         base = m->n_vocab;
@@ -748,7 +757,13 @@ int janas_m_init_draft_head(struct janas_llm_model *m, const uint8_t *src,
     m->dh_logits = malloc(m->dh_cap * sizeof(float));
     if (!m->dh_w || !m->dh_ids || !m->dh_in || !m->dh_logits)
         return -1;
-    memcpy(m->dh_w, src, (size_t)base * m->dh_row);
+    m->dh_panels = panels;
+    if (panels)
+        for (uint32_t i = 0; i < base; i++)
+            janas_ptq1_p_row(src, m->d_model, i,
+                             m->dh_w + (size_t)i * row_bytes);
+    else
+        memcpy(m->dh_w, src, (size_t)base * m->dh_row);
     for (uint32_t i = 0; i < base; i++) {
         m->dh_ids[i] = (int32_t)i;
         m->dh_in[i] = 1;
@@ -1564,6 +1579,41 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             init_draft_head(m, dvocab) != 0)
             goto fail;
     }
+    /* weights in a rotated basis (prism.hadamard, the ternary Bonsai):
+       qwen3.5's dense layers only, every product's input turned on the CPU
+       before it is quantized (janas_m_hd_quant); the token on the GPU whole and
+       the NPU's layers and feed-forward, which quantize on their side, left off
+     */
+    {
+        uint32_t nf = 1; /* the head */
+        for (uint32_t l = 0; l < m->n_layer; l++)
+            nf += (m->layers[l].rec ? 3 : 4) + 3;
+        if (janas_hadamard_open(&m->hd, &m->j, nf, err, err_len) != 0)
+            goto fail;
+        if (m->hd.block) {
+            int bad = m->a->rec != JANAS_REC_Q35 || !m->a->attn_gate ||
+                      m->n_expert != 1 || (m->mtp && !m->mtp_open) ||
+                      m->output == m->tok_embd || !m->hd.inverse_embd ||
+                      janas_hadamard_width_ok(&m->hd, dm) ||
+                      janas_hadamard_width_ok(&m->hd, ff) ||
+                      janas_hadamard_width_ok(&m->hd, m->d_inner) ||
+                      (m->vmap_mod ? janas_hadamard_gdn(&m->hd, m->d_inner,
+                                                        m->n_vh, m->n_kh)
+                                   : 0);
+            for (uint32_t l = 0; l < m->n_layer && !bad; l++)
+                bad = !m->layers[l].rec &&
+                      janas_hadamard_width_ok(&m->hd,
+                                              m->n_head * m->layers[l].hd);
+            if (!m->vmap_mod) /* value heads already grouped */
+                m->hd.perm_hd = 0;
+            if (bad) {
+                snprintf(err, err_len,
+                         "weights in a rotated basis (prism.hadamard) on a "
+                         "model this engine does not turn them for");
+                goto fail;
+            }
+        }
+    }
     if (m->gpu) {
         /* optional: without it (or if the weights cannot be shared with
            it) everything runs on the CPU, with the same results. Memory
@@ -1615,6 +1665,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     if (m) {
         m->cur = &m->seq0; /* the model's own pictures, its own state */
         janas_m_media_free(m);
+        janas_hadamard_close(&m->hd);
     }
     if (janas_m_exp_tracing())
         janas_m_exp_report();
@@ -1727,6 +1778,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     janas_m_gate_free(m);
     janas_m_ana_free(m);
     janas_aligned_free(m->qkvz_split);
+    janas_aligned_free(m->hd_gsg);
     janas_m_neurons_free(m);
     free(m->xq);
     free(m->attq);

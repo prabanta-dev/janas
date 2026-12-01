@@ -130,6 +130,16 @@ struct janas_gpu_tok_model {
        model's double buffer): n_rec x nv x ds x ds sixteen-bit numbers and
        n_rec x (d_conv - 1) x conv_ch floats */
     int gated_q;
+    /* weights in a rotated basis (prism.hadamard, hadamard.h): hd_block 0
+       if not; else the activations of every product but the experts'
+       turned before they are quantized (hd_rot.comp): blocks of hd_block,
+       times hd_scale, the signs of width hd_w[i] at hd_sg[i] (+1 or -1
+       floats where the GPU reads them; NULL: none), a Gated DeltaNet's
+       output regrouped (hd_phd values a head, hd_pnk key groups, hd_prep
+       heads a group; hd_prep < 2: as it is) */
+    uint32_t hd_block, hd_w[4], hd_phd, hd_pnk, hd_prep;
+    float hd_scale;
+    const float *hd_sg[4];
     uint32_t n_rec, ds, nv, nkh, d_conv, conv_ch, d_inner;
     int vmap_mod;
     uint16_t *ssm_state;

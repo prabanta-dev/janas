@@ -13,10 +13,15 @@ const App = (() => {
   let caps = {}; /* what the host said it can do (hostCapabilities) */
   let input = {}; /* the tool's arguments, as the host gave them */
   const send = (m) => window.parent.postMessage(m, "*");
-  function request(method, params) {
+  /* a question to the host; with ms, given up after that long (a host
+     that never answers leaves no button turning for ever) */
+  function request(method, params, ms) {
     const id = ++next;
     send({jsonrpc: "2.0", id, method, params: params || {}});
-    return new Promise((ok, no) => pending.set(id, {ok, no}));
+    return new Promise((ok, no) => {
+      const t = ms ? setTimeout(() => { if (pending.delete(id)) no(new Error("no answer")); }, ms) : null;
+      pending.set(id, {ok: (r) => { clearTimeout(t); ok(r); }, no: (e) => { clearTimeout(t); no(e); }});
+    });
   }
   const notify = (method, params) => send({jsonrpc: "2.0", method, params: params || {}});
   /* the host's theme: its colours as CSS variables (the view keeps its own
@@ -78,7 +83,7 @@ const App = (() => {
        x-brebus's download): text, or bytes as base64 */
     canDownload: () => !!(caps["x-brebus"] && caps["x-brebus"].download),
     download: (name, mimeType, data, base64) => request("x-brebus/download", {name, mimeType, data, base64: !!base64}),
-    callTool: (name, args) => request("tools/call", {name, arguments: args || {}}),
+    callTool: (name, args) => request("tools/call", {name, arguments: args || {}}, 160000),
     /* the tool this view shows (the host's word, toolInfo) and its input:
        to ask it again; whether the host lets the view call its server */
     toolName: () => (ctx.toolInfo && ctx.toolInfo.tool && ctx.toolInfo.tool.name) || "",

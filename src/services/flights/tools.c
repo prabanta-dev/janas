@@ -31,7 +31,7 @@
 #define DEG(x) ((x) * 1e-5)
 #define KM_PER_NM 1.852
 #define MAX_LIST 40
-#define MAX_BOX 300        /* a map's box: the aircraft in it, for the view */
+#define MAX_BOX 1000       /* a map's box: the aircraft in it, for the view */
 #define ROUTES_ASKED 12    /* adsbdb calls in a list, at most */
 #define ROUTES_ASKED_BOX 4 /* in a map's box, asked as often as each second */
 #define LIVE_ASKED 8       /* ADS-B calls in a list of flights, at most */
@@ -996,7 +996,15 @@ static void ac_json(const struct fl_ac *a, const struct fl_route *r,
     if (a->track >= 0)
         janas_buf_printf(b, ", \"track\": %.0f", a->track);
     if (!a->ground && a->has_alt)
-        janas_buf_printf(b, ", \"alt_ft\": %ld", lround(a->alt));
+        janas_buf_printf(b, ", \"alt_ft\": %ld, \"rate\": %.0f", lround(a->alt),
+                         a->rate);
+    /* what the view foresees its way with, between two answers */
+    if (!a->ground && a->has_trate)
+        janas_buf_printf(b, ", \"trate\": %.2f", a->trate);
+    if (!a->ground && a->has_sel_alt)
+        janas_buf_printf(b, ", \"sel_alt\": %.0f", a->sel_alt);
+    if (!a->ground && a->has_sel_hdg)
+        janas_buf_printf(b, ", \"sel_hdg\": %.1f", a->sel_hdg);
     if (squawk_meaning(a->squawk)) {
         janas_buf_puts(b, ", ");
         jstr(b, "emergency", a->squawk);
@@ -1375,6 +1383,14 @@ static int flights_nearby(const struct janas_json *args, struct janas_buf *b)
     janas_buf_puts(&d, ", ");
     jstr(&d, "net_url",
          strcmp(net, "adsb.lol") == 0 ? "https://adsb.lol" : "https://adsb.fi");
+    /* how many requests the network says are left: for a view to say so,
+       and to ask less */
+    long q_left, q_limit, q_window;
+    if (fl_adsb_quota(net, &q_left, &q_limit, &q_window))
+        janas_buf_printf(&d,
+                         ", \"quota\": {\"left\": %ld, \"limit\": %ld, "
+                         "\"window_s\": %ld}",
+                         q_left, q_limit, q_window);
     janas_buf_printf(&d, "%s%s%s}",
                      strcmp(net, "adsb.lol") == 0 ? ", \"odbl\": true" : "",
                      routes ? ", \"routes\": true" : "",

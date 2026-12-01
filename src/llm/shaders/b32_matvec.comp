@@ -14,14 +14,23 @@
 // 8s to 8s + 7, low nibbles its first eight weights, high ones the next
 // eight, through MXFP4's table; each half of a block one block of 32
 // here, its two sub-blocks' dots each in its own fma, the first first, as
-// janas_nvfp4_dot_ref). As the CPU computes them (nib_dot_ref,
+// janas_nvfp4_dot_ref), 8 PTQ1_0 (28 bytes for 128 weights: trits, five a
+// byte, qs[0-15] weights 16 n + i, qs[16-23] 80 + 8 n + i, qh 120 + 2 n +
+// i, trit n of byte b ((3^n b mod 256) 3) >> 8; then d; q - 1: each
+// quarter of a block one block of 32 here, with the block's d - the same
+// as janas_ptq1_0_dot_ref and Q2_0's lanes), 9 PTQ1_P (Janas' panels of
+// PTQ1_0, quant.h: eight rows interleaved, a panel's block of 128 weights
+// 224 bytes; row j of the panel has words 8 g + j, g 0-5, each byte b of
+// word g holding weights 20 g + 4 n + b as trit n, then its qh at byte
+// 192 + 2 j and its d at 208 + 2 j: the same trits and d as PTQ1_0, so the
+// same sums; rows a multiple of 8, of whole groups of 256, no tail). As the CPU computes them (nib_dot_ref,
 // janas_mxfp4_dot_ref, dm_dot_ref, janas_q5_0_dot_ref and
 // janas_q2_0_dot_ref in quant.c): each block's integer dot in one fma into
 // the accumulator of its position in the group of eight, the minimum of
 // Q4_1/Q5_1 (m times the block's activation sum) in accumulators of its
 // own, the eight added at the end as janas_hsum8 does - the same float
 // operations, so the results agree bit for bit. Q4_0's q - 8, Q5_0's q - 16
-// and Q2_0's q - 1 are folded as the exact integer sum q.a - c sum(a).
+// and Q2_0's and PTQ1_0's q - 1 are folded as the exact integer sum q.a - c sum(a).
 // A row may end inside a group of 256 (tail, blocks of 32 past the whole
 // groups: qwen4exp's widths of 640): those blocks are summed apart, from
 // zero, and added to the whole groups' sum, as janas_dot_rows_n sums the
@@ -37,6 +46,7 @@
 // With ID (bit 8 of constant 2) a mixture's experts, the table of
 // *_mmid.comp (gpu_token_moe.c) in w, as q4k_matvec.comp reads it: x's
 // vectors nb blocks of 256 apart, one more with a tail.
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
@@ -52,7 +62,8 @@ const bool ID = (KID & 256u) != 0u;
 const uint NX = (20u + SG - 1u) / SG;
 /* bytes of a block of 32 weights (Q2_0: half a block), and of a group of
    eight in words */
-const uint S = KIND == 7u ? 18u
+const uint S = KIND == 8u || KIND == 9u ? 7u
+             : KIND == 7u ? 18u
              : KIND == 6u ? 9u
              : KIND == 5u ? 22u
              : KIND == 4u ? 17u
@@ -64,7 +75,8 @@ const bool DM = KIND == 2u || KIND == 3u;
 const bool TAB = KIND == 1u || KIND == 4u || KIND == 7u; /* a table */
 const bool FIVE = KIND == 3u || KIND == 5u; /* a fifth bit in qh */
 /* the constant folded out of the weights' integer dot */
-const int OFF = KIND == 0u ? 8 : KIND == 5u ? 16 : KIND == 6u ? 1 : 0;
+const int OFF = KIND == 0u ? 8 : KIND == 5u ? 16 : KIND == 6u || KIND >= 8u ? 1 : 0;
+const bool PAN = KIND == 9u; /* PTQ1_P's panels */
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
@@ -112,6 +124,54 @@ uint spread2(uint b)
 {
     uint t = (b | (b << 12)) & 0x000f000fu;
     return (t | (t << 6)) & 0x03030303u;
+}
+
+/* byte b of the group's words */
+uint gbyte(uint wg[48], uint b) { return (wg[b >> 2] >> (8u * (b & 3u))) & 0xffu; }
+
+/* the trits (0-2) of weights e0 .. e0 + 3 of the PTQ1_0 block at byte B of
+   the group's words, a byte each (quant.c ptq1_0_value) */
+uint ptq1_word(uint wg[48], uint B, uint e0)
+{
+    const uint P3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint r = 0u;
+    for (uint l = 0; l < 4u; l++) {
+        uint e = e0 + l, bi, n;
+        if (e < 80u) {
+            bi = e % 16u;
+            n = e / 16u;
+        } else if (e < 120u) {
+            bi = 16u + (e - 80u) % 8u;
+            n = (e - 80u) / 8u;
+        } else {
+            bi = 24u + (e - 120u) % 2u;
+            n = (e - 120u) / 2u;
+        }
+        uint m = (gbyte(wg, B + bi) * P3[n]) & 0xffu;
+        r |= ((m * 3u) >> 8) << (8u * l);
+    }
+    return r;
+}
+
+/* PTQ1_P: the trits (0-2) of four weights a byte each - trit n of each
+   byte of a word of codes (weights 20 g + 4 n + b of word g), or past
+   weight 120 of qh's two bytes, weights 120 + e .. 123 + e (e 0 or 4),
+   weight 120 + i trit i / 2 of byte i % 2 (quant.c ptq1_0_value) */
+uint trit(uint b, uint n)
+{
+    const uint P3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    return (((b * P3[n]) & 0xffu) * 3u) >> 8;
+}
+uint ptq1p_codes(uint w, uint n)
+{
+    return trit(w & 0xffu, n) | (trit((w >> 8) & 0xffu, n) << 8) |
+           (trit((w >> 16) & 0xffu, n) << 16) | (trit(w >> 24, n) << 24);
+}
+uint ptq1p_qh(uint qh, uint e)
+{
+    uint b0 = qh & 0xffu, b1 = (qh >> 8) & 0xffu, n = e / 2u;
+    return trit(b0, n) | (trit(b1, n) << 8) | (trit(b0, n + 1u) << 16) |
+           (trit(b1, n + 1u) << 24);
 }
 
 /* the table in the workgroup's shared memory: a constant array read at a
@@ -180,7 +240,7 @@ void main()
         }
     }
     /* words of the tail: whole Q2_0 blocks there, two blocks of 32 each */
-    uint tw = (KIND == 6u ? p.tail / 2u * 18u : p.tail * S) / 4u;
+    uint tw = (KIND == 6u ? p.tail / 2u * 18u : KIND == 8u ? p.tail / 4u * 28u : p.tail * S) / 4u;
     uint gw = row * (p.nb * GW + tw);
     /* the whole groups, then the tail (p.nb: past the last whole group) */
     for (uint b = 0; b <= p.nb; b++, gw += GW) {
@@ -190,13 +250,49 @@ void main()
         uint nk = last ? p.tail : 8u, nw = last ? tw : GW;
         uint wg[48];
         for (uint i = 0; i < GW; i++)
-            wg[i] = i < nw ? W.v[gw + i] : 0u;
+            wg[i] = !PAN && i < nw ? W.v[gw + i] : 0u;
         float d[8], m[8];
         uvec4 lo[8], hi[8];
-        for (uint k = 0; k < 8u; k++) {
+        if (PAN) {
+            /* the panel's group b: two blocks of 56 words, row j's words;
+               the loops unrolled so that every word's index is a constant */
+            uint j = row % 8u, pb = (row / 8u) * p.nb * 112u + b * 112u;
+            [[unroll]] for (uint h = 0; h < 2u; h++) {
+                uint c[6];
+                [[unroll]] for (uint g = 0; g < 6u; g++)
+                    c[g] = W.v[pb + 56u * h + 8u * g + j];
+                uint sh = 16u * (j % 2u);
+                uint qh = W.v[pb + 56u * h + 48u + j / 2u] >> sh;
+                float dh = unpackHalf2x16(W.v[pb + 56u * h + 52u + j / 2u] >> sh).x;
+                [[unroll]] for (uint q = 0; q < 4u; q++) {
+                    uint k = 4u * h + q;
+                    uint t[8];
+                    [[unroll]] for (uint i = 0; i < 8u; i++) {
+                        uint e = 32u * q + 4u * i;
+                        t[i] = e < 120u ? ptq1p_codes(c[e / 20u], (e % 20u) / 4u)
+                                        : ptq1p_qh(qh, e - 120u);
+                    }
+                    d[k] = dh;
+                    m[k] = 0.0;
+                    lo[k] = uvec4(t[0], t[1], t[2], t[3]);
+                    hi[k] = uvec4(t[4], t[5], t[6], t[7]);
+                }
+            }
+        }
+        for (uint k = 0; k < 8u && !PAN; k++) {
             /* the block's first byte, and that of its 16 bytes of quants
                (Q2_0: of the 8 of its half) */
-            uint B = KIND == 6u || KIND == 7u ? 2u * S * (k / 2u) : S * k;
+            uint B = KIND == 8u ? 28u * (k / 4u) : KIND == 6u || KIND == 7u ? 2u * S * (k / 2u) : S * k;
+            if (KIND == 8u) { /* a quarter of a PTQ1_0 block */
+                d[k] = unpackHalf2x16(hword(wg, B + 26u)).x;
+                m[k] = 0.0;
+                uint e0 = 32u * (k % 4u);
+                lo[k] = uvec4(ptq1_word(wg, B, e0), ptq1_word(wg, B, e0 + 4u),
+                              ptq1_word(wg, B, e0 + 8u), ptq1_word(wg, B, e0 + 12u));
+                hi[k] = uvec4(ptq1_word(wg, B, e0 + 16u), ptq1_word(wg, B, e0 + 20u),
+                              ptq1_word(wg, B, e0 + 24u), ptq1_word(wg, B, e0 + 28u));
+                continue;
+            }
             uint qb = KIND == 6u   ? B + 2u + 8u * (k % 2u)
                       : KIND == 7u ? B + 4u + 16u * (k % 2u)
                                    : B + S - 16u;

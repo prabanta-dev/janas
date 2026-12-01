@@ -45,13 +45,14 @@ int wx_fetch(const char *url, int keep_s, int with_agent, struct janas_buf *out,
         if (kept[i].at < kept[slot].at)
             slot = i;
     }
-    /* MET Norway asks for a User-Agent naming the program and a way to
-       reach its authors; requests without one are refused */
+    /* a User-Agent naming the program and a way to reach its authors, to
+       every source: MET Norway refuses requests without one,
+       aviationweather.gov asks for one */
+    (void)with_agent;
     static const char *const agent[] = {
         "User-Agent: janas-weather/" JANAS_VERSION
-        " https://github.com/prabanta-dev/janas"};
-    int status = janas_https_get(url, with_agent ? agent : NULL,
-                                 with_agent ? 1 : 0, out, err, err_len);
+        " (+https://github.com/prabanta-dev/janas)"};
+    int status = janas_https_get(url, agent, 1, out, err, err_len);
     if (status == 200 && keep_s > 0 && !out->oom) {
         free(kept[slot].url);
         janas_buf_free(&kept[slot].body);

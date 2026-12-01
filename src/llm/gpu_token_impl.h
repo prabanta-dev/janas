@@ -58,6 +58,7 @@ struct push_am {
     uint32_t gate[2];
     uint32_t list[2];    /* as push_at's */
     uint32_t ls, window; /* window: as push_at's, the runs before it left */
+    uint32_t xf[2];      /* the outputs as floats too, if set */
 };
 /* the Gated DeltaNet shaders (gdn_*.comp) */
 struct push_gconv {
@@ -91,7 +92,14 @@ struct push_ggate {
     uint32_t att[2], z[2], w[2], q256[2], q32[2], bd[2], lb[2], ld[2], pos[2];
     uint32_t d, nv;
     float eps;
-    uint32_t sig; /* sigmoid(z) in place of SiLU(z) (qwen4exp) */
+    uint32_t sig;   /* sigmoid(z) in place of SiLU(z) (qwen4exp) */
+    uint32_t xf[2]; /* the outputs as floats too, if set */
+};
+struct push_hd { /* hd_rot.comp */
+    uint32_t x[2], y[2], sg[2];
+    uint32_t d, xs, ys, b;
+    float scale;
+    uint32_t phd, pnk, prep;
 };
 struct push_dm { /* gpu.c's dense_mm.comp */
     uint32_t w[2], x[2], y[2];
@@ -280,6 +288,16 @@ struct janas_gpu_tok {
     uint64_t pass_tokens; /* ... and their tokens */
     VkShaderModule sm_nq, sm_qk, sm_at, sm_am;
     VkPipeline p_nq, p_qk, p_at, p_am;
+    /* weights in a rotated basis (md's hd_*): hd_rot.comp, expert_act.comp
+       KIND 2 (gpu.c's pipeaf: the activation as floats), the signs'
+       addresses, a vector's
+       floats before (o_hdx) and after (o_hdy) the turn */
+    VkShaderModule sm_hd;
+    VkPipeline p_hd;
+    uint32_t hd_block, hd_w[4], hd_phd, hd_pnk, hd_prep;
+    float hd_scale;
+    VkDeviceAddress hd_sg[4];
+    size_t o_hdx, o_hdy;
     /* the attention of a second kind of layer (Gemma 4), whose query
        heads a workgroup takes (attn_decode.comp G) are at_g[1], p_at's
        at_g[0] */
@@ -456,6 +474,10 @@ void janas_gt_rec_norm_quant_p(struct janas_gpu *g, struct janas_gpu_tok *t,
                                VkDeviceAddress xo, VkDeviceAddress xn,
                                uint32_t d, float eps, uint32_t n, float os,
                                float ps);
+void janas_gt_rec_hd(struct janas_gpu *g, struct janas_gpu_tok *t,
+                     VkPipeline *bound, VkDeviceAddress x, uint32_t d,
+                     uint32_t n, int perm, VkDeviceAddress q256,
+                     VkDeviceAddress q32, int det);
 int janas_gt_rec_gemma_moe(struct janas_gpu *g, struct janas_gpu_tok *t,
                            const struct janas_gpu_tok_model *md,
                            const struct janas_gpu_tok_layer *ly,

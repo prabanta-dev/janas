@@ -4,6 +4,8 @@
  * quant.c - quantized block formats and dot-product kernels (see quant.h).
  */
 #include "quant.h"
+#include "common/aligned.h"
+#include "sparse_probe.h"
 #include "quant_q6kp.h"
 #include "vmath.h"
 #include "iq3s_grid.h"
@@ -13,6 +15,7 @@
 #include "iq2xxs_grid.h"
 #include "iq3xxs_grid.h"
 
+#include <stdatomic.h>
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -335,6 +338,7 @@ q8k_quantize_det_avx2(const float *x, struct janas_block_q8k *y, size_t n)
 
 void janas_q8k_quantize(const float *x, struct janas_block_q8k *y, size_t n)
 {
+    x = janas_sparse_probe(x, n); /* off unless asked: sparse_probe.c */
 #if defined(__x86_64__)
     if (use_avx2_fma) {
         q8k_quantize_avx2(x, y, n);
@@ -346,6 +350,7 @@ void janas_q8k_quantize(const float *x, struct janas_block_q8k *y, size_t n)
 
 void janas_q8k_quantize_det(const float *x, struct janas_block_q8k *y, size_t n)
 {
+    x = janas_sparse_probe(x, n);
 #if defined(__x86_64__)
     if (use_avx2_fma) {
         q8k_quantize_det_avx2(x, y, n);
@@ -1084,6 +1089,124 @@ float janas_q2_0_dot_ref(const struct janas_block_q2_0 *w,
            ((acc[1] + acc[5]) + (acc[3] + acc[7]));
 }
 
+/* The trit of weight e of a PTQ1_0 block, 0-2: the weight is d (t - 1). */
+static inline int ptq1_0_value(const struct janas_block_ptq1_0 *b, int e)
+{
+    static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+    uint8_t byte;
+    int n;
+    if (e < 80)
+        byte = b->qs[e % 16], n = e / 16;
+    else if (e < 120)
+        byte = b->qs[16 + (e - 80) % 8], n = (e - 80) / 8;
+    else
+        byte = b->qh[(e - 120) % 2], n = (e - 120) / 2;
+    return ((uint8_t)(byte * pow3[n]) * 3) >> 8;
+}
+
+void janas_ptq1_0_dequantize(const struct janas_block_ptq1_0 *x, float *y,
+                             size_t n)
+{
+    for (size_t b = 0; b < n / 128; b++, y += 128) {
+        float d = janas_fp16_to_fp32(x[b].d);
+        for (int i = 0; i < 128; i++)
+            y[i] = (float)(ptq1_0_value(&x[b], i) - 1) * d;
+    }
+}
+
+/* Q2_0's lanes: a lane per block of 32 activations, as Q8_0 (quant_dotn.h
+   reaches the same integers by chunks of eight blocks). */
+float janas_ptq1_0_dot_ref(const struct janas_block_ptq1_0 *w,
+                           const struct janas_block_q8k *x, size_t nb)
+{
+    float acc[8] = {0};
+    for (size_t b = 0; b < nb; b++)
+        for (int k = 0; k < 8; k++) {
+            const struct janas_block_ptq1_0 *wk = w + 2 * b + k / 4;
+            int32_t dot = 0;
+            for (int l = 0; l < 32; l++)
+                dot += (ptq1_0_value(wk, 32 * (k % 4) + l) - 1) *
+                       x[b].qs32[32 * k + l];
+            acc[k] = fmaf(janas_fp16_to_fp32(wk->d) * x[b].d32[k], (float)dot,
+                          acc[k]);
+        }
+    return ((acc[0] + acc[4]) + (acc[2] + acc[6])) +
+           ((acc[1] + acc[5]) + (acc[3] + acc[7]));
+}
+
+/* A trit pack's byte as PrismML writes it: the five trits t_0 .. t_4 a
+   number of base 3 (t_0 the highest), v / 243 rounded up to 256ths -
+   ptq1_0_value's inverse */
+static uint8_t ptq1_byte(const int t[5])
+{
+    int v = 0;
+    for (int n = 0; n < 5; n++)
+        v = 3 * v + t[n];
+    return (uint8_t)((v * 256 + 242) / 243);
+}
+
+void janas_ptq1_0_to_panels(const void *src, size_t rows, size_t cols,
+                            void *dst)
+{
+    size_t nbl = cols / 128, rb = nbl * sizeof(struct janas_block_ptq1_0);
+    const uint8_t *s = src;
+    uint8_t *d = dst;
+    for (size_t p = 0; p < rows / 8; p++)
+        for (size_t bl = 0; bl < nbl; bl++) {
+            uint8_t *o = d + p * 8 * rb + bl * 224;
+            for (int j = 0; j < 8; j++) {
+                const struct janas_block_ptq1_0 *b =
+                    (const struct janas_block_ptq1_0 *)(s +
+                                                        (p * 8 + (size_t)j) *
+                                                            rb) +
+                    bl;
+                /* register g, row j's byte bb: weights 20 g + 4 n + bb */
+                for (int g = 0; g < 6; g++)
+                    for (int bb = 0; bb < 4; bb++) {
+                        int t[5];
+                        for (int n = 0; n < 5; n++)
+                            t[n] = ptq1_0_value(b, 20 * g + 4 * n + bb);
+                        o[32 * g + 4 * j + bb] = ptq1_byte(t);
+                    }
+                memcpy(o + 192 + 2 * j, b->qh, 2);
+                memcpy(o + 208 + 2 * j, &b->d, 2);
+            }
+        }
+}
+
+void janas_ptq1_p_row(const void *panels, size_t cols, size_t r, void *dst)
+{
+    size_t nbl = cols / 128, rb = nbl * sizeof(struct janas_block_ptq1_0);
+    const uint8_t *s = (const uint8_t *)panels + r / 8 * 8 * rb;
+    int j = (int)(r % 8);
+    struct janas_block_ptq1_0 *out = dst;
+    for (size_t bl = 0; bl < nbl; bl++) {
+        const uint8_t *o = s + bl * 224;
+        int t[128];
+        for (int g = 0; g < 6; g++)
+            for (int bb = 0; bb < 4; bb++) {
+                uint8_t byte = o[32 * g + 4 * j + bb], p3 = 1;
+                for (int n = 0; n < 5; n++, p3 = (uint8_t)(p3 * 3))
+                    t[20 * g + 4 * n + bb] = ((uint8_t)(byte * p3) * 3) >> 8;
+            }
+        struct janas_block_ptq1_0 *b = out + bl;
+        for (int k = 0; k < 16; k++) { /* weights k + 16 n */
+            int u[5];
+            for (int n = 0; n < 5; n++)
+                u[n] = t[k + 16 * n];
+            b->qs[k] = ptq1_byte(u);
+        }
+        for (int i = 0; i < 8; i++) { /* weights 80 + i + 8 n */
+            int u[5];
+            for (int n = 0; n < 5; n++)
+                u[n] = t[80 + i + 8 * n];
+            b->qs[16 + i] = ptq1_byte(u);
+        }
+        memcpy(b->qh, o + 192 + 2 * j, 2);
+        memcpy(&b->d, o + 208 + 2 * j, 2);
+    }
+}
+
 /* The two-bit value of weight e of a Q2_K block. */
 static inline int q2k_value(const struct janas_block_q2k *w, int e)
 {
@@ -1681,6 +1804,9 @@ static dot50_fn dot50_impl = janas_q5_0_dot_ref;
 typedef float (*dot20_fn)(const struct janas_block_q2_0 *,
                           const struct janas_block_q8k *, size_t);
 static dot20_fn dot20_impl = janas_q2_0_dot_ref;
+typedef float (*dotpt_fn)(const struct janas_block_ptq1_0 *,
+                          const struct janas_block_q8k *, size_t);
+static dotpt_fn dotpt_impl = janas_ptq1_0_dot_ref;
 typedef float (*dot3_fn)(const struct janas_block_q3k *,
                          const struct janas_block_q8k *, size_t);
 static dot3_fn dot3_impl = janas_q3k_dot_ref;
@@ -1764,6 +1890,7 @@ __attribute__((constructor)) static void dot_kernels_init(void)
         dotx1s_impl = iq1s_dot_avx2;
         dot2k_impl = q2k_dot_avx2;
         dot20_impl = q2_0_dot_avx2;
+        dotpt_impl = ptq1_0_dot_avx2;
         dot3_impl = q3k_dot_avx2;
         dotis_impl = iq3s_dot_avx2;
         dot6p_impl = q6kp_dotn_avx2;
@@ -1797,6 +1924,7 @@ __attribute__((constructor)) static void dot_kernels_init(void)
             dotx1s_impl = iq1s_dot_vnni;
             dot2k_impl = q2k_dot_vnni;
             dot20_impl = q2_0_dot_vnni;
+            dotpt_impl = ptq1_0_dot_vnni;
             dot3_impl = q3k_dot_vnni;
             dotis_impl = iq3s_dot_vnni;
             dot6p_impl = q6kp_dotn_vnni;
@@ -1821,6 +1949,7 @@ __attribute__((constructor)) static void dot_kernels_init(void)
             dotx1s_impl = iq1s_dot_evnni;
             dot2k_impl = q2k_dot_evnni;
             dot20_impl = q2_0_dot_evnni;
+            dotpt_impl = ptq1_0_dot_evnni;
             dot3_impl = q3k_dot_evnni;
             dotis_impl = iq3s_dot_evnni;
             dot6p_impl = q6kp_dotn_evnni;
@@ -2014,6 +2143,79 @@ nvfp4_dotn_avx2(const struct janas_block_nvfp4 *w,
 }
 #endif
 
+#if defined(__x86_64__)
+/* nvfp4_dotn_avx2 with AVX-VNNI: the codes through the table plus 12 (0 to
+   24, unsigned) into one dpbusd with the activations as they are, in
+   place of the signs, maddubs and madd; each sub-block's sum then less 12
+   times its activations' (the Q8_K block's bsums32, a sum of 16 each).
+   Integers either way, exact: the same sums, then the same arithmetic,
+   the same bits. */
+__attribute__((target("avx2,fma,avxvnni"))) static void
+nvfp4_dotn_vnni(const struct janas_block_nvfp4 *w,
+                const struct janas_block_q8k *x, size_t xs, int g, size_t nb,
+                float *r)
+{
+    const __m128i tbl =
+        _mm_add_epi8(_mm_loadu_si128((const __m128i *)janas_mxfp4_values),
+                     _mm_set1_epi8(12));
+    const __m128i m4 = _mm_set1_epi8(15);
+    const __m256i evens = _mm256_set1_epi32(1), twelve = _mm256_set1_epi32(12);
+    __m256 acc[8];
+    for (int v = 0; v < g; v++)
+        acc[v] = _mm256_setzero_ps();
+    for (size_t b = 0; b < nb; b++) {
+        const struct janas_block_nvfp4 *wb = w + 4 * b;
+        __m256i wv[8];
+        for (int k = 0; k < 8; k++) {
+            __m128i q =
+                _mm_loadu_si128((const __m128i *)(wb[k / 2].qs + 16 * (k % 2)));
+            __m128i lo = _mm_shuffle_epi8(tbl, _mm_and_si128(q, m4));
+            __m128i hi =
+                _mm_shuffle_epi8(tbl, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+            wv[k] = _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi),
+                                     _mm_unpacklo_epi64(lo, hi));
+        }
+        __m256 sa = _mm256_set_ps(ue4m3_tab[wb[3].d[2]], ue4m3_tab[wb[3].d[0]],
+                                  ue4m3_tab[wb[2].d[2]], ue4m3_tab[wb[2].d[0]],
+                                  ue4m3_tab[wb[1].d[2]], ue4m3_tab[wb[1].d[0]],
+                                  ue4m3_tab[wb[0].d[2]], ue4m3_tab[wb[0].d[0]]);
+        __m256 sb = _mm256_set_ps(ue4m3_tab[wb[3].d[3]], ue4m3_tab[wb[3].d[1]],
+                                  ue4m3_tab[wb[2].d[3]], ue4m3_tab[wb[2].d[1]],
+                                  ue4m3_tab[wb[1].d[3]], ue4m3_tab[wb[1].d[1]],
+                                  ue4m3_tab[wb[0].d[3]], ue4m3_tab[wb[0].d[1]]);
+        for (int v = 0; v < g; v++) {
+            const struct janas_block_q8k *xb = x + (size_t)v * xs + b;
+            __m256i p[8];
+            for (int k = 0; k < 8; k++)
+                p[k] = _mm256_dpbusd_avx_epi32(
+                    _mm256_setzero_si256(), wv[k],
+                    _mm256_loadu_si256((const __m256i *)(xb->qs32 + 32 * k)));
+            __m256i h03 = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]),
+                                            _mm256_hadd_epi32(p[2], p[3]));
+            __m256i h47 = _mm256_hadd_epi32(_mm256_hadd_epi32(p[4], p[5]),
+                                            _mm256_hadd_epi32(p[6], p[7]));
+            /* the sub-blocks' activation sums: A the even ones of bsums32,
+               B the odd, in the order of k */
+            __m256i bs = _mm256_loadu_si256((const __m256i *)xb->bsums32);
+            __m256i bsa = _mm256_madd_epi16(bs, evens);
+            __m256i bsb = _mm256_madd_epi16(_mm256_srli_epi32(bs, 16), evens);
+            __m256i ra =
+                _mm256_sub_epi32(_mm256_permute2x128_si256(h03, h47, 0x20),
+                                 _mm256_mullo_epi32(bsa, twelve));
+            __m256i rb =
+                _mm256_sub_epi32(_mm256_permute2x128_si256(h03, h47, 0x31),
+                                 _mm256_mullo_epi32(bsb, twelve));
+            __m256 ia = _mm256_cvtepi32_ps(ra), ib = _mm256_cvtepi32_ps(rb);
+            __m256 d8 = _mm256_loadu_ps(xb->d32);
+            acc[v] = _mm256_fmadd_ps(_mm256_mul_ps(d8, sa), ia, acc[v]);
+            acc[v] = _mm256_fmadd_ps(_mm256_mul_ps(d8, sb), ib, acc[v]);
+        }
+    }
+    for (int v = 0; v < g; v++)
+        r[v] = janas_hsum8(acc[v]);
+}
+#endif
+
 float janas_nvfp4_dot(const struct janas_block_nvfp4 *w,
                       const struct janas_block_q8k *x, size_t nb)
 {
@@ -2090,6 +2292,12 @@ float janas_q2_0_dot(const struct janas_block_q2_0 *w,
                      const struct janas_block_q8k *x, size_t nb)
 {
     return dot20_impl(w, x, nb);
+}
+
+float janas_ptq1_0_dot(const struct janas_block_ptq1_0 *w,
+                       const struct janas_block_q8k *x, size_t nb)
+{
+    return dotpt_impl(w, x, nb);
 }
 
 float janas_q3k_dot(const struct janas_block_q3k *w,
@@ -2215,6 +2423,9 @@ size_t janas_qtype_block_size(int type)
         return 8 * sizeof(struct janas_block_q5_0);
     case JANAS_Q2_0:
         return 4 * sizeof(struct janas_block_q2_0);
+    case JANAS_PTQ1_P:
+    case JANAS_PTQ1_0:
+        return 2 * sizeof(struct janas_block_ptq1_0);
     case JANAS_Q3_K:
         return sizeof(struct janas_block_q3k);
     case JANAS_Q2_K:
@@ -2277,6 +2488,9 @@ void janas_dequantize(int type, const void *w, float *y, size_t n)
     case JANAS_Q5_0:
         janas_q5_0_dequantize(w, y, n);
         return;
+    case JANAS_PTQ1_0:
+        janas_ptq1_0_dequantize(w, y, n);
+        break;
     case JANAS_Q2_0:
         janas_q2_0_dequantize(w, y, n);
         return;
@@ -2309,6 +2523,25 @@ void janas_dequantize(int type, const void *w, float *y, size_t n)
     }
 }
 
+void janas_dequantize_rows(int type, const void *w, size_t rows, size_t cols,
+                           float *y)
+{
+    if (type != JANAS_PTQ1_P) {
+        janas_dequantize(type, w, y, rows * cols);
+        return;
+    }
+    /* a row at a time out of its panel, as PTQ1_0 (the same trits and d) */
+    struct janas_block_ptq1_0 *row =
+        malloc(cols / 128 * sizeof(struct janas_block_ptq1_0));
+    if (!row)
+        abort();
+    for (size_t r = 0; r < rows; r++) {
+        janas_ptq1_p_row(w, cols, r, row);
+        janas_ptq1_0_dequantize(row, y + r * cols, cols);
+    }
+    free(row);
+}
+
 float janas_dot(int type, const void *w, const struct janas_block_q8k *x,
                 size_t nb)
 {
@@ -2339,6 +2572,8 @@ float janas_dot(int type, const void *w, const struct janas_block_q8k *x,
         return janas_q5_0_dot(w, x, nb);
     case JANAS_Q2_0:
         return janas_q2_0_dot(w, x, nb);
+    case JANAS_PTQ1_0:
+        return janas_ptq1_0_dot(w, x, nb);
     case JANAS_Q3_K:
         return janas_q3k_dot(w, x, nb);
     case JANAS_Q2_K:
@@ -2493,6 +2728,12 @@ void janas_dot_rows(int type, const void *w, size_t row_bytes,
         case JANAS_Q2_0:
             f = KPICK(q2_0_rows);
             break;
+        case JANAS_PTQ1_0:
+            f = KPICK(ptq1_0_rows);
+            break;
+        case JANAS_PTQ1_P:
+            f = KPICK(ptq1p_rows);
+            break;
         case JANAS_Q3_K:
             f = KPICK(q3k_rows);
             break;
@@ -2522,14 +2763,67 @@ void janas_dot_rows(int type, const void *w, size_t row_bytes,
         y[r] = janas_dot(type, (const char *)w + r * row_bytes, x, nb);
 }
 
+/* the fewest vectors Q2_0 takes in tiles (JANAS_Q20_TILES, a probe) */
+static size_t q20_tiles_min(void)
+{
+    static _Atomic size_t once; /* 0: not yet read; the pool's threads all
+                                   ask, and all find the same */
+    size_t v = atomic_load_explicit(&once, memory_order_relaxed);
+    if (!v) {
+        const char *e = getenv("JANAS_Q20_TILES");
+        v = e && atoi(e) > 0 ? (size_t)atoi(e) : TILES_MIN_NV_Q20;
+        atomic_store_explicit(&once, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+/* the fewest vectors PTQ1_0 takes in tiles: with AVX-VNNI from 3, where
+   the tile's trits (made once by planes, ptq1_0_rows8) beat the rows'
+   products - 20.6 against 18.4 GB/s on 3 vectors, 12.1 against 8.6 on 8,
+   twenty threads of the development laptop (1 Dec 2026); JANAS_PTQ1_TILES=n
+   to try others */
+static size_t ptq1_tiles_min(void)
+{
+    static _Atomic size_t once; /* as q20_tiles_min's */
+    size_t v = atomic_load_explicit(&once, memory_order_relaxed);
+    if (!v) {
+        const char *e = getenv("JANAS_PTQ1_TILES");
+        v = e && atoi(e) > 0 ? (size_t)atoi(e)
+            : use_vnni       ? 3
+                             : (size_t)TILES_MIN_NV_B32;
+        atomic_store_explicit(&once, v, memory_order_relaxed);
+    }
+    return v;
+}
+
 void janas_dot_multi_rows(int type, const void *w, size_t row_bytes,
                           const struct janas_block_q8k *x, size_t x_stride,
                           size_t nv, size_t nb, size_t rows, float *y,
                           size_t y_stride)
 {
 #if defined(__x86_64__)
+    if (type == JANAS_PTQ1_P && use_avx2_fma &&
+        __builtin_cpu_supports("f16c")) {
+        (KPICK(ptq1p_multi_rows))(w, row_bytes, x, x_stride, nv, nb, rows, y,
+                                  y_stride);
+        return;
+    }
+    if (type == JANAS_PTQ1_0 && use_avx2_fma &&
+        __builtin_cpu_supports("f16c")) {
+        /* a prompt's blocks: tiles of eight rows (b32_gemm), the trits
+           unpacked once for all the vectors */
+        size_t r8 = use_tiles && nv >= ptq1_tiles_min() ? rows / 8 * 8 : 0;
+        if (r8)
+            (KPICK(b32_gemm))(type, w, row_bytes, x, x_stride, nv, nb, r8, y,
+                              y_stride);
+        if (rows > r8)
+            (KPICK(ptq1_0_multi_rows))((const char *)w + r8 * row_bytes,
+                                       row_bytes, x, x_stride, nv, nb,
+                                       rows - r8, y + r8, y_stride);
+        return;
+    }
     if (type == JANAS_Q2_0 && use_avx2_fma && __builtin_cpu_supports("f16c")) {
-        size_t r8 = use_tiles && nv >= TILES_MIN_NV_Q20 ? rows / 8 * 8 : 0;
+        size_t r8 = use_tiles && nv >= q20_tiles_min() ? rows / 8 * 8 : 0;
         size_t r16 = use_z ? r8 / 16 * 16 : 0;
         if (r16)
             b32_gemm_z(type, w, row_bytes, x, x_stride, nv, nb, r16, y,
@@ -2642,7 +2936,9 @@ void janas_dot_multi(int type, const void *w, const struct janas_block_q8k *x,
         float r[8];
         for (; v < nv; v += 8) {
             int g = nv - v >= 8 ? 8 : (int)(nv - v);
-            nvfp4_dotn_avx2(w, x + v * x_stride, x_stride, g, nb, r);
+            /* AVX-VNNI's (not AVX-512's alone: use_evnni) */
+            (use_vnni && !use_evnni ? nvfp4_dotn_vnni : nvfp4_dotn_avx2)(
+                w, x + v * x_stride, x_stride, g, nb, r);
             for (int i = 0; i < g; i++)
                 out[(v + (size_t)i) * out_stride] = r[i];
         }
@@ -2653,9 +2949,10 @@ void janas_dot_multi(int type, const void *w, const struct janas_block_q8k *x,
          type == JANAS_Q8_0 || type == JANAS_IQ4_NL || type == JANAS_IQ4_XS ||
          type == JANAS_Q4_0 || type == JANAS_Q5_1 || type == JANAS_Q4_1 ||
          type == JANAS_Q3_K || type == JANAS_IQ3_S || type == JANAS_MXFP4 ||
-         type == JANAS_Q5_0 || type == JANAS_Q2_0 || type == JANAS_IQ3_XXS ||
-         type == JANAS_IQ2_XXS || type == JANAS_IQ2_XS || type == JANAS_IQ2_S ||
-         type == JANAS_IQ1_M || type == JANAS_IQ1_S || type == JANAS_Q2_K)) {
+         type == JANAS_Q5_0 || type == JANAS_Q2_0 || type == JANAS_PTQ1_0 ||
+         type == JANAS_IQ3_XXS || type == JANAS_IQ2_XXS ||
+         type == JANAS_IQ2_XS || type == JANAS_IQ2_S || type == JANAS_IQ1_M ||
+         type == JANAS_IQ1_S || type == JANAS_Q2_K)) {
         float r[8];
         int g = 1;
         for (; v < nv; v += (size_t)g) {
@@ -2695,6 +2992,9 @@ void janas_dot_multi(int type, const void *w, const struct janas_block_q8k *x,
                 break;
             case JANAS_Q2_0:
                 (KPICK(q2_0_dotn))(w, xv, x_stride, g, nb, r);
+                break;
+            case JANAS_PTQ1_0:
+                (KPICK(ptq1_0_dotn))(w, xv, x_stride, g, nb, r);
                 break;
             case JANAS_Q3_K:
                 (KPICK(q3k_dotn))(w, xv, x_stride, g, nb, r);
@@ -2797,6 +3097,10 @@ size_t janas_qtype_row_bytes(int type, size_t n)
         break;
     case JANAS_Q2_0:
         sub = 64, bytes = sizeof(struct janas_block_q2_0);
+        break;
+    case JANAS_PTQ1_P:
+    case JANAS_PTQ1_0:
+        sub = 128, bytes = sizeof(struct janas_block_ptq1_0);
         break;
     default:
         sub = JANAS_QK, bytes = janas_qtype_block_size(type);

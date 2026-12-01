@@ -147,6 +147,33 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "138d1db3af7e48d3bd36a428f7a81dfd8813434521aced84459c546e4830ab5b",
      .ram_gb = 32},
+    /* PrismML's ternary Qwen3.8-27B (Apache 2.0), its PTQ1_0 in Janas'
+       panels (PTQ1_P: gguf2jns --panels, the same bits); Qwen3.8-27B's own
+       MTP block from unsloth's GGUF (Apache 2.0), copied by hf2jns_mtp with
+       the converted model (its output head and embedding Bonsai's) */
+    {.name = "bonsai-2-27b",
+     .what = "Ternary-Bonsai-2-27B, PrismML's ternary Qwen3.8-27B, with "
+             "Qwen3.8-27B's MTP block",
+     .repo = "prism-ml/Ternary-Bonsai-2-27B-gguf",
+     .parts = {"Ternary-Bonsai-2-27B-PTQ1_0.gguf"},
+     .part_sha =
+         {"53107f530aa52eb00912263ab1ee29bd199261c87cd7b4ad4ca1318c1fe33ee3"},
+     .gguf_gb = 5.95,
+     .out = "bonsai-2-27b-ptq1_p.jns",
+     .jns_repo = "prabanta-dev/Ternary-Bonsai-2-27B-JNS",
+     .jns_gb = 5.95,
+     .flat_sha =
+         "0b7e2c144d2cbc9aab131da09927011b00fcb24a3a1dea18077df00d161bea67",
+     .extra = JANAS_EXTRA_BLOCK,
+     .extra_repo = "unsloth/Qwen3.8-27B-GGUF",
+     .extra_src = "MTP/mtp-Qwen3.8-27B-Q4_0.gguf",
+     .extra_src_sha =
+         "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e",
+     .extra_out = "bonsai-2-27b-mtp-qwen3.8.jns",
+     .extra_sha =
+         "545d3f8ec51764452f59f51391b081f278a41d97d3aa3908ac1e3c568e2b42a0",
+     .ram_gb = 8,
+     .panels = 1},
     /* Qwen Community License 1.0 (MODELS.md): converted files may be
        published with its notice, which the repository carries */
     {.name = "qwen3.8-flash-next",

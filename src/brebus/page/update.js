@@ -48,6 +48,24 @@ function updShow(u) {
     btn.hidden = false; btn.disabled = true; lbl.textContent = T("Downloading an update ({pct}%)", {pct: num(Math.round(u.pct))});
   } else btn.hidden = true;
   $("#updcheck").disabled = u.mode === "off" || u.phase === "checking" || u.phase === "downloading";
+  /* Info: whether a newer version is out, said as an alert, and the button
+     that gets it (downloaded, checked, installed, Brebus started again),
+     whatever the mode */
+  const go = $("#updinfogo"), lk = $("#updinfolink");
+  $("#updinfo").classList.toggle("warm", !!u.newer);
+  let info = line;
+  go.hidden = true; go.disabled = false;
+  if (u.newer && u.kind === "system") info += " " + T("On Arch, CachyOS and the systems made from it, pacman -Syu installs it from Brebus's repository.");
+  else if (u.newer && u.kind !== "none") {
+    go.hidden = false;
+    if (u.phase === "installing") { go.disabled = true; go.textContent = T("Restarting to update..."); }
+    else if (u.phase === "downloading") { go.disabled = true; go.textContent = T("Downloading an update ({pct}%)", {pct: num(Math.round(u.pct))}); }
+    else go.textContent = u.staged ? T("Install now and restart") : T("Download and install");
+  }
+  $("#updinfoline").innerHTML = info;
+  lk.hidden = !u.newer || !u.latest;
+  if (u.latest) lk.href = "https://github.com/prabanta-dev/brebus/releases/tag/" + encodeURIComponent(u.latest);
+  $("#updinfocheck").disabled = u.phase === "checking" || u.phase === "downloading" || u.phase === "installing";
   /* installed at the last start: said once */
   if (u.done) {
     const n = $("#updnote");
@@ -76,8 +94,10 @@ $("#updmode").onchange = (e) => updPost({mode: e.target.value});
 $("#updcheck").onclick = () => updPost({check: true});
 $("#updinst").onclick = () => updPost({install: true});
 $("#updbtn").onclick = () => updPost({install: true});
+$("#updinfogo").onclick = () => updPost(updLast && updLast.staged ? {install: true} : {get: true});
+$("#updinfocheck").onclick = () => updPost({check: true});
 updRead();
 /* while something happens, more often */
 setInterval(() => {
-  if (!updLast || UPD_PHASE[updLast.phase] || $("#prefs").classList.contains("on")) updRead();
+  if (!updLast || UPD_PHASE[updLast.phase] || $("#prefs").classList.contains("on") || $("#machine").classList.contains("on")) updRead();
 }, 5000);

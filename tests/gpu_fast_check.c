@@ -39,9 +39,10 @@ static uint32_t rnd(void)
 static size_t block_bytes(int type, size_t *weights)
 {
     /* the 256-block types: their row bytes of 256 */
-    *weights = type == JANAS_Q2_0 || type == JANAS_NVFP4 ? 64
-               : janas_qtype_row_bytes(type, 32)         ? 32
-                                                         : 256;
+    *weights = type == JANAS_PTQ1_0                        ? 128
+               : type == JANAS_Q2_0 || type == JANAS_NVFP4 ? 64
+               : janas_qtype_row_bytes(type, 32)           ? 32
+                                                           : 256;
     return janas_qtype_row_bytes(type, *weights);
 }
 
@@ -81,6 +82,8 @@ static void fill(uint8_t *w, int type, size_t rows, size_t cols)
                 sc = (uint16_t)((sc & 0x0fff) | ((d >> 4 * s & 15) << 12));
                 memcpy(blk + 48 + 2 * s, &sc, 2);
             }
+        } else if (type == JANAS_PTQ1_0) { /* d after the trits */
+            memcpy(blk + 26, &d, 2);
         } else {
             memcpy(blk, &d, 2);
         }
@@ -147,10 +150,11 @@ int main(void)
     static const int types[] = {
         JANAS_Q5_0,    JANAS_Q2_0,   JANAS_IQ4_NL, JANAS_MXFP4,   JANAS_Q2_K,
         JANAS_IQ2_XXS, JANAS_IQ2_XS, JANAS_IQ2_S,  JANAS_IQ3_XXS, JANAS_IQ1_S,
-        JANAS_IQ1_M,   JANAS_Q4_K,   JANAS_Q6_K};
-    static const char *names[] = {
-        "Q5_0",  "Q2_0",    "IQ4_NL", "MXFP4", "Q2_K", "IQ2_XXS", "IQ2_XS",
-        "IQ2_S", "IQ3_XXS", "IQ1_S",  "IQ1_M", "Q4_K", "Q6_K"};
+        JANAS_IQ1_M,   JANAS_Q4_K,   JANAS_Q6_K,   JANAS_PTQ1_0,  JANAS_PTQ1_P};
+    static const char *names[] = {"Q5_0",    "Q2_0",    "IQ4_NL", "MXFP4",
+                                  "Q2_K",    "IQ2_XXS", "IQ2_XS", "IQ2_S",
+                                  "IQ3_XXS", "IQ1_S",   "IQ1_M",  "Q4_K",
+                                  "Q6_K",    "PTQ1_0",  "PTQ1_P"};
     /* rows x cols; the last three end inside a group of 256 */
     static const size_t shapes[][2] = {
         {512, 2560}, {640, 2560}, {2560, 640}, {300, 896}, {130, 128}};
@@ -182,7 +186,20 @@ int main(void)
                     janas_qtype_row_bytes(type, cols) * rows > MAXW ||
                     nv * xs > MAXX || rows * nv > MAXY)
                     continue;
-                fill(w, type, rows, cols);
+                if (type == JANAS_PTQ1_P) {
+                    /* PTQ1_0's random rows in panels: whole ones, of
+                       whole groups */
+                    if (rows % 8 || cols % JANAS_QK)
+                        continue;
+                    size_t bytes = janas_qtype_row_bytes(type, cols) * rows;
+                    uint8_t *tmp = malloc(bytes);
+                    if (!tmp)
+                        return 1;
+                    fill(tmp, JANAS_PTQ1_0, rows, cols);
+                    janas_ptq1_0_to_panels(tmp, rows, cols, w);
+                    free(tmp);
+                } else
+                    fill(w, type, rows, cols);
                 acts(x, nv, cols, xs);
                 struct janas_matvec_task t = {.type = type,
                                               .w = w,

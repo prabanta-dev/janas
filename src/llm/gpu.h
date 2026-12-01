@@ -31,7 +31,10 @@ struct janas_gpu;
  * reads it, only for single vectors; a Q6_K_P block with its three planes
  * becomes the Q6_K block it came from.
  */
-#define JANAS_Q6_K_A 216
+/* the GPU's own copies are numbered from 240, apart from every type a file
+   holds (quant.h, Janas' own from 214: PTQ1_P took 216, which was this
+   copy's, until 1 Dec 2026) */
+#define JANAS_Q6_K_A 240
 #define JANAS_Q6KA_BLOCK 224
 
 /*
@@ -44,8 +47,8 @@ struct janas_gpu;
  * nb + b) T + r % T; rows padded to a whole tile.
  */
 #define JANAS_TILE 64
-#define JANAS_Q4_K_T 217
-#define JANAS_Q6_K_AT 218
+#define JANAS_Q4_K_T 241
+#define JANAS_Q6_K_AT 242
 
 struct janas_gpu *janas_gpu_create(char *err, size_t err_len);
 void janas_gpu_destroy(struct janas_gpu *g);

@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
 #version 450
-// The fast prompt for IQ4_NL (KIND 0), MXFP4 (1), Q5_0 (2) and Q2_0 (3):
+// The fast prompt for IQ4_NL (KIND 0), MXFP4 (1), Q5_0 (2), Q2_0 (3) and
+// PTQ1_0 (4: each quarter of a block of 128 a group, its trits less 1, the
+// block's d; b32_matvec.comp's KIND 8) and PTQ1_P (5: the same from Janas'
+// panels of eight rows, b32_matvec.comp's KIND 9; rows of whole groups):
 // q80_mmq.comp's tiling and activations (blocks of 32), a group's weights
 // its 16 bytes of nibbles through the sixteen signed levels of its table
 // (weights 0-15 the low nibbles, 16-31 the high), its scale the block's d
@@ -23,7 +26,7 @@ layout(constant_id = 0) const uint NV = 8; // unused: the table's constants
 layout(constant_id = 1) const uint SG = 8;
 layout(constant_id = 2) const uint KIND = 0;
 /* bytes a group of 32 weights (Q2_0: half a block) */
-const uint S = KIND == 3u ? 9u : KIND == 2u ? 22u : KIND == 1u ? 17u : 18u;
+const uint S = KIND == 4u || KIND == 5u ? 7u : KIND == 3u ? 9u : KIND == 2u ? 22u : KIND == 1u ? 17u : 18u;
 
 const uint BM = 64u, BN = 64u, BK = 32u, KS = 4u;
 const uint WM = 32u, WN = 32u, TM = 2u, TN = 2u, WARP = 32u;
@@ -83,6 +86,53 @@ uint spread2(uint b)
     return (t | (t << 6)) & 0x03030303u;
 }
 
+/* the trits (0-2) of weights e0 .. e0 + 3 of the PTQ1_0 block at byte bo,
+   a byte each (quant.c ptq1_0_value) */
+uint ptq1_word(U1 W, uint bo, uint e0)
+{
+    const uint P3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint r = 0u;
+    for (uint l = 0; l < 4u; l++) {
+        uint e = e0 + l, bi, n;
+        if (e < 80u) {
+            bi = e % 16u;
+            n = e / 16u;
+        } else if (e < 120u) {
+            bi = 16u + (e - 80u) % 8u;
+            n = (e - 80u) / 8u;
+        } else {
+            bi = 24u + (e - 120u) % 2u;
+            n = (e - 120u) / 2u;
+        }
+        uint m = ((bword(W, bo + bi, 0u) & 0xffu) * P3[n]) & 0xffu;
+        r |= ((m * 3u) >> 8) << (8u * l);
+    }
+    return r;
+}
+
+/* the trits of weights e0 .. e0 + 3 (a multiple of 4) of row j's block of
+   the PTQ1_P panel at word pw (b32_matvec.comp's ptq1p_word) */
+uint ptq1p_word(U1 W, uint pw, uint j, uint e0)
+{
+    const uint P3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint r = 0u;
+    uint c = e0 < 120u ? W.v[pw + 8u * (e0 / 20u) + j]
+                       : W.v[pw + 48u + j / 2u] >> (16u * (j % 2u));
+    for (uint l = 0; l < 4u; l++) {
+        uint e = e0 + l, b, n;
+        if (e < 120u) {
+            b = (c >> (8u * l)) & 0xffu;
+            n = (e % 20u) / 4u;
+        } else {
+            b = (c >> (8u * ((e - 120u) % 2u))) & 0xffu;
+            n = (e - 120u) / 2u;
+        }
+        uint m = (b * P3[n]) & 0xffu;
+        r |= ((m * 3u) >> 8) << (8u * l);
+    }
+    return r;
+}
+
 /* c taken from each byte of v (bytes of 0 to 127, results as signed) */
 uint sub_bytes(uint v, uint c)
 {
@@ -127,6 +177,31 @@ void main()
                         continue;
                     }
                     uint off = (r * ngroups + g) * S;
+                    if (KIND == 5u) {
+                        /* the panel's block of 128 (56 words), row j's */
+                        uint j = r % 8u, pw = (r / 8u) * ngroups * 14u + (g / 4u) * 56u;
+                        [[unroll]] for (uint t = 0; t < 2u; t++) {
+                            uint kw = 2u * iqs + t;
+                            sa[k * BM + rl + l].qs[kw] = int(sub_bytes(
+                                ptq1p_word(W1, pw, j, 32u * (g % 4u) + 4u * kw), 0x01010101u));
+                        }
+                        if (iqs == 0u)
+                            sa[k * BM + rl + l].d =
+                                unpackHalf2x16(W1.v[pw + 52u + j / 2u] >> (16u * (j % 2u))).x;
+                        continue;
+                    }
+                    if (KIND == 4u) {
+                        /* the block's first byte, its quarter's trits */
+                        uint bo = off - (g % 4u) * S;
+                        [[unroll]] for (uint t = 0; t < 2u; t++) {
+                            uint kw = 2u * iqs + t;
+                            sa[k * BM + rl + l].qs[kw] = int(sub_bytes(
+                                ptq1_word(W1, bo, 32u * (g % 4u) + 4u * kw), 0x01010101u));
+                        }
+                        if (iqs == 0u)
+                            sa[k * BM + rl + l].d = unpackHalf2x16(bword(W1, bo + 26u, 0u) & 0xffffu).x;
+                        continue;
+                    }
                     if (KIND == 3u) {
                         /* the block's first byte, its half's quants */
                         uint bo = off - (g % 2u) * S, qo = bo + 2u + 8u * (g % 2u);

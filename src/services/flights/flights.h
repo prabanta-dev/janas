@@ -29,14 +29,29 @@ struct fl_ac {
     double track;    /* degrees; < 0: unknown */
     double rate;     /* feet a minute; 0 when unknown */
     double seen_pos; /* seconds since the position */
+    /* what a map's view foresees with: how fast it turns (degrees a second,
+       right positive), the height and the heading set on its autopilot
+       (where a climb levels off, where a turn ends) */
+    int has_trate, has_sel_alt, has_sel_hdg;
+    double trate, sel_alt, sel_hdg;
 };
 
 /* The aircraft of a query of the networks' v2 API: "callsign/RYR1234",
    "hex/4d2234", "lat/45.2/lon/7.6/dist/50". adsb.lol first, adsb.fi when it
    fails. *ac is malloc'd (free it); *source names the network that
    answered. 0, or -1 with the reason in err (both failed). */
+/* The User-Agent its requests carry: the program, its version, where to
+   reach its authors (the networks and OpenSky ask who is asking). */
+#define FL_AGENT                                                               \
+    "User-Agent: janas-flights/" JANAS_VERSION                                 \
+    " (+https://github.com/prabanta-dev/janas)"
+extern const char *const fl_agent[1];
+
 int fl_adsb(const char *query, struct fl_ac **ac, size_t *n,
             const char **source, char *err, size_t err_len);
+/* What network net said last of its requests: left of limit in window
+   seconds (-1 where it did not say). 1 when it said how many are left. */
+int fl_adsb_quota(const char *net, long *left, long *limit, long *window);
 
 /* ---- route.c ---- */
 
