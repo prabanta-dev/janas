@@ -66,7 +66,7 @@ MCP servers of Janas's own, for `janas-chat`, Brebus and any MCP client: your do
 
 A research tool: a word's explication in the Natural Semantic Metalanguage, Goddard and Wierzbicka's sixty-odd semantic primes, asked of DeepNSM and counted as its paper does: [docs/tools.md](docs/tools.md#janas-nsm). DeepNSM-1B (Llama-3.2-1B with the adapter of [arXiv 2505.11764](https://arxiv.org/abs/2505.11764)) writes its answers at 57.8 tok/s on the laptop's CPU, where llama.cpp writes 37.9 to 39.8 on the same file.
 
-![Brebus, dark: a chat with Qwen3.5-9B, which made a page with a doughnut chart of a monthly budget, open beside the chat as an artifact; the side bar with the chats, a project and the pages](docs/img/brebus.png)
+![Brebus, dark: a chat with Qwen3.5-9B, which made a page of a monthly budget, a doughnut chart and a table of the amounts, open beside the chat as an artifact; the side bar with the chats, a project and the pages](docs/img/brebus.png)
 
 *Brebus with Qwen3.5-9B on the development laptop: asked for an HTML page with a doughnut chart of a monthly budget, the model reasoned, then wrote it (1,863 tokens at 22.6 tokens/s), and the page opens beside the chat.*
 

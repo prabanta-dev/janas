@@ -2,7 +2,7 @@
 
 Brebus is Janas's app: the models of your computer, a chat with them and a server for other programs, in a window of its own. Nothing leaves the computer unless you ask it to: the models run on it, your chats and documents stay on it. It runs on Linux and Windows; macOS is not supported yet.
 
-![Brebus: a chat with Qwen3.5-9B, which made a page with a doughnut chart of a monthly budget, open beside the chat as an artifact](img/brebus.png)
+![Brebus: a chat with Qwen3.5-9B, which made a page of a monthly budget, a doughnut chart and a table of the amounts, open beside the chat as an artifact](img/brebus.png)
 
 This is the guide to all of it, from installing it to every button.
 
