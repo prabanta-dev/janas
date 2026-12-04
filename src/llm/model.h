@@ -150,6 +150,63 @@ int janas_llm_model_settling(const struct janas_llm_model *m);
    choice: what that costs says nothing of the passes to come. */
 double janas_llm_model_pass_seconds(const struct janas_llm_model *m);
 
+/*
+ * The tuner's tries on passes of their own (model_calibrate.c): rounds of a
+ * prompt in blocks, then single tokens, drafts' and short turns' passes at
+ * its end, over text (n_text tokens, CAL_PROMPT + 128 at least: the text
+ * is read again from its start each round), until every kind of pass has
+ * its choice; the choices then saved. Runs on the model's own sequence: no
+ * conversation may hold it. fn (may be NULL) is told after every pass,
+ * and stops it by returning nonzero. 0 done, 1 stopped, -1 failed (no
+ * room in the context, out of memory, a pass that failed).
+ */
+enum {
+    JANAS_CAL_LOADING = 0, /* waiting for the expert cache to fill */
+    JANAS_CAL_TRYING = 1,  /* a pass run (kind, threads, devices) */
+    JANAS_CAL_DONE = 2
+};
+struct janas_calibrate_report {
+    int stage;        /* JANAS_CAL_* */
+    int kind;         /* the pass: 0 one token, 1 2-16 (drafts), 2 a
+                         prompt's blocks, 3 a short turn; -1 none */
+    int threads;      /* the candidate it ran on, 0 none */
+    char devices[24]; /* "CPU", "CPU + GPU", "CPU + NPU", "CPU alone"... */
+    double fraction;  /* of the tries made, 0 to 1 */
+    double seconds;   /* since it began */
+};
+typedef int (*janas_calibrate_fn)(void *user,
+                                  const struct janas_calibrate_report *r);
+int janas_llm_model_calibrate(struct janas_llm_model *m, const int32_t *text,
+                              uint32_t n_text, janas_calibrate_fn fn,
+                              void *user);
+/* 1 when the calibration may well take some tens of minutes: a guess for
+   the user's warning (janas_llm_calibrate_long) */
+int janas_llm_model_calibrate_long(const struct janas_llm_model *m);
+/* the same from a JNS file's header, before the model is opened */
+int janas_llm_jns_calibrate_long(const struct janas_jns_header *h);
+/* 2: every kind of pass has its choice (calibrated, or loaded); 1: some
+   tries made; 0: none */
+int janas_llm_model_tuned(const struct janas_llm_model *m);
+/* janas_tuner_without_gpu of a kind of pass */
+double janas_llm_model_without_gpu(const struct janas_llm_model *m, int kind);
+/* The saved choices of this model on this machine forgotten, and the
+   tuner back to its first tries */
+void janas_llm_model_retune(struct janas_llm_model *m);
+
+/*
+ * The machine as the calibration's choices depend on it (model_hw.c):
+ * lines "cpu: ...", "memory: ...", "gpu: ...", "npu: ..." ("?" where this
+ * start does not know: a device left off by a setting). _check compares
+ * them with ~/.cache/janas/hardware.txt: 0 the same, 1 changed (buf: a line
+ * per change, "gpu: was -> now"), 2 no record yet; _accept writes them
+ * there (0, or -1).
+ */
+void janas_llm_model_hardware(const struct janas_llm_model *m, char *buf,
+                              size_t len);
+int janas_llm_model_hardware_check(const struct janas_llm_model *m, char *buf,
+                                   size_t len);
+int janas_llm_model_hardware_accept(const struct janas_llm_model *m);
+
 /* The block attention and the recurrent log work in: a pass that can be
    taken back (a draft) is at most this long. */
 #define JANAS_LLM_MAX_BLOCK 64
@@ -500,6 +557,7 @@ int janas_llm_model_blocks_alone(const struct janas_llm_model *m);
 int janas_llm_model_npu_used(const struct janas_llm_model *m);
 /* The NPU's name, or NULL when none is used. */
 const char *janas_llm_model_npu_name(const struct janas_llm_model *m);
+uint32_t janas_llm_model_npu_driver(const struct janas_llm_model *m);
 /* Whether the NPU takes products of weights of this type (model_npu.c). */
 int janas_llm_npu_type(int type);
 /* Seconds spent making the NPU's graphs so far (a matrix's or a layer's

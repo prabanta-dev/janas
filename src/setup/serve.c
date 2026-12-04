@@ -12,10 +12,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#define CLOSE_SOCK closesocket
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#define CLOSE_SOCK close
+#endif
 
 #include "common/proc.h"
+#include "common/sock.h"
 #include "common/stop.h"
 #include "common/sysinfo.h"
+#include "calib.h"
 #include "plan.h"
 
 static atomic_int stopping;
@@ -47,15 +60,23 @@ static void server_path(char *buf, size_t len)
 }
 
 static int start(struct janas_proc *p, const char *server, const char *path,
-                 const char *name, int port, unsigned ctx, int monitor)
+                 const char *name, int port, unsigned ctx, int monitor,
+                 int calibrate, int store)
 {
     char sport[16], sctx[16], err[256];
     snprintf(sport, sizeof sport, "%d", port);
     snprintf(sctx, sizeof sctx, "%u", ctx ? ctx : SETUP_CTX);
-    const char *argv[] = {server,  path,     "--port",
-                          sport,   "--name", name,
-                          "--ctx", sctx,     monitor ? "--monitor" : NULL,
-                          NULL};
+    const char *argv[] = {server,  path, "--port", sport, "--name", name,
+                          "--ctx", sctx, NULL,     NULL,  NULL,     NULL};
+    int a = 8;
+    if (monitor)
+        argv[a++] = "--monitor";
+    if (calibrate)
+        argv[a++] = "--calibrate";
+    /* one server keeps the conversations on disk: the store's folder is
+       one server's at a time, and the second would stop on it */
+    if (!store)
+        argv[a++] = "--no-store";
     printf("== %s on http://127.0.0.1:%d\n", name, port);
     if (monitor)
         printf("   the engine at work: http://127.0.0.1:%d/monitor\n", port);
@@ -68,13 +89,108 @@ static int start(struct janas_proc *p, const char *server, const char *path,
     return 0;
 }
 
-int setup_serve(int monitor)
+/* the calibration of the server on port: 1 under way (or asked), 0 not,
+   -1 no answer yet (still loading the model) */
+static int cal_state(int port, double *fraction, double *seconds, int *tuned)
+{
+    janas_sock_init();
+    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    struct sockaddr_in a = {.sin_family = AF_INET,
+                            .sin_port = htons((uint16_t)port)};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    char req[128], buf[4096];
+    size_t n = 0;
+    int len = snprintf(req, sizeof req,
+                       "GET /janas/calibration HTTP/1.1\r\nHost: "
+                       "127.0.0.1:%d\r\nConnection: close\r\n\r\n",
+                       port);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0 &&
+        send(fd, req, len, 0) == len)
+        for (long r; n < sizeof buf - 1 &&
+                     (r = recv(fd, buf + n, (int)(sizeof buf - 1 - n), 0)) > 0;)
+            n += (size_t)r;
+    CLOSE_SOCK(fd);
+    buf[n] = 0;
+    const char *body = strstr(buf, "\r\n\r\n"), *f, *t;
+    if (strncmp(buf, "HTTP/1.1 200", 12) != 0 || !body)
+        return -1;
+    if ((f = strstr(body, "\"fraction\": ")))
+        *fraction = atof(f + 12);
+    if ((t = strstr(body, "\"seconds\": ")))
+        *seconds = atof(t + 11);
+    if ((t = strstr(body, "\"tuned\": ")))
+        *tuned = atoi(t + 9);
+    return strstr(body, "\"running\": true") != NULL;
+}
+
+/* until the server on port has calibrated its model, its progress on the
+   terminal: one calibration at a time, each measuring a machine nobody
+   else is using. 0, or -1 when the server stopped or Ctrl+C was pressed */
+static int await_calibration(struct janas_proc *p, const char *name, int port)
+{
+    int shown = 0, tty = isatty(1);
+    for (;;) {
+        int code;
+        if (atomic_load(&stopping) || janas_proc_wait(p, 1000, &code) == 1)
+            return -1;
+        double f = 0, sec = 0;
+        int tuned = 0, st = cal_state(port, &f, &sec, &tuned);
+        if (st == 0) {
+            if (tuned < 2)
+                printf("%s== %s: not calibrated (the server said why)\n",
+                       tty && shown ? "\n" : "", name);
+            else if (shown)
+                printf("%s== %s: calibrated\n", tty ? "\r" : "", name);
+            fflush(stdout);
+            return 0;
+        }
+        if (st < 0)
+            continue;
+        int pct = (int)(f * 100), s = (int)sec;
+        if (pct > 99)
+            pct = 99;
+        char left[32] = "";
+        if (f >= 0.1 && sec >= 20)
+            snprintf(left, sizeof left, ", ~%d min left",
+                     (int)(sec * (1 - f) / f / 60) + 1);
+        if (tty)
+            printf("\r== %s: calibrating on this computer, %d%%, %d:%02d%s   ",
+                   name, pct, s / 60, s % 60, left);
+        else if (pct / 10 > shown - 1)
+            printf("== %s: calibrating, %d%%\n", name, pct);
+        shown = tty ? 1 : pct / 10 + 1;
+        fflush(stdout);
+    }
+}
+
+int setup_serve(int monitor, int calibrate)
 {
     struct setup_saved s;
     if (setup_plan_load(&s) != 0) {
         fprintf(stderr, "janas-setup: nothing to serve yet: run janas-setup "
                         "editor first\n");
         return 1;
+    }
+    if (calibrate >= 0 && calibrate != s.calibrate) { /* the answer given */
+        s.calibrate = calibrate;
+        setup_plan_set_calibrate(calibrate);
+    }
+    if (s.calibrate < 0) {
+        /* not asked yet (a plan saved before there was the question, or
+           by editor --yes): asked now, where someone can answer, else
+           told, and asked the next time */
+        if (isatty(0) && isatty(1)) {
+            s.calibrate = setup_calib_ask(s.code_path, s.complete_path);
+            setup_plan_set_calibrate(s.calibrate);
+        } else {
+            s.calibrate = 0;
+            fprintf(stderr,
+                    "janas-setup: the models are not calibrated on this "
+                    "computer: janas-setup serve --calibrate measures once "
+                    "what runs fastest here (recommended)\n");
+        }
     }
     char server[4200];
     server_path(server, sizeof server);
@@ -86,12 +202,25 @@ int setup_serve(int monitor)
     struct janas_proc p[2] = {{0}};
     int n = 0;
     if (start(&p[n], server, s.code_path, s.code_name, s.code_port, s.ctx,
-              monitor) == 0)
+              monitor, s.calibrate, 1) == 0)
         n++;
+    if (n == 1 && s.calibrate &&
+        await_calibration(&p[0], s.code_name, s.code_port) != 0)
+        n = -n; /* stopped: the other one not started */
     if (n == 1 && s.complete_path[0] &&
         start(&p[n], server, s.complete_path, s.complete_name, s.complete_port,
-              s.ctx, monitor) == 0)
-        n++;
+              s.ctx, monitor, s.calibrate, 0) == 0 &&
+        (++n, s.calibrate) &&
+        await_calibration(&p[1], s.complete_name, s.complete_port) != 0)
+        n = -n;
+    if (n < 0) { /* Ctrl+C or a server stopped while calibrating */
+        for (int i = 0; i < -n; i++)
+            if (p[i].id) {
+                janas_proc_kill(&p[i], 0);
+                janas_proc_wait(&p[i], -1, NULL);
+            }
+        return atomic_load(&stopping) ? 0 : 1;
+    }
     int want = s.complete_path[0] ? 2 : 1, rc = n == want ? 0 : 1;
     /* the first one waited for half a second, the other only looked at */
     while (rc == 0 && !atomic_load(&stopping))

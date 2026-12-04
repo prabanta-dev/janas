@@ -249,15 +249,18 @@ void janas_m_init_tuner(struct janas_llm_model *m)
        the GPU may take replies, so that choices saved without it do not
        stand in for the tries; "v3" since blocks are timed with their
        waits for the disk (model.c), which choices timed without are not
-       comparable to */
+       comparable to; "v4" since a device's first pass is not counted and
+       the choices are never revisited (tuner.h), with the file's bytes:
+       the name alone gave every quantization of a model the same */
     char cpu[128], name[128] = "";
     janas_cpu_name(cpu, sizeof(cpu));
     janas_jns_meta_str(&m->j, "general.name", name, sizeof(name));
-    int w =
-        snprintf(m->tune_key, sizeof(m->tune_key), "v3|%s|%d/%d/%d|%s%s%s|%s|",
-                 cpu, m->p_cores, m->p_threads, m->all_threads,
-                 m->gpu && !m->gpu_off ? janas_gpu_name(m->gpu) : "no GPU",
-                 one ? " 1g" : "", fast ? " f" : "", name);
+    int w = snprintf(m->tune_key, sizeof(m->tune_key),
+                     "v4|%s|%d/%d/%d|%s%s%s|%s %llu|", cpu, m->p_cores,
+                     m->p_threads, m->all_threads,
+                     m->gpu && !m->gpu_off ? janas_gpu_name(m->gpu) : "no GPU",
+                     one ? " 1g" : "", fast ? " f" : "", name,
+                     (unsigned long long)m->j.h.file_bytes);
     /* the user's devices, when chosen: their own saved choices */
     if ((on[0] || on[1] || on[2]) && w > 0 && (size_t)w < sizeof(m->tune_key))
         w += snprintf(m->tune_key + w, sizeof(m->tune_key) - (size_t)w,
@@ -266,7 +269,8 @@ void janas_m_init_tuner(struct janas_llm_model *m)
         w += snprintf(m->tune_key + w, sizeof(m->tune_key) - (size_t)w,
                       "%d%s%s%s,", c[k].threads, c[k].gpu ? "g" : "",
                       c[k].npu ? "n" : "", c[k].alone ? "a" : "");
-    janas_tuner_load(&m->tuner, m->tune_key);
+    if (!m->tune_forget)
+        janas_tuner_load(&m->tuner, m->tune_key);
 }
 
 /* Threads and GPU of a candidate, for the passes that follow, of nv

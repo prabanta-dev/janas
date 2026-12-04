@@ -14,7 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { advise, parseCatalog, parseInstalled } from "./models";
-import { answers, readPlan } from "./plan";
+import { answers, calibrationLine, readPlan } from "./plan";
 import { compareTags, install, latest, packageName } from "./release";
 import { lastStep, logLines } from "./progress";
 import { binDir, exe, inUse, janasRoot, previous, prune, rollback } from "./versions";
@@ -393,16 +393,34 @@ function show(text: string, tip: string): void {
   status.show();
 }
 
-/* janas-setup serve --monitor came after v2026.11.12: an older one is asked
-   once what it takes, and gets plain serve. */
-const monitorKnown = new Map<string, boolean>();
+/* janas-setup serve --monitor came after v2026.11.12, --calibrate after
+   v2026.12.01: an older one is asked once what it takes (its usage), and
+   gets serve without them. */
+const usageKnown = new Map<string, string>();
+async function setupUsage(dir: string): Promise<string> {
+  if (!usageKnown.has(dir)) usageKnown.set(dir, (await run(dir, "janas-setup", [])).out);
+  return usageKnown.get(dir) ?? "";
+}
 async function monitorWanted(dir: string): Promise<boolean> {
   if (!vscode.workspace.getConfiguration("janas").get<boolean>("monitor")) return false;
-  if (!monitorKnown.has(dir)) {
-    const r = await run(dir, "janas-setup", []);
-    monitorKnown.set(dir, /serve \[--monitor\]/.test(r.out));
-  }
-  return monitorKnown.get(dir) === true;
+  return /serve \[--monitor\]/.test(await setupUsage(dir));
+}
+
+/* Whether the servers calibrate their models, asked once (the answer kept
+   in janas-setup's plan by serve --calibrate or --no-calibrate); "Not now"
+   asks again at the next start. The option for serve, or none. */
+async function calibrationOption(dir: string, calibrate: boolean | null): Promise<string[]> {
+  if (calibrate !== null || !/serve .*--calibrate/.test(await setupUsage(dir))) return [];
+  const a = await vscode.window.showInformationMessage(
+    "Calibrate the models on this computer? Janas measures once which of the processor, the graphics card " +
+      "and the NPU runs each part of the work fastest, and with how many threads: a few minutes for each model " +
+      "(some tens of minutes for the largest), while the editor's requests wait. The choices are saved and used " +
+      "from then on. Recommended: without it the model runs as Janas guesses.",
+    "Calibrate (recommended)",
+    "Not now",
+    "Never",
+  );
+  return a === "Calibrate (recommended)" ? ["--calibrate"] : a === "Never" ? ["--no-calibrate"] : [];
 }
 
 async function showMonitor(): Promise<void> {
@@ -436,20 +454,43 @@ async function start(): Promise<void> {
     return;
   }
   show("$(sync~spin) Janas", `starting ${names}`);
-  const args = ["serve", ...(await monitorWanted(dir) ? ["--monitor"] : [])];
+  const args = [
+    "serve",
+    ...(await monitorWanted(dir) ? ["--monitor"] : []),
+    ...(await calibrationOption(dir, plan.calibrate)),
+  ];
   log.appendLine(`$ janas-setup ${args.join(" ")}`);
   const p = spawn(exe(dir, "janas-setup"), args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   servers = p;
-  p.stdout?.on("data", (b: Buffer) => log.append(b.toString()));
+  // a model being calibrated: its progress in the status bar, the servers
+  // said ready only after it
+  let calibrating = false;
+  p.stdout?.on("data", (b: Buffer) => {
+    const text = b.toString();
+    log.append(text);
+    for (const line of text.split(/\r?\n/)) {
+      const c = calibrationLine(line);
+      if (!c) continue;
+      calibrating = c.percent >= 0 && c.percent < 100;
+      if (calibrating)
+        show(`$(sync~spin) Janas: calibrating ${c.percent}%`,
+          `${c.name}: calibrating on this computer, once; requests wait for it`);
+      else {
+        if (c.percent < 0) log.appendLine(`${c.name} was not calibrated: the log says why`);
+        show("$(check) Janas", `${names} on port ${plan.codePort}`);
+      }
+    }
+  });
   p.stderr?.on("data", (b: Buffer) => log.append(b.toString()));
   p.on("exit", (code) => {
     if (servers === p) servers = null;
     log.appendLine(code === null ? "the servers stopped" : `janas-setup serve ended (${code})`);
     show("$(circle-slash) Janas", "the servers are stopped: click for Janas's commands");
   });
-  // a model takes a few seconds to open, a large one a minute
-  for (let i = 0; i < 120 && servers === p; i++) {
-    if (await answers(plan.codePort)) {
+  // a model takes a few seconds to open, a large one a minute; a
+  // calibration as long as it takes
+  for (let i = 0; i < 120 && servers === p; i += calibrating ? 0 : 1) {
+    if (!calibrating && (await answers(plan.codePort))) {
       show("$(check) Janas", `${names} on port ${plan.codePort}`);
       return;
     }

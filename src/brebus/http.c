@@ -28,9 +28,10 @@
 #endif
 
 #include "brebus.h"
-#include "brebus_app_html.h"   /* made by build.sh from app.html */
-#include "brebus_frame_html.h" /* and from frame.html */
-#include "brebus_login_html.h" /* and from login.html */
+#include "brebus_app_html.h"     /* made by build.sh from app.html */
+#include "brebus_frame_html.h"   /* and from frame.html */
+#include "brebus_login_html.h"   /* and from login.html */
+#include "server_monitor_html.h" /* janas-server's monitor page */
 #include "common/mhd_tls.h"
 
 static const char CSP[] =
@@ -96,9 +97,10 @@ static int ours(const struct brebus *b, const char *host)
 static int child_route(const char *method, const char *url)
 {
     static const char *const get[] = {
-        "/v1/models",      "/api/tags",      "/api/ps",
-        "/api/version",    "/monitor",       "/monitor/",
-        "/monitor/events", "/brebus/server", "/brebus/server/choices"};
+        "/v1/models",        "/api/tags",      "/api/ps",
+        "/api/version",      "/monitor",       "/monitor/",
+        "/monitor/events",   "/brebus/server", "/brebus/server/choices",
+        "/janas/calibration"};
     static const char *const post[] = {"/v1/chat/completions",
                                        "/v1/completions",
                                        "/v1/embeddings",
@@ -278,6 +280,7 @@ static enum MHD_Result handler(void *cls, struct MHD_Connection *conn,
         !strncmp(url, "/v1/", 4) || !strncmp(url, "/api/", 5) ||
         (get && (!strcmp(url, "/monitor") || !strcmp(url, "/monitor/") ||
                  !strcmp(url, "/monitor/events"))) ||
+        !strncmp(url, "/janas/calibration", 18) ||
         !strcmp(url, "/brebus/server") || !strncmp(url, "/brebus/server/", 15);
     if (b->child) {
         /* the models are the front's: there, with this Brebus's token */
@@ -538,12 +541,21 @@ routes:
         return reply(conn, 200, "image/png", (const char *)i->png, i->len, 1);
     }
     if (!strncmp(url, "/v1/", 4) || !strncmp(url, "/api/", 5) ||
+        !strncmp(url, "/janas/calibration", 18) ||
         (get && (!strcmp(url, "/monitor") || !strcmp(url, "/monitor/") ||
                  !strcmp(url, "/monitor/events")))) {
         struct MHD_Response *resp = NULL;
         unsigned status = 0;
         if (brebus_proxy(b, conn, method, url, r->body.p, r->body.n, &resp,
                          &status) != 0) {
+            /* the monitor's page with no model loaded: the page itself,
+               which says so and follows the model once one starts, not
+               the bare error below (a white page with braces) */
+            if (strcmp(url, "/monitor/events") != 0 &&
+                !strncmp(url, "/monitor", 8))
+                return reply(conn, 200, "text/html; charset=utf-8",
+                             janas_server_monitor_html,
+                             sizeof janas_server_monitor_html - 1, 1);
             static const char no[] =
                 "{\"error\": \"no model is loaded: start one in My "
                 "models\"}";

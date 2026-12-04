@@ -41,6 +41,8 @@ int janas_npu_available(void);
 /* Releases its products and memory too. */
 void janas_npu_destroy(struct janas_npu *u);
 const char *janas_npu_name(const struct janas_npu *u);
+/* Its driver's version, 0 not known */
+uint32_t janas_npu_driver(const struct janas_npu *u);
 
 /* Memory the NPU reads and writes (host memory, 4096-aligned), released by
    janas_npu_free or janas_npu_destroy. NULL on failure. */

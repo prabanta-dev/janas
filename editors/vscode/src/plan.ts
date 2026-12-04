@@ -13,6 +13,8 @@ export interface Plan {
   codePort: number;
   completeName: string | null;
   completePort: number | null;
+  /** the servers calibrate their models: null not asked yet */
+  calibrate: boolean | null;
 }
 
 export function confDir(
@@ -45,6 +47,8 @@ export function parsePlan(text: string): Plan | null {
     codePort,
     completeName,
     completePort: completeName ? Number(kv.get("complete_port")) || null : null,
+    // the last line wins: janas-setup serve adds the answer at the end
+    calibrate: kv.has("calibrate") ? kv.get("calibrate") === "yes" : null,
   };
 }
 
@@ -66,4 +70,13 @@ export async function answers(port: number): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** A line of janas-setup serve about a model's calibration: its percent,
+ * 100 done, -1 ended without; null another line. */
+export function calibrationLine(line: string): { name: string; percent: number } | null {
+  let m = /^== (.+): calibrating(?: on this computer)?, (\d+)%/.exec(line);
+  if (m) return { name: m[1] ?? "", percent: Number(m[2]) };
+  m = /^== (.+): (not )?calibrated\b/.exec(line);
+  return m ? { name: m[1] ?? "", percent: m[2] ? -1 : 100 } : null;
 }

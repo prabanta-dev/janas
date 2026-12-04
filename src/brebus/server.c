@@ -476,6 +476,16 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
         argv[k++] = "--think";
         argv[k++] = th->type == JANAS_JSON_TRUE ? "on" : "off";
     }
+    /* energy saving, as the user chose it in My models: no GPU */
+    const struct janas_json *eco = o ? janas_json_get(o, "eco") : NULL;
+    if (eco && eco->type == JANAS_JSON_TRUE) {
+        argv[k++] = "--mode";
+        argv[k++] = "eco";
+    }
+    /* calibrated automatically, as the user chose: before the first
+       request, if it never was (the page shows its progress) */
+    if (o && janas_json_is(janas_json_get(o, "calibration"), "automatic"))
+        argv[k++] = "--calibrate";
     /* the model's sampling as the user set it in My models: the server's
        for every request that does not say (janas-server checks it) */
     const struct janas_json *smp = o ? janas_json_get(o, "sampling") : NULL;

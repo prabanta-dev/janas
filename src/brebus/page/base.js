@@ -10,7 +10,8 @@ const isDark = () => document.documentElement.classList.contains("dark");
 
 /* Brebus's own dialogs, in place of the browser's alert, confirm and
    prompt: a title, a text (or HTML), a field when asked, buttons, a box
-   to remember the choice. A promise of {button, value, remember}; Esc is
+   to remember the choice; fit: the buttons each as wide as its label.
+   A promise of {button, value, remember}; Esc is
    the last button, Enter the primary one. window.__dialogAuto, when a
    test sets it, answers in the user's place. */
 function dialog(o) {
@@ -34,10 +35,14 @@ function dialog(o) {
       <p class="right">${btns.map((b, i) => b.beside && o.input !== undefined ? "" : button(b, i)).join(" ")}</p>
     </div>`;
     document.body.append(box);
-    /* the buttons at the foot all as wide as the widest */
+    /* the buttons at the foot all as wide as the widest, unless asked
+       (fit) or that takes them onto two rows: then each as wide as its
+       label (a calibration's three choices went one under the other) */
     const foot = [...box.querySelectorAll("p.right button")];
     const w = Math.max(0, ...foot.map((b) => b.getBoundingClientRect().width));
-    for (const b of foot) b.style.minWidth = Math.ceil(w) + "px";
+    if (!o.fit) for (const b of foot) b.style.minWidth = Math.ceil(w) + "px";
+    if (foot.some((b) => b.offsetTop !== foot[0].offsetTop))
+      for (const b of foot) b.style.minWidth = "";
     const fieldEl = box.querySelector(".din");
     const end = (b) => {
       const res = {button: b.value, value: fieldEl ? fieldEl.value : undefined,

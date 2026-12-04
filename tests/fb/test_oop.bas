@@ -27,6 +27,8 @@ end sub
 #assert sizeof(janas_llm_params) = 72
 #assert sizeof(janas_llm_chat_params) = 520
 #assert sizeof(janas_llm_chat_stats) = 232
+#assert sizeof(janas_llm_calibration) = 56
+#assert offsetof(janas_llm_calibration, fraction) = 40
 #assert offsetof(janas_llm_params, reserve_bytes) = 48
 #assert offsetof(janas_llm_params, min_quality) = 60
 #assert offsetof(janas_llm_params, no_mtp) = 64

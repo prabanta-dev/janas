@@ -479,13 +479,18 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         if (ly->rec)
             continue;
         uint32_t ga = janas_gt_att_g(md->n_head / ly->n_kv, ly->hd);
-        if (!t->at_g[0] || t->at_g[0] == ga)
+        if (!t->at_g[0] || t->at_g[0] == ga) {
             t->at_g[0] = ga;
-        else
+            t->at_hd[0] = ly->hd;
+        } else {
             t->at_g[1] = ga;
+            t->at_hd[1] = ly->hd;
+        }
     }
-    if (!t->at_g[0]) /* qwen4exp's streams: the model's own */
+    if (!t->at_g[0]) { /* qwen4exp's streams: the model's own */
         t->at_g[0] = md->n_head / md->n_kv;
+        t->at_hd[0] = md->hd;
+    }
     t->o_logits = take(&at, nb * md->n_vocab * 4);
     t->o_pos = take(&at, 32); /* janas_gpu_tok_run's five words */
     t->o_part = take(&at, t->part_floats * 4);
@@ -649,13 +654,15 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
                               0) != VK_SUCCESS ||
         janas_g_make_pipeline(g, janas_spv_qk_rope, sizeof(janas_spv_qk_rope),
                               &t->sm_qk, &t->p_qk, 0) != VK_SUCCESS ||
-        janas_g_make_pipeline_sg(g, janas_spv_attn_decode,
-                                 sizeof(janas_spv_attn_decode), &t->sm_at,
-                                 &t->p_at, t->at_g[0], att_sg()) == 0 ||
-        (t->at_g[1] &&
-         janas_g_make_pipeline_sg(g, janas_spv_attn_decode,
-                                  sizeof(janas_spv_attn_decode), &t->sm_at2,
-                                  &t->p_at2, t->at_g[1], att_sg()) == 0) ||
+        janas_g_make_pipeline_sg(
+            g, janas_spv_attn_decode, sizeof(janas_spv_attn_decode), &t->sm_at,
+            &t->p_at, janas_gt_att_kind(t->at_g[0], t->at_hd[0], md->kv16),
+            att_sg()) == 0 ||
+        (t->at_g[1] && janas_g_make_pipeline_sg(
+                           g, janas_spv_attn_decode,
+                           sizeof(janas_spv_attn_decode), &t->sm_at2, &t->p_at2,
+                           janas_gt_att_kind(t->at_g[1], t->at_hd[1], md->kv16),
+                           att_sg()) == 0) ||
         (md->ple_dim &&
          janas_g_make_pipeline(g, janas_spv_ple_act, sizeof(janas_spv_ple_act),
                                &t->sm_pa, &t->p_pa, 0) != VK_SUCCESS) ||

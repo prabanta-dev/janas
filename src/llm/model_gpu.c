@@ -391,7 +391,7 @@ static void gtok_routed(void *ctx, uint32_t layer, uint32_t n, uint32_t k,
     struct janas_llm_model *m = ctx;
     if (m->route_fn)
         m->route_fn(m->route_ctx, layer, n, k, ids);
-    if (m->use_count) {
+    if (m->use_count && !m->calibrating) { /* not the calibration's text */
         uint8_t seen[4096] = {0}; /* n_expert <= 4096, checked at load */
         for (uint32_t p = 0; p < n * k; p++)
             if (!seen[ids[p]]) {

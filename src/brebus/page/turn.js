@@ -177,6 +177,7 @@ async function startModel() {
   if (!r.ok) { const j = await r.json().catch(() => ({})); say(j.error || T("{name} did not start", {name})); }
   else remember(name);
   await status();
+  if (r.ok) calCheck(name); /* not waited for: its own box */
   return r.ok && server.running;
 }
 /* the model used last, kept for the next start of Brebus */

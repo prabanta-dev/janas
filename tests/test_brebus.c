@@ -599,8 +599,16 @@ int main(void)
     CHECK(st == 503, "/v1 with no model: %d", st);
     st = ask("GET", "/api/tags", NULL, NULL, &o);
     CHECK(st == 503, "/api with no model: %d", st);
+    /* the monitor's page all the same, which says no model is loaded and
+       follows the one started (a white page with the error in braces
+       before); its events say so as an error, as /v1's */
     st = ask("GET", "/monitor", NULL, NULL, &o);
-    CHECK(st == 503, "/monitor with no model: %d", st);
+    CHECK(st == 200 && o.n > 100 && !memcmp(o.p, "<!doctype html>", 15),
+          "/monitor with no model: %d", st);
+    st = ask("GET", "/monitor/events", NULL, NULL, &o);
+    CHECK(st == 503, "/monitor/events with no model: %d", st);
+    st = ask("GET", "/janas/calibration", NULL, NULL, &o);
+    CHECK(st == 503, "/janas/calibration with no model: %d", st);
     st = ask("GET", "/api/tags", NULL, NULL, &o);
     CHECK(st == 503, "/api with no model: %d", st);
 

@@ -306,6 +306,7 @@ function useModel(name) {
     if (!r.ok) say(j.error || T("{m} did not start", {m: name}));
     else remember(name);
     await status();
+    if (r.ok) calCheck(name); /* not waited for: its own box */
   });
 }
 /* the model's settings, in a dialog of their own */

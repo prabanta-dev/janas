@@ -983,8 +983,9 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
                     uint32_t e = distinct[c0 + i];
                     if (m->n_obs) /* where it came from, for a monitor */
                         janas_m_obs_route(m, l, e, ready[i] != 0);
-                    if (m->use_count && cache == m->cache)
-                        m->use_count[(size_t)l * ne + e]++; /* the profile */
+                    /* the profile, not of the calibration's own text */
+                    if (m->use_count && cache == m->cache && !m->calibrating)
+                        m->use_count[(size_t)l * ne + e]++;
                     /* the planes of the down matrix the cache holds */
                     const uint8_t *pl[2] = {NULL, NULL};
                     for (int q = 0; q < m->exp_level - 1; q++)

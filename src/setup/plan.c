@@ -179,6 +179,8 @@ int setup_plan_save(const struct setup_plan *p)
             "# Written by janas-setup editor; janas-setup serve starts "
             "these.\nctx=%u\ncode=%s\ncode_name=%s\ncode_port=%d\n",
             p->ctx, p->code->path, p->code->name, p->code_port);
+    if (p->calibrate >= 0) /* none: asked by serve */
+        fprintf(f, "calibrate=%s\n", p->calibrate ? "yes" : "no");
     if (p->complete && p->complete != p->code)
         fprintf(f, "complete=%s\ncomplete_name=%s\ncomplete_port=%d\n",
                 p->complete->path, p->complete->name, p->complete_port);
@@ -189,6 +191,7 @@ int setup_plan_load(struct setup_saved *s)
 {
     char file[4096], line[4600];
     memset(s, 0, sizeof *s);
+    s->calibrate = -1;
     if (setup_plan_file(file, sizeof file) != 0)
         return -1;
     FILE *f = fopen(file, "r");
@@ -214,7 +217,21 @@ int setup_plan_load(struct setup_saved *s)
             snprintf(s->complete_name, sizeof s->complete_name, "%s", v);
         else if (!strcmp(line, "complete_port"))
             s->complete_port = atoi(v);
+        else if (!strcmp(line, "calibrate"))
+            s->calibrate = !strcmp(v, "yes");
     }
     fclose(f);
     return s->code_path[0] ? 0 : -1;
+}
+
+int setup_plan_set_calibrate(int yes)
+{
+    char file[4096];
+    if (setup_plan_file(file, sizeof file) != 0)
+        return -1;
+    FILE *f = fopen(file, "a"); /* the last line read wins */
+    if (!f)
+        return -1;
+    fprintf(f, "calibrate=%s\n", yes ? "yes" : "no");
+    return fclose(f) == 0 ? 0 : -1;
 }

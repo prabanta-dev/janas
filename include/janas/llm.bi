@@ -264,6 +264,45 @@ declare function janas_llm_tuning(byval llm as const janas_llm ptr, _
 declare function janas_llm_set_mode(byval llm as janas_llm ptr, _
                                     byval mode as long) as long
 
+'' The calibration (janas_llm_calibrate in llm.h): the tries of every
+'' configuration run now, on passes of their own, the choices saved; fn,
+'' which may be 0, is called after every pass, and stops it by returning
+'' nonzero.
+#define JANAS_LLM_CAL_LOADING 0
+#define JANAS_LLM_CAL_TRYING 1
+#define JANAS_LLM_CAL_DONE 2
+type janas_llm_calibration
+    size     as long  '' sizeof(janas_llm_calibration)
+    stage    as long  '' JANAS_LLM_CAL_*
+    kind     as long  '' 0 one token, 1 drafts, 2 prompts, 3 short turns; -1
+    threads  as long
+    devices  as zstring * 24 '' "CPU", "CPU + GPU", "CPU + NPU"...
+    fraction as double '' of the tries, 0 to 1
+    seconds  as double
+end type
+type janas_llm_calibrate_fn as function cdecl(byval user as any ptr, _
+    byval where_ as const janas_llm_calibration ptr) as long
+declare function janas_llm_calibrate(byval llm as janas_llm ptr, _
+                                     byval fn as janas_llm_calibrate_fn, _
+                                     byval user as any ptr) as long
+declare function janas_llm_tuned(byval llm as const janas_llm ptr) as long
+declare function janas_llm_retune(byval llm as janas_llm ptr) as long
+declare function janas_llm_calibrate_long(byval llm as const janas_llm ptr) as long
+declare function janas_llm_eco_cost(byval llm as const janas_llm ptr, _
+                                    byval prompt as double ptr, _
+                                    byval reply as double ptr) as long
+'' The hardware the choices depend on, and whether it changed since they
+'' were made (0 the same, 1 changed: buf says how, 2 no record yet).
+declare function janas_llm_hardware(byval llm as const janas_llm ptr, _
+                                    byval buf as zstring ptr, _
+                                    byval cap as long, _
+                                    byval length as long ptr) as long
+declare function janas_llm_hardware_check(byval llm as const janas_llm ptr, _
+                                          byval buf as zstring ptr, _
+                                          byval cap as long, _
+                                          byval length as long ptr) as long
+declare function janas_llm_hardware_accept(byval llm as const janas_llm ptr) as long
+
 '' How many experts a token uses, of the count the model was trained with,
 '' and how many bits its down matrix is read with (6, 4 or 2).
 declare function janas_llm_experts(byval llm as const janas_llm ptr, _

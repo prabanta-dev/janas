@@ -265,7 +265,9 @@ body.drag { cursor: col-resize; user-select: none; }
 #voicecard .vline > span:first-child { flex: 1 1 260px; }
 #voicecard label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
 /* settings in plain words: a choice, then what it does */
-.setf.plain { flex-direction: column; align-items: stretch; gap: 14px; font-size: 14px; color: var(--fg); }
+.setf.plain { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 14px; font-size: 14px; color: var(--fg); }
+/* nowrap: a column that wraps sizes its line, and every field, to the widest field's own width - a
+   select's longest option (810 px of the GPU's way) - wider than a model's settings' dialog */
 .setf.plain label { display: flex; flex-direction: column; gap: 4px; }
 .setf.plain select, .setf.plain input { margin-left: 0; max-width: 100%; }
 .setf.plain .note { font-size: 12px; }
@@ -303,11 +305,11 @@ input[type=search]::-webkit-search-cancel-button { -webkit-appearance: none; app
 .row-acts { white-space: nowrap; }
 .setf { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; font-size: 13px;
         color: var(--dim); }
-.setf input:not([type=range]), .setf select { margin-left: 6px; padding: 4px 6px; border-radius: 6px;
+.setf input:not([type=range]):not([type=checkbox]), .setf select { margin-left: 6px; padding: 4px 6px; border-radius: 6px;
         border: 1px solid var(--line); background-color: var(--panel); color: var(--fg); font: inherit; }
 /* the colour alone: the shorthand reset the selects' arrow (main select),
    which the dark theme put back repeated across the field */
-.setf input:not([type=range]) { width: 130px; }
+.setf input:not([type=range]):not([type=checkbox]) { width: 130px; }
 .hfget { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 16px;
          max-width: 900px; }
 .hfget input { flex: 1; min-width: 260px; padding: 6px 10px; border-radius: 8px;
@@ -338,7 +340,8 @@ nav button.ws { margin: 0 6px 10px; padding: 4px 8px; font-size: 12px; color: va
 .dlg .dargs { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
               padding: 8px 10px; max-height: 40vh; overflow: auto; font: 12px var(--mono);
               white-space: pre-wrap; }
-.dlg .right { text-align: right; margin-bottom: 0; }
+.dlg .right { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px;
+              margin-bottom: 0; } /* as the page's other rows of buttons (#arterr) */
 .dlg .right button { justify-content: center; }
 /* a field with its button beside it (Browse…) */
 .dlg .dinrow { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
@@ -489,7 +492,14 @@ input[type=checkbox]:disabled { opacity: .45; cursor: default; }
   input[type=checkbox], input[type=checkbox]::after { transition: none; } }
 /* in the settings' forms, every field as wide as the others */
 .plainset input:not([type=checkbox]), .plainset select, .plainset textarea,
-.setf.plain input, .setf.plain select { width: 100%; max-width: 100%; }
+.setf.plain input:not([type=checkbox]), .setf.plain select { width: 100%; max-width: 100%; }
+/* a switch in a model's settings, its words beside it (Save energy) */
+.setf.plain label.tog { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px;
+                        align-items: center; white-space: normal; }
+.setf.plain label.tog .note { grid-column: 2; margin: 0; }
+/* a line of words and its button (Calibrate again) */
+.setf.plain .calrow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+                      gap: 8px; margin: 0; }
 .plainset .row { flex-wrap: wrap; align-items: flex-start; }
 .plainset .row > label { flex: 1 1 200px; }
 .plainset label.tog, .prefs label.tog { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px;
@@ -779,3 +789,7 @@ dl.cardl dd { margin: 0; overflow-wrap: anywhere; }
 /* a model's chat template: the field as wide as the form, its Reset under it */
 .tmplbox textarea { display: block; width: 100%; box-sizing: border-box; }
 .tmplbox .tmplreset { display: inline-flex; margin: 6px 0 12px; }
+/* a model's calibration (calibration.js): its progress */
+.calbar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; margin: 14px 0 6px; }
+.calfill { height: 100%; width: 0; background: var(--accent); transition: width .4s ease; }
+@media (prefers-reduced-motion: reduce) { .calfill { transition: none; } }

@@ -48,7 +48,13 @@ function setForm(x) {
         <textarea name="kwargs" rows="2" spellcheck="false" class="mono" placeholder='{"enable_thinking": false}'>${esc(v.kwargs ? JSON.stringify(v.kwargs) : "")}</textarea>
         <span class="note">${T("Given to the template with every request, as a JSON object: a variable its template reads, such as a reasoning effort.")}</span></label>
     </details>
-    <details><summary>${T("Advanced")}</summary>
+    <details class="advbox" data-m="${esc(x.name)}"><summary>${T("Advanced")}</summary>
+      <p class="calrow"><span class="note">${v.calibration === "manual"
+        ? T("Set up by you: the devices below. Calibrating lets Janas measure what runs fastest here instead.")
+        : T("Calibrated by Janas on this computer: it measures what runs fastest here, once, and keeps it.")}</span>
+        <button type="button" class="act quiet calagain" data-m="${esc(x.name)}">${T("Calibrate again")}</button></p>
+      <label class="tog"><input type="checkbox" name="eco"${v.eco ? " checked" : ""}> ${T("Save energy: leave the graphics card out")}
+        <span class="note">${T("The processor does the work, with the NPU if there is one. It can be slower:")} <span class="ecocost"></span></span></label>
       ${[["prompt_on", T("Where it reads your message"), T("the message and the documents given with it, before it answers")],
          ["drafts_on", T("Where it checks its guesses"), T("words guessed ahead, checked a few at a time, to answer faster")],
          ["reply_on", T("Where it writes the reply"), T("one word at a time")]].map(([n, t, about]) => `
@@ -74,11 +80,15 @@ async function saveSettings(f) {
   if (c >= 512) v.context = c;
   if (p >= 1 && p <= 8) v.parallel = p;
   if (f.think.value) v.think = f.think.value === "on";
+  if (f.eco.checked) v.eco = true;
   for (const n of ["prompt_on", "drafts_on", "reply_on", "gpu_api"]) if (f[n].value) v[n] = f[n].value;
   /* its sampling: what is filled (kept as it was when the breakers are
      not JSON, which is said) */
   const smp = samplingRead(f);
   const old = settings[f.dataset.m] || {};
+  if (old.calibration) v.calibration = old.calibration; /* calibration.js's */
+  /* a device chosen by hand: set up by the user from now on */
+  if (["prompt_on", "drafts_on", "reply_on"].some((n) => v[n])) v.calibration = "manual";
   const keep = smp || old.sampling;
   if (keep && Object.keys(keep).length) v.sampling = keep;
   /* its template: the user's when it is not the model's (as it was when
@@ -390,6 +400,7 @@ function loadModel(name, btn) {
     if (!r.ok) say(j.error || T("it did not start"));
     else remember(name);
     await status();
+    if (r.ok) calCheck(name); /* not waited for: its own box */
   });
 }
 async function unload(name) {

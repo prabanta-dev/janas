@@ -672,6 +672,11 @@ const char *janas_llm_model_npu_name(const struct janas_llm_model *m)
     return m->npu ? janas_npu_name(m->npu->u) : NULL;
 }
 
+uint32_t janas_llm_model_npu_driver(const struct janas_llm_model *m)
+{
+    return m->npu ? janas_npu_driver(m->npu->u) : 0;
+}
+
 /* the input as floats, once for the tasks that share it; -1 when the
    buffer of that width holds another input a product in flight reads */
 /* ---- a run's inputs and outputs moved on the pool's threads ---- */

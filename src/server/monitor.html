@@ -117,6 +117,15 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 1px solid var(--axis)
 td { border-bottom: 1px solid var(--grid); }
 th:first-child, td:first-child { text-align: left; }
 .empty { color: var(--muted); padding: 10px; }
+.cal { display: none; gap: 8px 12px; align-items: center; flex-wrap: wrap;
+       margin: 0 0 12px; padding: 8px 12px; background: var(--surface);
+       border: 1px solid var(--ring); border-left: 3px solid var(--warn);
+       border-radius: 8px; font-size: 13px; }
+.cal.on { display: flex; }
+.cal span { flex: 1 1 260px; min-width: 0; white-space: pre-line; }
+.cal button { font: inherit; padding: 4px 12px; color: var(--ink);
+              background: var(--surface); border: 1px solid var(--axis);
+              border-radius: 4px; cursor: pointer; }
 footer { margin-top: 16px; color: var(--muted); font-size: 12px; }
 </style>
 </head>
@@ -131,6 +140,11 @@ footer { margin-top: 16px; color: var(--muted); font-size: 12px; }
   <span>This server asks for its key:</span>
   <input id="key" type="password" autocomplete="off" placeholder="API key">
   <button id="keygo">Connect</button>
+</div>
+<div class="cal" id="cal" role="status">
+  <span id="caltext"></span>
+  <button id="calgo" type="button" hidden></button>
+  <button id="calkeep" type="button" hidden>Keep the choices</button>
 </div>
 
 <section class="tiles" aria-label="Now">
@@ -639,6 +653,18 @@ async function connect() {
     $("model").textContent = "the server asks for its key";
     return;
   }
+  if (res.status === 503) {
+    /* Brebus with no model loaded: say so, and follow the model it starts */
+    let why = "";
+    try { why = (await res.json()).error || ""; } catch (e) {}
+    if (why) {
+      $("model").textContent = why.charAt(0).toUpperCase() + why.slice(1) + ".";
+      $("dot").className = "dot";
+      $("stage").textContent = "waiting for a model";
+      setTimeout(connect, 2000);
+      return;
+    }
+  }
   if (!res.ok || !res.body) return lost();
   $("keybox").classList.remove("on");
   const rd = res.body.getReader(), dec = new TextDecoder();
@@ -670,6 +696,52 @@ $("keygo").addEventListener("click", () => {
   try { sessionStorage.setItem("janas-monitor-key", key); } catch (e) {}
   connect();
 });
+/* --- the model's calibration (/janas/calibration): said when it is not
+   calibrated, while it runs, and when the hardware changed --- */
+async function calAsk(method, path) {
+  const headers = key ? { Authorization: "Bearer " + key } : {};
+  try {
+    const r = await fetch("/janas/calibration" + (path || ""), { method: method || "GET", headers, cache: "no-store" });
+    return r.ok ? await r.json() : null;
+  } catch (e) { return null; }
+}
+function calShow(c) {
+  const box = $("cal"), go = $("calgo"), keep = $("calkeep");
+  go.hidden = keep.hidden = true;
+  if (!c) { box.classList.remove("on"); return; }
+  const how = c.long ? "some tens of minutes" : "a few minutes";
+  let text = "";
+  if (c.running) {
+    const f = c.fraction || 0, s = Math.round(c.seconds || 0);
+    text = "Calibrating the model on this computer: " + Math.min(99, Math.floor(100 * f)) + "%, " +
+      Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+    if (f >= 0.1 && s >= 20) text += ", about " + (Math.floor(s * (1 - f) / f / 60) + 1) + " min left";
+    if (c.kind) text += " (" + c.kind + ": " + c.devices + ", " + c.threads + " threads)";
+    text += ". Requests wait for it.";
+  } else if (c.tuned === 2 && c.hardware === "changed") {
+    text = "The hardware changed since the model was calibrated:\n" + c.changes.replace(/ -> /g, " → ") +
+      "The saved choices may no longer be the fastest: calibrating again takes " + how + ".";
+    go.textContent = "Calibrate again"; go.dataset.path = "/retune"; go.hidden = keep.hidden = false;
+  } else if (c.tuned < 2) {
+    text = "The model is not calibrated on this computer: it runs as the engine guesses. " +
+      "Calibrating measures once what runs fastest here (" + how + "), and the choices are kept. Recommended.";
+    go.textContent = "Calibrate now"; go.dataset.path = ""; go.hidden = false;
+  }
+  if (c.error) text += (text ? "\n" : "") + "The last calibration stopped: " + c.error + ".";
+  $("caltext").textContent = text;
+  box.classList.toggle("on", !!text);
+}
+async function calPoll() {
+  const c = await calAsk();
+  calShow(c);
+  setTimeout(calPoll, c && c.running ? 1000 : 5000);
+}
+$("calgo").addEventListener("click", async () => {
+  const c = await calAsk("POST", $("calgo").dataset.path);
+  if (c) calShow(c); else $("caltext").textContent = "The server did not take the request.";
+});
+$("calkeep").addEventListener("click", async () => calShow(await calAsk("POST", "/keep")));
+calPoll();
 $("key").addEventListener("keydown", (e) => { if (e.key === "Enter") $("keygo").click(); });
 connect();
 </script>

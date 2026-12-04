@@ -598,6 +598,7 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
     /* each pass measured for the tuner: the configuration never changes
        the results */
     int cls = janas_tune_class(n), cand = janas_tuner_pick(&m->tuner, cls);
+    m->cal_last_cand = cand;
     janas_m_apply_candidate(m, cand, n);
     /* a token measured without the time spent waiting for experts read
        from disk: it depends on the cache, not on the configuration. Not a
@@ -632,7 +633,7 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
         long_prompt_end(m, r == 0 && dt > 0 ? dt / n : 0,
                         m->gtok_runs[2] > runs0);
     if (r == 0 && dt > 0 && !janas_llm_model_settling(m))
-        janas_tuner_record(&m->tuner, cls, cand, dt / n);
+        janas_tuner_record_at(&m->tuner, cls, cand, dt / n, pos0);
     if (r == 0 && n == 1 && m->pf_mode == 1)
         prefetch_decide(m, &c0, &c1);
     if (r == 0 && n >= PFB_MIN_N && m->pfb_mode == 1)

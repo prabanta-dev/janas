@@ -204,6 +204,20 @@ public:
     '' the system message Janas's programs give it
     declare const property DefaultSystem() as string
     declare const property Tuning() as string
+    '' the calibration (janas_llm_calibrate): 2 when every kind of pass has
+    '' its choice, 1 some tries, 0 none; Calibrate runs it now, progress
+    '' (may be 0) told after every pass; CalibrateLong: it may well take
+    '' some tens of minutes
+    declare const property Tuned() as long
+    declare const property CalibrateLong() as boolean
+    declare function Calibrate(byval progress as janas_llm_calibrate_fn = 0, _
+                               byval user as any ptr = 0, _
+                               byval retune as boolean = false) as boolean
+    '' the hardware the choices depend on: 0 as recorded, 1 changed
+    '' (changes says how), 2 no record yet, -1 an error
+    declare function Hardware(byref text as string, _
+                              byref changes as string) as long
+    declare function AcceptHardware() as boolean
     declare const property Reasons() as boolean
     declare property Mode(byval power as PowerMode)
     declare property Gpu(byval allowed as boolean)
@@ -743,6 +757,48 @@ property Model.Tuning() as string
     dim as long rc
     return TakeText(cast(TextGetter, @janas_llm_tuning), hs->llm, rc)
 end property
+
+property Model.Tuned() as long
+    if this.IsOpen = false then return 0
+    return janas_llm_tuned(hs->llm)
+end property
+
+property Model.CalibrateLong() as boolean
+    return this.IsOpen andalso janas_llm_calibrate_long(hs->llm) = 1
+end property
+
+function Model.Calibrate(byval progress as janas_llm_calibrate_fn, _
+                         byval user as any ptr, _
+                         byval retune as boolean) as boolean
+    if this.IsOpen = false then return Fail(JANAS_LLM_EINVAL)
+    if retune then janas_llm_retune(hs->llm)
+    dim as long rc = janas_llm_calibrate(hs->llm, progress, user)
+    if rc <> JANAS_LLM_OK then return Fail(rc)
+    return Done_()
+end function
+
+function Model.Hardware(byref text as string, byref changes as string) as long
+    text = "" : changes = ""
+    if this.IsOpen = false then Fail(JANAS_LLM_EINVAL) : return -1
+    dim as zstring * 2048 buf
+    dim as long n = 0
+    if janas_llm_hardware(hs->llm, @buf, sizeof(buf), @n) <> JANAS_LLM_OK then
+        Fail(JANAS_LLM_EFAIL) : return -1
+    end if
+    text = buf
+    dim as long rc = janas_llm_hardware_check(hs->llm, @buf, sizeof(buf), @n)
+    if rc < 0 then Fail(rc) : return -1
+    changes = buf
+    Done_()
+    return rc
+end function
+
+function Model.AcceptHardware() as boolean
+    if this.IsOpen = false then return Fail(JANAS_LLM_EINVAL)
+    dim as long rc = janas_llm_hardware_accept(hs->llm)
+    if rc <> JANAS_LLM_OK then return Fail(rc)
+    return Done_()
+end function
 
 property Model.Reasons() as boolean
     return this.IsOpen andalso janas_llm_reasons(hs->llm) <> 0

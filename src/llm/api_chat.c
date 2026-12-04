@@ -1122,8 +1122,6 @@ static int32_t send_turn(janas_llm_chat *c, const char *text, size_t n,
         c->n_ids = 0;
         return lim;
     }
-    if (c->llm->mode == JANAS_LLM_MODE_AUTO)
-        janas_api_apply_mode(c->llm); /* the power source may have changed */
     /* the recap, if the context has to make room, runs before the clocks
        start: it is not part of this turn's speed */
     uint32_t want0 =

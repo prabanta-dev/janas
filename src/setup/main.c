@@ -6,8 +6,8 @@
  *
  *   janas-setup editor [--list | --undo] [--code MODEL] [--complete MODEL|none]
  *                      [--yes] [--user-data-dir DIR] [--extensions-dir DIR]
- *                      [--editor vscode|vscodium]
- *   janas-setup serve
+ *                      [--editor vscode|vscodium] [--calibrate |
+ * --no-calibrate] janas-setup serve
  *
  * editor finds the editors and their extensions, proposes a model for code
  * and one for completion from the memory of the machine (the reasons
@@ -15,7 +15,8 @@
  * own beside the user's - adding Janas beside what is there, never in its
  * place. Where none is installed it asks what the user wants to do and
  * installs the extension for it from the editor's own gallery. For the
- * others it says what to fill in. serve starts the servers.
+ * others it says what to fill in, and asks whether the servers calibrate
+ * the models on this computer (recommended). serve starts the servers.
  */
 #include <ctype.h>
 #include <stdio.h>
@@ -24,6 +25,7 @@
 
 #include "common/catalog.h"
 #include "common/sysinfo.h"
+#include "calib.h"
 #include "continue_cfg.h"
 #include "editors.h"
 #include "common/model_scan.h"
@@ -43,10 +45,12 @@ static void usage(void)
     fprintf(stderr,
             "usage: janas-setup editor [--list | --undo] [--code MODEL]\n"
             "                          [--complete MODEL|none] [--yes]\n"
+            "                          [--calibrate | --no-calibrate]\n"
             "                          [--user-data-dir DIR] "
             "[--extensions-dir DIR]\n"
             "                          [--editor vscode|vscodium]\n"
-            "       janas-setup serve [--monitor]\n"
+            "       janas-setup serve [--monitor] [--calibrate | "
+            "--no-calibrate]\n"
             "  editor   give the models installed here to VS Code's and\n"
             "           VSCodium's extensions (Continue, llama.vscode, "
             "Cline...)\n"
@@ -57,10 +61,16 @@ static void usage(void)
             "           and for completion as you type, instead of the ones\n"
             "           proposed\n"
             "  --yes    take the proposals without asking\n"
+            "  --calibrate, --no-calibrate  whether the servers calibrate\n"
+            "           their models on this computer when they first start\n"
+            "           (recommended; asked otherwise, by serve after --yes)\n"
             "  --user-data-dir, --extensions-dir  passed on to the editor\n"
             "  --editor this editor only, where both are installed\n"
             "  serve    start the servers editor set up, until Ctrl+C\n"
-            "  --monitor  each server shows the engine at work at /monitor\n");
+            "  --monitor  each server shows the engine at work at /monitor\n"
+            "  serve --calibrate, --no-calibrate  the answer to the "
+            "calibration's\n"
+            "           question, kept, instead of asking\n");
 }
 
 /* a line from the user; "" at the end of the input */
@@ -186,7 +196,7 @@ static int offer(struct setup_editor *e, int n_e, int yes)
 
 static int editor(int argc, char **argv)
 {
-    int list = 0, undo = 0, yes = 0;
+    int list = 0, undo = 0, yes = 0, calibrate = -1;
     const char *code = NULL, *complete = NULL, *udd = NULL, *xd = NULL,
                *only = NULL;
     for (int i = 0; i < argc; i++) {
@@ -198,6 +208,10 @@ static int editor(int argc, char **argv)
             undo = 1;
         else if (!strcmp(a, "--yes"))
             yes = 1;
+        else if (!strcmp(a, "--calibrate"))
+            calibrate = 1;
+        else if (!strcmp(a, "--no-calibrate"))
+            calibrate = 0;
         else if (!strcmp(a, "--code") && more)
             code = argv[++i];
         else if (!strcmp(a, "--complete") && more)
@@ -342,6 +356,11 @@ static int editor(int argc, char **argv)
         }
     if (bad)
         return 1;
+    /* with --yes and neither option, left to serve: it asks, or says */
+    p.calibrate = calibrate >= 0 ? calibrate
+                  : yes          ? -1
+                                 : setup_calib_ask(p.code->path,
+                                          p.complete ? p.complete->path : NULL);
     if (setup_plan_save(&p) != 0)
         return 1;
     printf("Start the servers with: janas-setup serve\n");
@@ -352,9 +371,20 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "editor"))
         return editor(argc - 2, argv + 2);
-    if (argc >= 2 && !strcmp(argv[1], "serve") &&
-        (argc == 2 || (argc == 3 && !strcmp(argv[2], "--monitor"))))
-        return setup_serve(argc == 3);
+    if (argc >= 2 && !strcmp(argv[1], "serve")) {
+        int monitor = 0, calibrate = -1, i = 2;
+        for (; i < argc; i++)
+            if (!strcmp(argv[i], "--monitor"))
+                monitor = 1;
+            else if (!strcmp(argv[i], "--calibrate"))
+                calibrate = 1;
+            else if (!strcmp(argv[i], "--no-calibrate"))
+                calibrate = 0;
+            else
+                break;
+        if (i == argc)
+            return setup_serve(monitor, calibrate);
+    }
     usage();
     return 2;
 }

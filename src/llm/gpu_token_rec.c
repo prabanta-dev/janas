@@ -305,7 +305,7 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
    (q = 256 hi + lo), its scores two integer products; the CPU takes q in
    float, the eight-bit q's relative error some 4e-3 against 3e-5; heads
    up to 256 only: 256 hi k summed over a longer head could pass 2^31 */
-static int q16_on(uint32_t hd)
+int janas_gt_q16_on(uint32_t hd)
 {
     static int on = -1;
     if (on < 0) {
@@ -366,7 +366,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         return -1;
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_QKV);
-    int q16 = !md->kv16 && q16_on(hd);
+    int q16 = !md->kv16 && janas_gt_q16_on(hd);
     struct push_qk pq = {.n_head = md->n_head,
                          .n_kv = nkv,
                          .hd = hd,

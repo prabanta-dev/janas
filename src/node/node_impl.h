@@ -110,6 +110,12 @@ struct janas_node_model {
     janas_llm *llm;
     janas_llm_chat *chat;
     janas_llm_speech *speech; /* a speech model's engine has this instead */
+    /* the calibration (calibrate.c), under mu: running, its last report,
+       the model's janas_llm_tuned and janas_llm_calibrate_long as the
+       engine's thread last read them */
+    int cal_running;
+    struct janas_llm_calibration cal;
+    int32_t cal_tuned, cal_long;
 };
 
 struct janas_node_reply {
@@ -216,6 +222,13 @@ int janas_node_opt_string(napi_env env, napi_value obj, const char *what,
 /* engine.c: the engine's thread, its jobs, a model's life */
 struct janas_node_model *janas_node_engine(napi_env env,
                                            struct janas_node_env *st);
+/* calibrate.c: Model.calibrate(), hardware(), acceptHardware(), and
+   status()'s calibration */
+napi_value janas_node_model_calibrate(napi_env env, napi_callback_info info);
+napi_value janas_node_model_hardware(napi_env env, napi_callback_info info);
+napi_value janas_node_model_accept_hardware(napi_env env,
+                                            napi_callback_info info);
+napi_value janas_node_calibration(napi_env env, struct janas_node_model *m);
 struct janas_node_job *janas_node_job(struct janas_node_model *m,
                                       void (*run)(struct janas_node_job *j));
 void janas_node_post(napi_env env, struct janas_node_job *j);

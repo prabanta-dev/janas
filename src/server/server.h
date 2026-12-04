@@ -44,6 +44,7 @@ struct srv_config {
     int verbose;
     int test;                  /* serve the test chat page at /test */
     int monitor;               /* serve the engine's monitor at /monitor */
+    int calibrate;             /* calibrate the model first if it never was */
     const char *chat_template; /* a file whose template every chat uses
                                   in place of the model's, or NULL */
     int thinking;         /* reasoning when a request does not say: 1, 0, or -1
@@ -260,6 +261,26 @@ void srv_engine_cancel_clients(struct srv_engine *e);
 /* every client's reply under way or waiting stopped, the server going on:
    how many (POST /janas/cancel, for the program that runs it - Brebus) */
 int srv_engine_cancel_all(struct srv_engine *e);
+
+/* The calibration (janas_llm_calibrate), run by the engine's thread
+   between jobs: where it stands, as GET /janas/calibration says it */
+struct srv_calibration {
+    int running;
+    struct janas_llm_calibration at; /* the last report while running */
+    int32_t tuned;                   /* janas_llm_tuned */
+    int32_t hardware;   /* janas_llm_hardware_check: 0, 1 changed, 2 */
+    int32_t long_guess; /* janas_llm_calibrate_long */
+    double eco_prompt, eco_reply; /* janas_llm_eco_cost */
+    char changes[1024];           /* the hardware's changes, a line each */
+    char error[200];              /* the last calibration's failure */
+};
+void srv_engine_calibration(struct srv_engine *e, struct srv_calibration *c);
+/* asked: before the next job (retune: the saved choices forgotten first) */
+void srv_engine_calibrate(struct srv_engine *e, int retune);
+/* the running one stopped, its tries kept */
+void srv_engine_calibrate_stop(struct srv_engine *e);
+/* the choices kept on changed hardware: the machine recorded as it is */
+void srv_engine_calibrate_keep(struct srv_engine *e);
 /* Whether an embedding model is open, and the length of its vectors. */
 int32_t srv_engine_embed_dim(const struct srv_engine *e);
 /* The model's description (janas_llm_describe), for /v1/models. */
@@ -345,6 +366,8 @@ srv_handler srv_route_find(const char *method, const char *path);
 /* Answers: JSON text (taken over, freed here), an OpenAI error, or a
    stream of server-sent events. */
 int srv_reply_json(struct srv_req *r, unsigned status, char *json, size_t n);
+/* GET and POST /janas/calibration... (calibration.c); -1: not one */
+int srv_calibration_route(struct srv_req *r);
 int srv_reply_error(struct srv_req *r, unsigned status, const char *type,
                     const char *code, const char *fmt, ...)
     __attribute__((format(gnu_printf, 5, 6)));

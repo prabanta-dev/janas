@@ -185,6 +185,12 @@ static void open_run(struct janas_node_job *j)
     oj->description = take(janas_llm_describe, m->llm);
     oj->system = take(janas_llm_default_system, m->llm);
     oj->reasons = janas_llm_reasons(m->llm);
+    int32_t tuned = janas_llm_tuned(m->llm),
+            lng = janas_llm_calibrate_long(m->llm);
+    pthread_mutex_lock(&m->mu);
+    m->cal_tuned = tuned;
+    m->cal_long = lng;
+    pthread_mutex_unlock(&m->mu);
 }
 
 static void model_finalize(napi_env env, void *data, void *hint)
@@ -344,6 +350,7 @@ static napi_value model_status(napi_env env, napi_callback_info info)
     janas_node_put(env, o, "busy", janas_node_bool(env, m->pending > 0));
     janas_node_put(env, o, "preload", pre);
     janas_node_put(env, o, "npu", npu);
+    janas_node_put(env, o, "calibration", janas_node_calibration(env, m));
     return o;
 }
 
@@ -353,6 +360,15 @@ napi_value janas_node_model_class(napi_env env)
     napi_property_descriptor d[] = {
         {.utf8name = "chat", .method = model_chat, .attributes = method},
         {.utf8name = "status", .method = model_status, .attributes = method},
+        {.utf8name = "calibrate",
+         .method = janas_node_model_calibrate,
+         .attributes = method},
+        {.utf8name = "hardware",
+         .method = janas_node_model_hardware,
+         .attributes = method},
+        {.utf8name = "acceptHardware",
+         .method = janas_node_model_accept_hardware,
+         .attributes = method},
         {.utf8name = "close", .method = model_close, .attributes = method},
     };
     napi_value cls = NULL;

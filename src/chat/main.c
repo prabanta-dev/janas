@@ -47,6 +47,7 @@
 #include "monitor_page.h"
 #include "options.h"
 #include "tune.h"
+#include "calib.h"
 #include "scroll.h"
 #include "term.h"
 
@@ -406,7 +407,8 @@ static void usage(void)
         "  --seed <n>       (default: random)\n"
         "  --max <tokens>   longest reply (default: no limit)\n"
         "  --no-spec        no speculative decoding\n"
-        "  --mode <m>       auto (default), eco or max\n"
+        "  --mode <m>       max (auto, the default, is the same) or eco:\n"
+        "                   without the GPU, to save power\n"
         "  --think <on|off> reasoning before replying, for models that do\n"
         "                   it (default off: it is slow, and a small model\n"
         "                   reasons at length about very little); a number\n"
@@ -2586,6 +2588,18 @@ int main(int argc, char **argv)
        too (JANAS_RETUNE, read when it opens) */
     if (tune == 1)
         setenv("JANAS_RETUNE", "1", 1);
+    /* how this model's configuration is chosen here: automatic (the
+       calibration, recommended) or the user's own, asked once per model */
+    int interactive = isatty(STDIN_FILENO) && isatty(STDERR_FILENO);
+    int calib = chat_calib_choice(cm.key), calib_new = 0;
+    if (tune == 1 && calib != CALIB_AUTO)
+        chat_calib_set(cm.key, calib = CALIB_AUTO);
+    else if (tune == 0 && calib == CALIB_NONE && interactive) {
+        calib = chat_calib_ask(cm.path);
+        calib_new = calib == CALIB_AUTO;
+        if (calib != CALIB_NONE)
+            chat_calib_set(cm.key, calib);
+    }
     struct chat_tune_dims dims = {
         .spec = !spec_user,
         .head = profile && cm.entry && cm.entry->fast &&
@@ -2594,18 +2608,16 @@ int main(int argc, char **argv)
     if (tune >= 0 && (dims.spec || dims.head) &&
         chat_tune_path(tpath, sizeof(tpath), cm.key, profile) == 0) {
         int have = access(tpath, F_OK) == 0;
-        int go = tune == 1;
-        if (!go && !have && isatty(STDIN_FILENO) && isatty(STDERR_FILENO)) {
-            go = janas_ask_yes("Measure how this model runs fastest on this "
-                               "machine (a reply or two each way, a minute "
-                               "or so on a large model)?");
-            if (!go) { /* asked once: the answer is kept */
-                FILE *f = fopen(tpath, "w");
-                if (f) {
-                    fprintf(f, "# janas-chat: not measured (declined); "
-                               "janas-chat --tune measures it\n");
-                    fclose(f);
-                }
+        /* measured with the engine's choices made: its tries would slow
+           the replies measured, each way differently */
+        int go = tune == 1 || (calib == CALIB_AUTO && (calib_new || !have));
+        if (go) {
+            janas_llm *probe_llm = NULL;
+            if (janas_llm_open(cm.path, &mp, &probe_llm) == JANAS_LLM_OK) {
+                chat_calib_engine(probe_llm, CALIB_AUTO, tune, interactive);
+                janas_llm_close(probe_llm);
+                tune = tune == 1 ? 0 : tune; /* measured: not again below */
+                unsetenv("JANAS_RETUNE");
             }
         }
         if (go) {
@@ -2670,8 +2682,14 @@ int main(int argc, char **argv)
     janas_llm_chat *c = NULL; /* only written when the open succeeded, which
                                  a compiler looking across the whole program
                                  cannot always see */
-    if (janas_llm_open(cm.path, &mp, &llm) != JANAS_LLM_OK ||
-        janas_llm_chat_create(llm, &cp, &c) != JANAS_LLM_OK) {
+    if (janas_llm_open(cm.path, &mp, &llm) != JANAS_LLM_OK) {
+        fprintf(stderr, "janas-chat: %s\n", janas_llm_last_error());
+        return 1;
+    }
+    /* the calibration, when chosen and not made yet (or stopped half way),
+       a new one offered on changed hardware */
+    chat_calib_engine(llm, calib, tune, interactive);
+    if (janas_llm_chat_create(llm, &cp, &c) != JANAS_LLM_OK) {
         fprintf(stderr, "janas-chat: %s\n", janas_llm_last_error());
         return 1;
     }
@@ -3102,6 +3120,25 @@ int main(int argc, char **argv)
                     term_printf(&term, "modes: auto, eco, max\n");
                 else if (*arg && janas_llm_set_mode(llm, md) != JANAS_LLM_OK)
                     term_printf(&term, "%s\n", janas_llm_last_error());
+                /* what saving power costs, as the calibration measured it */
+                double ep, er;
+                if (md == JANAS_LLM_MODE_ECO &&
+                    janas_llm_eco_cost(llm, &ep, &er) == JANAS_LLM_OK) {
+                    if (ep < 0 && er < 0)
+                        term_printf(&term, "eco: without the GPU, which may "
+                                           "be slower (not measured: the "
+                                           "model is not calibrated)\n");
+                    else if (ep > 0.03 || er > 0.03)
+                        term_printf(&term,
+                                    "eco: without the GPU - prompts %.0f%% "
+                                    "slower, replies %.0f%% slower, as "
+                                    "measured\n",
+                                    ep > 0 ? 100 * ep : 0,
+                                    er > 0 ? 100 * er : 0);
+                    else
+                        term_printf(&term, "eco: as fast as with the GPU on "
+                                           "this machine\n");
+                }
                 char tb[512];
                 int32_t tl;
                 if (janas_llm_tuning(llm, tb, sizeof(tb), &tl) == JANAS_LLM_OK)

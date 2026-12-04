@@ -34,7 +34,16 @@
 
 layout(local_size_x = 256) in;
 
-layout(constant_id = 2) const uint G = 4; /* query heads a KV head */
+/* G | 256 with q at sixteen bits | 512 with the cache's numbers at
+   sixteen bits (gpu_token_impl.h janas_gt_att_kind), fixed when the
+   pipeline is made: the eight-bit way carries neither's code nor q16's
+   shared memory. As flags read at run time they cost it 272 ms of a block
+   of 256 tokens of Qwen3-4B on the Arc GPU of the development laptop,
+   against 164 ms now (3 Dec 2026) */
+layout(constant_id = 2) const uint KIND = 4;
+const uint G = KIND & 255u; /* query heads a KV head */
+const bool Q16 = (KIND & 256u) != 0u;
+const bool KV16 = (KIND & 512u) != 0u;
 const uint C = 128u;       /* positions a run: gpu_token.c ATT_RUN */
 /* G x hd and G x C: 2048 and 1024, or G x 256 and G x 128 where G is
    larger than 8 (Qwen3.8-Flash-Next's 12; gpu_token.c att_maxq) */
@@ -54,7 +63,7 @@ layout(push_constant) uniform P {
     uint qs, ps; /* floats from a token's qkv, and its runs, to the next's */
     uvec2 pos; /* the token's position, read at run time: npos = pos + 1 */
     uvec2 list;
-    uint ls, flags; /* bit 0: q at sixteen bits, 1: the cache's, 2: a ring */
+    uint ls, flags; /* bit 2: a ring (bits 0 and 1, q's and the cache's sixteen bits, are KIND's) */
     uint hg, window;
 } p;
 
@@ -62,7 +71,7 @@ shared float sq[MAXQ];  /* the G query heads */
 shared float sc[MAXS];  /* scores, then weights: head g at g C */
 shared float r8[MAXS / 8u];  /* the maxima of eight scores */
 shared float r8s[MAXS / 8u]; /* and the sums of eight weights */
-shared uint sqw[MAXQ / 2u]; /* the query heads at eight bits, four a word
+shared uint sqw[MAXQ / (4u - 2u * ((KIND >> 8u) & 1u))]; /* the query heads at eight bits, four a word
                                (with q16 their two halves, a head's high
                                words then its low ones) */
 shared float sqs[16];       /* and their scales */
@@ -76,7 +85,7 @@ void main()
 {
     uint t = gl_LocalInvocationID.x, hd = p.hd;
     uint u = gl_WorkGroupID.x / p.nch, c = gl_WorkGroupID.x % p.nch, kh = u / p.hg;
-    bool q16 = (p.flags & 1u) != 0u, kv16 = (p.flags & 2u) != 0u, ring = (p.flags & 4u) != 0u;
+    bool q16 = Q16, kv16 = KV16, ring = (p.flags & 4u) != 0u;
     /* token j of a block (workgroup y): positions 0 .. pos + j */
     uint j0 = gl_WorkGroupID.y;
     bool lst = p.list.x != 0u || p.list.y != 0u;

@@ -90,6 +90,21 @@ export declare class Model {
     chat(options?: ChatOptions): Promise<Chat>;
     /** How its preparations go, without waiting for the engine: the expert cache filling, the NPU made ready. */
     status(): ModelStatus;
+    /**
+     * Calibrates the model on this machine: the engine tries which of the
+     * CPU, the GPU and the NPU does each kind of pass, and with how many
+     * threads, on passes of its own, and saves what is fastest (where a GPU
+     * or an NPU only matches the CPU, that one); a few minutes on a small
+     * model, some tens on a large one (status().calibration.long). Its
+     * progress: status().calibration. Rejected while the model's chat holds
+     * a conversation (reset or close it first). retune: the saved choices
+     * forgotten first, as after changing the hardware.
+     */
+    calibrate(options?: { retune?: boolean }): Promise<{ tuned: number; tuning: string }>;
+    /** The hardware the choices depend on, and whether it changed since they were made ("unknown": no record yet). */
+    hardware(): Promise<{ text: string; changed: "no" | "yes" | "unknown"; changes: string }>;
+    /** Records the machine as it is now: the choices kept on changed hardware. */
+    acceptHardware(): Promise<void>;
     /** Stops its replies, and closes it; called again, it waits for the same close. */
     close(): Promise<void>;
 }
@@ -102,6 +117,17 @@ export interface ModelStatus {
     preload: { done: number; total: number };
     /** the NPU made ready (the first prompts of a session wait for it): graphs done of total, seconds */
     npu: { preparing: boolean; done: number; total: number; seconds: number };
+    /**
+     * The calibration: tuned 2 when every kind of pass has its choice, 1
+     * some tries made, 0 none; long, when it may take some tens of minutes;
+     * while running, the fraction done, the seconds, the kind of pass
+     * ("prompts", "replies", "drafts", "short turns"), its devices and
+     * threads; loading, while it waits for the expert cache to fill.
+     */
+    calibration: {
+        tuned: number; long: boolean; running: boolean; fraction: number; seconds: number;
+        loading: boolean; kind: string; devices: string; threads: number;
+    };
 }
 
 /** The parameters of a conversation, from the next reply on. */

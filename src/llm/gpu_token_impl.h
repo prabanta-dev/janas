@@ -196,6 +196,17 @@ _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
    a KV head of hd numbers: all of them, or (Gemma 4's full layers, 16 of
    512) the most of a divisor of gt that its shared memory holds, at most
    16 (the query scales' array, sqs); 0: none */
+/* JANAS_GPU_Q16=1 and a head of hd numbers: q at sixteen bits
+   (gpu_token_rec.c) */
+int janas_gt_q16_on(uint32_t hd);
+/* attn_decode.comp's constant 2: its G query heads, 256 with q at
+   sixteen bits, 512 with the cache's numbers at sixteen bits - fixed when
+   the pipeline is made, so the eight-bit way has neither's code nor its
+   shared memory */
+static inline uint32_t janas_gt_att_kind(uint32_t g, uint32_t hd, int kv16)
+{
+    return g | (!kv16 && janas_gt_q16_on(hd) ? 256u : 0u) | (kv16 ? 512u : 0u);
+}
 static inline uint32_t janas_gt_att_g(uint32_t gt, uint32_t hd)
 {
     for (uint32_t g = gt < 16 ? gt : 16; g >= 1; g--)
@@ -304,7 +315,8 @@ struct janas_gpu_tok {
     VkShaderModule sm_at2, sm_pa;
     VkPipeline p_at2, p_pa; /* p_pa: ple_act.comp */
     uint32_t at_g[2];
-    int gelu; /* the feed-forward's activation: md's */
+    uint32_t at_hd[2]; /* and the head's numbers of each kind */
+    int gelu;          /* the feed-forward's activation: md's */
     /* qwen3.5's recurrent layers (sm_gb: the betas and decays of a short
        block, sm_gx: those of a long one's raw dot products) */
     VkShaderModule sm_gc, sm_gs, sm_gl, sm_gr, sm_gg, sm_gb, sm_gx;

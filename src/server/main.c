@@ -60,7 +60,7 @@ static void usage(FILE *f)
         "                    fits it: an MTP block or Gemma 4's assistant)\n"
         "  --no-mtp          none, not even one found beside the model\n"
         "  --draft FILE      a small model of the same family, for speed\n"
-        "  --mode M          auto, eco or max (default auto)\n"
+        "  --mode M          max (auto, the default, is the same) or eco\n"
         "  --quality Q       the lowest quality the engine may choose to be\n"
         "                    faster where memory is short: low (default)\n"
         "                    the experts at four bits and the light ones not\n"
@@ -69,6 +69,9 @@ static void usage(FILE *f)
         "  --no-gpu          never give the GPU work\n"
         "  --retune          measure again how this model runs fastest\n"
         "                    here, the choices saved for it left aside\n"
+        "  --calibrate       calibrate the model before the first request\n"
+        "                    if it never was (requests wait for it; GET\n"
+        "                    /janas/calibration says where it stands)\n"
         "  --prompt-on DEV   what reads the prompts: auto (default: what\n"
         "                    measures fastest here), cpu, gpu, npu, npu+gpu\n"
         "                    (both in each pass), or a list apart by commas\n"
@@ -221,6 +224,7 @@ static const char *const OPTIONS[] = {"--help",
                                       "--no-mtp",
                                       "--no-gpu",
                                       "--retune",
+                                      "--calibrate",
                                       "--keep",
                                       "--keep-memory",
                                       "--keep-disk",
@@ -449,6 +453,8 @@ int main(int argc, char **argv)
             c->no_gpu = 1;
         } else if (!strcmp(a, "--retune")) {
             setenv("JANAS_RETUNE", "1", 1); /* read when the model opens */
+        } else if (!strcmp(a, "--calibrate")) {
+            c->calibrate = 1;
         } else if (!strcmp(a, "--npu-int8")) {
             setenv("JANAS_NPU_A8", "1", 1); /* read when the model opens */
         } else if (!strcmp(a, "--keep")) {

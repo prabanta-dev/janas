@@ -12,14 +12,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define WARM_PASSES 1   /* first pass of a class per session: not measured */
-#define MARGIN 0.97     /* an alternative must beat the default by 3% */
-#define TRIES 3         /* measurements of each candidate before choosing */
-#define RETRY_EVERY 128 /* passes between tries of an alternative, at first */
-#define RETRY_MAX 1024  /* at most, after tries that changed nothing */
-#define RESETTLE_WINS 3 /* tries in a row won by other threads: theirs */
-#define DECISIVE 0.5    /* ... or one try this much faster than the choice */
-#define RETRY_WON 16    /* passes to the next try after one that won */
+#define WARM_PASSES 1 /* first pass of a class per session: not measured */
+#define MARGIN 0.97   /* an alternative must beat the default by 3% */
+#define TRIES 3       /* measurements of each candidate before choosing */
 
 /* JANAS_TUNE_TRACE=1: the threads settled, every try of an alternative
    after that (against the choice's mean) and the threads moved, on
@@ -52,9 +47,9 @@ void janas_tuner_init(struct janas_tuner *t, const struct janas_tune_cand *c,
     t->fixed = fixed || n < 2;
     for (int k = 0; k < JANAS_TUNE_CLASSES; k++) {
         t->cls[k].def = def[k] < n ? def[k] : 0;
-        t->cls[k].retry_at = t->cls[k].retry_gap = RETRY_EVERY;
-        t->cls[k].retry_best = -1;
         t->cls[k].alone = -1;
+        t->cls[k].dev = -1;
+        t->cls[k].ref = t->cls[k].pend = -1;
     }
 }
 
@@ -76,23 +71,35 @@ static int same_side(const struct janas_tuner *t, int cls, int i)
     return t->cls[cls].alone < 0 || t->cand[i].alone == t->cls[cls].alone;
 }
 
+static int devices_of(const struct janas_tune_cand *c)
+{
+    return (c->gpu ? 1 : 0) | (c->npu ? 2 : 0) | (c->alone ? 4 : 0);
+}
+
+/*
+ * Blocks try the devices first, then the threads: the devices at the
+ * default's threads, then the other threads on the devices that won. Every
+ * pair tried in turn took 60 blocks with an NPU, a GPU and four thread
+ * counts (20 candidates, three tries each), Qwen3-4B's first 30,000 or so
+ * tokens of prompts read at 109-149 tokens/s against the NPU's 350 - where
+ * the threads changed a block's time by 3% at most beside the GPU or the
+ * NPU (3 Dec 2026). Now 5 devices then 3 thread counts.
+ */
+static int in_phase(const struct janas_tuner *t, int cls, int i)
+{
+    if (cls != 2 || t->cls[cls].threads)
+        return 1;
+    if (t->cls[cls].dev < 0)
+        return t->cand[i].threads == t->cand[t->cls[cls].def].threads;
+    return devices_of(&t->cand[i]) == t->cls[cls].dev;
+}
+
 static int usable(const struct janas_tuner *t, int cls, int i)
 {
-    return allowed(t, cls, i) && same_side(t, cls, i) &&
+    return allowed(t, cls, i) && same_side(t, cls, i) && in_phase(t, cls, i) &&
            (!t->cand[i].npu || cls == 2) &&
            (!t->cand[i].gpu || (t->allow_gpu && (cls > 0 || t->gpu_one))) &&
            (!t->cls[cls].threads || t->cand[i].threads == t->cls[cls].threads);
-}
-
-/* A candidate a try may run: as usable, but any threads - once they are
-   settled, other threads are tried too, each try a fresh pass against the
-   choice's recent mean, so that a machine that changes (warm, throttled)
-   can move them */
-static int retryable(const struct janas_tuner *t, int cls, int i)
-{
-    return allowed(t, cls, i) && same_side(t, cls, i) &&
-           (!t->cand[i].npu || cls == 2) &&
-           (!t->cand[i].gpu || (t->allow_gpu && (cls > 0 || t->gpu_one)));
 }
 
 /* The default of a class: its own, or once the threads are settled the
@@ -130,6 +137,25 @@ static int class_def(const struct janas_tuner *t, int cls)
     return def;
 }
 
+/* Blocks: once the devices at the default's threads have their tries, the
+   best one's devices are kept for the tries of the threads */
+static void settle_devices(struct janas_tuner *t, int cls)
+{
+    if (cls != 2 || t->cls[cls].threads || t->cls[cls].dev >= 0)
+        return;
+    for (int i = 0; i < t->n_cand; i++)
+        if (usable(t, cls, i) && t->cls[cls].tried[i] < TRIES)
+            return;
+    int b = janas_tuner_best(t, cls);
+    t->cls[cls].dev = devices_of(&t->cand[b]);
+    if (tracing())
+        fprintf(stderr, "tune class %d pass %u: devices settled on%s\n", cls,
+                t->cls[cls].passes,
+                janas_tune_devices(&t->cand[b])[0]
+                    ? janas_tune_devices(&t->cand[b])
+                    : " the CPU");
+}
+
 /* Once every candidate has its tries, the threads of the best are kept */
 static void settle_threads(struct janas_tuner *t, int cls)
 {
@@ -142,6 +168,26 @@ static void settle_threads(struct janas_tuner *t, int cls)
     t->cls[cls].threads = t->cand[b].threads;
     if (cls == 2)
         t->cls[cls].alone = t->cand[b].alone;
+    /* blocks: the other devices at these threads take the means they had at
+       the default's, so that they are not explored all over again (and
+       the saved profile and the report have a figure for them) */
+    if (cls == 2 && t->cls[cls].dev >= 0) {
+        int dt = t->cand[t->cls[cls].def].threads;
+        for (int i = 0; i < t->n_cand; i++) {
+            if (!usable(t, cls, i) || t->cls[cls].tried[i] >= TRIES)
+                continue;
+            for (int j = 0; j < t->n_cand; j++)
+                if (t->cand[j].threads == dt &&
+                    devices_of(&t->cand[j]) == devices_of(&t->cand[i]) &&
+                    t->cls[cls].tried[j] >= TRIES) {
+                    t->cls[cls].cost[i] = t->cls[cls].cost[j];
+                    t->cls[cls].rel[i] = t->cls[cls].rel[j];
+                    t->cls[cls].nrel[i] = t->cls[cls].nrel[j];
+                    t->cls[cls].tried[i] = TRIES;
+                    break;
+                }
+        }
+    }
     if (tracing())
         fprintf(stderr, "tune class %d pass %u: threads settled on %d%s\n", cls,
                 t->cls[cls].passes, t->cls[cls].threads,
@@ -181,24 +227,216 @@ void janas_tuner_allow_gpu_one(struct janas_tuner *t, int allow)
     t->gpu_one = allow;
 }
 
+/* How much power a candidate's devices draw, the least first: the NPU,
+   the GPU with it, the GPU, the CPU */
+static int thirst(const struct janas_tune_cand *c)
+{
+    return c->npu && !c->gpu ? 0 : c->npu ? 1 : c->gpu ? 2 : 3;
+}
+
 int janas_tuner_best(const struct janas_tuner *t, int cls)
 {
-    /* the default unless an alternative is clearly faster: measurements
-       are noisy, a near tie is not worth a change. The default's mean
-       counts from its first measurement: waiting for all its tries let any
-       alternative tried three times win, even a slower one - Qwen3.5-2B's
-       blocks went to 20 threads (3.68 ms a token) over the default's 12
-       (3.22, measured twice) (10 Oct 2026) */
-    int def = class_def(t, cls), best = def;
-    double bar =
-        t->cls[cls].tried[def] > 0 ? t->cls[cls].cost[def] * MARGIN : 1e30;
+    /* the fastest, but candidates within MARGIN of it are level -
+       measurements are noisy - and among them the devices that draw the
+       least power, then the default, then the fastest (4 Dec 2026: the
+       best performance, the NPU or GPU where they only match the CPU).
+       The default's mean counts from its first measurement: waiting for
+       all its tries let any alternative tried three times win, even a
+       slower one - Qwen3.5-2B's blocks went to 20 threads (3.68 ms a
+       token) over the default's 12 (3.22, measured twice) (10 Oct 2026) */
+    int def = class_def(t, cls);
+    const struct janas_tune_state *k = &t->cls[cls];
+    double lo = k->tried[def] > 0 ? k->cost[def] : 1e30;
     for (int i = 0; i < t->n_cand; i++)
-        if (i != def && usable(t, cls, i) && t->cls[cls].tried[i] >= TRIES &&
-            t->cls[cls].cost[i] < bar) {
+        if (i != def && usable(t, cls, i) && k->tried[i] >= TRIES &&
+            k->cost[i] < lo)
+            lo = k->cost[i];
+    int best = -1;
+    for (int i = 0; i < t->n_cand; i++) {
+        int in = i == def ? k->tried[i] > 0
+                          : usable(t, cls, i) && k->tried[i] >= TRIES;
+        if (!in || k->cost[i] * MARGIN > lo)
+            continue;
+        if (best < 0) {
             best = i;
-            bar = t->cls[cls].cost[i];
+            continue;
         }
-    return best;
+        int a = thirst(&t->cand[i]), b = thirst(&t->cand[best]);
+        if (a != b                        ? a < b
+            : (i == def) != (best == def) ? i == def
+                                          : k->cost[i] < k->cost[best])
+            best = i;
+    }
+    return best >= 0 ? best : def;
+}
+
+/*
+ * Blocks: the tries between two passes of a reference. A block's cost per
+ * token grows with its position in the context, and a prompt's blocks run
+ * one after another: tried in turn, the NPU's tries fell on the deep
+ * blocks of a 4,096-token prompt and the GPU + NPU's near its start, and
+ * Qwen3-4B's prompts settled on the GPU + NPU at some 270 tokens/s
+ * against the NPU's 350 (3 Dec 2026). A try's ratio to the mean of the
+ * reference's passes just before and after it cancels that drift, on any
+ * device, with no model of the costs; the reference is the fastest
+ * candidate known after a first try each, so its passes cost little: a
+ * reference's error shifts the ratios measured against it alike, and the
+ * close calls (the threads on one device) are made against the same one.
+ */
+static int pick_between(struct janas_tuner *t, int cls)
+{
+    struct janas_tune_state *k = &t->cls[cls];
+    if (k->ref < 0) {
+        k->ref = class_def(t, cls);
+        k->rel[k->ref] = 1.0;
+    }
+    if (k->pend >= 0 || !k->ref_seen || k->shift) {
+        k->shift = 0;
+        return k->ref;
+    }
+    int next = -1;
+    for (int i = 0; i < t->n_cand; i++)
+        if (i != k->ref && usable(t, cls, i) && k->tried[i] < TRIES &&
+            (next < 0 || k->tried[i] < k->tried[next]))
+            next = i;
+    if (next < 0)
+        return k->ref; /* only the reference's own tries are missing */
+    t->trying = 1;
+    return next;
+}
+
+static int in_order(uint32_t a, uint32_t b)
+{
+    return a == UINT32_MAX || b == UINT32_MAX || a <= b;
+}
+
+/* a pass of the reference (or the choice) c, kept for the tries after */
+static void remember(struct janas_tune_state *k, int c, double sec,
+                     uint32_t pos)
+{
+    k->ref_s = sec;
+    k->ref_pos = pos;
+    k->ref_c = c;
+    k->ref_seen = 1;
+    int h = k->hn++ % JANAS_TUNE_HIST;
+    k->hpos[h] = pos;
+    k->hs[h] = sec;
+    k->hc[h] = (int8_t)c;
+}
+
+/*
+ * The reference c's cost where the pending try ran: the mean of its passes
+ * just before and after it (sec at pos), both on its side of any fall (a
+ * new prompt) - one alone is a block's growth away, 25% at long context.
+ * Else its last pass at the try's very position, as prompts that repeat
+ * their lengths give: prompts of two blocks put every try next to a fall.
+ * 0: none, the try is made again.
+ */
+static double around(const struct janas_tune_state *k, int c, double sec,
+                     uint32_t pos)
+{
+    double a = k->pend_prev, b = in_order(k->pend_pos, pos) ? sec : 0;
+    if (a > 0 && b > 0)
+        return 0.5 * (a + b);
+    if (k->pend_pos == pos && b > 0)
+        return b;
+    int n = k->hn < JANAS_TUNE_HIST ? k->hn : JANAS_TUNE_HIST;
+    for (int i = 1; i <= n; i++) {
+        int h = (k->hn - i) % JANAS_TUNE_HIST;
+        if (k->hc[h] == c && k->hpos[h] == k->pend_pos &&
+            k->pend_pos != UINT32_MAX)
+            return k->hs[h];
+    }
+    return 0;
+}
+
+/* every candidate with ratios: its cost at the reference's last pass */
+static void rescale(struct janas_tuner *t, int cls)
+{
+    struct janas_tune_state *k = &t->cls[cls];
+    double s = k->ref_s / k->rel[k->ref];
+    for (int i = 0; i < t->n_cand; i++)
+        if (k->rel[i] > 0) /* the first reference too, once replaced */
+            k->cost[i] = k->rel[i] * s;
+}
+
+/* a candidate's devices as a bit of janas_tune_state.warm */
+static unsigned dev_bit(const struct janas_tune_cand *c)
+{
+    return 1u << ((c->gpu ? 1 : 0) | (c->npu ? 2 : 0) | (c->alone ? 4 : 0));
+}
+
+/* Whether a pass on cand is its devices' first in this class, which then
+   become warm: a device that has been idle runs its first pass slower
+   (its clocks, its caches, a graph loaded), so that pass says nothing of
+   what it does in use */
+static int cold(struct janas_tuner *t, int cls, int cand)
+{
+    unsigned b = dev_bit(&t->cand[cand]);
+    if (t->cls[cls].warm & b)
+        return 0;
+    t->cls[cls].warm |= b;
+    if (tracing())
+        fprintf(stderr,
+                "tune class %d pass %u: first pass on%s: warming up, not "
+                "counted\n",
+                cls, t->cls[cls].passes,
+                janas_tune_devices(&t->cand[cand])[0]
+                    ? janas_tune_devices(&t->cand[cand])
+                    : " the CPU");
+    return 1;
+}
+
+/* A pass of the class while its blocks are tried between references */
+static void record_between(struct janas_tuner *t, int cls, int cand, double sec,
+                           uint32_t pos)
+{
+    struct janas_tune_state *k = &t->cls[cls];
+    if (cand != k->ref) {
+        /* a try: its ratio once the reference's next pass is measured */
+        k->pend = cand;
+        k->pend_s = sec;
+        k->pend_pos = pos;
+        k->pend_prev =
+            k->ref_seen && k->ref_c == k->ref && in_order(k->ref_pos, pos)
+                ? k->ref_s
+                : 0;
+        return;
+    }
+    if (k->pend >= 0) {
+        int c = k->pend;
+        double nb = around(k, cand, sec, pos);
+        if (nb > 0 && cold(t, cls, c))
+            nb = 0, k->shift = 0; /* tried again at the next turn */
+        else if (nb > 0) {
+            double r = k->pend_s / nb * k->rel[k->ref];
+            k->rel[c] = (k->rel[c] * k->nrel[c] + r) / (k->nrel[c] + 1);
+            k->nrel[c]++;
+            k->tried[c]++;
+            if (tracing())
+                fprintf(stderr,
+                        "tune class %d pass %u: try %d threads%s %.3f of the "
+                        "default (%.2f ms against %.2f around it)\n",
+                        cls, k->passes, t->cand[c].threads,
+                        janas_tune_devices(&t->cand[c]), r, 1e3 * k->pend_s,
+                        1e3 * nb);
+        } else
+            k->shift = 1; /* the next try a pass later */
+        k->pend = -1;
+    }
+    k->warm |= dev_bit(&t->cand[cand]);
+    remember(k, cand, sec, pos);
+    if (k->tried[cand] < TRIES)
+        k->tried[cand]++;
+    rescale(t, cls);
+    /* the reference: the fastest candidate tried, its last pass the old
+       one's at its ratio */
+    int r = k->ref;
+    for (int i = 0; i < t->n_cand; i++)
+        if (k->nrel[i] && k->rel[i] < k->rel[r] * MARGIN)
+            r = i;
+    k->ref_s *= k->rel[r] / k->rel[k->ref];
+    k->ref = k->ref_c = r;
 }
 
 int janas_tuner_pick(struct janas_tuner *t, int cls)
@@ -213,6 +451,7 @@ int janas_tuner_pick(struct janas_tuner *t, int cls)
     uint32_t p = t->cls[cls].passes++;
     if (p < WARM_PASSES)
         return class_def(t, cls);
+    settle_devices(t, cls);
     settle_threads(t, cls);
     /* explore: the least tried candidate until each has TRIES */
     int least = -1;
@@ -221,123 +460,125 @@ int janas_tuner_pick(struct janas_tuner *t, int cls)
             (least < 0 || t->cls[cls].tried[i] < t->cls[cls].tried[least]))
             least = i;
     if (least >= 0 && t->cls[cls].tried[least] < TRIES) {
+        if (cls == 2)
+            return pick_between(t, cls);
         t->trying = 1;
         return least;
     }
-    /*
-     * Exploit, trying the longest untried alternative now and then, to
-     * follow the machine's state. A try is a pass run slower on purpose, so
-     * while tries change nothing they come ever more rarely: at a fixed
-     * 128 passes, a 262,144-token prefill in blocks of 256 showed one slow
-     * block every 32,768 tokens (issue #9). One that changes the choice
-     * brings them back to 128.
-     */
-    int best = janas_tuner_best(t, cls);
-    if (t->cls[cls].retry_best >= 0) { /* the last try has been measured */
-        uint32_t g = t->cls[cls].retry_gap;
-        t->cls[cls].retry_gap = best != t->cls[cls].retry_best ? RETRY_EVERY
-                                : g < RETRY_MAX                ? 2 * g
-                                                               : RETRY_MAX;
-        t->cls[cls].retry_best = -1;
+    /* chosen: the choice, and nothing else (tuner.h) */
+    return janas_tuner_best(t, cls);
+}
+
+int janas_tuner_chosen(const struct janas_tuner *t, int cls)
+{
+    const struct janas_tune_state *k = &t->cls[cls];
+    if (t->fixed || t->forced >= 0)
+        return 1;
+    if (!k->threads || k->pend >= 0)
+        return 0;
+    for (int i = 0; i < t->n_cand; i++)
+        if (usable(t, cls, i) && k->tried[i] < TRIES)
+            return 0;
+    return 1;
+}
+
+double janas_tuner_without_gpu(const struct janas_tuner *t, int cls)
+{
+    const struct janas_tune_state *k = &t->cls[cls];
+    double all = 0, cpu = 0;
+    for (int i = 0; i < t->n_cand; i++) {
+        if (k->tried[i] < TRIES || k->cost[i] <= 0 || !allowed(t, cls, i) ||
+            (t->cand[i].npu && cls != 2))
+            continue;
+        if (all == 0 || k->cost[i] < all)
+            all = k->cost[i];
+        if (!t->cand[i].gpu && (cpu == 0 || k->cost[i] < cpu))
+            cpu = k->cost[i];
     }
-    if (p >= t->cls[cls].retry_at) {
-        int old = -1;
-        for (int i = 0; i < t->n_cand; i++)
-            if (i != best && retryable(t, cls, i) &&
-                (old < 0 || t->cls[cls].last[i] < t->cls[cls].last[old]))
-                old = i;
-        t->cls[cls].retry_at = p + t->cls[cls].retry_gap;
-        if (old >= 0) {
-            t->cls[cls].retry_best = best;
-            t->cls[cls].retry_cand = old;
-            t->trying = 1;
-            return old;
+    return all > 0 && cpu > 0 ? cpu / all : 0;
+}
+
+double janas_tuner_progress(const struct janas_tuner *t, int cls)
+{
+    const struct janas_tune_state *k = &t->cls[cls];
+    if (janas_tuner_chosen(t, cls))
+        return 1;
+    unsigned done = 0, all = 0;
+    for (int i = 0; i < t->n_cand; i++)
+        if (usable(t, cls, i)) {
+            done += k->tried[i] < TRIES ? k->tried[i] : TRIES;
+            all += TRIES;
         }
-    }
-    return best;
+    double f = all ? (double)done / all : 0;
+    if (f >= 1)
+        f = 0.99; /* the last verdict still to come */
+    /* blocks: the devices first, then the threads on them */
+    if (cls == 2 && !k->threads)
+        return k->dev < 0 ? f / 2 : 0.5 + f / 2;
+    return f;
+}
+
+/* whether the class's blocks are still being tried between references */
+static int between(const struct janas_tuner *t, int cls)
+{
+    if (cls != 2 || t->forced >= 0 || t->cls[cls].ref < 0)
+        return 0;
+    if (t->cls[cls].pend >= 0)
+        return 1;
+    for (int i = 0; i < t->n_cand; i++)
+        if (usable(t, cls, i) && t->cls[cls].tried[i] < TRIES)
+            return 1;
+    return 0;
 }
 
 void janas_tuner_record(struct janas_tuner *t, int cls, int cand,
                         double sec_per_token)
 {
-    if ((t->fixed && t->forced < 0) || t->cls[cls].passes <= WARM_PASSES)
-        return;
-    int rb = t->cls[cls].retry_best;
-    if (rb >= 0 && cand == t->cls[cls].retry_cand) {
-        int th = t->cls[cls].threads, other = th && t->cand[cand].threads != th,
-            won = sec_per_token < t->cls[cls].cost[rb] * MARGIN;
-        /*
-         * A try that beats the choice clearly: the next one soon, until the
-         * averages settle which is better (one pass alone may be luck).
-         * Other threads, faster in try after try - whichever of them, as
-         * the tries take the candidates in turn - or one twice as fast:
-         * theirs from now on. The threads are settled by the first tries,
-         * and the machine can turn their verdict round: a laptop that
-         * warms up (Qwen3.5-2B settled on 20 threads for its tokens, which
-         * then took 28.1 ms against 18.9 on 12), or another program on the
-         * efficiency cores - 20 threads took 680-850 ms a token against 22
-         * on 6 or 12, and counted per candidate, the 6 and 12 taking the
-         * tries in turn, the wins moved the threads only after 645 tokens,
-         * some 450 s (10 Oct 2026). Their mean starts again from this
-         * pass: the old one was made at another time.
-         */
-        if (won) {
-            t->cls[cls].retry_gap = RETRY_EVERY;
-            t->cls[cls].retry_at = t->cls[cls].passes + RETRY_WON;
-            t->cls[cls].retry_best = -1;
-        }
-        t->cls[cls].wins[cand] = won ? t->cls[cls].wins[cand] + 1 : 0;
-        if (other)
-            t->cls[cls].other_wins = won ? t->cls[cls].other_wins + 1 : 0;
-        if (tracing())
-            fprintf(stderr,
-                    "tune class %d pass %u: try %d threads%s %.2f ms against "
-                    "%d threads%s %.2f ms: %s (%u in a row by other "
-                    "threads)\n",
-                    cls, t->cls[cls].passes, t->cand[cand].threads,
-                    janas_tune_devices(&t->cand[cand]), 1e3 * sec_per_token,
-                    t->cand[rb].threads, janas_tune_devices(&t->cand[rb]),
-                    1e3 * t->cls[cls].cost[rb], won ? "won" : "lost",
-                    (unsigned)t->cls[cls].other_wins);
-        if (other && won &&
-            (t->cls[cls].wins[cand] >= RESETTLE_WINS ||
-             t->cls[cls].other_wins >= RESETTLE_WINS ||
-             sec_per_token < t->cls[cls].cost[rb] * DECISIVE)) {
-            if (tracing())
-                fprintf(stderr, "tune class %d pass %u: threads %d -> %d\n",
-                        cls, t->cls[cls].passes, th, t->cand[cand].threads);
-            t->cls[cls].threads = t->cand[cand].threads;
-            memset(t->cls[cls].wins, 0, sizeof(t->cls[cls].wins));
-            t->cls[cls].other_wins = 0;
-            t->cls[cls].cost[cand] = sec_per_token;
-            t->cls[cls].tried[cand] = TRIES;
-            t->cls[cls].last[cand] = t->cls[cls].passes;
-            return;
-        }
-    }
+    janas_tuner_record_at(t, cls, cand, sec_per_token, UINT32_MAX);
+}
+
+/* A pass measured outside the tries between references */
+static void record_pass(struct janas_tuner *t, int cls, int cand,
+                        double sec_per_token)
+{
     double *c = &t->cls[cls].cost[cand];
     uint32_t n = t->cls[cls].tried[cand];
-    /* the choice suddenly twice as slow as its mean (another program took
-       its cores): the next try at once, not at its turn - the 128 passes
-       before the first one cost some 140 s of a 3,000-token chat at 760
-       ms a token, against 22 on 6 threads (10 Oct 2026) */
-    if (rb < 0 && n >= TRIES && sec_per_token > 2 * *c &&
-        t->cls[cls].retry_at > t->cls[cls].passes) {
-        t->cls[cls].retry_at = t->cls[cls].passes;
-        if (tracing())
-            fprintf(stderr,
-                    "tune class %d pass %u: %d threads%s %.2f ms against a "
-                    "mean of %.2f: a try now\n",
-                    cls, t->cls[cls].passes, t->cand[cand].threads,
-                    janas_tune_devices(&t->cand[cand]), 1e3 * sec_per_token,
-                    1e3 * *c);
-    }
     /* a plain mean over the first tries, then a moving average */
+    double was = *c;
+    int choice = cls == 2 && n >= TRIES && cand == janas_tuner_best(t, cls);
     *c = n == 0      ? sec_per_token
          : n < TRIES ? (*c * n + sec_per_token) / (n + 1)
                      : 0.8 * *c + 0.2 * sec_per_token;
+    /* blocks: the choice's mean follows the context as it grows, and the
+       others' with it, at the ratios their tries found - else, settled
+       at a short context, they would look ever faster beside it and take
+       over untried */
+    if (choice && was > 0)
+        for (int i = 0; i < t->n_cand; i++)
+            if (i != cand && t->cls[cls].tried[i] >= TRIES)
+                t->cls[cls].cost[i] *= *c / was;
     t->cls[cls].tried[cand]++;
-    t->cls[cls].last[cand] = t->cls[cls].passes;
+}
+
+void janas_tuner_record_at(struct janas_tuner *t, int cls, int cand,
+                           double sec_per_token, uint32_t pos)
+{
+    if (t->fixed && t->forced < 0)
+        return;
+    if (t->cls[cls].passes <= WARM_PASSES) {
+        /* not measured, but its devices are warm now */
+        t->cls[cls].warm |= dev_bit(&t->cand[cand]);
+        return;
+    }
+    if (between(t, cls)) {
+        record_between(t, cls, cand, sec_per_token, pos);
+        return;
+    }
+    /* the other kinds of pass, while exploring: a device's first pass is
+       not counted either (the blocks' at the verdict, record_between) */
+    if (t->trying && t->forced < 0 && cold(t, cls, cand))
+        return;
+    record_pass(t, cls, cand, sec_per_token);
 }
 
 int janas_cache_dir(char *path, size_t len, int create)

@@ -197,7 +197,10 @@ struct janas_llm_model {
     struct janas_tuner tuner;
     double last_pass_s; /* janas_llm_model_pass_seconds */
     char tune_key[768];
-    int gpu_use;             /* the current pass may use the GPU */
+    int tune_forget;   /* janas_llm_model_retune: the saved choices left out */
+    int calibrating;   /* janas_llm_model_calibrate at work */
+    int cal_last_cand; /* the candidate of the last pass, for its reports */
+    int gpu_use;       /* the current pass may use the GPU */
     struct janas_gpu *gpu;   /* optional, for products over blocks */
     struct janas_m_npu *npu; /* optional (JANAS_NPU=1), model_npu.c */
     int npu_use;             /* the current pass may use the NPU */

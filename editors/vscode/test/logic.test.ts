@@ -12,7 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { advise, parseCatalog, parseInstalled } from "../src/models";
-import { parsePlan } from "../src/plan";
+import { calibrationLine, parsePlan } from "../src/plan";
 import { lastStep, logLines } from "../src/progress";
 import { checkSums, compareTags, digestOf, packageName } from "../src/release";
 import { binDir, inUse, janasRoot, previous, prune, rollback, setCurrent } from "../src/versions";
@@ -116,11 +116,11 @@ Editors:
   ]);
   assert.deepEqual(
     parsePlan("# Written by janas-setup\nctx=32768\ncode=/m/a.jns\ncode_name=a\ncode_port=11435\n"),
-    { codeName: "a", codePort: 11435, completeName: null, completePort: null },
+    { codeName: "a", codePort: 11435, completeName: null, completePort: null, calibrate: null },
   );
   assert.deepEqual(
-    parsePlan("code_name=a\ncode_port=11435\ncomplete=/m/b.jns\ncomplete_name=b\ncomplete_port=11436\n"),
-    { codeName: "a", codePort: 11435, completeName: "b", completePort: 11436 },
+    parsePlan("code_name=a\ncode_port=11435\ncomplete=/m/b.jns\ncomplete_name=b\ncomplete_port=11436\ncalibrate=no\ncalibrate=yes\n"),
+    { codeName: "a", codePort: 11435, completeName: "b", completePort: 11436, calibrate: true },
   );
   assert.equal(parsePlan("# nothing\n"), null);
 });
@@ -132,4 +132,11 @@ test("janas-get's progress read, as it wrote it downloading Qwen3-0.6B", () => {
   assert.deepEqual(logLines(err), []);
   assert.deepEqual(logLines("== qwen3-0.6b: downloading\r   0.13 of 0.40 GB (34%), 15 MB/s\nReady: x\n"), ["== qwen3-0.6b: downloading", "Ready: x"]);
   assert.equal(lastStep("nothing yet"), null);
+});
+
+test("janas-setup serve's calibration read from its lines", () => {
+  assert.deepEqual(calibrationLine("== qwen3-0.6b-q4km: calibrating, 40%"), { name: "qwen3-0.6b-q4km", percent: 40 });
+  assert.deepEqual(calibrationLine("== a: calibrated"), { name: "a", percent: 100 });
+  assert.deepEqual(calibrationLine("== a: not calibrated (the server said why)"), { name: "a", percent: -1 });
+  assert.equal(calibrationLine("== a on http://127.0.0.1:11435"), null);
 });

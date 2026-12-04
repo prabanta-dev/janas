@@ -76,11 +76,12 @@ struct janas_tokenizer *janas_llm_internal_tokenizer(janas_llm *llm)
     return llm->tok;
 }
 
-/* The power mode in effect: auto follows the power source. */
+/* The power mode in effect: eco only when asked for - auto no longer
+   follows the power source, which would override the user's own energy
+   settings (4 Dec 2026) */
 void janas_api_apply_mode(janas_llm *llm)
 {
-    int eco = llm->mode == JANAS_LLM_MODE_ECO ||
-              (llm->mode == JANAS_LLM_MODE_AUTO && janas_on_mains() == 0);
+    int eco = llm->mode == JANAS_LLM_MODE_ECO;
     janas_llm_model_set_eco(llm->m, eco || !llm->gpu_wanted);
 }
 
@@ -1073,9 +1074,6 @@ int32_t janas_llm_tuning(const janas_llm *llm, char *buf, int32_t cap,
     char tmp[512];
     static const char *names[] = {"auto", "eco", "max"};
     int n = snprintf(tmp, sizeof(tmp), "mode %s", names[llm->mode]);
-    if (llm->mode == JANAS_LLM_MODE_AUTO)
-        n += snprintf(tmp + n, sizeof(tmp) - (size_t)n, " (%s)",
-                      janas_on_mains() == 0 ? "battery: eco" : "mains: max");
     n += snprintf(tmp + n, sizeof(tmp) - (size_t)n, "; ");
     janas_llm_model_tuning(llm->m, tmp + n, sizeof(tmp) - (size_t)n);
     return janas_api_copy_out(tmp, strlen(tmp), buf, cap, len);

@@ -63,7 +63,7 @@ A prompt is read in blocks of tokens, where the arithmetic counts more than the 
 
 ### Measured, not guessed
 
-How many threads write a reply, how many read a prompt, whether the GPU takes part in the short passes: the engine tries the configurations the machine offers on the first passes of each kind, keeps the fastest, tries the others now and then, and remembers its choices for the machine and the model in `~/.cache/janas`. Here it settled on all 20 threads for Qwen3-Next-80B's replies; on an i9-14900HX every thread wrote at less than half the speed of the performance cores' 16.
+How many threads write a reply, how many read a prompt, whether the GPU takes part in the short passes: the engine tries the configurations the machine offers - on passes of its own when the model is calibrated, otherwise on the first passes of each kind - keeps the fastest, each device's first pass, which runs cold, left out, and remembers its choices for the machine and the model in `~/.cache/janas`, never changing them without being asked ([the calibration](chat.md)). Where the GPU or the NPU is within 3% of the fastest, it is kept: it draws less power than the processor. Here it settled on all 20 threads for Qwen3-Next-80B's replies; on an i9-14900HX every thread wrote at less than half the speed of the performance cores' 16.
 
 ## The proof
 

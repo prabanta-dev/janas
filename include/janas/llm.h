@@ -53,8 +53,9 @@ extern "C" {
 #define JANAS_LLM_ELIMIT (-9) /* the prompt is longer than max_input */
 
 /* Power modes: eco never uses the GPU where it would only buy speed with
-   power; max uses whatever is fastest; auto is max on mains power and eco
-   on battery. */
+   power; max uses whatever is fastest; auto is max: the engine does not
+   follow the power source, which would override the user's own energy
+   settings (until December 2026 auto was eco on battery). */
 #define JANAS_LLM_MODE_AUTO 0
 #define JANAS_LLM_MODE_ECO 1
 #define JANAS_LLM_MODE_MAX 2
@@ -232,6 +233,86 @@ JANAS_LLM_API int32_t janas_llm_default_system(const janas_llm *llm, char *buf,
 JANAS_LLM_API int32_t janas_llm_set_mode(janas_llm *llm, int32_t mode);
 JANAS_LLM_API int32_t janas_llm_tuning(const janas_llm *llm, char *buf,
                                        int32_t cap, int32_t *len);
+
+/*
+ * Calibration: for each kind of pass the engine tries the configurations
+ * the machine offers - threads, GPU, NPU - and keeps the fastest; where a
+ * GPU or an NPU only matches the CPU, that one, which draws less power. The
+ * choices are saved per machine and model, and never revisited on the
+ * engine's own: janas_llm_retune forgets them (a new GPU, a new driver).
+ * Without a calibration the tries are made on the passes of use, each one
+ * a pass slower than it needs to be, over a session or more.
+ *
+ * janas_llm_calibrate runs the tries now, on passes of its own over a text
+ * of its own (prompts of 2,048 tokens or the context, then single tokens,
+ * drafts' and short turns' passes), until every kind of pass has its
+ * choice: from a few minutes on a small model to some tens on a large one
+ * or a slow disk (janas_llm_calibrate_long). It needs the model's own
+ * conversation free: call it before janas_llm_chat_create, after
+ * janas_llm_chat_reset, or after janas_llm_chat_destroy (JANAS_LLM_EBUSY
+ * otherwise). fn, which may be NULL,
+ * is called after every pass with where it stands; returning nonzero stops
+ * the calibration, which then returns JANAS_LLM_OK with the tries made so
+ * far saved (the next one goes on from them).
+ */
+#define JANAS_LLM_CAL_LOADING 0 /* the expert cache still filling: waiting */
+#define JANAS_LLM_CAL_TRYING 1  /* a pass has been run */
+#define JANAS_LLM_CAL_DONE 2    /* every kind of pass has its choice */
+struct janas_llm_calibration {
+    int32_t size;     /* sizeof(struct janas_llm_calibration) */
+    int32_t stage;    /* JANAS_LLM_CAL_* */
+    int32_t kind;     /* the pass: 0 one token (replies), 1 two to sixteen
+                         (drafts' checks), 2 a prompt's blocks, 3 a short
+                         turn; -1 none */
+    int32_t threads;  /* what it ran on: threads, 0 none */
+    char devices[24]; /* "CPU", "CPU + GPU", "CPU + NPU", "CPU + GPU + NPU",
+                         "CPU alone" (without the GPU's fast prompt) */
+    double fraction;  /* of the tries, 0 to 1 */
+    double seconds;   /* since the calibration began */
+};
+typedef int32_t (*janas_llm_calibrate_fn)(
+    void *user, const struct janas_llm_calibration *where);
+JANAS_LLM_API int32_t janas_llm_calibrate(janas_llm *llm,
+                                          janas_llm_calibrate_fn fn,
+                                          void *user);
+/* 2 when every kind of pass has its choice (calibrated, or saved before),
+   1 when some tries were made, 0 when none; a negative error. */
+JANAS_LLM_API int32_t janas_llm_tuned(const janas_llm *llm);
+/* This model's saved choices on this machine forgotten, the tries to be
+   made again (janas_llm_calibrate, or the passes of use). */
+JANAS_LLM_API int32_t janas_llm_retune(janas_llm *llm);
+/* 1 when the calibration may well take some tens of minutes (a model
+   larger than the memory, or a large one), 0 a few minutes: a guess for
+   the user's warning, not a measure. */
+JANAS_LLM_API int32_t janas_llm_calibrate_long(const janas_llm *llm);
+/* What the energy-saving mode (JANAS_LLM_MODE_ECO: no GPU) costs, from the
+   calibration's measures: *prompt and *reply get how much longer a
+   prompt's blocks and a reply's tokens take, as a fraction (0.25: a
+   quarter longer; 0: as fast), or -1 when not measured. So that a front
+   end tells the user what the choice costs before it is made. */
+JANAS_LLM_API int32_t janas_llm_eco_cost(const janas_llm *llm, double *prompt,
+                                         double *reply);
+
+/*
+ * The hardware the choices depend on, a line each: "cpu: ...", "memory:
+ * ...", "gpu: ..." (with its driver), "npu: ..." ("none", or "?" where this
+ * start does not know: a device left off by a setting). The record of the
+ * hardware the choices were made on is kept in ~/.cache/janas/hardware.txt:
+ * janas_llm_hardware_check returns 0 when the machine is as recorded, 1
+ * when it changed - a GPU, a driver, the memory: buf then has a line per
+ * change, "gpu: before -> now", and the saved choices may no longer be the
+ * best, so a front end offers to calibrate again (janas_llm_retune, then
+ * janas_llm_calibrate) - and 2 when there is no record yet.
+ * janas_llm_hardware_accept records the machine as it is now: after a
+ * calibration, or when the user keeps the choices all the same. Text as for
+ * janas_llm_name.
+ */
+JANAS_LLM_API int32_t janas_llm_hardware(const janas_llm *llm, char *buf,
+                                         int32_t cap, int32_t *len);
+JANAS_LLM_API int32_t janas_llm_hardware_check(const janas_llm *llm,
+                                               char *buf, int32_t cap,
+                                               int32_t *len);
+JANAS_LLM_API int32_t janas_llm_hardware_accept(const janas_llm *llm);
 
 /*
  * How many experts every token uses, of the count the model was trained with

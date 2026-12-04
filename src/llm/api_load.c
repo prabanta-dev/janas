@@ -427,8 +427,6 @@ static int32_t load_ids(janas_llm_chat *c, uint32_t reply_off)
             "the conversation (%zu tokens) and a reply do not fit in "
             "the context (%u tokens)",
             c->n_ids, c->llm->n_ctx);
-    if (c->llm->mode == JANAS_LLM_MODE_AUTO)
-        janas_api_apply_mode(c->llm);
     /* a picture's tokens are the same whatever the picture: nothing
        computed is taken past the first one, nor kept */
     uint32_t media = janas_api_media_first(c);
