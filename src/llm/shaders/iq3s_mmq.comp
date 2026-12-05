@@ -129,11 +129,10 @@ const uint GRID[512] = uint[512](
 
 
 /* byte i from byte off of w */
-uint wbyte(U1 W, uint off, uint i)
-{
-    uint a = off + i;
-    return (W.v[a >> 2] >> (8u * (a & 3u))) & 0xffu;
-}
+/* a macro, not a function: AMD's Windows driver for Vega (23.19.25.06)
+   took 53 s to make each function taking a buffer reference (issue #85) */
+#define wbyte(W, off, i)                                                       \
+    (((W).v[((off) + (i)) >> 2] >> (8u * (((off) + (i)) & 3u))) & 0xffu)
 
 /* the four levels of a grid entry, each negated where its sign bit is set
    (bits 0-3 of s), as signed bytes */

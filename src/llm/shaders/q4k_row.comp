@@ -39,8 +39,8 @@ int dp4(uvec4 a, uvec4 b) { return dp(a.x, b.x) + dp(a.y, b.y) + dp(a.z, b.z) + 
 /* This lane's part of the exact integer sums of a block (header hd, its
    16 bytes q of nibbles) against the vector whose block starts at xo:
    added across its cluster of eight, with its two scale products. */
-void blk(U4 X, uvec4 hd, uvec4 q, uint xo, uint j, out float sa, out float sb,
-         out int isum, out int imin)
+void blk(uvec4 xa, uvec4 xb, uvec4 bs, uint x18, uvec4 hd, uvec4 q, uint j,
+         out float sa, out float sb, out int isum, out int imin)
 {
     /* the scale and minimum of sub-blocks 2c and 2c + 1, c = j / 2 */
     uint c = j / 2u, s0 = 2u * c, s1 = s0 + 1u;
@@ -50,19 +50,16 @@ void blk(U4 X, uvec4 hd, uvec4 q, uint xo, uint j, out float sa, out float sb,
     int sc1 = s1 < 4u ? int(bitfieldExtract(hd.y, int(8u * s1), 6))
                       : int(bitfieldExtract(hd.w, int(8u * (s1 - 4u)), 4) |
                             (bitfieldExtract(hd.y, int(8u * (s1 - 4u) + 6u), 2) << 4));
-    uint half_ = j & 1u;
-    isum = dp4(q & 0x0f0f0f0fu, X.v[xo + 4u * c + half_]) * sc0 +
-               dp4((q >> 4) & 0x0f0f0f0fu, X.v[xo + 4u * c + 2u + half_]) * sc1;
+    isum = dp4(q & 0x0f0f0f0fu, xa) * sc0 + dp4((q >> 4) & 0x0f0f0f0fu, xb) * sc1;
     /* minimum term j: mn[j] times the activations' sum of sub-block j */
     int mnj = j < 4u ? int(bitfieldExtract(hd.z, int(8u * j), 6))
                      : int(bitfieldExtract(hd.w, int(8u * (j - 4u) + 4u), 4) |
                            (bitfieldExtract(hd.z, int(8u * (j - 4u) + 6u), 2) << 4));
-    uvec4 bs = X.v[xo + 16u + j / 4u];
     uint bw = j % 4u == 0u ? bs.x : j % 4u == 1u ? bs.y : j % 4u == 2u ? bs.z : bs.w;
     imin = mnj * (bitfieldExtract(int(bw), 0, 16) + bitfieldExtract(int(bw), 16, 16));
     isum = subgroupClusteredAdd(isum, 8u);
     imin = subgroupClusteredAdd(imin, 8u);
-    float d8 = uintBitsToFloat(X.v[xo + 18u].x);
+    float d8 = uintBitsToFloat(x18);
     vec2 dd = unpackHalf2x16(hd.x);
     sa = dd.x * d8;
     sb = dd.y * d8;
@@ -94,7 +91,11 @@ void main()
             uint xo = (min(v0 + v, p.nv - 1u) * p.xs + bb) * 20u;
             float sa, sb;
             int si, sj;
-            blk(X, hd, q, xo, j, sa, sb, si, sj);
+            /* the activations read here (issue #85: no buffer reference
+               given to a function) */
+            uint xc = xo + 4u * (j / 2u) + (j & 1u);
+            blk(X.v[xc], X.v[xc + 2u], X.v[xo + 16u + j / 4u], X.v[xo + 18u].x, hd, q, j, sa,
+                sb, si, sj);
             for (uint k = 0; k < G; k++) {
                 float ak = G == 1u ? sa : subgroupShuffle(sa, 8u * k);
                 float bk = G == 1u ? sb : subgroupShuffle(sb, 8u * k);

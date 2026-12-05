@@ -58,11 +58,13 @@ uint lv(uint w)
 }
 
 // word i of the 32-bit words from byte off of w
-uint bword(U1 W, uint off, uint i)
-{
-    uint a = (off >> 2) + i, sh = 8u * (off & 3u);
-    return sh != 0u ? (W.v[a] >> sh) | (W.v[a + 1u] << (32u - sh)) : W.v[a];
-}
+/* a macro, not a function: AMD's Windows driver for Vega (23.19.25.06)
+   took 53 s to make each function taking a buffer reference (issue #85) */
+#define bword(W, off, i)                                                       \
+    (((off) & 3u) != 0u                                                        \
+         ? ((W).v[((off) >> 2) + (i)] >> (8u * ((off) & 3u))) |                \
+               ((W).v[((off) >> 2) + (i) + 1u] << (32u - 8u * ((off) & 3u)))   \
+         : (W).v[((off) >> 2) + (i)])
 
 /* four bits (weights 4j..4j+3) spread to bit 4 of each byte */
 uint spread5(uint b)
@@ -94,9 +96,8 @@ float ue4m3_half(uint x)
 }
 
 /* the scale of the block at byte off */
-float scale(U1 W, uint off)
+float scale(uint w)
 {
-    uint w = bword(W, off, 0u);
     return KIND == 1u ? uintBitsToFloat((w & 0xffu) < 2u ? 0x00200000u << (w & 0xffu)
                                                           : ((w & 0xffu) - 1u) << 23)
                       : unpackHalf2x16(w & 0xffffu).x;
@@ -148,7 +149,7 @@ void main()
                                 int(sub_bytes(spread2((q >> (8u * (kw % 4u))) & 0xffu), 0x01010101u));
                         }
                         if (iqs == 0u)
-                            sa[k * BM + rl + l].d = scale(W1, bo);
+                            sa[k * BM + rl + l].d = scale(bword(W1, bo, 0u));
                         continue;
                     }
                     if (KIND == 4u) {
@@ -181,7 +182,7 @@ void main()
                         sa[k * BM + rl + l].qs[kw] = int(nib);
                     }
                     if (iqs == 0u)
-                        sa[k * BM + rl + l].d = scale(W1, off);
+                        sa[k * BM + rl + l].d = scale(bword(W1, off, 0u));
                 }
             }
         }

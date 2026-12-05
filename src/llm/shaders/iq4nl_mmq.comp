@@ -53,11 +53,13 @@ shared ACache sa[BM * KS];
 shared BCache sb[BN * KS];
 
 // word i of the 32-bit words from byte off of w
-uint bword(U1 W, uint off, uint i)
-{
-    uint a = (off >> 2) + i, sh = 8u * (off & 3u);
-    return sh != 0u ? (W.v[a] >> sh) | (W.v[a + 1u] << (32u - sh)) : W.v[a];
-}
+/* a macro, not a function: AMD's Windows driver for Vega (23.19.25.06)
+   took 53 s to make each function taking a buffer reference (issue #85) */
+#define bword(W, off, i)                                                       \
+    (((off) & 3u) != 0u                                                        \
+         ? ((W).v[((off) >> 2) + (i)] >> (8u * ((off) & 3u))) |                \
+               ((W).v[((off) >> 2) + (i) + 1u] << (32u - 8u * ((off) & 3u)))   \
+         : (W).v[((off) >> 2) + (i)])
 
 const int IQ4[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
                             1, 13, 25, 38, 53, 69, 89, 113);
@@ -88,36 +90,36 @@ uint spread2(uint b)
 
 /* the trits (0-2) of weights e0 .. e0 + 3 of the PTQ1_0 block at byte bo,
    a byte each (quant.c ptq1_0_value) */
-uint ptq1_word(U1 W, uint bo, uint e0)
+/* trit e's byte of the block (low 8 bits) and its place in it (n, above) */
+uint ptq1_pos(uint e)
+{
+    if (e < 80u)
+        return e % 16u | (e / 16u) << 8;
+    if (e < 120u)
+        return 16u + (e - 80u) % 8u | ((e - 80u) / 8u) << 8;
+    return 24u + (e - 120u) % 2u | ((e - 120u) / 2u) << 8;
+}
+
+/* trits e0 .. e0 + 3 from their bytes b (one a byte of b), the bytes read
+   by the caller (issue #85: no buffer reference given to a function) */
+uint ptq1_word(uint b, uint e0)
 {
     const uint P3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
     uint r = 0u;
     for (uint l = 0; l < 4u; l++) {
-        uint e = e0 + l, bi, n;
-        if (e < 80u) {
-            bi = e % 16u;
-            n = e / 16u;
-        } else if (e < 120u) {
-            bi = 16u + (e - 80u) % 8u;
-            n = (e - 80u) / 8u;
-        } else {
-            bi = 24u + (e - 120u) % 2u;
-            n = (e - 120u) / 2u;
-        }
-        uint m = ((bword(W, bo + bi, 0u) & 0xffu) * P3[n]) & 0xffu;
+        uint m = (((b >> (8u * l)) & 0xffu) * P3[ptq1_pos(e0 + l) >> 8]) & 0xffu;
         r |= ((m * 3u) >> 8) << (8u * l);
     }
     return r;
 }
+#define PTQ1_BYTE(W, bo, e, l) ((bword(W, (bo) + (ptq1_pos((e) + (l)) & 0xffu), 0u) & 0xffu) << (8u * (l)))
 
 /* the trits of weights e0 .. e0 + 3 (a multiple of 4) of row j's block of
    the PTQ1_P panel at word pw (b32_matvec.comp's ptq1p_word) */
-uint ptq1p_word(U1 W, uint pw, uint j, uint e0)
+uint ptq1p_word(uint c, uint e0)
 {
     const uint P3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
     uint r = 0u;
-    uint c = e0 < 120u ? W.v[pw + 8u * (e0 / 20u) + j]
-                       : W.v[pw + 48u + j / 2u] >> (16u * (j % 2u));
     for (uint l = 0; l < 4u; l++) {
         uint e = e0 + l, b, n;
         if (e < 120u) {
@@ -140,9 +142,8 @@ uint sub_bytes(uint v, uint c)
 }
 
 /* the scale of the block at byte off */
-float scale(U1 W, uint off)
+float scale(uint w)
 {
-    uint w = bword(W, off, 0u);
     return KIND == 1u ? uintBitsToFloat((w & 0xffu) < 2u ? 0x00200000u << (w & 0xffu)
                                                           : ((w & 0xffu) - 1u) << 23)
                       : unpackHalf2x16(w & 0xffffu).x;
@@ -181,9 +182,11 @@ void main()
                         /* the panel's block of 128 (56 words), row j's */
                         uint j = r % 8u, pw = (r / 8u) * ngroups * 14u + (g / 4u) * 56u;
                         [[unroll]] for (uint t = 0; t < 2u; t++) {
-                            uint kw = 2u * iqs + t;
-                            sa[k * BM + rl + l].qs[kw] = int(sub_bytes(
-                                ptq1p_word(W1, pw, j, 32u * (g % 4u) + 4u * kw), 0x01010101u));
+                            uint kw = 2u * iqs + t, e0 = 32u * (g % 4u) + 4u * kw;
+                            uint c = e0 < 120u ? W1.v[pw + 8u * (e0 / 20u) + j]
+                                               : W1.v[pw + 48u + j / 2u] >> (16u * (j % 2u));
+                            sa[k * BM + rl + l].qs[kw] =
+                                int(sub_bytes(ptq1p_word(c, e0), 0x01010101u));
                         }
                         if (iqs == 0u)
                             sa[k * BM + rl + l].d =
@@ -194,9 +197,10 @@ void main()
                         /* the block's first byte, its quarter's trits */
                         uint bo = off - (g % 4u) * S;
                         [[unroll]] for (uint t = 0; t < 2u; t++) {
-                            uint kw = 2u * iqs + t;
-                            sa[k * BM + rl + l].qs[kw] = int(sub_bytes(
-                                ptq1_word(W1, bo, 32u * (g % 4u) + 4u * kw), 0x01010101u));
+                            uint kw = 2u * iqs + t, e0 = 32u * (g % 4u) + 4u * kw;
+                            uint b = PTQ1_BYTE(W1, bo, e0, 0u) | PTQ1_BYTE(W1, bo, e0, 1u) |
+                                     PTQ1_BYTE(W1, bo, e0, 2u) | PTQ1_BYTE(W1, bo, e0, 3u);
+                            sa[k * BM + rl + l].qs[kw] = int(sub_bytes(ptq1_word(b, e0), 0x01010101u));
                         }
                         if (iqs == 0u)
                             sa[k * BM + rl + l].d = unpackHalf2x16(bword(W1, bo + 26u, 0u) & 0xffffu).x;
@@ -212,7 +216,7 @@ void main()
                                 int(sub_bytes(spread2((q >> (8u * (kw % 4u))) & 0xffu), 0x01010101u));
                         }
                         if (iqs == 0u)
-                            sa[k * BM + rl + l].d = scale(W1, bo);
+                            sa[k * BM + rl + l].d = scale(bword(W1, bo, 0u));
                         continue;
                     }
                     uint qh = KIND == 2u ? bword(W1, off + 2u, 0u) : 0u;
@@ -226,7 +230,7 @@ void main()
                         sa[k * BM + rl + l].qs[kw] = int(nib);
                     }
                     if (iqs == 0u)
-                        sa[k * BM + rl + l].d = scale(W1, off);
+                        sa[k * BM + rl + l].d = scale(bword(W1, off, 0u));
                 }
             }
         }

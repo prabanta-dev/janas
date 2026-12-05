@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 #if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
@@ -463,6 +464,17 @@ static void b32_off(struct janas_gpu *g, uint32_t k)
         g->off_types[g->n_off++] = type[k];
 }
 
+/* the process's CPU seconds, user and system (issue #85: a driver that waits
+   tells apart from one that works) */
+static double cpu_s(void)
+{
+    struct rusage u;
+    if (getrusage(RUSAGE_SELF, &u) != 0)
+        return 0.0;
+    return (double)u.ru_utime.tv_sec + (double)u.ru_stime.tv_sec +
+           ((double)u.ru_utime.tv_usec + (double)u.ru_stime.tv_usec) * 1e-6;
+}
+
 static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
                               size_t bytes, VkShaderModule *sm,
                               VkPipeline *pipe, uint32_t kind, uint32_t nv,
@@ -486,7 +498,7 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     janas_g_make_mark(g, id);
-    double t0 = now();
+    double t0 = now(), c0 = cpu_s();
     /* the _xfma variant where the driver splits fma() (gpu_fma.c); made[]
        keeps code, the name janas_gpu_last_shader looks up */
     size_t mb = bytes;
@@ -532,8 +544,9 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
     janas_g_make_mark(g, NULL);
     /* a driver slow to make one (a shader stuck, or only slow?) */
     if (now() - t0 > 5.0)
-        fprintf(stderr, "gpu: this driver took %.1f s to make shader %s\n",
-                now() - t0, id);
+        fprintf(stderr,
+                "gpu: this driver took %.1f s to make shader %s (CPU %.1f s)\n",
+                now() - t0, id, cpu_s() - c0);
     if (r == VK_SUCCESS && g->n_made < MAX_MADE)
         g->made[g->n_made++] = (struct made){
             .p = *pipe, .code = code, .nv = nv, .sg = sg, .kind = kind};

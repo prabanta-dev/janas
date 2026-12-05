@@ -38,11 +38,12 @@ shared ACache sa[BM * KS];
 shared BCache sb[BN * KS];
 
 // word i (0-27) of the block at byte off from w, realigned
-uint hword(U1 W, uint off, uint i)
-{
-    uint a = (off >> 2) + i;
-    return (off & 2u) != 0u ? (W.v[a] >> 16) | (W.v[a + 1u] << 16) : W.v[a];
-}
+/* a macro, not a function: AMD's Windows driver for Vega (23.19.25.06)
+   took 53 s to make each function taking a buffer reference (issue #85) */
+#define hword(W, off, i)                                                       \
+    (((off) & 2u) != 0u                                                        \
+         ? ((W).v[((off) >> 2) + (i)] >> 16) | ((W).v[((off) >> 2) + (i) + 1u] << 16) \
+         : (W).v[((off) >> 2) + (i)])
 
 void main()
 {
