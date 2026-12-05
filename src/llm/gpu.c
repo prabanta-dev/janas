@@ -746,6 +746,11 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
         goto fail;
     }
 
+    /* a start before this one that stopped while the driver made the
+       shaders: not again (gpu_selfcheck.c) */
+    if (janas_g_making_stuck(g, err, err_len))
+        goto fail;
+    janas_g_making_mark(g, 1);
     VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
                                .size = JANAS_G_PUSH_BYTES};
     VkPipelineLayoutCreateInfo pli = {
@@ -1098,6 +1103,7 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
             set_err(err, err_len, "cannot create the shaders", r);
             goto fail;
         }
+    janas_g_making_mark(g, 0);
     pthread_mutex_init(&g->qlock, NULL);
     const char *ka = getenv("JANAS_GPU_KEEPALIVE_US");
     g->keep_us = ka ? (unsigned)atoi(ka) : 500;
@@ -1125,11 +1131,25 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
     g->nospin = ns ? atoi(ns) != 0 : janas_gpu_fast_prompt();
     g->block_wait = bw ? atoi(bw) != 0 : janas_gpu_fast_prompt();
     janas_g_selfcheck(g);
+    if (g->hung) {
+        /* its queue holds a product that never ends: nothing is waited on
+           again, nor the device destroyed (that waits for it too) - the
+           GPU left behind, the engine on the CPU */
+        snprintf(err, err_len, "%s", g->check_note);
+        if (g->ka_running) {
+            atomic_store(&g->ka_stop, 1);
+            pthread_join(g->ka, NULL);
+            g->ka_running = 0;
+        }
+        return NULL;
+    }
     return g;
 
 missing:
     snprintf(err, err_len, "incomplete Vulkan driver");
 fail:
+    if (g->dev)
+        janas_g_making_mark(g, 0); /* a failure, not a stop */
     janas_gpu_destroy(g);
     return NULL;
 }
@@ -2827,7 +2847,19 @@ int janas_gpu_finish(struct janas_gpu *g, int *waited)
     VkResult r;
     /* the CPU's share is done: wait actively, the reply comes sooner */
     double t0 = g->verbose ? now() : 0;
-    if (g->block_wait) {
+    if (g->wait_limit_ns) {
+        /* the check on opening: a product the driver does not finish in
+           time is told, not waited for - on a Radeon Vega under Windows
+           (issue #85) a product of the check never ended, one thread spun
+           on its fence and the server never opened */
+        if ((r = g->vkGetFenceStatus(g->dev, g->fence)) == VK_NOT_READY) {
+            *waited = 1;
+            r = g->vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE,
+                                   g->wait_limit_ns);
+        }
+        if (r == VK_TIMEOUT)
+            g->hung = 1;
+    } else if (g->block_wait) {
         /* a blocking wait: the driver raises the GPU's clock for waiters */
         if ((r = g->vkGetFenceStatus(g->dev, g->fence)) == VK_NOT_READY) {
             *waited = 1;

@@ -615,8 +615,24 @@ struct janas_llm_model {
     uint16_t *ix_raw;
     float *ix_pool, *ix_qs, *ix_kb, *ix_xb, *ix_score;
     uint32_t *ix_sel, *ix_pos;
+    /* a token's scores of each head, its heads' sums; each thread's scratch
+       for a prompt's blocks (ix_nscr 0: not made yet, -1: none) */
+    float *ix_sc, *ix_part; /* ... and its pieces' rows */
+    double *ix_sum;
+    struct janas_qsa_scr *ix_scr;
+    int ix_nscr;
 
     double phase[JANAS_PH_COUNT];
+};
+
+/* a thread's scratch for qwen4exp's sparse attention in a prompt's block
+   (model_qsa.c): blocks' scores, a copy of them, the positions chosen, the
+   heads' scores and their sums */
+struct janas_qsa_scr {
+    float *score, *tmp;
+    uint32_t *pos;
+    float *sc, *part;
+    double *sum;
 };
 
 /* Shared by the files of the forward pass (model*.c). */

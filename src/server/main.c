@@ -451,6 +451,9 @@ int main(int argc, char **argv)
             c->no_mtp = 1;
         } else if (!strcmp(a, "--no-gpu")) {
             c->no_gpu = 1;
+            /* never opened, not opened and then set aside: a GPU whose
+               driver never answers then stops nothing (issue #85) */
+            setenv("JANAS_GPU", "0", 0);
         } else if (!strcmp(a, "--retune")) {
             setenv("JANAS_RETUNE", "1", 1); /* read when the model opens */
         } else if (!strcmp(a, "--calibrate")) {

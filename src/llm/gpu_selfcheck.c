@@ -122,6 +122,9 @@ struct wrong {
     char shader[96];
 };
 
+static char key_now[160]; /* the check's key, for running_write */
+static void running_write(const char *key, const char *what);
+
 /* Runs kind k's product of cols columns on nv vectors on the GPU, all
    its rows, and compares it with the CPU's: 1 right, 0 wrong (shader
    named), -1 not taken by the GPU. */
@@ -143,6 +146,9 @@ static int check_one(struct janas_gpu *g, struct janas_pool *pool,
     janas_matvec_q4k_group(pool, &t, 1);
     if (!janas_gpu_can(g, &t))
         return -1;
+    char what[64];
+    snprintf(what, sizeof(what), "type=%d", kinds[k].type);
+    running_write(key_now, what);
     t.y = yb;
     memset(yb, 0, ROWS * nv * sizeof(float));
     size_t rows = ROWS;
@@ -230,6 +236,143 @@ static void save(const struct janas_gpu *g, const char *key, int row, int mvd,
     fclose(f);
 }
 
+/*
+ * A start that never ended (issue #85: on a Radeon Vega under Windows a
+ * product of the check never finished, and the process, holding the GPU's
+ * work, could not be ended until a reboot). Before each product of the
+ * check, and around the making of the shaders, a line in
+ * gpu_selfcheck.running says what is under way; done, the file goes. The
+ * next start that finds it on this device and driver writes down what
+ * never ended in gpu_selfcheck - "stuck <key> type=<t>": the type to the
+ * CPU, the GPU kept for the rest; "stuck <key> making": the GPU left out -
+ * and says so. JANAS_GPU_RETRY=1 tries them again. A product that does not
+ * end within JANAS_GPU_CHECK_WAIT_US microseconds (20 s) leaves the GPU out of
+ * this start too, and is written down the same way.
+ */
+/* the file of what is under way: the check's products (making 0), or the
+   shaders' making (1) */
+static int running_path(char *path, size_t len, int create, int making)
+{
+    if (janas_cache_dir(path, len - 32, create) != 0)
+        return -1;
+    strcat(path, making ? "/gpu_making.running" : "/gpu_selfcheck.running");
+    return 0;
+}
+
+static void running_write(const char *key, const char *what)
+{
+    char path[512];
+    if (running_path(path, sizeof(path), 1, !strcmp(what, "making")) != 0)
+        return;
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fprintf(f, "%s %s\n", key, what);
+    fclose(f); /* on the disk before the GPU is asked */
+}
+
+static void running_clear(int making)
+{
+    char path[512];
+    if (running_path(path, sizeof(path), 0, making) == 0)
+        remove(path);
+}
+
+static void stuck_append(const char *key, const char *what)
+{
+    char path[512];
+    if (janas_cache_dir(path, sizeof(path) - 32, 1) != 0)
+        return;
+    strcat(path, "/gpu_selfcheck");
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "stuck %s %s\n", key, what);
+        fclose(f);
+    }
+}
+
+/* a start before stopped under way on key: what it was doing, written
+   down as stuck; 1 found */
+static int running_found(const char *key, int making, char *what, size_t len)
+{
+    char path[512], line[512], k[200], w[96];
+    if (running_path(path, sizeof(path), 0, making) != 0)
+        return 0;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    int found = fgets(line, sizeof(line), f) &&
+                sscanf(line, "%199s %95s", k, w) == 2 && !strcmp(k, key);
+    fclose(f);
+    remove(path);
+    if (found) {
+        stuck_append(key, w);
+        snprintf(what, len, "%s", w);
+    }
+    return found;
+}
+
+/* what was written down as stuck on key: making (1), types into g */
+static int stuck_load(struct janas_gpu *g, const char *key)
+{
+    const char *re = getenv("JANAS_GPU_RETRY");
+    if (re && atoi(re) > 0)
+        return 0;
+    char path[512], line[512], k[200], w[96];
+    if (janas_cache_dir(path, sizeof(path) - 32, 0) != 0)
+        return 0;
+    strcat(path, "/gpu_selfcheck");
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    int making = 0, t;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "stuck %199s %95s", k, w) == 2 && !strcmp(k, key)) {
+            if (!strcmp(w, "making"))
+                making = 1;
+            else if (sscanf(w, "type=%d", &t) == 1 && g &&
+                     !janas_g_type_off(g, t) && g->n_off < 16)
+                g->off_types[g->n_off++] = t;
+        }
+    fclose(f);
+    return making;
+}
+
+/* the key of the shaders' making: the device and its driver */
+static void making_key(const struct janas_gpu *g, char *key, size_t len)
+{
+    snprintf(key, len, "%04x:%04x:%08x:%s", g->vendor_id, g->device_id,
+             g->driver_version, JANAS_VERSION);
+}
+
+int janas_g_making_stuck(struct janas_gpu *g, char *err, size_t err_len)
+{
+    char key[160], what[96];
+    making_key(g, key, sizeof(key));
+    if (running_found(key, 1, what, sizeof(what)))
+        fprintf(stderr,
+                "gpu: the last start stopped while this driver made the "
+                "GPU's shaders, and never went on\n");
+    if (!stuck_load(NULL, key))
+        return 0;
+    snprintf(err, err_len,
+             "left out: a start before stopped while this driver (%08x) made "
+             "the GPU's shaders (JANAS_GPU_RETRY=1 tries again)",
+             g->driver_version);
+    return 1;
+}
+
+void janas_g_making_mark(struct janas_gpu *g, int on)
+{
+    if (!on) {
+        running_clear(1);
+        return;
+    }
+    char key[160];
+    making_key(g, key, sizeof(key));
+    running_write(key, "making");
+}
+
 int janas_g_type_off(const struct janas_gpu *g, int type)
 {
     for (int i = 0; i < g->n_off; i++)
@@ -315,7 +458,8 @@ static void make_note(struct janas_gpu *g, int row, int mvd, int mv)
                           : "on the CPU: ",
                       type_name(g->off_types[i]));
     if (p[0] && (size_t)n < len)
-        snprintf(p + n, len - (size_t)n, " (wrong on this driver)");
+        snprintf(p + n, len - (size_t)n,
+                 " (wrong or never finished on this driver)");
 }
 
 /* Every product once; the wrong ones in bad (up to max), their count
@@ -337,8 +481,11 @@ static int run_all(struct janas_gpu *g, struct janas_pool *pool, uint8_t *w,
                 if (!want)
                     continue;
                 char sh[96];
-                if (check_one(g, pool, w + (size_t)k * SLOT, x, ya, yb, k, cols,
-                              nv, sh, sizeof(sh)) == 0) {
+                int ok = check_one(g, pool, w + (size_t)k * SLOT, x, ya, yb, k,
+                                   cols, nv, sh, sizeof(sh));
+                if (g->hung) /* the queue holds it: nothing more */
+                    return -1 - k;
+                if (ok == 0) {
                     if (n < max)
                         bad[n] = (struct wrong){.k = k, .cols = cols, .nv = nv};
                     if (n < max)
@@ -352,12 +499,26 @@ static int run_all(struct janas_gpu *g, struct janas_pool *pool, uint8_t *w,
 
 void janas_g_selfcheck(struct janas_gpu *g)
 {
-    const char *e = getenv("JANAS_GPU_SELFCHECK");
+    const char *e = getenv("JANAS_GPU_SELFCHECK"),
+               *re = getenv("JANAS_GPU_RETRY");
     int mode = e ? atoi(e) : 1;
+    if (re && atoi(re) > 0 && mode == 1)
+        mode = 2; /* tried again: what was saved left aside */
     if (mode == 0 || g->broken)
         return;
-    char key[160];
+    char key[160], what[96];
     cache_key(g, key, sizeof(key));
+    snprintf(key_now, sizeof(key_now), "%s", key);
+    int st;
+    if (running_found(key, 0, what, sizeof(what)) &&
+        sscanf(what, "type=%d", &st) == 1)
+        fprintf(stderr,
+                "gpu: the last start stopped in the GPU's check of a %s "
+                "product, which this driver never finished: %s on the CPU "
+                "from now on, the GPU kept for the rest (JANAS_GPU_RETRY=1 "
+                "tries it again)\n",
+                type_name(st), type_name(st));
+    stuck_load(g, key);
     int flags[3];
     if (mode == 1 && load(g, key, flags)) {
         make_note(g, flags[0], flags[1], flags[2]);
@@ -389,8 +550,15 @@ void janas_g_selfcheck(struct janas_gpu *g)
     int was_row = g->row_on, was_mvd = g->mvd_on, was_mv = g->mv_on;
     enum { MAXW = 64 };
     struct wrong bad[MAXW];
+    /* a product of the check takes a millisecond: 20 s is one that will
+       not end */
+    const char *wl = getenv("JANAS_GPU_CHECK_WAIT_US");
+    uint64_t limit_us = wl && atol(wl) > 0 ? (uint64_t)atol(wl) : 20000000;
+    g->wait_limit_ns = limit_us * 1000ull;
     int n = run_all(g, pool, w, x, ya, yb, NULL, 0, bad, MAXW);
-    if (n) {
+    if (n < 0)
+        goto hung;
+    if (n > 0) {
         /* the families with another shader for the same products off, as
            far as one of theirs was wrong; then again */
         for (int i = 0; i < n; i++) {
@@ -403,6 +571,10 @@ void janas_g_selfcheck(struct janas_gpu *g)
         }
         struct wrong still[MAXW];
         int m = run_all(g, pool, w, x, ya, yb, bad, n, still, MAXW);
+        if (m < 0) {
+            n = m;
+            goto hung;
+        }
         /* what is still wrong: the type to the CPU */
         for (int i = 0; i < m; i++)
             if (!janas_g_type_off(g, kinds[still[i].k].type) && g->n_off < 16)
@@ -417,6 +589,8 @@ void janas_g_selfcheck(struct janas_gpu *g)
                 n, bad[0].shader, type_name(kinds[bad[0].k].type), bad[0].cols,
                 bad[0].nv, g->check_note);
     }
+    g->wait_limit_ns = 0;
+    running_clear(0);
     save(g, key, g->row_on || !was_row, g->mvd_on || !was_mvd,
          g->mv_on || !was_mv);
     janas_g_drop_region(g, w);
@@ -425,6 +599,27 @@ void janas_g_selfcheck(struct janas_gpu *g)
         fprintf(stderr, "gpu self-check: %d wrong, %.0f ms (%s)\n", n,
                 (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6,
                 g->check_note[0] ? g->check_note : "all right");
+    goto done;
+hung: {
+    /* written down at once (the process may never end: issue #85); the
+       weights the product reads are left where they are - the GPU may
+       still be reading them */
+    int k = -1 - n, t = kinds[k].type;
+    char what[32];
+    snprintf(what, sizeof(what), "type=%d", t);
+    stuck_append(key, what);
+    running_clear(0);
+    snprintf(g->check_note, sizeof(g->check_note),
+             "left out: a %s product of its check did not end in %g s (the "
+             "next start: %s on the CPU)",
+             type_name(t), g->wait_limit_ns / 1e9, type_name(t));
+    fprintf(stderr, "gpu: the GPU %s\n", g->check_note);
+    janas_pool_destroy(pool);
+    free(x);
+    free(ya);
+    free(yb);
+    return;
+}
 done:
     janas_pool_destroy(pool);
     janas_aligned_free(w);

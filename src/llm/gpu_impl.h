@@ -263,6 +263,11 @@ struct janas_gpu {
     struct pending pend[MAX_PENDING];
     size_t n_pend;
     int busy, broken;
+    /* a bounded wait for the GPU (the check on opening: 0 none), and a
+       product it did not finish within it - the GPU then left alone, its
+       queue never waited on again (janas_gpu_finish, gpu_selfcheck.c) */
+    uint64_t wait_limit_ns;
+    int hung;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
     uint32_t sg;              /* subgroup size the shader runs with */
     int discrete;             /* weights copied to its memory, not shared */
@@ -329,6 +334,11 @@ struct janas_gpu {
 /* The products checked against the CPU's when the GPU opens, and the
    shaders or types this driver gets wrong left out (gpu_selfcheck.c). */
 void janas_g_selfcheck(struct janas_gpu *g);
+/* Whether a start before this one stopped in the shaders' making, on this
+   device and driver (1: the GPU left out, err says why), and the mark
+   around them: on 1 before, 0 after (gpu_selfcheck.c). */
+int janas_g_making_stuck(struct janas_gpu *g, char *err, size_t err_len);
+void janas_g_making_mark(struct janas_gpu *g, int on);
 /* Whether the check left the type out. */
 int janas_g_type_off(const struct janas_gpu *g, int type);
 /* Whether this driver rounds fma() once, as the CPU does: if not, the

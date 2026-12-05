@@ -1399,6 +1399,8 @@ static int take_options(int n, char **w, struct chat_opts *o, char *why,
         }
         if (strcmp(a, "--no-gpu") == 0) {
             *o->gpu = 0;
+            /* never opened, not opened and then set aside (issue #85) */
+            setenv("JANAS_GPU", "0", 0);
             continue;
         }
         if (strcmp(a, "--no-preload") == 0) {
