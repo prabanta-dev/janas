@@ -240,12 +240,15 @@ static void save(const struct janas_gpu *g, const char *key, int row, int mvd,
  * A start that never ended (issue #85: on a Radeon Vega under Windows a
  * product of the check never finished, and the process, holding the GPU's
  * work, could not be ended until a reboot). Before each product of the
- * check, and around the making of the shaders, a line in
- * gpu_selfcheck.running says what is under way; done, the file goes. The
- * next start that finds it on this device and driver writes down what
- * never ended in gpu_selfcheck - "stuck <key> type=<t>": the type to the
- * CPU, the GPU kept for the rest; "stuck <key> making": the GPU left out -
- * and says so. JANAS_GPU_RETRY=1 tries them again. A product that does not
+ * check a line in gpu_selfcheck.running says what is under way, and before
+ * each shader the driver makes one in gpu_making.running names it; done,
+ * the file goes. The next start that finds it on this device and driver
+ * writes down what never ended in gpu_selfcheck - "stuck <key> type=<t>":
+ * the type to the CPU, the GPU kept for the rest; "stuck <key> make=<id>":
+ * that shader not made again, its products with the CPU (the same issue: a
+ * start stopped while the driver made the shaders, 5 Dec 2026); "stuck
+ * <key> making", stopped between two shaders: the GPU left out - and says
+ * so. JANAS_GPU_RETRY=1 tries them again. A product that does not
  * end within JANAS_GPU_CHECK_WAIT_US microseconds (20 s) leaves the GPU out of
  * this start too, and is written down the same way.
  */
@@ -262,7 +265,7 @@ static int running_path(char *path, size_t len, int create, int making)
 static void running_write(const char *key, const char *what)
 {
     char path[512];
-    if (running_path(path, sizeof(path), 1, !strcmp(what, "making")) != 0)
+    if (running_path(path, sizeof(path), 1, !strncmp(what, "mak", 3)) != 0)
         return;
     FILE *f = fopen(path, "w");
     if (!f)
@@ -345,14 +348,44 @@ static void making_key(const struct janas_gpu *g, char *key, size_t len)
              g->driver_version, JANAS_VERSION);
 }
 
+/* the shaders written down as never made on key, into g */
+static void stuck_shaders(struct janas_gpu *g, const char *key)
+{
+    const char *re = getenv("JANAS_GPU_RETRY");
+    char path[512], line[512], k[200], w[96];
+    g->n_stuck_mk = 0;
+    if ((re && atoi(re) > 0) ||
+        janas_cache_dir(path, sizeof(path) - 32, 0) != 0)
+        return;
+    strcat(path, "/gpu_selfcheck");
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+    while (fgets(line, sizeof(line), f) && g->n_stuck_mk < 16)
+        if (sscanf(line, "stuck %199s make=%95s", k, w) == 2 &&
+            !strcmp(k, key) && !janas_g_make_skip(g, w))
+            snprintf(g->stuck_mk[g->n_stuck_mk++], sizeof(g->stuck_mk[0]), "%s",
+                     w);
+    fclose(f);
+}
+
 int janas_g_making_stuck(struct janas_gpu *g, char *err, size_t err_len)
 {
     char key[160], what[96];
     making_key(g, key, sizeof(key));
-    if (running_found(key, 1, what, sizeof(what)))
-        fprintf(stderr,
-                "gpu: the last start stopped while this driver made the "
-                "GPU's shaders, and never went on\n");
+    if (running_found(key, 1, what, sizeof(what))) {
+        if (!strncmp(what, "make=", 5))
+            fprintf(stderr,
+                    "gpu: the last start stopped while this driver made the "
+                    "shader %s, and never went on: it is not made again, its "
+                    "products go to the CPU (JANAS_GPU_RETRY=1 tries again)\n",
+                    what + 5);
+        else
+            fprintf(stderr,
+                    "gpu: the last start stopped while this driver made the "
+                    "GPU's shaders, and never went on\n");
+    }
+    stuck_shaders(g, key);
     if (!stuck_load(NULL, key))
         return 0;
     snprintf(err, err_len,
@@ -364,6 +397,7 @@ int janas_g_making_stuck(struct janas_gpu *g, char *err, size_t err_len)
 
 void janas_g_making_mark(struct janas_gpu *g, int on)
 {
+    g->making = on;
     if (!on) {
         running_clear(1);
         return;
@@ -371,6 +405,27 @@ void janas_g_making_mark(struct janas_gpu *g, int on)
     char key[160];
     making_key(g, key, sizeof(key));
     running_write(key, "making");
+}
+
+void janas_g_make_mark(struct janas_gpu *g, const char *id)
+{
+    char key[160], what[112];
+    if (!id && !g->making) {
+        running_clear(1);
+        return;
+    }
+    making_key(g, key, sizeof(key));
+    if (id)
+        snprintf(what, sizeof(what), "make=%s", id);
+    running_write(key, id ? what : "making");
+}
+
+int janas_g_make_skip(struct janas_gpu *g, const char *id)
+{
+    for (int i = 0; i < g->n_stuck_mk; i++)
+        if (!strcmp(g->stuck_mk[i], id))
+            return 1;
+    return 0;
 }
 
 int janas_g_type_off(const struct janas_gpu *g, int type)

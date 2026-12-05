@@ -453,11 +453,40 @@ VkResult janas_g_make_pipeline(struct janas_gpu *g, const uint32_t *code,
     return janas_g_make_pipeline_nv(g, code, bytes, sm, pipe, kind, g->nvg);
 }
 
+/* b32_matvec's kind k without its shader: its type with the CPU */
+static void b32_off(struct janas_gpu *g, uint32_t k)
+{
+    static const int type[N_B32] = {
+        JANAS_Q4_0, JANAS_IQ4_NL, JANAS_Q4_1,  JANAS_Q5_1,   JANAS_MXFP4,
+        JANAS_Q5_0, JANAS_Q2_0,   JANAS_NVFP4, JANAS_PTQ1_0, JANAS_PTQ1_P};
+    if (k < N_B32 && !janas_g_type_off(g, type[k]) && g->n_off < 16)
+        g->off_types[g->n_off++] = type[k];
+}
+
 static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
                               size_t bytes, VkShaderModule *sm,
                               VkPipeline *pipe, uint32_t kind, uint32_t nv,
                               uint32_t sg)
 {
+    /* the shader, its kind, vectors and subgroup: one a start before
+       stopped on while the driver made it is not made again (issue #85,
+       gpu_selfcheck.c), its products going to the CPU; the others named in
+       gpu_making.running while the driver makes them */
+    char id[96];
+    const char *name = janas_g_spv_name(code);
+    if (name)
+        snprintf(id, sizeof(id), "%s.k%u.nv%u.sg%u", name, kind, nv, sg);
+    else
+        snprintf(id, sizeof(id), "spv%zu.k%u.nv%u.sg%u", bytes, kind, nv, sg);
+    if (janas_g_make_skip(g, id)) {
+        fprintf(stderr,
+                "gpu: shader %s left out: this driver never finished making "
+                "it (JANAS_GPU_RETRY=1 tries again)\n",
+                id);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    janas_g_make_mark(g, id);
+    double t0 = now();
     /* the _xfma variant where the driver splits fma() (gpu_fma.c); made[]
        keeps code, the name janas_gpu_last_shader looks up */
     size_t mb = bytes;
@@ -467,8 +496,10 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
         .codeSize = mb,
         .pCode = mc};
     VkResult r = g->vkCreateShaderModule(g->dev, &smi, NULL, sm);
-    if (r != VK_SUCCESS)
+    if (r != VK_SUCCESS) {
+        janas_g_make_mark(g, NULL);
         return r;
+    }
     /* constant 2, the kind of a shader that serves several types (ignored
        by the others) */
     uint32_t spec[3] = {nv, sg, kind};
@@ -498,6 +529,11 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
         .layout = g->pl};
     r = g->vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &cpi, NULL,
                                     pipe);
+    janas_g_make_mark(g, NULL);
+    /* a driver slow to make one (a shader stuck, or only slow?) */
+    if (now() - t0 > 5.0)
+        fprintf(stderr, "gpu: this driver took %.1f s to make shader %s\n",
+                now() - t0, id);
     if (r == VK_SUCCESS && g->n_made < MAX_MADE)
         g->made[g->n_made++] = (struct made){
             .p = *pipe, .code = code, .nv = nv, .sg = sg, .kind = kind};
@@ -1005,6 +1041,12 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
             if ((r = janas_g_make_pipeline_nv(g, one[i].code, one[i].bytes,
                                               &g->pm1[i], &g->pp1[i],
                                               one[i].kind, 1)) != VK_SUCCESS) {
+                /* b32_matvec's kinds: that type with the CPU */
+                g->pp1[i] = VK_NULL_HANDLE;
+                if (one[i].code == janas_spv_b32_matvec) {
+                    b32_off(g, one[i].kind);
+                    continue;
+                }
                 set_err(err, err_len, "cannot create the shaders", r);
                 goto fail;
             }
@@ -1096,12 +1138,13 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
             goto fail;
         }
     }
+    /* without one, its type with the CPU */
     for (uint32_t k = 0; k < N_B32; k++)
-        if ((r = janas_g_make_pipeline(
-                 g, janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec),
-                 &g->sm32[k], &g->pipe32[k], k)) != VK_SUCCESS) {
-            set_err(err, err_len, "cannot create the shaders", r);
-            goto fail;
+        if (janas_g_make_pipeline(g, janas_spv_b32_matvec,
+                                  sizeof(janas_spv_b32_matvec), &g->sm32[k],
+                                  &g->pipe32[k], k) != VK_SUCCESS) {
+            g->pipe32[k] = VK_NULL_HANDLE;
+            b32_off(g, k);
         }
     janas_g_making_mark(g, 0);
     pthread_mutex_init(&g->qlock, NULL);
@@ -1489,6 +1532,14 @@ static const struct {
 #undef N
 };
 
+const char *janas_g_spv_name(const uint32_t *code)
+{
+    for (size_t k = 0; k < sizeof(spv_names) / sizeof(*spv_names); k++)
+        if (spv_names[k].code == code)
+            return spv_names[k].name;
+    return NULL;
+}
+
 size_t janas_gpu_last_shader(const struct janas_gpu *g, char *buf, size_t len)
 {
     if (g && g->cuda)
@@ -1496,10 +1547,9 @@ size_t janas_gpu_last_shader(const struct janas_gpu *g, char *buf, size_t len)
     buf[0] = 0;
     for (int i = 0; i < g->n_made; i++)
         if (g->made[i].p == g->last_pipe) {
-            const char *name = "a shader";
-            for (size_t k = 0; k < sizeof(spv_names) / sizeof(*spv_names); k++)
-                if (spv_names[k].code == g->made[i].code)
-                    name = spv_names[k].name;
+            const char *name = janas_g_spv_name(g->made[i].code);
+            if (!name)
+                name = "a shader";
             int n = snprintf(buf, len, "%s NV %u SG %u", name, g->made[i].nv,
                              g->made[i].sg);
             if (g->made[i].kind && n > 0 && (size_t)n < len)

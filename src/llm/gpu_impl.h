@@ -326,6 +326,11 @@ struct janas_gpu {
        got wrong whatever the shader, and a line for the user */
     int off_types[16], n_off;
     char check_note[256];
+    /* the shaders this driver never finished making (gpu_selfcheck.c,
+       "stuck <key> make=<id>"): not made again, their products with the
+       CPU; making 1 while vk_create makes its shaders */
+    char stuck_mk[16][96];
+    int n_stuck_mk, making;
     /* gpu_fma.c: shaders with float64 (shaderFloat64), and the _xfma
        variants taken because this driver splits fma() */
     int has_f64, xfma;
@@ -339,6 +344,12 @@ void janas_g_selfcheck(struct janas_gpu *g);
    around them: on 1 before, 0 after (gpu_selfcheck.c). */
 int janas_g_making_stuck(struct janas_gpu *g, char *err, size_t err_len);
 void janas_g_making_mark(struct janas_gpu *g, int on);
+/* Each shader's making: id written down before the driver is asked (NULL:
+   done), and whether a start before stopped making it. */
+void janas_g_make_mark(struct janas_gpu *g, const char *id);
+int janas_g_make_skip(struct janas_gpu *g, const char *id);
+/* A shader's name from its SPIR-V, NULL if not in the table. */
+const char *janas_g_spv_name(const uint32_t *code);
 /* Whether the check left the type out. */
 int janas_g_type_off(const struct janas_gpu *g, int type);
 /* Whether this driver rounds fma() once, as the CPU does: if not, the
