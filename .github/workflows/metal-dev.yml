@@ -72,3 +72,42 @@ jobs:
       - name: janas-bench, the products alone (gpu_metal.m)
         if: always()
         run: JANAS_GPU=1 JANAS_GPU_METAL=kernels timeout 900 bin/arm64-darwin/janas-bench qwen3-0.6b --rounds 1 --no-mtp --prompt-on gpu --reply-on gpu
+
+      - name: Brebus.app, opened, its window on the screen
+        if: always()
+        run: |
+          set +e
+          bash dist/pack.sh darwin arm64 >/dev/null 2>&1; ls -la janas-macos-arm64.tar.gz
+          rm -rf m && mkdir -p m && tar -xzf janas-macos-arm64.tar.gz -C m
+          APP=Brebus.app
+          rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp -a m/janas/. "$APP/Contents/MacOS/"
+          cp src/brebus/icons/brebus.icns "$APP/Contents/Resources/brebus.icns"
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Brebus</string>
+            <key>CFBundleIdentifier</key><string>dev.prabanta.brebus</string>
+            <key>CFBundleExecutable</key><string>brebus</string>
+            <key>CFBundleIconFile</key><string>brebus</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          open -n "$APP"; sleep 40
+          curl -s -o /dev/null -w "the page: HTTP %{http_code}\n" http://127.0.0.1:41414/
+          screencapture -x brebus-window.png; echo "screenshot: $?"
+          ps -ax -o pid,etime,command | grep -i "[b]rebus" | head
+          mkdir -p shots && cp brebus-window.png shots/ 2>/dev/null
+          ls ~/Library/Logs 2>/dev/null | head
+
+      - name: The screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: brebus-macos
+          path: shots/
