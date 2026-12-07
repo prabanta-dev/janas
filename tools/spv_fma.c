@@ -4,7 +4,9 @@
  * spv_fma.c - a shader's SPIR-V with every fma() decorated NoContraction,
  * written as the C array build.sh includes (glslangValidator --vn's form).
  *
- * Usage: spv_fma <in.spv> <array name> <out.h>
+ * Usage: spv_fma <in.spv> <array name> <out.h> [<out.spv>]
+ * With out.spv the same words are written there too, as SPIR-V, for
+ * SPIRV-Cross to turn into Metal's language on macOS (vk_metal.m).
  *
  * GLSL.std.450's Fma may be done as a multiply and an add, two roundings,
  * unless it is decorated NoContraction; glslang decorates a precise
@@ -38,8 +40,9 @@ enum {
 
 int main(int argc, char **argv)
 {
-    if (argc != 4) {
-        fprintf(stderr, "usage: spv_fma <in.spv> <array name> <out.h>\n");
+    if (argc != 4 && argc != 5) {
+        fprintf(stderr,
+                "usage: spv_fma <in.spv> <array name> <out.h> [<out.spv>]\n");
         return 2;
     }
     FILE *f = fopen(argv[1], "rb");
@@ -89,6 +92,11 @@ int main(int argc, char **argv)
         return 1;
     }
     FILE *o = fopen(argv[3], "w");
+    FILE *ob = argc == 5 ? fopen(argv[4], "wb") : NULL;
+    if (argc == 5 && !ob) {
+        perror(argv[4]);
+        return 1;
+    }
     if (!o) {
         perror(argv[3]);
         return 1;
@@ -98,7 +106,13 @@ int main(int argc, char **argv)
             "NoContraction (spv_fma) */\nconst uint32_t %s[] = {\n",
             argv[1], nf, argv[2]);
     size_t col = 0;
-#define PUT(x) fprintf(o, "%s0x%08x,", col++ % 8 ? "" : "\n\t", (unsigned)(x))
+#define PUT(x)                                                                 \
+    do {                                                                       \
+        uint32_t x_ = (x);                                                     \
+        fprintf(o, "%s0x%08x,", col++ % 8 ? "" : "\n\t", (unsigned)x_);        \
+        if (ob)                                                                \
+            fwrite(&x_, 4, 1, ob);                                             \
+    } while (0)
     for (size_t i = 0; i < n; i++) {
         if (i == types)
             for (uint32_t k = 0; k < nf; k++)
@@ -113,6 +127,10 @@ int main(int argc, char **argv)
     fprintf(o, "\n};\n");
     if (fclose(o) != 0) {
         perror(argv[3]);
+        return 1;
+    }
+    if (ob && fclose(ob) != 0) {
+        perror(argv[4]);
         return 1;
     }
     free(w);

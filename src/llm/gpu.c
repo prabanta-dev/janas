@@ -17,6 +17,9 @@
 #include <time.h>
 
 #if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
+#if defined(__APPLE__)
+#include "vk_metal.h" /* Vulkan's calls on Metal */
+#endif
 
 #include "gpu_impl.h"
 
@@ -646,7 +649,19 @@ struct janas_gpu *janas_gpu_create(char *err, size_t err_len)
         snprintf(err, err_len, "JANAS_GPU_API=%.40s: on macOS only metal", api);
         return NULL;
     }
-    (void)vk_create;
+    /* Metal: gpu.c's own work through vk_metal.m's Vulkan calls (the
+       products, the prompt's tiles, the experts, the whole token), else
+       the products alone through gpu_metal.m; JANAS_GPU_METAL=kernels
+       takes gpu_metal.m's */
+    const char *how = getenv("JANAS_GPU_METAL");
+    if (janas_vkm_shaders() > 0 && !(how && !strcmp(how, "kernels"))) {
+        char e1[256];
+        struct janas_gpu *gv = vk_create(e1, sizeof e1);
+        if (gv)
+            return gv;
+        fprintf(stderr, "gpu: Metal through vk_metal: %s; the products alone\n",
+                e1);
+    }
     return drv_create(0, err, err_len); /* Metal (gpu_metal.m) */
 #else
     if (api && !strcmp(api, "metal")) {
@@ -695,6 +710,11 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
         return NULL;
     }
 
+#if defined(__APPLE__)
+    /* Apple's Metal, with Vulkan's calls (vk_metal.m): no loader */
+    g->lib = NULL;
+    g->gipa = (PFN_vkGetInstanceProcAddr)janas_vkm_gipa;
+#else
 #ifdef _WIN32
 #define VULKAN_LOADER "vulkan-1.dll"
 #else
@@ -707,6 +727,7 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
         return NULL;
     }
     g->gipa = (PFN_vkGetInstanceProcAddr)dlsym(g->lib, "vkGetInstanceProcAddr");
+#endif
     PFN_vkCreateInstance create_instance =
         g->gipa ? (PFN_vkCreateInstance)g->gipa(NULL, "vkCreateInstance")
                 : NULL;
@@ -719,7 +740,8 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
     if (!create_instance ||
         (r = create_instance(&ici, NULL, &g->inst)) != VK_SUCCESS) {
         snprintf(err, err_len, "no Vulkan instance");
-        dlclose(g->lib);
+        if (g->lib)
+            dlclose(g->lib);
         free(g);
         return NULL;
     }

@@ -1,6 +1,6 @@
 # Brebus
 
-Brebus is Janas's app: the models of your computer, a chat with them and a server for other programs, in a window of its own. Nothing leaves the computer unless you ask it to: the models run on it, your chats and documents stay on it. It runs on Linux and Windows; macOS is not supported yet.
+Brebus is Janas's app: the models of your computer, a chat with them and a server for other programs, in a window of its own. Nothing leaves the computer unless you ask it to: the models run on it, your chats and documents stay on it. It runs on Linux, Windows and macOS.
 
 ![Brebus: a chat with Qwen3.5-9B, which made a page of a monthly budget, a doughnut chart and a table of the amounts, open beside the chat as an artifact](img/brebus.png)
 
@@ -46,6 +46,12 @@ x86-64: Ubuntu 22.04, Debian 12 and later. 64-bit ARM, the same systems: [`brebu
 - **Without installing**, [`brebus-linux-x86_64.tar.gz`](https://github.com/prabanta-dev/brebus/releases/latest/download/brebus-linux-x86_64.tar.gz), or Janas's [`janas-linux-x86_64.tar.gz`](https://github.com/prabanta-dev/janas/releases/latest/download/janas-linux-x86_64.tar.gz): unpack it and start `./brebus`; `./brebus --install-desktop` puts it in the desktop's menu, with its icon, for you (`~/.local/share/applications`).
 
 The window is WebKitGTK's (`libwebkit2gtk-4.1-0` on Debian and Ubuntu, `webkit2gtk4.1` with .rpm packages, `webkit2gtk-4.1` on Arch: the packages recommend it), loaded when Brebus starts. Where it is missing, or there is no display, Brebus opens its page in the browser. Before removing a package, turn off *Start Brebus in the background* (Settings) if you turned it on: its entry is in your home, which a package does not touch.
+
+### macOS
+
+macOS 14 and later on Apple Silicon. [`brebus-macos-arm64.zip`](https://github.com/prabanta-dev/brebus/releases/latest/download/brebus-macos-arm64.zip): unzip it and move `Brebus.app` into *Applications*. It is not signed by Apple yet, so macOS stops it the first time: in a terminal, `xattr -dr com.apple.quarantine /Applications/Brebus.app`, or start it, then *System Settings › Privacy & Security › Open Anyway*. Or Janas's [`janas-macos-arm64.tar.gz`](https://github.com/prabanta-dev/janas/releases/latest/download/janas-macos-arm64.tar.gz), unpacked, then `./brebus` in its folder.
+
+The window is WebKit's, the engine of Safari that macOS carries. Opened so far on GitHub's Macs (a virtual machine), not yet on a real Mac's screen.
 
 ### Updates
 

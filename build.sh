@@ -365,11 +365,15 @@ if [ -n "$GLSLANG" ]; then
         [ -f "$comp" ] || continue
         name=$(basename "${comp%.comp}")
         out="$SPV/$name.h"
-        if [ ! -f "$out" ] || [ "$comp" -nt "$out" ] || [ "$SPV_FMA" -nt "$out" ]; then
+        # macOS: the same words as SPIR-V too, for SPIRV-Cross (below)
+        fspv=()
+        [ "$OS" = darwin ] && fspv=("$SPV/$name.fma.spv")
+        if [ ! -f "$out" ] || [ "$comp" -nt "$out" ] || [ "$SPV_FMA" -nt "$out" ] ||
+            { [ "$OS" = darwin ] && [ ! -f "$SPV/$name.fma.spv" ]; }; then
             echo "SPV $comp"
             if ! glslangValidator -V --target-env vulkan1.3 \
                 "$comp" -o "$SPV/$name.spv" >/dev/null ||
-                ! "$SPV_FMA" "$SPV/$name.spv" "janas_spv_$name" "$out"; then
+                ! "$SPV_FMA" "$SPV/$name.spv" "janas_spv_$name" "$out" "${fspv[@]}"; then
                 rm -f "$out"
                 GLSLANG=""
                 GPU_MISSING="${GPU_MISSING:+$GPU_MISSING and }a glslangValidator that compiles $comp"
@@ -425,6 +429,39 @@ if [ -n "$GLSLANG" ]; then
         rm -f "$SPV/xfma_table.h.new"
     else
         mv "$SPV/xfma_table.h.new" "$SPV/xfma_table.h"
+    fi
+fi
+# macOS: every shader in Metal's language, made by SPIRV-Cross from the
+# words gpu.c holds, in one table for src/llm/vk_metal.m (by
+# tools/msl_table.c, built with HOSTCC); without SPIRV-Cross Metal gets only
+# the products (src/llm/gpu_metal.m)
+if [ "$OS" = darwin ] && [ -n "$GLSLANG" ] && [ -z "$GPU_MISSING" ]; then
+    if command -v spirv-cross >/dev/null 2>&1; then
+        MSL_TABLE="$SPV/msl_table"
+        if [ ! -x "$MSL_TABLE" ] || [ tools/msl_table.c -nt "$MSL_TABLE" ]; then
+            "${HOSTCC:-cc}" -O2 -o "$MSL_TABLE" tools/msl_table.c || exit 1
+        fi
+        msl_args=()
+        msl_new=0
+        for comp in src/*/shaders/*.comp; do
+            [ -f "$comp" ] || continue
+            name=$(basename "${comp%.comp}")
+            if [ ! -f "$SPV/$name.metal" ] ||
+                [ "$SPV/$name.fma.spv" -nt "$SPV/$name.metal" ]; then
+                echo "MSL $comp"
+                spirv-cross "$SPV/$name.fma.spv" --msl --msl-version 30100 \
+                    --output "$SPV/$name.metal" || exit 1
+                msl_new=1
+            fi
+            msl_args+=("$name" "$SPV/$name.fma.spv" "$SPV/$name.metal")
+        done
+        if [ "$msl_new" = 1 ] || [ ! -f "$SPV/vk_metal_msl.h" ] ||
+            [ "$MSL_TABLE" -nt "$SPV/vk_metal_msl.h" ]; then
+            "$MSL_TABLE" "$SPV/vk_metal_msl.h" "${msl_args[@]}" || exit 1
+        fi
+        CFLAGS+=(-DJANAS_VKM_MSL)
+    else
+        echo "note: Metal gets only the products: the rest needs SPIRV-Cross (brew install spirv-cross)"
     fi
 fi
 [ -z "$GPU_MISSING" ] ||
