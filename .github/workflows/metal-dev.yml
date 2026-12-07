@@ -56,9 +56,9 @@ jobs:
           for m in qwen3-0.6b qwen3.5-0.8b; do
             f=$(find ~/.local/share/janas/models -name "$m*.jns" ! -name '*mtp*' | head -1)
             echo "== $m: $f"
-            LLM_GEN_DUMP=cpu.int32 JANAS_GPU=0 timeout 600 bin/arm64-darwin/llm_gen "$f" prompt.int32 256 64 4 2>prompt.int32 256 64 0 2>&11 | tail -3
+            LLM_GEN_DUMP=cpu.int32 JANAS_GPU=0 timeout 600 bin/arm64-darwin/llm_gen "$f" prompt.int32 256 64 4 2>&1 | tail -3
             LLM_GEN_DUMP=gpu.int32 JANAS_GPU=1 JANAS_GPU_VERBOSE=1 JANAS_PROMPT_ON=gpu JANAS_REPLY_ON=gpu \
-              timeout 600 bin/arm64-darwin/llm_gen "$f" prompt.int32 256 64 4 2>prompt.int32 256 64 0 2>&11 | grep -v "^gpu share" | tail -12
+              timeout 600 bin/arm64-darwin/llm_gen "$f" prompt.int32 256 64 4 2>&1 | grep -v "^gpu share" | tail -12
             python3 -c "
           import struct
           a=open('cpu.int32','rb').read(); b=open('gpu.int32','rb').read()
