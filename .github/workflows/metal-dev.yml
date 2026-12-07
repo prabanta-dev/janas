@@ -2,8 +2,9 @@
 # Copyright (C) 2026 Maurizio Cammalleri
 #
 # The port to Metal, while it is being written (port/metal only, not to be
-# merged): a real model on GitHub's Mac with Apple's GPU, the engine's own
-# choices of devices told by janas-bench. Run by a push to port/metal.
+# merged). Now: the probe before vk_metal.m - Metal 3's buffer addresses on
+# GitHub's Mac, every shader through SPIRV-Cross into MSL and Metal's
+# compiler, silu_mul run with its buffers' addresses against the CPU.
 name: metal-dev
 
 on:
@@ -11,31 +12,39 @@ on:
     branches: ['port/metal']
 
 jobs:
-  model:
+  probe:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
-      - name: bash 4, GNU's tools, the GPU's headers
+      - name: glslang and SPIRV-Cross
+        run: |
+          brew install glslang spirv-cross
+          glslangValidator --version | head -1
+          spirv-cross --help 2>&1 | head -1 || true
+
+      - name: The shaders in MSL
         run: |
           set -euo pipefail
-          brew install bash coreutils gnu-sed findutils gawk grep glslang vulkan-headers
-          P=$(brew --prefix)
-          for d in coreutils gnu-sed findutils gawk grep; do
-            echo "$P/opt/$d/libexec/gnubin" >> "$GITHUB_PATH"
+          mkdir -p msl
+          cc -O2 -o spv_fma tools/spv_fma.c
+          for c in src/llm/shaders/*.comp; do
+            n=$(basename "${c%.comp}")
+            glslangValidator -V --target-env vulkan1.3 "$c" -o "msl/$n.spv" >/dev/null
+            spirv-cross "msl/$n.spv" --msl --msl-version 30100 --output "msl/$n.metal"
           done
-          echo "$P/bin" >> "$GITHUB_PATH"
-          echo "CPATH=$P/include" >> "$GITHUB_ENV"
+          ls msl/*.metal | wc -l
 
-      - name: Build
-        run: bash ./build.sh release build
+      - name: Probe
+        run: |
+          set -euo pipefail
+          clang -O2 -fobjc-arc -o probe .github/metal-probe/probe.m -framework Metal -framework Foundation
+          ./probe msl/silu_mul.metal $(ls msl/*.metal | grep -v silu_mul)
 
-      - name: Qwen3-0.6B
-        run: bin/arm64-darwin/janas-get qwen3-0.6b </dev/null
-
-      - name: janas-bench, the GPU allowed
-        run: JANAS_GPU=1 bin/arm64-darwin/janas-bench qwen3-0.6b --rounds 1 --no-mtp
-
-      - name: janas-bench, the prompt on the GPU
-        run: JANAS_GPU=1 bin/arm64-darwin/janas-bench qwen3-0.6b --rounds 1 --no-mtp --prompt-on gpu --reply-on gpu
+      - name: The MSL
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: msl
+          path: msl/*.metal
