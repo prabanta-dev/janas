@@ -53,18 +53,20 @@ jobs:
           set +e
           bin/arm64-darwin/janas-get qwen3.5-0.8b </dev/null >/dev/null
           python3 -c "import struct,sys; sys.stdout.buffer.write(struct.pack('<300i', *[(i*7919+13)%30000+100 for i in range(300)]))" > prompt.int32
-          for m in qwen3-0.6b qwen3.5-0.8b; do
+          for run in qwen3-0.6b qwen3.5-0.8b qwen3-0.6b:exact; do
+            m=${run%%:*}
+            fp=(); [ "${run#*:}" = exact ] && fp=(JANAS_GPU_FAST_PROMPT=0)
             f=$(find ~/.local/share/janas/models -name "$m*.jns" ! -name '*mtp*' | head -1)
             echo "== $m: $f"
             LLM_GEN_DUMP=cpu.int32 JANAS_GPU=0 timeout 600 bin/arm64-darwin/llm_gen "$f" prompt.int32 256 64 4 2>&1 | tail -3
-            LLM_GEN_DUMP=gpu.int32 JANAS_GPU=1 JANAS_GPU_VERBOSE=1 JANAS_PROMPT_ON=gpu JANAS_REPLY_ON=gpu \
+            LLM_GEN_DUMP=gpu.int32 env "${fp[@]}" JANAS_GPU=1 JANAS_GPU_VERBOSE=1 JANAS_PROMPT_ON=gpu JANAS_REPLY_ON=gpu \
               timeout 600 bin/arm64-darwin/llm_gen "$f" prompt.int32 256 64 4 2>&1 | grep -v "^gpu share" | tail -12
             python3 -c "
           import struct
           a=open('cpu.int32','rb').read(); b=open('gpu.int32','rb').read()
           x=struct.unpack('<%di'%(len(a)//4),a); y=struct.unpack('<%di'%(len(b)//4),b)
           n=next((i for i,(p,q) in enumerate(zip(x,y)) if p!=q), min(len(x),len(y)))
-          print('$m: the GPU wrote the CPU\'s tokens for', n, 'of', len(x))"
+          print('$run: the GPU wrote the CPU\'s tokens for', n, 'of', len(x)); print('  cpu', x[:12]); print('  gpu', y[:12])"
           done
 
       - name: janas-bench, the products alone (gpu_metal.m)
