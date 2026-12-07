@@ -33,7 +33,11 @@ jobs:
         run: bash ./build.sh release build
 
       - name: The suite
-        run: bash ./build.sh release test 2>&1 | tail -25
+        run: |
+          set +e
+          bash ./build.sh release test > suite.log 2>&1; rc=$?
+          grep -E "FAIL|failures" suite.log; grep -c ": ok$" suite.log; tail -5 suite.log
+          exit $rc
 
       - name: gpu_check through vk_metal
         run: JANAS_GPU=1 JANAS_GPU_VERBOSE=1 timeout 1500 bin/arm64-darwin/gpu_check 2>&1 | tail -60
