@@ -323,7 +323,7 @@ jobs:
       - name: bash 4 and GNU's tools
         run: |
           set -euo pipefail
-          brew install bash coreutils gnu-sed findutils gawk grep glslang vulkan-headers
+          brew install bash coreutils gnu-sed findutils gawk grep glslang spirv-cross vulkan-headers
           P=$(brew --prefix)
           for d in coreutils gnu-sed findutils gawk grep; do
             echo "$P/opt/$d/libexec/gnubin" >> "$GITHUB_PATH"

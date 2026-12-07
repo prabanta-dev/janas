@@ -2,9 +2,9 @@
 # Copyright (C) 2026 Maurizio Cammalleri
 #
 # The port to Metal, while it is being written (port/metal only, not to be
-# merged). Now: the probe before vk_metal.m - Metal 3's buffer addresses on
-# GitHub's Mac, every shader through SPIRV-Cross into MSL and Metal's
-# compiler, silu_mul run with its buffers' addresses against the CPU.
+# merged): vk_metal.m, gpu.c's Vulkan calls on Metal, checked on GitHub's
+# Mac - the products bit for bit against the CPU (gpu_check), the prompt's
+# tiles (gpu_fast_check), then a real model with the GPU.
 name: metal-dev
 
 on:
@@ -12,39 +12,41 @@ on:
     branches: ['port/metal']
 
 jobs:
-  probe:
+  metal:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
 
-      - name: glslang and SPIRV-Cross
-        run: |
-          brew install glslang spirv-cross
-          glslangValidator --version | head -1
-          spirv-cross --help 2>&1 | head -1 || true
-
-      - name: The shaders in MSL
+      - name: bash 4, GNU's tools, the GPU's tools and headers
         run: |
           set -euo pipefail
-          mkdir -p msl
-          cc -O2 -o spv_fma tools/spv_fma.c
-          for c in src/llm/shaders/*.comp; do
-            n=$(basename "${c%.comp}")
-            glslangValidator -V --target-env vulkan1.3 "$c" -o "msl/$n.spv" >/dev/null
-            spirv-cross "msl/$n.spv" --msl --msl-version 30100 --output "msl/$n.metal"
+          brew install bash coreutils gnu-sed findutils gawk grep glslang spirv-cross vulkan-headers
+          P=$(brew --prefix)
+          for d in coreutils gnu-sed findutils gawk grep; do
+            echo "$P/opt/$d/libexec/gnubin" >> "$GITHUB_PATH"
           done
-          ls msl/*.metal | wc -l
+          echo "$P/bin" >> "$GITHUB_PATH"
+          echo "CPATH=$P/include" >> "$GITHUB_ENV"
 
-      - name: Probe
-        run: |
-          set -euo pipefail
-          clang -O2 -fobjc-arc -o probe .github/metal-probe/probe.m -framework Metal -framework Foundation
-          ./probe msl/silu_mul.metal $(ls msl/*.metal | grep -v silu_mul)
+      - name: Build
+        run: bash ./build.sh release build
 
-      - name: The MSL
+      - name: gpu_check through vk_metal
+        run: JANAS_GPU=1 JANAS_GPU_VERBOSE=1 timeout 1500 bin/arm64-darwin/gpu_check 2>&1 | tail -60
+
+      - name: gpu_fast_check through vk_metal
         if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: msl
-          path: msl/*.metal
+        run: JANAS_GPU=1 timeout 900 bin/arm64-darwin/gpu_fast_check 2>&1 | tail -40
+
+      - name: Qwen3-0.6B
+        if: always()
+        run: bin/arm64-darwin/janas-get qwen3-0.6b </dev/null
+
+      - name: janas-bench, the prompt and the reply on the GPU
+        if: always()
+        run: JANAS_GPU=1 timeout 900 bin/arm64-darwin/janas-bench qwen3-0.6b --rounds 1 --no-mtp --prompt-on gpu --reply-on gpu
+
+      - name: janas-bench, the products alone (gpu_metal.m)
+        if: always()
+        run: JANAS_GPU=1 JANAS_GPU_METAL=kernels timeout 900 bin/arm64-darwin/janas-bench qwen3-0.6b --rounds 1 --no-mtp --prompt-on gpu --reply-on gpu
