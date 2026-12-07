@@ -674,10 +674,17 @@ static VkResult make_pipeline(struct vkm_device *d,
         id<MTLDevice> dev = OBJ(d->dev);
         MTLCompileOptions *o = [MTLCompileOptions new];
         o.languageVersion = MTLLanguageVersion3_1;
+        /* no fast math, no operations fused by the compiler (the shaders'
+           fma() are their own) */
         if (@available(macOS 15.0, *))
             o.mathMode = MTLMathModeSafe;
-        else
+        else {
+            /* macOS 14's way, deprecated after it */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
             o.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
         NSMutableDictionary *macros = [NSMutableDictionary dictionary];
         MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
         for (uint32_t i = 0; si && i < si->mapEntryCount; i++) {
