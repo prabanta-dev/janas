@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "attention.h"
 #include "common/aligned.h"
 #include "common/pool.h"
 #include "jmath.h"
@@ -582,6 +583,121 @@ static void q_run(struct qsa_query *t)
         }
 }
 
+/*
+ * A prompt's tokens past their budget on the dense
+ * attention's sixteen-bit kernels (attention.c janas_attn_scores16 and
+ * _values16), run by run of contiguous positions - each chosen block is
+ * ix_ratio of them, and neighbours often chosen together: the query and the
+ * weights to sixteen bits as the dense attention has them before its budget,
+ * the sums exact integer ones, where q_run converts every key and value to
+ * floats and multiplies them one by one. Eight-bit keys and values only.
+ * On Qwen4-35B-A3B at four bits, CPU only, a prompt's blocks past the
+ * budget took 13.7 ms a token instead of 15.3 (13.0 before it), and over
+ * 4,600 tokens the most likely token was llama.cpp's (Q8_0) as often
+ * either way: 86.6% of the 2,552 positions past the budget, 67 right with
+ * one only and 67 with the other (6 Dec 2026).
+ * Whether here: the way the dense attention takes at this position
+ * (janas_attn_int16_at) - the user's (JANAS_ATTN=float or int16), or what
+ * the engine measured on this machine - so that one choice, asked or
+ * measured, holds for both; JANAS_QSA_INT16=0 or 1 for this attention
+ * alone. qsa_k16: whether the kernels run here at all.
+ */
+static int qsa_k16(const struct janas_llm_model *m)
+{
+    return !m->kv16 && janas_attn_k16();
+}
+
+static int qsa_int16_at(const struct janas_llm_model *m, uint32_t pos)
+{
+    static int v = -2;
+    if (v == -2) {
+        const char *e = getenv("JANAS_QSA_INT16");
+        v = e && *e ? atoi(e) > 0 : -1;
+    }
+    if (!qsa_k16(m))
+        return 0;
+    return v >= 0 ? v : janas_attn_int16_at(m->attn, pos, 2);
+}
+
+/* the end of the run of contiguous positions from i (at most lim long) */
+static uint32_t run_end(const struct qsa_query *t, uint32_t i, uint32_t lim)
+{
+    uint32_t j = i + 1;
+    while (j < t->n_pos && j - i < lim && t->pos[j] == t->pos[j - 1] + 1)
+        j++;
+    return j;
+}
+
+/* one token as q_run, on the sixteen-bit kernels: qi and qs its query heads
+   at sixteen bits, wb rep rows of JANAS_ATTN_K16_ROWS floats */
+static void q_run16(struct qsa_query *t, int16_t *qi, float *qs, float *wb)
+{
+    const struct janas_llm_model *m = t->m;
+    const struct layer *ly = t->ly;
+    uint32_t hd = ly->hd, nkv = ly->n_kv, nh = m->n_head, rep = nh / nkv,
+             np = t->n_pos;
+    float scale = 1.0f / sqrtf((float)hd);
+    for (uint32_t h = 0; h < nh; h++)
+        janas_attn_q16(t->q + (size_t)h * hd, hd, qi + (size_t)h * hd, &qs[h]);
+    for (uint32_t g = 0; g < nkv; g++) {
+        size_t row = (size_t)g * m->kv_cap[ly->slot];
+        const int8_t *K = m->cur->kcache + m->kv_off[ly->slot] + row * hd;
+        const float *ks = m->cur->kscale + m->ks_off[ly->slot] + row;
+        for (uint32_t i = 0, j; i < np; i = j) {
+            j = run_end(t, i, np);
+            uint32_t p0 = t->pos[i];
+            for (uint32_t r0 = 0, step; r0 < rep; r0 += step) {
+                step = rep - r0 >= 8   ? 8
+                       : rep - r0 >= 4 ? 4
+                       : rep - r0 >= 2 ? 2
+                                       : 1;
+                const int16_t *q[8];
+                float qv[8], *sc[8];
+                for (uint32_t s = 0; s < step; s++) {
+                    uint32_t h = g * rep + r0 + s;
+                    q[s] = qi + (size_t)h * hd;
+                    qv[s] = qs[h];
+                    sc[s] = t->sc + (size_t)h * np + i;
+                }
+                janas_attn_scores16(q, qv, K + (size_t)p0 * hd, ks + p0, j - i,
+                                    hd, scale, sc, (int)step);
+            }
+        }
+    }
+    for (uint32_t h = 0; h < nh; h++)
+        q_softmax(t, h);
+    memset(t->out, 0, (size_t)nh * hd * sizeof(float));
+    for (uint32_t g = 0; g < nkv; g++) {
+        const int8_t *V = m->cur->vcache + m->kv_off[ly->slot] +
+                          (size_t)g * m->kv_cap[ly->slot] * hd;
+        for (uint32_t i = 0, j; i < np; i = j) {
+            j = run_end(t, i, JANAS_ATTN_K16_ROWS);
+            uint32_t p0 = t->pos[i], nt = j - i;
+            for (uint32_t r0 = 0, step; r0 < rep; r0 += step) {
+                step = rep - r0 >= 8   ? 8
+                       : rep - r0 >= 4 ? 4
+                       : rep - r0 >= 2 ? 2
+                                       : 1;
+                float *w[8], *po[8];
+                for (uint32_t s = 0; s < step; s++) {
+                    uint32_t h = g * rep + r0 + s;
+                    w[s] = wb + (size_t)s * JANAS_ATTN_K16_ROWS;
+                    memcpy(w[s], t->sc + (size_t)h * np + i,
+                           nt * sizeof(float));
+                    po[s] = t->part + (size_t)s * hd;
+                }
+                janas_attn_values16(w, V + (size_t)p0 * hd, nt, hd, po,
+                                    (int)step);
+                for (uint32_t s = 0; s < step; s++) {
+                    float *o = t->out + (size_t)(g * rep + r0 + s) * hd;
+                    for (uint32_t e = 0; e < hd; e++)
+                        o[e] += po[s][e];
+                }
+            }
+        }
+    }
+}
+
 /* the positions token p attends to past its budget, into pos (the blocks
    chosen by score, then the tail); their count */
 static uint32_t q_positions(const struct janas_llm_model *m, uint32_t p,
@@ -632,7 +748,10 @@ static void q_block_worker(void *arg, int tid, int n_threads)
                               .part = s->part,
                               .sum = s->sum};
         t.n_pos = q_positions(m, p, s->score, s->tmp, s->pos);
-        q_run(&t);
+        if (s->qi && qsa_int16_at(m, p))
+            q_run16(&t, s->qi, s->qs, s->wb);
+        else
+            q_run(&t);
     }
 }
 
@@ -646,6 +765,9 @@ static void scratch_free(struct janas_llm_model *m)
         free(s[i].sc);
         free(s[i].sum);
         free(s[i].part);
+        free(s[i].qi);
+        free(s[i].qs);
+        free(s[i].wb);
     }
     free(s);
     m->ix_scr = NULL;
@@ -673,8 +795,13 @@ static int q_scratch(struct janas_llm_model *m)
         s[i].sc = malloc(m->n_head * np * sizeof(float));
         s[i].sum = malloc(m->n_head * sizeof(double));
         s[i].part = malloc((size_t)m->n_head * m->head_dim * sizeof(float));
+        if (qsa_k16(m)) {
+            s[i].qi = malloc((size_t)m->n_head * m->head_dim * sizeof(int16_t));
+            s[i].qs = malloc(m->n_head * sizeof(float));
+            s[i].wb = malloc((size_t)8 * JANAS_ATTN_K16_ROWS * sizeof(float));
+        }
         if (!s[i].score || !s[i].tmp || !s[i].pos || !s[i].sc || !s[i].sum ||
-            !s[i].part) {
+            !s[i].part || (qsa_k16(m) && (!s[i].qi || !s[i].qs || !s[i].wb))) {
             m->ix_nscr = i + 1; /* what there is, for janas_m_qsa_free */
             scratch_free(m);
             return -1;

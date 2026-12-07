@@ -298,6 +298,9 @@ void janas_m_residual(struct janas_llm_model *m, uint32_t n)
     janas_pool_run(m->compute, residual_worker, &t);
 }
 
+static void attn_core(struct janas_llm_model *m, const struct layer *ly,
+                      uint32_t n, uint32_t pos0, double ta, uint32_t dense);
+
 /* Attention layer on the normalized block in xn / xq; output added to x. */
 void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                         uint32_t n, uint32_t pos0)
@@ -333,9 +336,18 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
     janas_m_products(m, janas_m_gpu(m, 0), t, (size_t)nt);
     if (nt == 2) /* Gemma 4's full layers: V is K, before K's norm */
         memcpy(m->vv, m->kk, (size_t)n * kvd * sizeof(float));
-    janas_m_attn_core(m, ly, n, pos0, ta);
     /* qwen4exp: past its budget, the sparse attention - not in its MTP
-       block, whose indexer is left unused: dense, as llama.cpp's */
+       block, whose indexer is left unused: dense, as llama.cpp's. The
+       dense attention only for the tokens within the budget, the position
+       (keep + 1) * r - 2 the last (janas_m_qsa): until 6 Dec 2026 every
+       token's was computed over all its positions, then written over */
+    uint32_t dense = n;
+    if (m->ix_heads && ly->ix_q) {
+        uint64_t lim =
+            (uint64_t)(m->ix_top / m->ix_ratio + 1) * m->ix_ratio - 1;
+        dense = pos0 >= lim ? 0 : lim - pos0 < n ? (uint32_t)(lim - pos0) : n;
+    }
+    attn_core(m, ly, n, pos0, ta, dense);
     if (m->ix_heads && ly->ix_q)
         janas_m_qsa(m, ly, n, pos0);
     if (m->npu) /* the NPU's calibration (JANAS_NPU_A8=1) */
@@ -369,8 +381,11 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
    (products done): q's and k's norms, RoPE, the keys and values into the
    cache, the attention into m->att. ta: when the layer began (its q, k and
    v counted with it). */
-void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
-                       uint32_t n, uint32_t pos0, double ta)
+/* dense: the tokens of the block whose dense attention is wanted, from the
+   first (all of them but where the sparse attention follows: past its
+   budget a token's output is the sparse one, written over it whole) */
+static void attn_core(struct janas_llm_model *m, const struct layer *ly,
+                      uint32_t n, uint32_t pos0, double ta, uint32_t dense)
 {
     uint32_t hd = ly->hd, qd = m->n_head * hd, kvd = ly->n_kv * hd;
     /* the pieces of the pass, each on its own sequence's keys and values
@@ -421,10 +436,10 @@ void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
         int8_t *vc = sq->vcache + m->kv_off[ly->slot];
         float *kcs = sq->kscale + m->ks_off[ly->slot];
         float *vcs = sq->vscale + m->ks_off[ly->slot];
-        for (uint32_t s = 0; s < pt->n; s += JANAS_LLM_MAX_BLOCK) {
-            uint32_t len = pt->n - s < JANAS_LLM_MAX_BLOCK
-                               ? pt->n - s
-                               : JANAS_LLM_MAX_BLOCK;
+        uint32_t nd = !many && dense < pt->n ? dense : pt->n;
+        for (uint32_t s = 0; s < nd; s += JANAS_LLM_MAX_BLOCK) {
+            uint32_t len =
+                nd - s < JANAS_LLM_MAX_BLOCK ? nd - s : JANAS_LLM_MAX_BLOCK;
             if (both)
                 janas_attn_set_last(ly->swa ? m->attn_swa : m->attn,
                                     m->att_last + s);
@@ -435,4 +450,10 @@ void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
     }
     m->phase[JANAS_PH_ATTN] += now() - tb;
     trace_row(m, "kqv_out", m->att + (size_t)(n - 1) * qd, qd);
+}
+
+void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
+                       uint32_t n, uint32_t pos0, double ta)
+{
+    attn_core(m, ly, n, pos0, ta, n);
 }

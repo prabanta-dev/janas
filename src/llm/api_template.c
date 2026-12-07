@@ -115,6 +115,73 @@ static void tmpl_free(struct janas_tmpl *t)
     *t = (struct janas_tmpl){0};
 }
 
+/* the efforts a template takes, from the list it checks
+   reasoning_effort against: "reasoning_effort not in (...)" or
+   "reasoning_effort in [...]" */
+void janas_api_template_levels(struct janas_tmpl *t, const char *src)
+{
+    static const char *const at[] = {"reasoning_effort not in ",
+                                     "reasoning_effort in "};
+    t->n_levels = 0;
+    for (int a = 0; a < 2 && !t->n_levels; a++) {
+        const char *p = strstr(src, at[a]);
+        if (!p)
+            continue;
+        p += strlen(at[a]);
+        char close = *p == '(' ? ')' : *p == '[' ? ']' : 0;
+        if (!close)
+            continue;
+        for (p++; *p && *p != close && t->n_levels < 8;) {
+            if (*p != '\'' && *p != '"') {
+                p++;
+                continue;
+            }
+            char q = *p++;
+            const char *e = strchr(p, q);
+            if (!e || e - p >= (long)sizeof t->levels[0]) {
+                t->n_levels = 0;
+                return;
+            }
+            memcpy(t->levels[t->n_levels], p, (size_t)(e - p));
+            t->levels[t->n_levels++][e - p] = 0;
+            p = e + 1;
+        }
+        if (t->n_levels < 2)
+            t->n_levels = 0;
+    }
+}
+
+/* an effort's place among the usual names: -1 not one of them */
+static int effort_rank(const char *s)
+{
+    static const char *const names[] = {"off",    "none", "minimal", "low",
+                                        "medium", "high", "xhigh",   "max"};
+    static const int rank[] = {0, 0, 1, 2, 3, 4, 5, 6};
+    for (int i = 0; i < 8; i++)
+        if (!strcmp(s, names[i]))
+            return rank[i];
+    return -1;
+}
+
+/* the template's level for an effort asked (OpenAI's names, or the
+   template's own): itself when it has it, else the nearest, the higher of
+   two as near; NULL when it has none to take its place */
+const char *janas_api_effort_level(const struct janas_tmpl *t, const char *want)
+{
+    int r = effort_rank(want), best = -1, bd = 99;
+    for (int i = 0; i < t->n_levels; i++) {
+        if (!strcmp(t->levels[i], want))
+            return t->levels[i];
+        int ri = effort_rank(t->levels[i]);
+        if (r < 0 || ri < 0)
+            continue;
+        int d = ri > r ? ri - r : r - ri;
+        if (d < bd || (d == bd && ri > effort_rank(t->levels[best])))
+            best = i, bd = d;
+    }
+    return best >= 0 ? t->levels[best] : NULL;
+}
+
 /* src parsed into *t: 0, or -1 with why */
 static int tmpl_make(struct janas_tmpl *t, const char *src, size_t n, char *why,
                      size_t cap)
@@ -136,6 +203,7 @@ static int tmpl_make(struct janas_tmpl *t, const char *src, size_t n, char *why,
     t->think_var = strstr(copy, "enable_thinking")    ? 1
                    : strstr(copy, "reasoning_effort") ? 2
                                                       : 0;
+    janas_api_template_levels(t, copy);
     return 0;
 }
 
@@ -219,6 +287,23 @@ int32_t janas_llm_template(const janas_llm *llm, int32_t which, char *buf,
                               llm->tmpl_err[0] ? llm->tmpl_err
                                                : "no chat template");
     return janas_api_copy_out(t->src, strlen(t->src), buf, cap, len);
+}
+
+int32_t janas_llm_reasoning_efforts(const janas_llm *llm, char *buf,
+                                    int32_t cap, int32_t *len)
+{
+    if (len)
+        *len = 0;
+    if (!llm)
+        return janas_api_fail(JANAS_LLM_EINVAL, "no model");
+    const struct janas_tmpl *t = llm->tover.t ? &llm->tover : &llm->tfile;
+    char list[8 * 13] = "";
+    for (int i = 0; i < t->n_levels; i++) {
+        if (i)
+            strcat(list, ",");
+        strcat(list, t->levels[i]);
+    }
+    return janas_api_copy_out(list, strlen(list), buf, cap, len);
 }
 
 int32_t janas_llm_chat_template(janas_llm_chat *c, const char *src, int32_t len)
@@ -435,12 +520,42 @@ int janas_api_template_vars(const janas_llm_chat *c, size_t upto, int gen,
     /* reasoning or not, when the caller says: otherwise the template's own
        default */
     const struct janas_tmpl *t = tmpl_of(c);
-    int tv = t ? t->think_var : 0;
-    if (c->p.thinking >= 0 && tv == 1)
+    int tv = t ? t->think_var : 0, think = c->p.thinking;
+    /* a template with its efforts listed: the one asked (the caller's
+       reasoning_effort) made one of them, and no reasoning its "off" -
+       Qwen4's raises on a name it does not list, and on reasoning asked
+       for at an effort of off */
+    const char *level = NULL;
+    struct janas_json_doc *kd = NULL;
+    if (t && t->n_levels) {
+        char err[128];
+        kd = kwargs && *kwargs
+                 ? janas_json_parse(kwargs, strlen(kwargs), err, sizeof err)
+                 : NULL;
+        const struct janas_json *o = kd ? janas_json_root(kd) : NULL;
+        const struct janas_json *e = o && o->type == JANAS_JSON_OBJECT
+                                         ? janas_json_get(o, "reasoning_effort")
+                                         : NULL;
+        char want[16] = "";
+        if (e && e->type == JANAS_JSON_STRING && e->n < sizeof want)
+            memcpy(want, e->s, e->n);
+        if (think == 0)
+            level = janas_api_effort_level(t, "off");
+        else if (want[0])
+            level = janas_api_effort_level(t, want);
+        if (level && effort_rank(level) == 0 && think > 0)
+            think = 0; /* asked for at an effort of off */
+        janas_json_free(kd);
+    }
+    if (think >= 0 && tv == 1)
         janas_buf_printf(vars, ", \"enable_thinking\": %s",
-                         c->p.thinking ? "true" : "false");
-    else if (c->p.thinking == 0 && tv == 2)
+                         think ? "true" : "false");
+    else if (think == 0 && tv == 2 && !level)
         janas_buf_puts(vars, ", \"reasoning_effort\": \"none\"");
+    if (level) {
+        janas_buf_puts(vars, ", \"reasoning_effort\": ");
+        put_str(vars, level, strlen(level));
+    }
     janas_buf_puts(vars, ", \"bos_token\": ");
     token_str(llm, llm->bos_tok, vars);
     janas_buf_puts(vars, ", \"eos_token\": ");
@@ -457,6 +572,9 @@ int janas_api_template_vars(const janas_llm_chat *c, size_t upto, int gen,
                                   "the template's keywords: not a JSON object");
         }
         for (const struct janas_json *e = o->child; e; e = e->next) {
+            if (level && e->key_n == 16 &&
+                !memcmp(e->key, "reasoning_effort", 16))
+                continue; /* the template's own name for it, above */
             janas_buf_puts(vars, ", ");
             put_str(vars, e->key, e->key_n);
             janas_buf_puts(vars, ": ");

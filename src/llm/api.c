@@ -685,9 +685,9 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
     int known =
         (strcmp(kind, "gpt2") == 0 &&
          (strcmp(pre, "qwen2") == 0 || strcmp(pre, "qwen35") == 0 ||
-          strcmp(pre, "llama-bpe") == 0 || strcmp(pre, "pixtral") == 0 ||
-          strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0 ||
-          strcmp(pre, "inkling2") == 0)) ||
+          strcmp(pre, "qwen4") == 0 || strcmp(pre, "llama-bpe") == 0 ||
+          strcmp(pre, "pixtral") == 0 || strcmp(pre, "deepseek-v3") == 0 ||
+          strcmp(pre, "joyai-llm") == 0 || strcmp(pre, "inkling2") == 0)) ||
         strcmp(kind, "gemma4") == 0;
     if (!known)
         rc = janas_api_fail(JANAS_LLM_EMODEL, "tokenizer %s/%s not supported",
@@ -752,22 +752,14 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
             }
         }
         /*
-         * Every expert in memory before the margin for other programs:
-         * where only the margin keeps them out, it gives way down to 0.75
-         * GiB (the reserve not asked for). In an 8 GB container the margin
-         * of 2 GiB left Bonsai-2-27B's feed-forwards (3.74 GB) a cache of
-         * 3.0-3.5 GiB, the rest read from the disk at every token: 4.3
-         * tokens/s with drafts where llama.cpp's fork wrote 7.9 (1 Dec
-         * 2026).
+         * The margin for other programs is never given to the cache: the
+         * experts that do not fit are read from the disk, which is what the
+         * engine is made for. From 1 to 6 Dec 2026 it gave way down to 0.75
+         * GiB where only the margin kept every expert out; on the
+         * development laptop (30 GB) Qwen4-35B-A3B on the integrated GPU
+         * then took a cache of 19.5 GiB, filled at once, the free memory
+         * fell to 2.4 GB and other programs were stopped for lack of it.
          */
-        if (cache < e.experts && p.reserve_bytes == 0) {
-            const uint64_t floor = (uint64_t)3 << 28; /* 0.75 GiB */
-            uint64_t give = reserve > floor ? reserve - floor : 0,
-                     short_by = e.experts - cache;
-            give = give < short_by ? give : short_by;
-            cache += give;
-            reserve -= give;
-        }
         if (cache > e.experts)
             cache = e.experts;
     }

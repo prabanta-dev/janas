@@ -102,6 +102,8 @@ static void models(struct brebus *b, struct janas_buf *o)
         str(o, m[i].path);
         janas_buf_puts(o, ", \"arch\": ");
         str(o, m[i].arch);
+        janas_buf_puts(o, ", \"efforts\": ");
+        str(o, m[i].efforts);
         janas_buf_printf(o,
                          ", \"bytes\": %llu, \"context\": %u, \"fim\": %d, "
                          "\"recurrent\": %d, \"coder\": %d, \"thinks\": %d, "

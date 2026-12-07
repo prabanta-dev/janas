@@ -514,10 +514,11 @@ static const struct {
     {"/mode [auto|eco|max]", "power mode, and what the engine chose"},
     {"/experts [n]",
      "experts per token (fewer: faster, a little less accurate)"},
-    {"/think [on|off|N]",
+    {"/think [on|off|N|effort]",
      "reasoning before replying, for models that do it (off by default: the "
      "bar says reasoning while it is on); N: on, at most N tokens of it, "
-     "then the answer"},
+     "then the answer; effort: how much, on models whose template lists "
+     "efforts (low, high, xhigh... /think alone says which)"},
     {"/markdown [on|off]", "read the model's marks, or print them"},
     {"/gpu [on|off]", "whether the GPU may be given work"},
     {"/mcp", "the MCP servers running and the tools they give the model"},
@@ -3090,8 +3091,42 @@ int main(int argc, char **argv)
             } else if (strcmp(msg, "/temp") == 0) {
                 show_sampling(c, &cp);
             } else if (strcmp(msg, "/think") == 0) {
-                char *end;
+                char *end, efforts[128] = "";
+                int32_t el = 0;
+                janas_llm_reasoning_efforts(llm, efforts, sizeof efforts, &el);
                 long b = strtol(arg, &end, 10);
+                /* an effort the template lists, or one of the usual names
+                   the library makes one of them */
+                static const char *const usual[] = {
+                    "none", "minimal", "low", "medium", "high", "xhigh", "max"};
+                int effort = 0;
+                for (size_t u = 0; efforts[0] && *arg && u < 7; u++)
+                    effort |= strcmp(arg, usual[u]) == 0;
+                char look[140];
+                snprintf(look, sizeof look, ",%s,", efforts);
+                char want[40];
+                snprintf(want, sizeof want, ",%.30s,", arg);
+                effort |= *arg && efforts[0] && strstr(look, want) != NULL;
+                if (effort) {
+                    char kw[96];
+                    snprintf(kw, sizeof kw, "{\"reasoning_effort\": \"%.30s\"}",
+                             arg);
+                    cp.thinking =
+                        strcmp(arg, "off") != 0 && strcmp(arg, "none") != 0;
+                    cp.max_reasoning = 0;
+                    if (janas_llm_chat_template_kwargs(c, kw, -1) !=
+                            JANAS_LLM_OK ||
+                        janas_llm_chat_set_params(c, &cp) != JANAS_LLM_OK)
+                        term_printf(&term, "%s\n", janas_llm_last_error());
+                    else
+                        term_printf(&term, "reasoning %s, effort %s\n",
+                                    cp.thinking ? "on" : "off", arg);
+                    continue;
+                }
+                if (strcmp(arg, "on") == 0) /* the template's own effort */
+                    janas_llm_chat_template_kwargs(c, NULL, 0);
+                if (!*arg && efforts[0])
+                    term_printf(&term, "efforts of this model: %s\n", efforts);
                 if (*arg && !*end && b > 0 && b <= INT32_MAX) {
                     cp.thinking = 1; /* on, at most b tokens of it */
                     cp.max_reasoning = (int32_t)b;

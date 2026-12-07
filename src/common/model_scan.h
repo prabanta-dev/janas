@@ -21,12 +21,15 @@ struct janas_model_file {
     char name[128]; /* the file's name without .jns: what clients ask for */
     char arch[32];
     uint64_t bytes;
-    uint32_t ctx;  /* the context it was trained for, 0: not said */
-    int fim;       /* fills in the middle */
-    int recurrent; /* has recurrent layers */
-    int coder;     /* made for code (its name says so) */
-    int thinks;    /* can reason before answering, as the engine reads it
-                      (src/llm/api.c, find_format_in) */
+    uint32_t ctx;      /* the context it was trained for, 0: not said */
+    int fim;           /* fills in the middle */
+    int recurrent;     /* has recurrent layers */
+    int coder;         /* made for code (its name says so) */
+    int thinks;        /* can reason before answering, as the engine reads it
+                          (src/llm/api.c, find_format_in) */
+    char efforts[100]; /* its reasoning efforts, as its template lists
+                          them, apart by commas ("xhigh,high,low,off");
+                          "" none */
     /* the sampling its makers recommend, as its file says it
        (general.sampling.*), a JSON object of the server's names:
        {"temperature": 1, "top_k": 20, "top_p": 0.95}; {} none */

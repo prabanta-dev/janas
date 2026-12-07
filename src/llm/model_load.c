@@ -2139,12 +2139,18 @@ void janas_m_arena_to_gpu(struct janas_llm_model *m)
      * keeps a mixture's experts off it for good - Qwen3-30B-A3B's warm-up
      * loads the 5,620 of its 6,144 its prompts use, and the rest never come
      * (9 Oct 2026). Only the fast prompt gives the GPU experts (gpu.c
-     * experts_id), so only with it, or with JANAS_GPU_ARENA_INPLACE=1.
+     * experts_id), so only with it, or with JANAS_GPU_ARENA_INPLACE=1; and
+     * the whole token (JANAS_GPU_TOKEN=1), which moves a complete cache to
+     * the driver's memory below but with a cache that never holds every
+     * expert waited for it for good: Qwen4-35B-A3B's 19.5 GB of experts in
+     * a cache of 12 GiB, every reply on the products shared with the CPU
+     * (6 Dec 2026).
      */
     int in_place =
-        !a && (janas_gpu_fast_prompt() || getenv("JANAS_GPU_ARENA_INPLACE")) &&
-        janas_gpu_shares_host(m->gpu) && !getenv("JANAS_GPU_ALLOC") &&
-        !getenv("JANAS_GPU_TOKEN");
+        !a &&
+        (janas_gpu_fast_prompt() || getenv("JANAS_GPU_ARENA_INPLACE") ||
+         getenv("JANAS_GPU_TOKEN")) &&
+        janas_gpu_shares_host(m->gpu) && !getenv("JANAS_GPU_ALLOC");
     if (in_place) {
         a = janas_expert_cache_arena(m->cache, &bytes);
 #ifdef MADV_POPULATE_WRITE
@@ -2163,7 +2169,7 @@ void janas_m_arena_to_gpu(struct janas_llm_model *m)
     if (getenv("JANAS_GPU_EXPERTS") && atoi(getenv("JANAS_GPU_EXPERTS")) == 0)
         m->arena_gpu = -1;
     else if ((getenv("JANAS_GPU_ALLOC") || getenv("JANAS_GPU_TOKEN")) &&
-             janas_gpu_shares_host(m->gpu) &&
+             !in_place && janas_gpu_shares_host(m->gpu) &&
              (own = janas_gpu_alloc(m->gpu, bytes)) &&
              janas_expert_cache_rebase(m->cache, own) == 0) {
         /* moved into the GPU driver's memory, which it reads faster than

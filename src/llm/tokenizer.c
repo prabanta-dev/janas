@@ -225,7 +225,8 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
         return NULL;
     }
     t->n = (uint32_t)n;
-    t->marks = strcmp(pre, "qwen35") == 0;
+    /* Qwen4's is Qwen3.5's (llama.cpp's llama-vocab.cpp: the same type) */
+    t->marks = strcmp(pre, "qwen35") == 0 || strcmp(pre, "qwen4") == 0;
     t->digits = strcmp(pre, "llama-bpe") == 0 ? 3 : 1;
     t->spm = strcmp(model, "gemma4") == 0;
     t->o200k = strcmp(pre, "inkling2") == 0;

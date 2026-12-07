@@ -67,7 +67,18 @@ struct janas_tmpl {
     struct janas_jinja *t;
     char *src;
     int think_var;
+    /* the reasoning efforts it takes, as it lists them (Qwen4's
+       reasoning_effort not in ('xhigh', 'high', 'low', 'off')); none: any */
+    char levels[8][12];
+    int n_levels;
 };
+/* t's levels read from its source (api_template.c) */
+void janas_api_template_levels(struct janas_tmpl *t, const char *src);
+/* the level of t for an effort asked: itself, else the nearest of the
+   usual names (none, minimal, low, medium, high, xhigh), the higher of two
+   as near; NULL when none can take its place */
+const char *janas_api_effort_level(const struct janas_tmpl *t,
+                                   const char *want);
 struct cpic {
     float *embd;
     uint32_t nx, ny;

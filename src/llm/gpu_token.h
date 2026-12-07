@@ -79,13 +79,15 @@ struct janas_gpu_tok_layer {
        norms, [0] before the token mixer and [1] before the feed-forward:
        each stream's norm (hc x dm), down (rank x hc dm), up (hc dm x rank)
        and inject (hc x hc dm), bf16; on its n-gram layer the key product
-       (hc dm x dm), the value (dm x dm, bf16), the key's, query's and
+       (hc dm x dm), the value (dm x dm: bf16 in ng_value, or quantized in
+       ng_value_q, its rows 0 where it is bf16), the key's, query's and
        conv's norms (hc dm each) and the conv's taps (hc dm x kernel,
        channel-major) */
     const float *hc_norm[2];
     const uint16_t *hc_down[2], *hc_up[2], *hc_inject[2];
     struct janas_matvec_task ng_key;
     const uint16_t *ng_value;
+    struct janas_matvec_task ng_value_q;
     const float *ng_nk, *ng_nq, *ng_nc, *ng_conv;
     /* qwen4exp's indexer on an attention layer (the model's ix_heads; or
        NULL): its query and key products (ix_heads ix_dim x dm and ix_dim x

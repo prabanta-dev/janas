@@ -13,6 +13,11 @@ async function streamTurn(reply, withTools) {
   const p = cur.params || {};
   /* the chat's own template variables under it */
   body.chat_template_kwargs = {...(p.kwargs || {}), enable_thinking: thinkNow()};
+  /* how much (the menu beside the brain), where the chat's own variables
+     do not say; none: the model's own */
+  const eff = effortNow();
+  if (thinkNow() && eff && !("reasoning_effort" in body.chat_template_kwargs))
+    body.chat_template_kwargs.reasoning_effort = eff;
   /* the sampling the chat set (more.js: SAMPLING); the model's for the rest */
   for (const x of SAMPLING) if (p[x.k] !== undefined) body[x.k] = p[x.k];
   if (p.samplers) body.samplers = p.samplers;

@@ -476,9 +476,56 @@ function thinkNow() {
   const s = settings[server.model];
   return !!(s && s.think === true);
 }
+/* how much it reasons, for a model whose template lists efforts (Qwen4's
+   low, high, xhigh): the chat's choice, else the last one chosen for the
+   model on this browser, else the model's own (none sent) */
+const EFFORTS = {minimal: ["Minimal", "The shortest reasoning"], low: ["Low", "A short reasoning: quicker answers"],
+  medium: ["Medium", "A balance of speed and care"], high: ["High", "Reasons at length: better on hard questions"],
+  xhigh: ["Extra", "Reasons longest: the hardest questions, slower"], max: ["Max", "As long as it takes"]};
+function effortsNow() {
+  const x = modelInfo[server.model] || {};
+  /* the least first, as the template's own order may not be */
+  const rank = Object.keys(EFFORTS);
+  return (x.efforts || "").split(",").filter((e) => e && e !== "off" && e !== "none")
+    .sort((a, b) => (rank.indexOf(a) + 1 || 99) - (rank.indexOf(b) + 1 || 99));
+}
+function effortNow() {
+  const list = effortsNow();
+  let e = cur && cur.effort;
+  if (e === undefined) try { e = localStorage.getItem("brebus.effort." + server.model) || ""; } catch (x) { e = ""; }
+  return list.includes(e) ? e : "";
+}
+function effortName(e) { return e ? T((EFFORTS[e] || [e])[0]) : T("Automatic"); }
+function effortButton() {
+  const b = $("#effortbtn"), list = effortsNow();
+  const can = server.running && reasonsOf[server.model] && list.length > 0;
+  put(b, "hidden", !can);
+  if (!can) return;
+  put(b.firstChild, "textContent", effortName(effortNow()));
+  b.classList.toggle("off", !thinkNow());
+  put(b, "title", thinkNow() ? T("How much the model reasons before it answers: click to choose")
+                             : T("How much the model would reason: choosing turns reasoning on"));
+}
+$("#effortbtn").onclick = () => {
+  const now = effortNow();
+  const pick = async (e) => {
+    await booted;
+    if (!cur) newConv();
+    cur.effort = e;
+    cur.think = true; /* a level chosen: reasoning on */
+    try { localStorage.setItem("brebus.effort." + server.model, e); } catch (x) {}
+    thinkButton();
+    if (cur.messages.length) await saveConv(cur);
+  };
+  const items = [{label: T("Automatic"), note: T("As the model chooses"), on: !now, run: () => pick("")}];
+  for (const e of effortsNow())
+    items.push({label: effortName(e), note: EFFORTS[e] ? T(EFFORTS[e][1]) : "", on: now === e, run: () => pick(e)});
+  popMenu($("#effortbtn"), items, true);
+};
 function thinkButton() {
   const b = $("#thinkbtn"), can = server.running && reasonsOf[server.model];
   put(b, "hidden", !can);
+  effortButton();
   if (!can) return;
   const on = thinkNow();
   put(b, "innerHTML", icon("brain"));

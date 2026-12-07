@@ -627,12 +627,15 @@ struct janas_llm_model {
 
 /* a thread's scratch for qwen4exp's sparse attention in a prompt's block
    (model_qsa.c): blocks' scores, a copy of them, the positions chosen, the
-   heads' scores and their sums */
+   heads' scores and their sums; with JANAS_QSA_INT16 the queries at
+   sixteen bits, their scales and a group's rows of weights */
 struct janas_qsa_scr {
     float *score, *tmp;
     uint32_t *pos;
     float *sc, *part;
     double *sum;
+    int16_t *qi;
+    float *qs, *wb;
 };
 
 /* Shared by the files of the forward pass (model*.c). */

@@ -218,6 +218,54 @@ const struct janas_model_entry janas_catalog[] = {
      .extra_sha =
          "d9c9dd94ef2e52391613db98c2e34c574341c48ab8752454696534d0f69a29ca",
      .ram_gb = 32},
+    /* Apache 2.0: ggml-org's Q4_K_M as published now, three parts, no
+       importance matrix, the n-gram table in IQ4_NL */
+    {.name = "qwen4-35b-a3b",
+     .what = "Qwen4-35B-A3B, 256 experts, Q4_K_M, with its MTP block",
+     .repo = "ggml-org/Qwen4-35B-A3B-GGUF",
+     .parts = {"Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+               "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+               "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf"},
+     .part_sha =
+         {"3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+          "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+          "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"},
+     .gguf_gb = 32.9,
+     .out = "qwen4-35b-a3b-gq4km.jns",
+     .jns_repo = "prabanta-dev/Qwen4-35B-A3B-JNS",
+     .jns_gb = 33.82,
+     .flat_sha =
+         "c59db03ae920a349ddc801af5176e737d44d96e6f3659ad63fab181b886a20dc",
+     .extra = JANAS_EXTRA_BLOCK,
+     .extra_src = "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+     .extra_src_sha =
+         "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4",
+     .extra_out = "qwen4-35b-a3b-gq4km-mtp-q8.jns",
+     .extra_sha =
+         "801834aa4a9c0cf5b069cf484007f4c2e2dc8828d8e4e09ac9cd926fe04fb69d",
+     .ram_gb = 32},
+    /* Apache 2.0. Converted on 5 December 2026 from ggml-org's first
+       Q4_K_M, a single file of 36.0 GB quantized with an importance matrix
+       (SHA-256 064e8f1c...), which their repository no longer has:
+       published converted only, so --from-gguf has no file to start
+       from */
+    {.name = "qwen4-35b-a3b-imatrix",
+     .what = "Qwen4-35B-A3B, ggml-org's first Q4_K_M, with an importance "
+             "matrix, and its MTP block",
+     .repo = "ggml-org/Qwen4-35B-A3B-GGUF",
+     .out = "qwen4-35b-a3b-q4km.jns",
+     .jns_repo = "prabanta-dev/Qwen4-35B-A3B-JNS",
+     .jns_gb = 36.93,
+     .flat_sha =
+         "c12b76778dbb75e7f09d3ad5ad7da3aea0d916cf495934b4afb67d12fcfe5bd1",
+     .extra = JANAS_EXTRA_BLOCK,
+     .extra_src = "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+     .extra_src_sha =
+         "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4",
+     .extra_out = "qwen4-35b-a3b-q4km-mtp-q8.jns",
+     .extra_sha =
+         "426ae19d11d4733131e8703c59de068f81bbc65d7750b0afd267586f1b6c7753",
+     .ram_gb = 32},
     {.name = "qwen3-30b-a3b",
      .what = "Qwen3-30B-A3B, mixture of experts",
      .repo = "Qwen/Qwen3-30B-A3B-GGUF",

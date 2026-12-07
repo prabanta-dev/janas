@@ -198,7 +198,10 @@ static int check_hc(const struct janas_gpu *g,
         const struct janas_gpu_tok_layer *ly = &md->layers[md->ng_layer];
         if (!md->ng_emb || md->ng_kernel == 0 || md->ng_kernel > 8 ||
             !janas_gpu_can(g, &ly->ng_key) ||
-            !janas_gt_addr_of(g, ly->ng_value, (size_t)md->dm * md->dm * 2) ||
+            (ly->ng_value_q.rows
+                 ? !janas_gpu_can(g, &ly->ng_value_q)
+                 : !janas_gt_addr_of(g, ly->ng_value,
+                                     (size_t)md->dm * md->dm * 2)) ||
             !janas_gt_addr_of(g, ly->ng_nk, hd * 4) ||
             !janas_gt_addr_of(g, ly->ng_nq, hd * 4) ||
             !janas_gt_addr_of(g, ly->ng_nc, hd * 4) || !ly->ng_conv ||
@@ -974,12 +977,14 @@ static uint32_t runs_for(const struct janas_gpu_tok *t, uint32_t npos)
    bf16 kept for the CPU's indexer, att_in), its output combined into the
    streams, the mix into the feed-forward's, the router - the experts and
    their combine in the next submission - then the output's mix and head.
-   seg as record's. */
+   seg and part as record's: 1 when part 1 ended with the experts (the
+   CPU's rows of those the card's tier lacks come between the parts). */
 static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
                      const struct janas_gpu_tok_model *md,
                      const struct janas_gpu_tok_layer *layers,
                      const struct janas_matvec_task *output, uint32_t n,
-                     uint32_t first, int hid, int seg, VkPipeline *bound)
+                     uint32_t first, int hid, int seg, int part,
+                     VkPipeline *bound)
 {
     VkDeviceAddress B = t->buf.addr, XNF = B + t->o_xnf, YWO = B + t->o_ywo,
                     YD = B + t->o_yd;
@@ -991,7 +996,9 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
         if (l == 0) {
             janas_gt_rec_hc_combine(g, t, md, bound, B + t->o_x, 1, n);
         } else {
-            janas_gt_rec_experts(g, t, md, &layers[l - 1], bound, YD, n, 0);
+            janas_gt_rec_experts(g, t, md, &layers[l - 1], bound, YD, n, part);
+            if (part == 1)
+                return 1;
             janas_gt_rec_hc_combine(g, t, md, bound, YD, 0, n);
         }
         if (l == md->ng_layer && janas_gt_rec_ng(g, t, md, ly, bound, n) != 0)
@@ -1033,7 +1040,9 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
             return -1;
     }
     if (seg < 0 || seg == (int)nl) {
-        janas_gt_rec_experts(g, t, md, &layers[nl - 1], bound, YD, n, 0);
+        janas_gt_rec_experts(g, t, md, &layers[nl - 1], bound, YD, n, part);
+        if (part == 1)
+            return 1;
         janas_gt_rec_hc_combine(g, t, md, bound, YD, 0, n);
         /* the streams themselves are the hidden states (an MTP block's
            input): run copies them from o_res */
@@ -1155,9 +1164,12 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
     }
     uint32_t nl = md->n_layer;
     if (md->hc) {
-        if (record_hc(g, t, md, layers, output, n, first, hid, seg, &bound) !=
-            0)
+        int rc = record_hc(g, t, md, layers, output, n, first, hid, seg, part,
+                           &bound);
+        if (rc < 0)
             return -1;
+        if (rc == 1)
+            goto end;
         nl = 0; /* nothing more of the loops below */
     }
     for (uint32_t l = 0; l < nl; l++) {

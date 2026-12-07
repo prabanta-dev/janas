@@ -309,9 +309,8 @@ JANAS_LLM_API int32_t janas_llm_eco_cost(const janas_llm *llm, double *prompt,
  */
 JANAS_LLM_API int32_t janas_llm_hardware(const janas_llm *llm, char *buf,
                                          int32_t cap, int32_t *len);
-JANAS_LLM_API int32_t janas_llm_hardware_check(const janas_llm *llm,
-                                               char *buf, int32_t cap,
-                                               int32_t *len);
+JANAS_LLM_API int32_t janas_llm_hardware_check(const janas_llm *llm, char *buf,
+                                               int32_t cap, int32_t *len);
 JANAS_LLM_API int32_t janas_llm_hardware_accept(const janas_llm *llm);
 
 /*
@@ -846,6 +845,16 @@ JANAS_LLM_API int32_t janas_llm_chat_tools_add(janas_llm_chat *c,
  * {"reasoning_effort": "high"}... over Janas's own (add_generation_prompt,
  * bos_token, eos_token, and the reasoning's switch as the template names
  * it when the chat's thinking says on or off).
+ *
+ * janas_llm_reasoning_efforts: the reasoning efforts the template in use
+ * lists, as it names them, apart by commas ("xhigh,high,low,off" for
+ * Qwen4), empty when it lists none. Asked by reasoning_effort in
+ * janas_llm_chat_template_kwargs, an effort the template does not list
+ * becomes the nearest of those it does, by the usual names (none, minimal,
+ * low, medium, high, xhigh, max; the higher of two as near: medium is
+ * high on Qwen4), and a chat whose thinking is off is given its "off" or
+ * "none": a template that refuses a name it does not list, or reasoning
+ * at an effort of off, is never asked for either.
  */
 /*
  * What Janas cannot do of what the model can, said rather than worked
@@ -868,6 +877,9 @@ JANAS_LLM_API int32_t janas_llm_chat_template(janas_llm_chat *c,
 JANAS_LLM_API int32_t janas_llm_chat_template_kwargs(janas_llm_chat *c,
                                                      const char *json,
                                                      int32_t len);
+JANAS_LLM_API int32_t janas_llm_reasoning_efforts(const janas_llm *llm,
+                                                  char *buf, int32_t cap,
+                                                  int32_t *len);
 
 /*
  * A request on the side, between two replies: a system message (NULL:

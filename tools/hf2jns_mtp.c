@@ -310,6 +310,55 @@ static void gguf_read(uint64_t at, void *dst, uint64_t n, const char *what)
 
 /* The block's tensors into outs (the experts' apart), the slot's shape into
    ly; the main model's experts and width must be the head's. */
+/*
+ * A pair of matrices llama.cpp's converter fuses by their rows since its
+ * Qwen4 (December 2026): the hyper-connections' down and inject, written
+ * apart as the engine reads them, the same bytes (gguf2jns does the same
+ * for the trunk).
+ */
+static void split_fused(struct out_tensor *o, const char *arch,
+                        const char *path)
+{
+    static const struct {
+        const char *fused, *a, *b;
+    } F[] = {{"hc_attn_down_inject.weight", "hc_attn_down.weight",
+              "hc_attn_inject.weight"},
+             {"hc_ffn_down_inject.weight", "hc_ffn_down.weight",
+              "hc_ffn_inject.weight"}};
+    size_t nl = strlen(o->name);
+    for (size_t f = 0; f < sizeof F / sizeof *F; f++) {
+        size_t fl = strlen(F[f].fused);
+        if (nl <= fl || strcmp(o->name + nl - fl, F[f].fused))
+            continue;
+        char key[96];
+        uint64_t a = 0, rows = o->dims[1];
+        snprintf(key, sizeof key, "%.32s.hyper_connection.low_rank", arch);
+        janas_gguf_uint(&head_g, key, &a);
+        if (o->n_dims != 2 || a == 0 || a >= rows || o->bytes % rows)
+            die("a fused tensor that does not part", path);
+        if (n_outs == (int)(sizeof(outs) / sizeof(outs[0])))
+            die("too many tensors in the block", path);
+        uint64_t rb = o->bytes / rows;
+        struct out_tensor *b = &outs[n_outs++];
+        *b = *o;
+        b->data = malloc((rows - a) * rb);
+        if (!b->data)
+            die("out of memory", NULL);
+        memcpy(b->data, o->data + a * rb, (rows - a) * rb);
+        b->dims[1] = rows - a;
+        b->bytes = (rows - a) * rb;
+        o->dims[1] = a;
+        o->bytes = a * rb;
+        char stem[sizeof o->name];
+        memcpy(stem, o->name, nl - fl);
+        stem[nl - fl] = 0;
+        snprintf(b->name, sizeof b->name, "%s%s", stem, F[f].b);
+        snprintf(o->name, sizeof o->name, "%s%s", stem, F[f].a);
+        printf("  %-34s and %s, apart\n", o->name, b->name);
+        return;
+    }
+}
+
 static void gguf_collect(const struct janas_jns *main_j, const char *path,
                          struct janas_jns_layer *ly)
 {
@@ -380,6 +429,7 @@ static void gguf_collect(const struct janas_jns *main_j, const char *path,
             die("out of memory", NULL);
         gguf_read(head_g.data_start + t->offset, o->data, t->bytes, name);
         printf("  %-34s <- %s\n", o->name, name);
+        split_fused(o, main_j->h.arch, path);
     }
     uint64_t off = 0;
     for (int p = 0; p < 3; p++) {

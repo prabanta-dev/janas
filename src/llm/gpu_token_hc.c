@@ -151,11 +151,19 @@ int janas_gt_rec_ng(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (janas_gt_rec_product(g, t, bound, &ly->ng_key, 0, B + t->o_ngk, n,
                              hd) != 0)
         return -1;
-    rec_act(g, t, bound, B + t->o_ngemb, B + t->o_ngeb, n * dm, 0);
-    janas_g_compute_barrier(g);
-    janas_gt_rec_bf16(g, bound,
-                      janas_gt_addr_of(g, ly->ng_value, (size_t)dm * dm * 2),
-                      B + t->o_ngeb, B + t->o_ngv, dm, dm, dm, n, 1.0f);
+    /* the value: quantized as the key, on the same Q8_K rows of the
+       embeddings (model_hc.c product), or bf16 on them at bf16 */
+    if (ly->ng_value_q.rows) {
+        if (janas_gt_rec_product(g, t, bound, &ly->ng_value_q, 0, B + t->o_ngv,
+                                 n, dm) != 0)
+            return -1;
+    } else {
+        rec_act(g, t, bound, B + t->o_ngemb, B + t->o_ngeb, n * dm, 0);
+        janas_g_compute_barrier(g);
+        janas_gt_rec_bf16(
+            g, bound, janas_gt_addr_of(g, ly->ng_value, (size_t)dm * dm * 2),
+            B + t->o_ngeb, B + t->o_ngv, dm, dm, dm, n, 1.0f);
+    }
     janas_g_compute_barrier(g);
     struct push_ngg pg = {.d = dm, .hc = hc, .cap = md->ng_cap, .eps = md->eps};
     janas_g_push_addr(pg.kq, B + t->o_ngk);

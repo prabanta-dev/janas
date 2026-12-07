@@ -523,6 +523,11 @@ declare function janas_llm_template(byval llm as const janas_llm ptr, _
                                     byval buf as zstring ptr, _
                                     byval cap as long, _
                                     byval length as long ptr) as long
+'' The reasoning efforts the template lists ("xhigh,high,low,off"), or "".
+declare function janas_llm_reasoning_efforts(byval llm as const janas_llm ptr, _
+                                             byval buf as zstring ptr, _
+                                             byval cap as long, _
+                                             byval length as long ptr) as long
 declare function janas_llm_set_template(byval llm as janas_llm ptr, _
                                         byval text as const zstring ptr, _
                                         byval length as long) as long

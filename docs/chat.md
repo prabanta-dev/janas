@@ -101,7 +101,7 @@ In the chat, a line starting with `/` is a command, and it turns grey-blue as so
 | `/export [--title <t>] [--overwrite] [file]` | write the conversation to a file in Markdown (plain text with markdown off, or to a `.txt`), by default named after its title, in the current folder; an existing file is written again only with `--overwrite` |
 | `/import <file>` | take up a conversation from a file: one saved, one exported, or one in Markdown or plain text written by hand |
 | `/system [text\|off]` | show or change the system message |
-| `/temp [t]`, `/spec`, `/think` | sampling, drafts, reasoning (`/temp` alone: what the chat samples with; `/temp -1`: the model's temperature again; `/think 512`: on, at most 512 tokens of it) |
+| `/temp [t]`, `/spec`, `/think` | sampling, drafts, reasoning (`/temp` alone: what the chat samples with; `/temp -1`: the model's temperature again; `/think 512`: on, at most 512 tokens of it; `/think high`: an effort, on a model whose template lists them, as Qwen4's `low`, `high`, `xhigh`; `/think` alone names them) |
 | `/image <file>` | a picture (PNG or JPEG) for your next message, with a model that sees (Qwen3.5 or Gemma 4 with its `.vision.jns` beside it, [models.md](models.md)) |
 | `/audio [translate] <file>` | a recording (WAV, FLAC, MP3, Ogg, M4A, WebM) transcribed, or translated into English, its segments shown as they come; the text goes with your next message, headed by the file, its length and its language. The Whisper model is `--speech-model`'s, or one beside the model (large-v3-turbo first, then small, large-v3, any other `whisper-*.jns`: [models.md](models.md)), opened at the first recording |
 | `/mode [auto\|eco\|max]` | power mode, and what the engine chose |

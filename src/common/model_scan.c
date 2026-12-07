@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "llm/chat.h"
 #include "llm/jns.h"
 
 static int ends(const char *s, const char *tail)
@@ -69,9 +70,11 @@ static int by_name(const void *a, const void *b)
 /* the engine's reading (src/llm/api.c, find_format_in), in short: Gemma 4
    with <|channel>, <channel|>, <|think|> and a template that turns it on;
    DeepSeek with <think> and </think>; ChatML with them and a template that
-   turns it on. The others do not reason. */
-static int thinks(const struct janas_jns *j)
+   turns it on. The others do not reason. Its efforts, as the template
+   lists them (janas_api_template_levels), into efforts. */
+static int thinks(const struct janas_jns *j, char *efforts, size_t elen)
 {
+    efforts[0] = 0;
     size_t cap = (size_t)1 << 17;
     char *t = malloc(cap);
     if (!t)
@@ -86,6 +89,11 @@ static int thinks(const struct janas_jns *j)
         r = has_token(j, "<think>") && has_token(j, "</think>");
     else
         r = on && has_token(j, "<think>") && has_token(j, "</think>");
+    struct janas_tmpl lv = {0};
+    janas_api_template_levels(&lv, t);
+    for (int i = 0; r && i < lv.n_levels; i++)
+        snprintf(efforts + strlen(efforts), elen - strlen(efforts), "%s%s",
+                 i ? "," : "", lv.levels[i]);
     free(t);
     return r;
 }
@@ -167,7 +175,7 @@ int janas_models_scan(const char *dir, struct janas_model_file *out, int max)
         m->fim = has_token(&j, "<|fim_prefix|>") &&
                  has_token(&j, "<|fim_suffix|>") &&
                  has_token(&j, "<|fim_middle|>");
-        m->thinks = chat && thinks(&j);
+        m->thinks = chat && thinks(&j, m->efforts, sizeof m->efforts);
         recommended(&j, m->sampling, sizeof m->sampling);
         janas_jns_close(&j);
         if (!chat)
