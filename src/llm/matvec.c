@@ -40,6 +40,7 @@ static inline size_t claim(atomic_size_t *next, size_t total, size_t div,
         c = CHUNK_MIN;
     else if (c > CHUNK_MAX)
         c = CHUNK_MAX;
+    c = (c + 7) / 8 * 8; /* PTQ1_P's panels: whole ones in every chunk */
     size_t g0 = atomic_fetch_add_explicit(next, c, memory_order_relaxed);
     if (g0 >= total)
         return total;

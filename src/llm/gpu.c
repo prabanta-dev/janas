@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 #if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
@@ -453,11 +454,51 @@ VkResult janas_g_make_pipeline(struct janas_gpu *g, const uint32_t *code,
     return janas_g_make_pipeline_nv(g, code, bytes, sm, pipe, kind, g->nvg);
 }
 
+/* b32_matvec's kind k without its shader: its type with the CPU */
+static void b32_off(struct janas_gpu *g, uint32_t k)
+{
+    static const int type[N_B32] = {
+        JANAS_Q4_0, JANAS_IQ4_NL, JANAS_Q4_1,  JANAS_Q5_1,   JANAS_MXFP4,
+        JANAS_Q5_0, JANAS_Q2_0,   JANAS_NVFP4, JANAS_PTQ1_0, JANAS_PTQ1_P};
+    if (k < N_B32 && !janas_g_type_off(g, type[k]) && g->n_off < 16)
+        g->off_types[g->n_off++] = type[k];
+}
+
+/* the process's CPU seconds, user and system (issue #85: a driver that waits
+   tells apart from one that works) */
+static double cpu_s(void)
+{
+    struct rusage u;
+    if (getrusage(RUSAGE_SELF, &u) != 0)
+        return 0.0;
+    return (double)u.ru_utime.tv_sec + (double)u.ru_stime.tv_sec +
+           ((double)u.ru_utime.tv_usec + (double)u.ru_stime.tv_usec) * 1e-6;
+}
+
 static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
                               size_t bytes, VkShaderModule *sm,
                               VkPipeline *pipe, uint32_t kind, uint32_t nv,
                               uint32_t sg)
 {
+    /* the shader, its kind, vectors and subgroup: one a start before
+       stopped on while the driver made it is not made again (issue #85,
+       gpu_selfcheck.c), its products going to the CPU; the others named in
+       gpu_making.running while the driver makes them */
+    char id[96];
+    const char *name = janas_g_spv_name(code);
+    if (name)
+        snprintf(id, sizeof(id), "%s.k%u.nv%u.sg%u", name, kind, nv, sg);
+    else
+        snprintf(id, sizeof(id), "spv%zu.k%u.nv%u.sg%u", bytes, kind, nv, sg);
+    if (janas_g_make_skip(g, id)) {
+        fprintf(stderr,
+                "gpu: shader %s left out: this driver never finished making "
+                "it (JANAS_GPU_RETRY=1 tries again)\n",
+                id);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    janas_g_make_mark(g, id);
+    double t0 = now(), c0 = cpu_s();
     /* the _xfma variant where the driver splits fma() (gpu_fma.c); made[]
        keeps code, the name janas_gpu_last_shader looks up */
     size_t mb = bytes;
@@ -467,8 +508,10 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
         .codeSize = mb,
         .pCode = mc};
     VkResult r = g->vkCreateShaderModule(g->dev, &smi, NULL, sm);
-    if (r != VK_SUCCESS)
+    if (r != VK_SUCCESS) {
+        janas_g_make_mark(g, NULL);
         return r;
+    }
     /* constant 2, the kind of a shader that serves several types (ignored
        by the others) */
     uint32_t spec[3] = {nv, sg, kind};
@@ -498,6 +541,12 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
         .layout = g->pl};
     r = g->vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &cpi, NULL,
                                     pipe);
+    janas_g_make_mark(g, NULL);
+    /* a driver slow to make one (a shader stuck, or only slow?) */
+    if (now() - t0 > 5.0)
+        fprintf(stderr,
+                "gpu: this driver took %.1f s to make shader %s (CPU %.1f s)\n",
+                now() - t0, id, cpu_s() - c0);
     if (r == VK_SUCCESS && g->n_made < MAX_MADE)
         g->made[g->n_made++] = (struct made){
             .p = *pipe, .code = code, .nv = nv, .sg = sg, .kind = kind};
@@ -594,8 +643,7 @@ struct janas_gpu *janas_gpu_create(char *err, size_t err_len)
     }
 #if defined(__APPLE__)
     if (api && strcmp(api, "metal")) {
-        snprintf(err, err_len, "JANAS_GPU_API=%.40s: on macOS only metal",
-                 api);
+        snprintf(err, err_len, "JANAS_GPU_API=%.40s: on macOS only metal", api);
         return NULL;
     }
     (void)vk_create;
@@ -747,6 +795,11 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
         goto fail;
     }
 
+    /* a start before this one that stopped while the driver made the
+       shaders: not again (gpu_selfcheck.c) */
+    if (janas_g_making_stuck(g, err, err_len))
+        goto fail;
+    janas_g_making_mark(g, 1);
     VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
                                .size = JANAS_G_PUSH_BYTES};
     VkPipelineLayoutCreateInfo pli = {
@@ -780,7 +833,10 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                                    &g->pipea, 0)) != VK_SUCCESS ||
         (r = janas_g_make_pipeline(g, janas_spv_expert_act,
                                    sizeof(janas_spv_expert_act), &g->sma32,
-                                   &g->pipea32, 1)) != VK_SUCCESS) {
+                                   &g->pipea32, 1)) != VK_SUCCESS ||
+        (r = janas_g_make_pipeline(g, janas_spv_expert_act,
+                                   sizeof(janas_spv_expert_act), &g->smaf,
+                                   &g->pipeaf, 2)) != VK_SUCCESS) {
         set_err(err, err_len, "cannot create the shaders", r);
         goto fail;
     }
@@ -871,7 +927,8 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
         g->pipe_id5 = VK_NULL_HANDLE;
     /* qwen4exp's types for the fast prompt (Q5_0 and Q2_0 tiles, iq4nl_mmq
        KIND 2 and 3) and its experts' (b32_mmid KIND 0, 2, 3: IQ4_NL, Q5_0,
-       Q2_0): without them those products stay with the CPU */
+       Q2_0), and NVFP4's experts (KIND 4: Inkling-2-Mini's in unsloth's
+       files): without them those products stay with the CPU */
     if (make_pipeline(g, janas_spv_iq4nl_mmq, sizeof(janas_spv_iq4nl_mmq),
                       &g->sm_mm50, &g->pipe_mm50, 2, NV_PER_GROUP,
                       g->sg) != VK_SUCCESS)
@@ -880,7 +937,17 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                       &g->sm_mm20, &g->pipe_mm20, 3, NV_PER_GROUP,
                       g->sg) != VK_SUCCESS)
         g->pipe_mm20 = VK_NULL_HANDLE;
-    for (int i = 0; i < 3; i++)
+    /* PrismML's ternary Bonsai models (PTQ1_0, iq4nl_mmq KIND 4) */
+    if (make_pipeline(g, janas_spv_iq4nl_mmq, sizeof(janas_spv_iq4nl_mmq),
+                      &g->sm_mmpt, &g->pipe_mmpt, 4, NV_PER_GROUP,
+                      g->sg) != VK_SUCCESS)
+        g->pipe_mmpt = VK_NULL_HANDLE;
+    /* and Janas' panels of them (PTQ1_P, KIND 5) */
+    if (make_pipeline(g, janas_spv_iq4nl_mmq, sizeof(janas_spv_iq4nl_mmq),
+                      &g->sm_mmpp, &g->pipe_mmpp, 5, NV_PER_GROUP,
+                      g->sg) != VK_SUCCESS)
+        g->pipe_mmpp = VK_NULL_HANDLE;
+    for (int i = 0; i < 4; i++)
         if (make_pipeline(g, janas_spv_b32_mmid, sizeof(janas_spv_b32_mmid),
                           &g->sm_idb[i], &g->pipe_idb[i],
                           i ? (uint32_t)i + 1 : 0, NV_PER_GROUP,
@@ -980,11 +1047,19 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
             {janas_spv_iq3s_matvec, sizeof(janas_spv_iq3s_matvec), 0},
             {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 4},
             {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 5},
-            {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 6}};
+            {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 6},
+            {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 8},
+            {janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec), 9}};
         for (int i = 0; i < N_PROD; i++)
             if ((r = janas_g_make_pipeline_nv(g, one[i].code, one[i].bytes,
                                               &g->pm1[i], &g->pp1[i],
                                               one[i].kind, 1)) != VK_SUCCESS) {
+                /* b32_matvec's kinds: that type with the CPU */
+                g->pp1[i] = VK_NULL_HANDLE;
+                if (one[i].code == janas_spv_b32_matvec) {
+                    b32_off(g, one[i].kind);
+                    continue;
+                }
                 set_err(err, err_len, "cannot create the shaders", r);
                 goto fail;
             }
@@ -1076,13 +1151,15 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
             goto fail;
         }
     }
+    /* without one, its type with the CPU */
     for (uint32_t k = 0; k < N_B32; k++)
-        if ((r = janas_g_make_pipeline(
-                 g, janas_spv_b32_matvec, sizeof(janas_spv_b32_matvec),
-                 &g->sm32[k], &g->pipe32[k], k)) != VK_SUCCESS) {
-            set_err(err, err_len, "cannot create the shaders", r);
-            goto fail;
+        if (janas_g_make_pipeline(g, janas_spv_b32_matvec,
+                                  sizeof(janas_spv_b32_matvec), &g->sm32[k],
+                                  &g->pipe32[k], k) != VK_SUCCESS) {
+            g->pipe32[k] = VK_NULL_HANDLE;
+            b32_off(g, k);
         }
+    janas_g_making_mark(g, 0);
     pthread_mutex_init(&g->qlock, NULL);
     const char *ka = getenv("JANAS_GPU_KEEPALIVE_US");
     g->keep_us = ka ? (unsigned)atoi(ka) : 500;
@@ -1110,11 +1187,25 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
     g->nospin = ns ? atoi(ns) != 0 : janas_gpu_fast_prompt();
     g->block_wait = bw ? atoi(bw) != 0 : janas_gpu_fast_prompt();
     janas_g_selfcheck(g);
+    if (g->hung) {
+        /* its queue holds a product that never ends: nothing is waited on
+           again, nor the device destroyed (that waits for it too) - the
+           GPU left behind, the engine on the CPU */
+        snprintf(err, err_len, "%s", g->check_note);
+        if (g->ka_running) {
+            atomic_store(&g->ka_stop, 1);
+            pthread_join(g->ka, NULL);
+            g->ka_running = 0;
+        }
+        return NULL;
+    }
     return g;
 
 missing:
     snprintf(err, err_len, "incomplete Vulkan driver");
 fail:
+    if (g->dev)
+        janas_g_making_mark(g, 0); /* a failure, not a stop */
     janas_gpu_destroy(g);
     return NULL;
 }
@@ -1277,7 +1368,15 @@ void janas_gpu_destroy(struct janas_gpu *g)
             g->vkDestroyPipeline(g->dev, g->pipe_mm20, NULL);
         if (g->sm_mm20)
             g->vkDestroyShaderModule(g->dev, g->sm_mm20, NULL);
-        for (int i = 0; i < 3; i++) {
+        if (g->pipe_mmpt)
+            g->vkDestroyPipeline(g->dev, g->pipe_mmpt, NULL);
+        if (g->sm_mmpt)
+            g->vkDestroyShaderModule(g->dev, g->sm_mmpt, NULL);
+        if (g->pipe_mmpp)
+            g->vkDestroyPipeline(g->dev, g->pipe_mmpp, NULL);
+        if (g->sm_mmpp)
+            g->vkDestroyShaderModule(g->dev, g->sm_mmpp, NULL);
+        for (int i = 0; i < 4; i++) {
             if (g->pipe_idb[i])
                 g->vkDestroyPipeline(g->dev, g->pipe_idb[i], NULL);
             if (g->sm_idb[i])
@@ -1387,6 +1486,10 @@ void janas_gpu_destroy(struct janas_gpu *g)
             g->vkDestroyPipeline(g->dev, g->pipea32, NULL);
         if (g->sma32)
             g->vkDestroyShaderModule(g->dev, g->sma32, NULL);
+        if (g->pipeaf)
+            g->vkDestroyPipeline(g->dev, g->pipeaf, NULL);
+        if (g->smaf)
+            g->vkDestroyShaderModule(g->dev, g->smaf, NULL);
         if (g->sm6)
             g->vkDestroyShaderModule(g->dev, g->sm6, NULL);
         if (g->sm6p)
@@ -1442,6 +1545,14 @@ static const struct {
 #undef N
 };
 
+const char *janas_g_spv_name(const uint32_t *code)
+{
+    for (size_t k = 0; k < sizeof(spv_names) / sizeof(*spv_names); k++)
+        if (spv_names[k].code == code)
+            return spv_names[k].name;
+    return NULL;
+}
+
 size_t janas_gpu_last_shader(const struct janas_gpu *g, char *buf, size_t len)
 {
     if (g && g->cuda)
@@ -1449,10 +1560,9 @@ size_t janas_gpu_last_shader(const struct janas_gpu *g, char *buf, size_t len)
     buf[0] = 0;
     for (int i = 0; i < g->n_made; i++)
         if (g->made[i].p == g->last_pipe) {
-            const char *name = "a shader";
-            for (size_t k = 0; k < sizeof(spv_names) / sizeof(*spv_names); k++)
-                if (spv_names[k].code == g->made[i].code)
-                    name = spv_names[k].name;
+            const char *name = janas_g_spv_name(g->made[i].code);
+            if (!name)
+                name = "a shader";
             int n = snprintf(buf, len, "%s NV %u SG %u", name, g->made[i].nv,
                              g->made[i].sg);
             if (g->made[i].kind && n > 0 && (size_t)n < len)
@@ -2085,6 +2195,10 @@ static const struct region *plane_region(const struct janas_gpu *g,
 
 static int b32_kind(int type);
 
+_Static_assert(JANAS_Q6_K_A != JANAS_PTQ1_P && JANAS_Q4_K_T != JANAS_PTQ1_P &&
+                   JANAS_Q6_K_AT != JANAS_PTQ1_P && JANAS_Q6_K_A > JANAS_PTQ1_P,
+               "the GPU's copies apart from the types of the files");
+
 /* The index of a 256-block type in pipe_iqk, -1 if none. */
 static int iqk_index(int type)
 {
@@ -2143,6 +2257,9 @@ int janas_gpu_can(const struct janas_gpu *g, const struct janas_matvec_task *t)
          (plane_level(t) < 3 || plane_region(g, t->plane[1], t->rows, nb)));
     int ik = iqk_index(t->type);
     typed |= ik >= 0 && g->pipe_iqk[ik] && (uintptr_t)t->w % 4 == 0;
+    /* PTQ1_P: whole panels of eight rows, rows of whole groups */
+    if (t->type == JANAS_PTQ1_P && (t->rows % 8 || t->cols % JANAS_QK))
+        return 0;
     return !g->broken && typed && tail_ok(t) && !janas_g_type_off(g, t->type) &&
            nv * nb * GPU_BLOCK <= X_STAGE_BYTES &&
            t->rows * nv * sizeof(float) <= Y_STAGE_BYTES &&
@@ -2183,6 +2300,8 @@ static int b32_kind(int type)
            : type == JANAS_Q5_0   ? 5
            : type == JANAS_Q2_0   ? 6
            : type == JANAS_NVFP4  ? 7
+           : type == JANAS_PTQ1_0 ? 8
+           : type == JANAS_PTQ1_P ? 9
                                   : -1;
 }
 
@@ -2337,9 +2456,10 @@ void janas_g_push_addr(uint32_t out[2], VkDeviceAddress a)
 static int prod_index(int type)
 {
     static const int types[N_PROD] = {
-        JANAS_Q4_K, JANAS_Q6_K,   JANAS_Q6_K_P, JANAS_Q5_K, JANAS_Q8_0,
-        JANAS_Q4_0, JANAS_IQ4_NL, JANAS_Q4_1,   JANAS_Q5_1, JANAS_IQ4_XS,
-        JANAS_Q3_K, JANAS_IQ3_S,  JANAS_MXFP4,  JANAS_Q5_0, JANAS_Q2_0};
+        JANAS_Q4_K,   JANAS_Q6_K,   JANAS_Q6_K_P, JANAS_Q5_K, JANAS_Q8_0,
+        JANAS_Q4_0,   JANAS_IQ4_NL, JANAS_Q4_1,   JANAS_Q5_1, JANAS_IQ4_XS,
+        JANAS_Q3_K,   JANAS_IQ3_S,  JANAS_MXFP4,  JANAS_Q5_0, JANAS_Q2_0,
+        JANAS_PTQ1_0, JANAS_PTQ1_P};
     for (int i = 0; i < N_PROD; i++)
         if (types[i] == type)
             return i;
@@ -2451,7 +2571,8 @@ static int fast_type(const struct janas_matvec_task *t)
            t->type == JANAS_Q3_K || t->type == JANAS_IQ4_XS ||
            t->type == JANAS_IQ3_S || t->type == JANAS_IQ4_NL ||
            t->type == JANAS_MXFP4 || t->type == JANAS_Q5_0 ||
-           t->type == JANAS_Q2_0 || iqk_index(t->type) >= 0 ||
+           t->type == JANAS_Q2_0 || t->type == JANAS_PTQ1_0 ||
+           t->type == JANAS_PTQ1_P || iqk_index(t->type) >= 0 ||
            (t->type == JANAS_Q6_K_P && plane_level(t) == 3);
 }
 
@@ -2460,11 +2581,13 @@ static int fast_type(const struct janas_matvec_task *t)
    none. */
 static VkPipeline b32_mm_pipe(const struct janas_gpu *g, int type)
 {
-    return type == JANAS_IQ4_NL  ? g->pipe_mmn4
-           : type == JANAS_MXFP4 ? g->pipe_mmmx
-           : type == JANAS_Q5_0  ? g->pipe_mm50
-           : type == JANAS_Q2_0  ? g->pipe_mm20
-                                 : VK_NULL_HANDLE;
+    return type == JANAS_IQ4_NL   ? g->pipe_mmn4
+           : type == JANAS_MXFP4  ? g->pipe_mmmx
+           : type == JANAS_Q5_0   ? g->pipe_mm50
+           : type == JANAS_Q2_0   ? g->pipe_mm20
+           : type == JANAS_PTQ1_0 ? g->pipe_mmpt
+           : type == JANAS_PTQ1_P ? g->pipe_mmpp
+                                  : VK_NULL_HANDLE;
 }
 
 int janas_g_record_task(struct janas_gpu *g, VkPipeline *bound,
@@ -2787,7 +2910,19 @@ int janas_gpu_finish(struct janas_gpu *g, int *waited)
     VkResult r;
     /* the CPU's share is done: wait actively, the reply comes sooner */
     double t0 = g->verbose ? now() : 0;
-    if (g->block_wait) {
+    if (g->wait_limit_ns) {
+        /* the check on opening: a product the driver does not finish in
+           time is told, not waited for - on a Radeon Vega under Windows
+           (issue #85) a product of the check never ended, one thread spun
+           on its fence and the server never opened */
+        if ((r = g->vkGetFenceStatus(g->dev, g->fence)) == VK_NOT_READY) {
+            *waited = 1;
+            r = g->vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE,
+                                   g->wait_limit_ns);
+        }
+        if (r == VK_TIMEOUT)
+            g->hung = 1;
+    } else if (g->block_wait) {
         /* a blocking wait: the driver raises the GPU's clock for waiters */
         if ((r = g->vkGetFenceStatus(g->dev, g->fence)) == VK_NOT_READY) {
             *waited = 1;
@@ -2954,12 +3089,13 @@ static int experts_id(struct janas_gpu *g, struct janas_pool *pool,
     int type = t[s0].type;
     if (n * 48 > g->ts.bytes || n > 2 * 128 + 8)
         return experts_off(g, n, type, "more products than its table");
-    /* b32_mmid.comp: IQ4_NL, Q5_0, Q2_0 (pipe_idb 0, 1, 2); iqk_mmid.comp:
+    /* b32_mmid.comp: IQ4_NL, Q5_0, Q2_0, NVFP4 (pipe_idb 0-3); iqk_mmid.comp:
        Q2_K, the IQ1, IQ2 and IQ3 kinds, IQ4_XS */
-    int ib = type == JANAS_IQ4_NL ? 0
-             : type == JANAS_Q5_0 ? 1
-             : type == JANAS_Q2_0 ? 2
-                                  : -1;
+    int ib = type == JANAS_IQ4_NL  ? 0
+             : type == JANAS_Q5_0  ? 1
+             : type == JANAS_Q2_0  ? 2
+             : type == JANAS_NVFP4 ? 3
+                                   : -1;
     int im = iqm_kind(type);
     if (!(type == JANAS_Q4_K || type == JANAS_Q6_K ||
           (type == JANAS_MXFP4 && g->pipe_idmx) ||

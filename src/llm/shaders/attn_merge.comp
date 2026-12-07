@@ -10,7 +10,10 @@
 // (q256, and q32 if set): no dispatch of its own between the two. With
 // gate set (qwen3.5's attention), each output times sigmoid of its gate
 // (gs floats a token) before. With a window (Gemma 4's sliding layers) the
-// runs wholly before it, which attn_decode.comp left, are not read.
+// runs wholly before it, which attn_decode.comp left, are not read. With
+// xf set, the outputs also go there as floats (n_head x hd a token): for
+// weights in a rotated basis (prism.hadamard), turned by hd_rot.comp and
+// quantized after.
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_clustered : require
@@ -23,6 +26,7 @@ const uint C = 128u; /* positions a run, as attn_decode.comp */
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WF { float v[]; };
 
 layout(push_constant) uniform P {
     uvec2 part, q256, q32;
@@ -32,6 +36,7 @@ layout(push_constant) uniform P {
     uvec2 gate;
     uvec2 list; /* attn_decode.comp's, if set: the positions' count */
     uint ls, window;
+    uvec2 xf;
 } p;
 
 shared float m8[32];        /* the block's maxima, eight values each */
@@ -92,6 +97,8 @@ void main()
         float gv = R(p.gate).v[j0 * p.gs + e];
         v *= 1.0 / (1.0 + exp(-gv));
     }
+    if (set(p.xf))
+        WF(p.xf).v[j0 * gl_NumWorkGroups.x * 256u + e] = v;
     /* the maxima of the groups of 32 and of the block */
     float mc = subgroupClusteredMax(abs(v), 8u);
     if (t % 8u == 0u)

@@ -1,0 +1,463 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flights</title>
+<style>
+<!--include base.css-->
+h1 { font-size: 15px; margin: 0 0 6px; font-weight: 600; }
+.legend { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0; }
+.legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; background: var(--c); vertical-align: -1px; }
+ol { list-style: none; margin: 8px 0 0; padding: 0; max-height: 280px; overflow: auto; border-top: 1px solid var(--color-border-primary); }
+li { padding: 5px 4px; border-bottom: 1px solid var(--color-border-primary); cursor: pointer; display: grid; grid-template-columns: 7.5em 1fr auto; gap: 8px; align-items: baseline; }
+li:hover, li.on { background: var(--color-background-secondary); }
+li b { font-variant-numeric: tabular-nums; }
+li.sos b { color: #d62828; }
+li.stale { opacity: 0.55; }
+#card { margin-top: 8px; padding: 8px; border-radius: 8px; background: var(--color-background-secondary); }
+#card[hidden] { display: none; }
+#card dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 4px 0; }
+#card dt { color: var(--color-text-secondary); }
+#card dd { margin: 0; }
+</style></head>
+<body>
+<h1 id="title"></h1>
+<div class="mapbox" id="mapbox"></div>
+<div class="legend note" id="legend"></div>
+<div id="card" hidden></div>
+<div class="vtools" id="tools"></div>
+<ol id="list"></ol>
+<p class="note" id="credit"></p>
+<script>
+<!--include world.js-->
+<!--include map.js-->
+<!--include app.js-->
+<!--include float.js-->
+<!--include export.js-->
+<!--include live.js-->
+const W = {
+  over: {en: "Aircraft over the {s} now ({t} UTC): {n}", it: "Aerei sopra il {s} ora ({t} UTC): {n}", fr: "Avions au-dessus de {s} maintenant ({t} UTC) : {n}", es: "Aviones sobre {s} ahora ({t} UTC): {n}", de: "Flugzeuge über {s} jetzt ({t} UTC): {n}", pt: "Aviões sobre {s} agora ({t} UTC): {n}"},
+  near: {en: "Aircraft within {r} km of {p} now ({t} UTC): {n}", it: "Aerei entro {r} km da {p} ora ({t} UTC): {n}", fr: "Avions à moins de {r} km de {p} maintenant ({t} UTC) : {n}", es: "Aviones a menos de {r} km de {p} ahora ({t} UTC): {n}", de: "Flugzeuge im Umkreis von {r} km um {p} jetzt ({t} UTC): {n}", pt: "Aviões a menos de {r} km de {p} agora ({t} UTC): {n}"},
+  nearpt: {en: "Aircraft within {r} km of the point chosen now ({t} UTC): {n}", it: "Aerei entro {r} km dal punto scelto ora ({t} UTC): {n}", fr: "Avions à moins de {r} km du point choisi maintenant ({t} UTC) : {n}", es: "Aviones a menos de {r} km del punto elegido ahora ({t} UTC): {n}", de: "Flugzeuge im Umkreis von {r} km um den gewählten Punkt jetzt ({t} UTC): {n}", pt: "Aviões a menos de {r} km do ponto escolhido agora ({t} UTC): {n}"},
+  sight: {en: "Aircraft in sight now ({t} UTC): {n}", it: "Aerei in vista ora ({t} UTC): {n}", fr: "Avions en vue maintenant ({t} UTC) : {n}", es: "Aviones a la vista ahora ({t} UTC): {n}", de: "Flugzeuge in Sicht jetzt ({t} UTC): {n}", pt: "Aviões à vista agora ({t} UTC): {n}"},
+  none: {en: "None now.", it: "Nessuno ora.", fr: "Aucun maintenant.", es: "Ninguno ahora.", de: "Keines jetzt.", pt: "Nenhum agora."},
+  ground: {en: "on the ground", it: "a terra", fr: "au sol", es: "en tierra", de: "am Boden", pt: "no solo"},
+  low: {en: "below 10,000 ft", it: "sotto 10.000 piedi", fr: "sous 10 000 pieds", es: "bajo 10.000 pies", de: "unter 10.000 Fuß", pt: "abaixo de 10.000 pés"},
+  mid: {en: "10,000 to 30,000 ft", it: "da 10.000 a 30.000 piedi", fr: "de 10 000 à 30 000 pieds", es: "de 10.000 a 30.000 pies", de: "10.000 bis 30.000 Fuß", pt: "de 10.000 a 30.000 pés"},
+  high: {en: "higher", it: "più in alto", fr: "plus haut", es: "más alto", de: "höher", pt: "mais alto"},
+  sos: {en: "emergency code", it: "codice d'emergenza", fr: "code d'urgence", es: "código de emergencia", de: "Notfallcode", pt: "código de emergência"},
+  type: {en: "Aircraft", it: "Aereo", fr: "Avion", es: "Avión", de: "Flugzeug", pt: "Avião"},
+  operator: {en: "Operator", it: "Operatore", fr: "Opérateur", es: "Operador", de: "Betreiber", pt: "Operador"},
+  route: {en: "Route", it: "Rotta", fr: "Trajet", es: "Ruta", de: "Strecke", pt: "Rota"},
+  alt: {en: "Altitude", it: "Quota", fr: "Altitude", es: "Altitud", de: "Höhe", pt: "Altitude"},
+  speed: {en: "Speed", it: "Velocità", fr: "Vitesse", es: "Velocidad", de: "Geschwindigkeit", pt: "Velocidade"},
+  where: {en: "Where", it: "Dove", fr: "Où", es: "Dónde", de: "Wo", pt: "Onde"},
+  climb: {en: "climbing", it: "in salita", fr: "en montée", es: "subiendo", de: "steigend", pt: "a subir"},
+  desc: {en: "descending", it: "in discesa", fr: "en descente", es: "descendiendo", de: "sinkend", pt: "a descer"},
+  est: {en: "Where it is now is foreseen from its data of {s} ago.", it: "La posizione attuale è stimata dai dati di {s} fa.", fr: "Sa position actuelle est estimée d'après ses données d'il y a {s}.", es: "Su posición actual se estima con sus datos de hace {s}.", de: "Die jetzige Position ist aus den Daten von vor {s} geschätzt.", pt: "A posição atual é estimada a partir dos dados de há {s}."},
+  secs: {en: "{n} s", it: "{n} s", fr: "{n} s", es: "{n} s", de: "{n} s", pt: "{n} s"},
+  mins: {en: "{n} min", it: "{n} min", fr: "{n} min", es: "{n} min", de: "{n} Min.", pt: "{n} min"},
+  tip: {en: "The ADS-B networks count requests: to follow a flight, choose it and turn on Auto update, as needed.", it: "Le reti ADS-B contano le richieste: per seguire un volo, sceglilo e attiva Auto aggiorna, quando serve.", fr: "Les réseaux ADS-B comptent les requêtes : pour suivre un vol, choisissez-le et activez la mise à jour auto, au besoin.", es: "Las redes ADS-B cuentan las peticiones: para seguir un vuelo, elígelo y activa Autoactualizar, cuando haga falta.", de: "Die ADS-B-Netze zählen die Anfragen: Um einem Flug zu folgen, ihn wählen und die Auto-Aktualisierung nach Bedarf einschalten.", pt: "As redes ADS-B contam os pedidos: para seguir um voo, escolha-o e ative Atualizar auto, quando preciso."},
+  few: {en: " Few left: updated less often.", it: " Ne restano poche: aggiorno più di rado.", fr: " Il en reste peu : mise à jour moins fréquente.", es: " Quedan pocas: se actualiza con menos frecuencia.", de: " Nur noch wenige: seltener aktualisiert.", pt: " Restam poucos: atualizado com menos frequência."},
+  flown: {en: "Way flown: OpenSky Network.", it: "Rotta percorsa: OpenSky Network.", fr: "Trajet parcouru : OpenSky Network.", es: "Ruta recorrida: OpenSky Network.", de: "Geflogener Weg: OpenSky Network.", pt: "Rota percorrida: OpenSky Network."},
+  credit: {en: "Positions: {n} (ADS-B, open data{l}). Routes: adsbdb. Map: Natural Earth (public domain), drawn here, nothing fetched.", it: "Posizioni: {n} (ADS-B, dati aperti{l}). Rotte: adsbdb. Mappa: Natural Earth (pubblico dominio), disegnata qui, senza scaricare nulla.", fr: "Positions : {n} (ADS-B, données ouvertes{l}). Trajets : adsbdb. Carte : Natural Earth (domaine public), dessinée ici, rien n'est téléchargé.", es: "Posiciones: {n} (ADS-B, datos abiertos{l}). Rutas: adsbdb. Mapa: Natural Earth (dominio público), dibujado aquí, sin descargar nada.", de: "Positionen: {n} (ADS-B, offene Daten{l}). Strecken: adsbdb. Karte: Natural Earth (gemeinfrei), hier gezeichnet, nichts geladen.", pt: "Posições: {n} (ADS-B, dados abertos{l}). Rotas: adsbdb. Mapa: Natural Earth (domínio público), desenhado aqui, sem descarregar nada."},
+};
+const t = (k, v) => App.t(W[k]).replace(/\{(\w+)\}/g, (_, n) => v && v[n] !== undefined ? v[n] : "");
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+const num = (x) => new Intl.NumberFormat(App.ctx.locale).format(x);
+const feet = (a) => a.ground ? -1 : a.alt_ft !== undefined ? a.alt_ft : a.fl ? +a.fl * 100 : a.ft || 0;
+const color = (a) => a.emergency ? "#d62828" : a.ground ? "#8a8a8a" : feet(a) < 10000 ? "#2a9d8f" : feet(a) < 30000 ? "#e9a23b" : "#3a86ff";
+const altText = (a) => a.ground ? t("ground") : a.fl ? "FL" + a.fl : a.ft !== undefined ? num(a.ft) + " ft" : "";
+/* the card's height: the flight level or the feet, then feet and metres */
+const altFull = (a) => {
+  if (a.ground) return t("ground");
+  const f = a.alt_ft !== undefined ? a.alt_ft : a.fl ? +a.fl * 100 : a.ft;
+  if (f === undefined) return "";
+  /* the flight level always (the service's, or the feet in hundreds), then
+     the feet and the metres */
+  const fl = a.fl || String(Math.max(0, Math.round(f / 100))).padStart(3, "0");
+  return `FL${fl} (${num(f)} ft, ${num(Math.round(f * 0.3048))} m)`;
+};
+const whereOf = (a) => a.airport || (a.where && (a.where.text || a.where.name)) || "";
+const routeOf = (a) => a.route ? `${a.route.from_code || a.route.from} → ${a.route.to_code || a.route.to}` : "";
+let items = [], pick = -1, data = {};
+let credit = () => {};
+const map = MapView(document.getElementById("mapbox"), {onpick: (p) => p && choose(items.indexOf(p), true), onlayer: () => credit(), onmove: () => moved(),
+  /* a circle drawn by the user, or removed: the list then of those inside it, or of all in sight */
+  oncircle: (c) => { circle = c ? {lat: c.lat, lon: c.lon, km: c.km, place: ""} : null; map.circled(!!circle); listing(); paint(); }});
+Floats.init();
+/* an aircraft: a small plane, nose along its track */
+/* an airliner seen from above, nose up: a round nose, a body of even
+   width, swept wings with their engines, the tailplane */
+function shape(g) {
+  const R = [[1.25, -6.4], [1.25, -1.6], [9, 3], [9, 4.1], [1.25, 1.7], [1.1, 6.2], [4, 8], [4, 8.9], [0.55, 8.4], [0, 9.2]];
+  g.beginPath();
+  g.moveTo(0, -9); g.quadraticCurveTo(1.25, -8.8, 1.25, -6.4);
+  for (const [x, y] of R.slice(1)) g.lineTo(x, y);
+  for (const [x, y] of R.slice(0, -1).reverse()) g.lineTo(-x, y);
+  g.quadraticCurveTo(-1.25, -8.8, 0, -9); g.closePath();
+  /* the engines, under the wings */
+  for (const x of [3.3, -4.3]) { g.moveTo(x, -1.3); g.lineTo(x + 1, -1.3); g.lineTo(x + 1, 1.3); g.lineTo(x, 1.3); g.closePath(); }
+}
+/* a plane, nose along its track, in its height's colour; the one chosen
+   the same shape, larger and white, with a soft shadow */
+function plane(g, x, y, deg, c, on, faded) {
+  g.save(); g.translate(x, y); g.rotate(((deg || 0) * Math.PI) / 180);
+  if (on) {
+    g.scale(1.6, 1.6); shape(g);
+    g.shadowColor = "rgba(0,0,0,.5)"; g.shadowBlur = 4; g.fillStyle = "#fff"; g.fill();
+    g.shadowColor = "transparent"; g.shadowBlur = 0; g.lineJoin = "round"; g.lineWidth = 0.7; g.strokeStyle = "#000b"; g.stroke();
+    g.restore(); return;
+  }
+  shape(g);
+  g.fillStyle = c; g.fill();
+  g.lineWidth = 0.8; g.strokeStyle = faded ? "#0004" : "#0008"; g.stroke();
+  g.restore();
+}
+/* the colour of a height along the trail: the planes' colours, blended */
+function heightColor(ft, alpha) {
+  const stops = [[0, [42, 157, 143]], [10000, [42, 157, 143]], [20000, [233, 162, 59]], [30000, [233, 162, 59]], [38000, [58, 134, 255]]];
+  let c = stops[stops.length - 1][1];
+  for (let i = 1; i < stops.length; i++)
+    if (ft <= stops[i][0]) {
+      const [f0, c0] = stops[i - 1], [f1, c1] = stops[i], k = f1 > f0 ? Math.max(0, (ft - f0) / (f1 - f0)) : 0;
+      c = c0.map((v, j) => Math.round(v + (c1[j] - v) * k));
+      break;
+    }
+  return `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+}
+/* the trail of the plane chosen: the positions this view has received for
+   it (the sources do not give a flight's whole track to programs), half
+   seen through, coloured by its height then */
+const trails = new Map(); /* hex -> [{lat, lon, ft, t}] */
+/* and the way it flew before, from the OpenSky Network, asked when it is
+   chosen (again at most once a minute) */
+const flown = new Map(), flownAt = new Map(); /* hex -> [{lat, lon, ft, t}], when asked */
+function askFlown(hex) {
+  if (!App.canCall() || !hex || Date.now() - (flownAt.get(hex) || 0) < 60000) return;
+  flownAt.set(hex, Date.now());
+  App.callTool("flight_track", {hex}).then((r) => {
+    const p = r && !r.isError && r.structuredContent && r.structuredContent.path;
+    if (!Array.isArray(p)) return;
+    let ft = 0;
+    flown.set(hex, p.map(([tm, lat, lon, f]) => ({lat, lon, ft: ft = f === null ? ft : f, t: tm * 1000})));
+    credit(); paint();
+  }).catch(() => {});
+}
+function drawTrail(g, at, a) {
+  const before = flown.get(a.hex) || [], end = before.length ? before[before.length - 1].t : 0;
+  const tr = before.concat((trails.get(a.hex) || []).filter((p) => p.t > end));
+  if (!tr.length) return;
+  const pts = tr.map((p) => [at(p.lon, p.lat), p.ft]);
+  pts.push([at(a.lon, a.lat), tr[tr.length - 1].ft]);
+  /* butt ends: half seen through, round ones would darken each joint */
+  g.lineCap = "butt"; g.lineWidth = 4;
+  for (let i = 1; i < pts.length; i++) {
+    g.beginPath(); g.moveTo(pts[i - 1][0][0], pts[i - 1][0][1]); g.lineTo(pts[i][0][0], pts[i][0][1]);
+    g.strokeStyle = heightColor((pts[i - 1][1] + pts[i][1]) / 2, 0.55); g.stroke();
+  }
+  /* its points, while they are few (a whole flight is a line) */
+  if (pts.length < 150) for (const [p, ft] of pts.slice(0, -1)) { g.beginPath(); g.arc(p[0], p[1], 2.2, 0, 2 * Math.PI); g.fillStyle = heightColor(ft, 0.7); g.fill(); }
+}
+function paint() {
+  map.set(items, (g, at) => {
+    if (circle) drawCircle(g, at, circle); /* the circle of interest: the place asked about, or one drawn */
+    if (pick >= 0 && items[pick]) drawTrail(g, at, items[pick]);
+    items.forEach((a, i) => { if (a.lat !== undefined && i !== pick) { const [x, y] = at(a.lon, a.lat); plane(g, x, y, a.ptrack ?? a.track, color(a), false, a.stale); } });
+    /* the one chosen over the others */
+    if (pick >= 0 && items[pick]) { const a = items[pick], [x, y] = at(a.lon, a.lat); plane(g, x, y, a.ptrack ?? a.track, color(a), true); }
+  });
+}
+function choose(i, fromMap) {
+  pick = i; credit();
+  for (const li of document.querySelectorAll("#list li")) li.classList.toggle("on", +li.dataset.i === i);
+  const card = document.getElementById("card");
+  if (i < 0) { card.hidden = true; paint(); App.size(); return; }
+  const a = items[i];
+  askFlown(a.hex);
+  const rows = [[t("type"), esc([a.type, a.reg].filter(Boolean).join(" · ") || a.hex)]];
+  if (a.route && a.route.airline) rows.push([t("operator"), esc(a.route.airline)]);
+  if (a.route) rows.push([t("route"), esc(`${a.route.from} (${a.route.from_code}) → ${a.route.to} (${a.route.to_code})`)]);
+  rows.push([t("alt"), esc(altFull(a)) + (a.climbing ? " · " + esc(t("climb")) : a.descending ? " · " + esc(t("desc")) : "")]);
+  if (a.kts !== undefined) rows.push([t("speed"), `${num(a.kts)} kt (${num(Math.round(a.kts * 1.852))} km/h)${a.heading ? " · " + esc(a.heading) : ""}`]);
+  /* its data's age: where it is now is foreseen from them */
+  const age = Math.round((Date.now() - a.t0) / 1000);
+  if (age >= 20) rows.push(["", esc(t("est", {s: age < 120 ? t("secs", {n: age}) : t("mins", {n: Math.round(age / 60)})}))]);
+  rows.push([t("where"), esc(whereOf(a)) + (a.dist_km !== undefined ? ` · ${num(a.dist_km)} km ${esc(a.dist_dir || "")}` : "")]);
+  if (a.emergency) rows.push(["", `<b style="color:#d62828">${esc(t("sos"))} ${esc(a.emergency)}</b>`]);
+  card.innerHTML = `<dl>${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>`;
+  App.closer(card, () => choose(-1));
+  card.hidden = false;
+  if (!fromMap && a.lat !== undefined) map.center(a.lon, a.lat);
+  paint(); App.size();
+}
+let xbtn = null, live = null, liveOn = false, asks = 0;
+/* where the user's interest is, from the first answer alone, never moved:
+   its place, its circle, its sea, its title */
+let focus = {};
+/* the circle of interest: the first answer's (a place asked about), one
+   the user draws, or none (a sea; removed): the list is of the planes
+   inside it, nearest first, or of all in sight */
+let circle = null, listed = [];
+const kmText = (km) => km < 10 ? num(+km.toFixed(1)) : num(Math.round(km));
+/* the title and the list, from the planes now and the circle */
+function listing() {
+  for (const a of items)
+    if (circle) { const [d, dir] = geoFar(circle.lat, circle.lon, a.lat, a.lon); a.dist_km = Math.round(d * 10) / 10; a.dist_dir = dir; }
+    else { delete a.dist_km; delete a.dist_dir; }
+  listed = items.map((a, i) => i);
+  if (circle) listed = listed.filter((i) => items[i].dist_km <= circle.km).sort((i, j) => items[i].dist_km - items[j].dist_km);
+  const n = num(listed.length), tm = data.time || "";
+  document.getElementById("title").textContent = circle
+    ? (circle.place ? t("near", {r: kmText(circle.km), p: circle.place, t: tm, n}) : t("nearpt", {r: kmText(circle.km), t: tm, n}))
+    : focus.sea ? t("over", {s: focus.sea, t: tm, n}) : t("sight", {t: tm, n});
+  const list = document.getElementById("list"), scroll = list.scrollTop;
+  list.innerHTML = listed.length ? listed.map((i) => { const a = items[i];
+    return `<li data-i="${i}" class="${a.emergency ? "sos" : ""}${i === pick ? " on" : ""}${a.stale ? " stale" : ""}"><b>${esc(a.callsign || a.reg || a.hex)}</b><span>${esc(routeOf(a) || whereOf(a))}</span>` +
+      `<span class="note">${esc(altText(a))}${a.kts !== undefined ? " · " + num(a.kts) + " kt" : ""}</span></li>`; }).join("") : `<li>${esc(t("none"))}</li>`;
+  for (const li of document.querySelectorAll("#list li[data-i]")) li.onclick = () => choose(+li.dataset.i);
+  list.scrollTop = scroll;
+}
+/* The fleet: every plane this view has heard of, by its transponder, kept
+   when it leaves the map's sight or misses an answer, and moved between
+   answers by what it was last seen doing - along the great circle of its
+   track at its speed, its turn carried on to the heading set on its
+   autopilot, its climb or descent to the height set there. The sources
+   count requests, not planes: what is foreseen is not asked. A plane is
+   forgotten 10 minutes after its last position (on the ground 30), or once
+   three answers that covered where it should be did not have it. */
+const fleet = new Map(); /* hex -> the plane, as the service gave it, and what the view worked out */
+const KEEP_AIR = 600e3, KEEP_GROUND = 1800e3, FORESEE = 600e3, FADED = 60e3, R_EARTH = 6371008.8;
+const rad = Math.PI / 180;
+/* where it is now, from its last position: steps of five seconds at most,
+   carried on from the last step drawn */
+function advance(a, now) {
+  let s = a.s;
+  if (!s) s = a.s = {t: a.t0, lat: a.rlat, lon: a.rlon, track: a.track, ft: feet(a), left: a.turnLeft || 0};
+  const end = Math.min(now, a.t0 + FORESEE);
+  const moves = !a.ground && a.kts !== undefined && a.track !== undefined;
+  while (moves && s.t < end) {
+    const dt = Math.min(5000, end - s.t) / 1000;
+    /* the turn, at its rate, until the heading set (or 30 s of it) */
+    if (s.left > 0 && a.trate) { const d = Math.min(s.left, Math.abs(a.trate) * dt); s.track = (s.track + Math.sign(a.trate) * d + 360) % 360; s.left -= d; }
+    /* along the great circle of its track: where it gets, and its track there */
+    const p1 = s.lat * rad, l1 = s.lon * rad, th = s.track * rad, dl = a.kts * 0.514444 * dt / R_EARTH;
+    const p2 = Math.asin(Math.sin(p1) * Math.cos(dl) + Math.cos(p1) * Math.sin(dl) * Math.cos(th));
+    const l2 = l1 + Math.atan2(Math.sin(th) * Math.sin(dl) * Math.cos(p1), Math.cos(dl) - Math.sin(p1) * Math.sin(p2));
+    const dL = l2 - l1;
+    s.track = (Math.atan2(Math.sin(dL) * Math.cos(p2), Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dL)) / rad + 360) % 360;
+    s.lat = p2 / rad; s.lon = ((l2 / rad + 540) % 360) - 180;
+    /* its height, at its rate, until the height set */
+    if (a.rate && Math.abs(a.rate) > 100) {
+      let f = s.ft + a.rate * dt / 60;
+      if (a.sel_alt !== undefined && (a.rate > 0 ? s.ft <= a.sel_alt && f > a.sel_alt : s.ft >= a.sel_alt && f < a.sel_alt)) f = a.sel_alt;
+      s.ft = Math.max(0, Math.min(50000, f));
+    }
+    s.t += dt * 1000;
+  }
+  let lat = s.lat, lon = s.lon;
+  /* a new position reached in 1.5 s from where it was drawn, not jumped to */
+  if (a.off) { const k = (now - a.off.t) / 1500; if (k < 1) { lat += a.off.dlat * (1 - k); lon += a.off.dlon * (1 - k); } else a.off = null; }
+  a.lat = lat; a.lon = lon; a.ptrack = s.track; a.pft = s.ft;
+  a.stale = now - a.t0 > FADED;
+}
+/* how much of a turn is left: to the heading set when it turns towards it
+   (the autopilot's, magnetic: a few degrees off the track's north), else
+   half a minute of it */
+function turnLeft(a) {
+  if (!a.trate || Math.abs(a.trate) < 0.1 || a.track === undefined) return 0;
+  if (a.sel_hdg !== undefined) {
+    const left = ((a.sel_hdg - a.track) * Math.sign(a.trate) + 720) % 360;
+    if (left > 2 && left < 200) return left;
+  }
+  return Math.min(180, Math.abs(a.trate) * 30);
+}
+const inBox = (a, [s, w, n, e]) => a.lat >= s && a.lat <= n && (w <= e ? a.lon >= w && a.lon <= e : a.lon >= w || a.lon <= e);
+/* the planes drawn and listed: those of the fleet in sight, and the one chosen */
+function sight() {
+  const chosen = pick >= 0 && items[pick] ? items[pick].hex : null, b = map.bounds();
+  items = [...fleet.values()].filter((a) => a.hex === chosen || inBox(a, b));
+  pick = chosen ? items.findIndex((a) => a.hex === chosen) : -1;
+  listing();
+}
+/* the last question's circle (the sources answer within a circle): where
+   the fleet is fresh, so moving and zooming inside it asks nothing */
+let cover = null, lastErr = 0, moveTimer = null;
+const ASK_KM = 460; /* the sources' widest circle */
+function covered() {
+  if (!cover) return false;
+  const [s, w, n, e] = map.bounds(), far = (la, lo) => geoFar(cover.lat, cover.lon, la, lo)[0];
+  if ([[s, w], [s, e], [n, w], [n, e]].every(([la, lo]) => far(la, lo) <= cover.km)) return true;
+  /* a map wider than the circle: asked again only when its centre has gone
+     a third of the circle away (a new question would bring the same) */
+  const la = (s + n) / 2, lo = w <= e ? (w + e) / 2 : ((w + e + 360) / 2 + 180) % 360 - 180;
+  return geoFar(la, lo, s, w)[0] > cover.km && far(la, lo) < cover.km / 3;
+}
+/* the question: every aircraft in the widest circle around the map's
+   centre (a box around it, which the service cuts to its circle), and the
+   plane chosen wherever it has flown (follow: never lost) */
+function boxAsk() {
+  const [s, w, n, e] = map.bounds();
+  const la = (s + n) / 2, lo = w <= e ? (w + e) / 2 : ((w + e + 360) / 2 + 180) % 360 - 180;
+  const dlat = ASK_KM / 111.32, dlon = ASK_KM / (111.32 * Math.max(0.05, Math.cos(la * rad)));
+  const wrap = (x) => ((x + 540) % 360) - 180;
+  const box = [Math.max(-89.9, la - dlat), dlon >= 180 ? -180 : wrap(lo - dlon), Math.min(89.9, la + dlat), dlon >= 180 ? 180 : wrap(lo + dlon)];
+  const args = {latitude: +la.toFixed(4), longitude: +lo.toFixed(4), radius_km: Math.max(1, Math.min(460, Math.round(circle ? circle.km : 50))),
+    box: box.map((v) => +v.toFixed(4))};
+  if (pick >= 0 && items[pick]) args.follow = items[pick].hex;
+  return ["flights_nearby", args];
+}
+/* the box asked now (after the first answer, a move out of the circle
+   asked, the button, by itself), the last question's answer alone drawn */
+async function askBox() {
+  if (!App.canCall()) return false;
+  const n = ++asks, [tool, args] = boxAsk();
+  made++;
+  const r = await App.callTool(tool, args);
+  if (!r || !r.structuredContent || r.isError) throw new Error((r && r.content && r.content[0] && r.content[0].text || "").slice(0, 80));
+  if (n === asks) { cover = {lat: args.latitude, lon: args.longitude, km: ASK_KM}; show(r, true); }
+  return true;
+}
+/* moved or zoomed: asked only when the map leaves the circle asked */
+function moved() {
+  clearTimeout(moveTimer);
+  moveTimer = setTimeout(() => { sight(); paint(); if (!covered()) askBox().catch(() => {}); }, 700);
+}
+/* how often, updating by itself as needed: the plane chosen by its phase
+   (taking off, landing, climbing, turning: every 10 s; cruising: every
+   minute; on the ground: by whether it moves), sooner when the last answer
+   found it far from where it was foreseen; else the whole map each minute */
+/* how much less often, by the requests the network says are left */
+const quotaSlow = () => { const q = data.quota; return !q || q.left < 0 ? 1 : q.left < 20 ? 10 : q.left < 100 ? 3 : 1; };
+/* the network's requests in the ring beside the controls: used, left, and
+   how many this view made */
+let made = 0;
+function quotaShow() {
+  const q = data.quota || {left: -1, limit: -1, window_s: -1};
+  if (live) live.quota({net: data.net || "", left: q.left, limit: q.limit, window_s: q.window_s, made, tip: t("tip") + (quotaSlow() > 1 ? t("few") : "")});
+}
+function autoEvery() {
+  const a = pick >= 0 && items[pick];
+  if (!a) return 60;
+  let s = a.ground ? (a.kts > 5 ? 20 : 120) : feet(a) < 10000 || Math.abs(a.rate || 0) > 500 || Math.abs(a.trate || 0) > 0.3 ? 10 : 60;
+  if (lastErr > 2) s = Math.min(s, 15);
+  /* the network's requests running out: less often */
+  return s * quotaSlow();
+}
+/* the planes moved a few times a second */
+setInterval(() => {
+  if (!fleet.size) return;
+  const now = Date.now();
+  for (const a of items) advance(a, now);
+  paint();
+}, 200);
+/* the planes coming into sight, or leaving it, as they fly; the forgotten forgotten */
+setInterval(() => {
+  if (!fleet.size) return;
+  const now = Date.now(), chosen = pick >= 0 && items[pick] ? items[pick].hex : null;
+  for (const [hex, a] of fleet) {
+    advance(a, now);
+    if (now - a.t0 > (a.ground ? KEEP_GROUND : KEEP_AIR)) forget(hex);
+  }
+  if (chosen && !fleet.has(chosen)) { pick = -1; document.getElementById("card").hidden = true; }
+  sight(); paint();
+}, 5000);
+function forget(hex) { fleet.delete(hex); trails.delete(hex); flown.delete(hex); flownAt.delete(hex); }
+function show(r, keep) {
+  /* updating by itself: as needed, or every so many seconds */
+  if (!live) live = Live.control(document.getElementById("tools"), {choices: ["auto", 5, 10, 15, 30, 60, 120], dflt: "auto", auto: autoEvery,
+    /* every aircraft in the widest circle, through the same count as a
+       move's question: an older answer never drawn over a newer one */
+    ask: () => askBox(),
+    onswitch: (on) => { liveOn = on; }});
+  /* its table, to export: each aircraft a row */
+  if (!xbtn) xbtn = Exporter.button(document.getElementById("tools"), () => ({
+    name: document.getElementById("title").textContent,
+    columns: [{key: "flight", label: Exporter.label("flight")}, {key: "reg", label: Exporter.label("reg")}, {key: "type", label: t("type")},
+      {key: "operator", label: t("operator")}, {key: "from", label: Exporter.label("from")}, {key: "to", label: Exporter.label("to")},
+      {key: "fl", label: "FL"}, {key: "ft", label: t("alt") + " (ft)"}, {key: "m", label: t("alt") + " (m)"},
+      {key: "kts", label: t("speed") + " (kt)"}, {key: "kmh", label: t("speed") + " (km/h)"}, {key: "dir", label: Exporter.label("dir")},
+      {key: "where", label: t("where")}, {key: "lat", label: Exporter.label("lat")}, {key: "lon", label: Exporter.label("lon")}, {key: "sos", label: t("sos")}],
+    rows: listed.map((i) => items[i]).map((a) => {
+      const f = a.ground ? 0 : a.alt_ft !== undefined ? a.alt_ft : a.fl ? +a.fl * 100 : a.ft;
+      return {flight: a.callsign || "", reg: a.reg || "", type: a.type || "", operator: a.route && a.route.airline || "",
+        from: a.route ? `${a.route.from} (${a.route.from_code})` : "", to: a.route ? `${a.route.to} (${a.route.to_code})` : "",
+        fl: a.ground ? t("ground") : f !== undefined ? "FL" + (a.fl || String(Math.round(f / 100)).padStart(3, "0")) : "",
+        ft: f ?? "", m: f !== undefined ? Math.round(f * 0.3048) : "", kts: a.kts ?? "", kmh: a.kts !== undefined ? Math.round(a.kts * 1.852) : "",
+        dir: a.heading || "", where: whereOf(a), lat: a.rlat ?? a.lat, lon: a.rlon ?? a.lon, sos: a.emergency || ""};
+    }),
+  }));
+  data = r.structuredContent || {};
+  if (!keep) {
+    focus = data;
+    circle = data.lat !== undefined && data.radius ? {lat: data.lat, lon: data.lon, km: data.radius, place: data.place || ""} : null;
+    map.circled(!!circle);
+    for (const hex of [...fleet.keys()]) forget(hex);
+    cover = null;
+  }
+  const chosen = keep && pick >= 0 && items[pick] ? items[pick].hex : null;
+  const now = Date.now(), got = new Set();
+  for (const a of (data.aircraft || []).filter((x) => x.lat !== undefined)) {
+    const o = fleet.get(a.hex);
+    a.rlat = a.lat; a.rlon = a.lon; a.t0 = now - (a.age || 0) * 1000; a.turnLeft = turnLeft(a);
+    got.add(a.hex);
+    /* the same position again (the sources repeat the last one): nothing new to foresee from */
+    if (o && o.rlat === a.rlat && o.rlon === a.rlon && Math.abs(o.t0 - a.t0) < 2000) { Object.assign(o, a, {t0: o.t0, s: o.s, miss: 0}); continue; }
+    fleet.set(a.hex, a);
+    advance(a, now);
+    /* where it was drawn, eased to where it is now; how far off the
+       foresight was, for the plane chosen */
+    if (o && o.lat !== undefined) {
+      const err = geoFar(o.lat, o.lon, a.lat, a.lon)[0];
+      if (a.hex === chosen) lastErr = err;
+      if (err < 30) a.off = {dlat: o.lat - a.lat, dlon: o.lon - a.lon, t: now};
+    }
+    /* its trail: each new position, with its height */
+    let tr = trails.get(a.hex);
+    if (!tr) trails.set(a.hex, tr = []);
+    const last = tr[tr.length - 1];
+    if (!last || last.lat !== a.rlat || last.lon !== a.rlon) {
+      tr.push({lat: a.rlat, lon: a.rlon, ft: a.ground ? 0 : a.alt_ft !== undefined ? a.alt_ft : a.fl ? +a.fl * 100 : a.ft || 0, t: a.t0});
+      if (tr.length > 3000) tr.splice(0, tr.length - 3000);
+    }
+  }
+  /* a plane the answer did not have, though it should be in its circle:
+     three times, and it is gone (landed, or out of every receiver's reach) */
+  if (keep && cover)
+    for (const [hex, a] of fleet)
+      if (!got.has(hex) && hex !== chosen && now - a.t0 > 30000 && geoFar(cover.lat, cover.lon, a.lat, a.lon)[0] < cover.km * 0.95 && (a.miss = (a.miss || 0) + 1) >= 3) forget(hex);
+  if (keep) data = Object.assign({}, focus, {time: data.time, net: data.net || focus.net, odbl: data.odbl, quota: data.quota}); /* the title's, the radius's, the source's */
+  quotaShow();
+  document.getElementById("legend").innerHTML = [["#8a8a8a", "ground"], ["#2a9d8f", "low"], ["#e9a23b", "mid"], ["#3a86ff", "high"], ["#d62828", "sos"]]
+    .map(([c, k]) => `<span style="--c:${c}">${esc(t(k))}</span>`).join("");
+  credit = () => {
+    const a = pick >= 0 && items[pick], tr = a && flown.get(a.hex);
+    document.getElementById("credit").textContent = mapCredit(t("credit", {n: data.net || "", l: data.odbl ? ", ODbL" : ""}), map.layer()) + (tr && tr.length ? " " + t("flown") : "");
+  };
+  credit();
+  /* asked again: the zoom, the place and the plane chosen kept */
+  if (keep) {
+    sight();
+    const i = chosen ? items.findIndex((a) => a.hex === chosen) : -1;
+    if (i >= 0 && !document.getElementById("card").hidden) choose(i, true);
+    else { pick = i; for (const li of document.querySelectorAll("#list li")) li.classList.toggle("on", +li.dataset.i === i); paint(); }
+    return;
+  }
+  items = [...fleet.values()];
+  listing();
+  const pts = items.map((a) => [a.lon, a.lat]);
+  if (data.lat !== undefined) pts.push([data.lon, data.lat]);
+  /* a sea: the whole of it in sight; a place: its circle */
+  if (data.box) pts.push([data.box[1], data.box[0]], [data.box[3], data.box[2]]);
+  if (data.lat !== undefined && data.radius) {
+    const dl = data.radius / 111.32, dn = dl / Math.cos(data.lat * Math.PI / 180);
+    pts.push([data.lon - dn, data.lat - dl], [data.lon + dn, data.lat + dl]);
+  }
+  map.fit(pts, 0.1);
+  choose(-1);
+  /* then every aircraft around shown, not only the radius's */
+  setTimeout(() => askBox().catch(() => {}), 400);
+}
+App.on("result", show);
+App.on("context", () => paint());
+App.start("janas-flights");
+</script>
+</body></html>

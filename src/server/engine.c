@@ -65,6 +65,10 @@ struct srv_engine {
     char system[1024]; /* the system message Janas's programs use */
     int64_t created;
     struct srv_model_info info;
+    /* the calibration: asked (retune: forgetting the saved choices first),
+       stopped, and where it stands (under mu) */
+    int cal_asked, cal_retune, cal_stop;
+    struct srv_calibration cal;
 };
 
 struct srv_job *srv_job_new(void)
@@ -139,6 +143,8 @@ void srv_job_release(struct srv_job *j)
         free(j->stop[i]);
     free(j->tools);
     free(j->schema);
+    free(j->kwargs);
+    free(j->tmpl);
     free(j->bias_id);
     free(j->bias);
     free(j->emb);
@@ -309,6 +315,12 @@ static int take_tokens(janas_llm *llm, janas_llm_chat *c, struct srv_job *j,
 static int32_t setup(janas_llm_chat *c, struct srv_job *j)
 {
     int32_t rc = janas_llm_chat_tools(c, j->tools, (int32_t)j->n_tools);
+    /* the request's template and keywords, or none: what an earlier
+       request of this chat set goes */
+    if (rc == JANAS_LLM_OK)
+        rc = janas_llm_chat_template(c, j->tmpl, -1);
+    if (rc == JANAS_LLM_OK)
+        rc = janas_llm_chat_template_kwargs(c, j->kwargs, -1);
     if (rc == JANAS_LLM_OK)
         rc = janas_llm_chat_tool_choice(
             c, j->tool_choice,
@@ -792,6 +804,101 @@ static int slot_next(struct srv_engine *e, struct slot *s, int slot)
    first: its chat keeps the conversations), each place writes a piece of
    its reply a round, the passes of all of them in one step. Jobs a place
    does not take run as before, when no place is busy. */
+/* ---- the calibration, on the engine's thread between jobs ---- */
+
+static int32_t cal_report(void *user, const struct janas_llm_calibration *w)
+{
+    struct srv_engine *e = user;
+    pthread_mutex_lock(&e->mu);
+    e->cal.at = *w;
+    int stop = e->cal_stop || e->stop;
+    pthread_mutex_unlock(&e->mu);
+    return stop;
+}
+
+/* what the calibration's state says of the model now (under mu or before
+   the thread runs) */
+static void cal_look(struct srv_engine *e)
+{
+    int32_t n;
+    e->cal.tuned = janas_llm_tuned(e->llm);
+    e->cal.hardware = janas_llm_hardware_check(e->llm, e->cal.changes,
+                                               sizeof e->cal.changes, &n);
+    e->cal.long_guess = janas_llm_calibrate_long(e->llm);
+    janas_llm_eco_cost(e->llm, &e->cal.eco_prompt, &e->cal.eco_reply);
+}
+
+static void cal_run(struct srv_engine *e)
+{
+    pthread_mutex_lock(&e->mu);
+    int retune = e->cal_retune;
+    e->cal_asked = e->cal_retune = e->cal_stop = 0;
+    e->cal.running = 1;
+    e->cal.error[0] = 0;
+    memset(&e->cal.at, 0, sizeof e->cal.at);
+    e->cal.at.kind = -1; /* no pass yet */
+    pthread_mutex_unlock(&e->mu);
+    fprintf(stderr, "janas-server: calibrating the model on this machine\n");
+    /* the model's own sequence free: the conversation kept on it is
+       forgotten (a request reads its prompt again) */
+    janas_llm_chat_reset(e->chat);
+    if (retune)
+        janas_llm_retune(e->llm);
+    int32_t rc = janas_llm_calibrate(e->llm, cal_report, e);
+    if (janas_llm_tuned(e->llm) == 2)
+        janas_llm_hardware_accept(e->llm);
+    pthread_mutex_lock(&e->mu);
+    e->cal.running = 0;
+    if (rc != JANAS_LLM_OK)
+        snprintf(e->cal.error, sizeof e->cal.error, "%s",
+                 janas_llm_last_error());
+    cal_look(e);
+    pthread_mutex_unlock(&e->mu);
+    char t[512];
+    int32_t n;
+    janas_llm_tuning(e->llm, t, sizeof t, &n);
+    fprintf(stderr, "janas-server: calibration %s: %s\n",
+            e->cal.tuned == 2 ? "done" : "stopped", t);
+}
+
+void srv_engine_calibration(struct srv_engine *e, struct srv_calibration *c)
+{
+    pthread_mutex_lock(&e->mu);
+    *c = e->cal;
+    if (e->cal_asked)
+        c->running = 1; /* asked counts as under way: it starts soon */
+    pthread_mutex_unlock(&e->mu);
+}
+
+void srv_engine_calibrate(struct srv_engine *e, int retune)
+{
+    pthread_mutex_lock(&e->mu);
+    if (!e->cal.running) {
+        e->cal_asked = 1;
+        e->cal_retune |= retune;
+        pthread_cond_broadcast(&e->cv);
+    }
+    pthread_mutex_unlock(&e->mu);
+}
+
+void srv_engine_calibrate_stop(struct srv_engine *e)
+{
+    pthread_mutex_lock(&e->mu);
+    e->cal_stop = 1;
+    e->cal_asked = 0;
+    pthread_mutex_unlock(&e->mu);
+}
+
+void srv_engine_calibrate_keep(struct srv_engine *e)
+{
+    pthread_mutex_lock(&e->mu);
+    if (!e->cal.running && janas_llm_hardware_accept(e->llm) == JANAS_LLM_OK) {
+        e->cal.hardware = 0;
+        e->cal.changes[0] = 0;
+    }
+    pthread_mutex_unlock(&e->mu);
+}
+
 static void slots_main(struct srv_engine *e)
 {
     struct slot sl[MAX_SLOTS] = {{0}};
@@ -800,11 +907,16 @@ static void slots_main(struct srv_engine *e)
         int busy = 0;
         for (int i = 0; i < e->n_slots; i++)
             busy += sl[i].j != NULL;
-        while (!busy && !e->head && !e->stop)
+        while (!busy && !e->head && !e->stop && !e->cal_asked)
             pthread_cond_wait(&e->cv, &e->mu);
         if (e->stop) {
             pthread_mutex_unlock(&e->mu);
             break;
+        }
+        if (!busy && e->cal_asked) { /* every place free: calibrate */
+            pthread_mutex_unlock(&e->mu);
+            cal_run(e);
+            continue;
         }
         /* a job no place takes waits for all of them to be free, then runs
            alone, as before */
@@ -912,11 +1024,16 @@ static void *engine_main(void *arg)
     }
     for (;;) {
         pthread_mutex_lock(&e->mu);
-        while (!e->head && !e->stop)
+        while (!e->head && !e->stop && !e->cal_asked)
             pthread_cond_wait(&e->cv, &e->mu);
         if (e->stop) {
             pthread_mutex_unlock(&e->mu);
             break;
+        }
+        if (e->cal_asked) { /* before the jobs, which wait for it */
+            pthread_mutex_unlock(&e->mu);
+            cal_run(e);
+            continue;
         }
         struct srv_job *j = e->head;
         e->head = j->next;
@@ -1019,6 +1136,7 @@ struct srv_engine *srv_engine_start(const struct srv_config *cfg, char *err,
        it that fits */
     static char mtp_found[4096];
     struct janas_llm_params lp = cfg->llm;
+    lp.no_mtp = cfg->no_mtp; /* the block inside the model's file too */
     if (!lp.mtp_path && !cfg->no_mtp &&
         janas_llm_find_mtp(cfg->model_path, mtp_found, sizeof(mtp_found)) ==
             JANAS_LLM_OK) {
@@ -1042,6 +1160,33 @@ struct srv_engine *srv_engine_start(const struct srv_config *cfg, char *err,
         janas_llm_close(e->llm);
         free(e);
         return NULL;
+    }
+    if (cfg->chat_template) {
+        /* every chat's template, in place of the model's */
+        FILE *f = fopen(cfg->chat_template, "rb");
+        char *t = NULL;
+        long n = -1;
+        if (f && fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0 &&
+            fseek(f, 0, SEEK_SET) == 0 && (t = malloc((size_t)n + 1)) &&
+            fread(t, 1, (size_t)n, f) == (size_t)n) {
+            t[n] = 0;
+            if (janas_llm_set_template(e->llm, t, (int32_t)n) != JANAS_LLM_OK)
+                snprintf(err, err_len, "%s: %s", cfg->chat_template,
+                         janas_llm_last_error());
+            else
+                n = -2; /* taken */
+        } else {
+            snprintf(err, err_len, "%s: cannot be read", cfg->chat_template);
+        }
+        if (f)
+            fclose(f);
+        free(t);
+        if (n != -2) {
+            janas_llm_chat_destroy(e->chat);
+            janas_llm_close(e->llm);
+            free(e);
+            return NULL;
+        }
     }
     if (cfg->no_gpu)
         janas_llm_set_gpu(e->llm, 0);
@@ -1121,6 +1266,29 @@ struct srv_engine *srv_engine_start(const struct srv_config *cfg, char *err,
                     ? "; fewer than asked: the memory"
                     : "");
     }
+    /* the calibration's state; the first record of the hardware for
+       choices made before there were records; a calibration first when
+       asked (--calibrate) and never made */
+    cal_look(e);
+    if (e->cal.tuned == 2 && e->cal.hardware == 2 &&
+        janas_llm_hardware_accept(e->llm) == JANAS_LLM_OK)
+        e->cal.hardware = 0;
+    if (cfg->calibrate && e->cal.tuned < 2)
+        e->cal_asked = 1;
+    else if (e->cal.tuned < 2)
+        fprintf(stderr,
+                "janas-server: the model is not calibrated on this computer: "
+                "it runs as the engine guesses. --calibrate, or POST "
+                "/janas/calibration, measures once what runs fastest here "
+                "(%s), and the choices are kept (recommended)\n",
+                e->cal.long_guess ? "some tens of minutes" : "a few minutes");
+    if (e->cal.tuned == 2 && e->cal.hardware == 1)
+        fprintf(stderr,
+                "janas-server: the hardware changed since the model was "
+                "calibrated:\n%sPOST /janas/calibration/retune calibrates "
+                "again (recommended), POST /janas/calibration/keep keeps the "
+                "choices\n",
+                e->cal.changes);
     if (pthread_create(&e->th, NULL, engine_main, e) != 0) {
         snprintf(err, err_len, "cannot start the engine's thread");
         srv_fim_free(e->fim);

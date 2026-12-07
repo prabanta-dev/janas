@@ -33,11 +33,12 @@ layout(push_constant) uniform P { uvec2 w, x, y; uint rows, nb, nv, xs, ys, leve
 
 int dp(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
 
-uint wat(U1 W, uint off, uint i)
-{
-    uint base = off >> 2;
-    return (off & 3u) != 0u ? (W.v[base + i] >> 16) | (W.v[base + i + 1u] << 16) : W.v[base + i];
-}
+/* a macro, not a function: AMD's Windows driver for Vega (23.19.25.06)
+   took 53 s to make each function taking a buffer reference (issue #85) */
+#define wat(W, off, i)                                                         \
+    (((off) & 3u) != 0u                                                        \
+         ? ((W).v[((off) >> 2) + (i)] >> 16) | ((W).v[((off) >> 2) + (i) + 1u] << 16) \
+         : (W).v[((off) >> 2) + (i)])
 
 void main()
 {

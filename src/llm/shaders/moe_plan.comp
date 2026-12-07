@@ -41,22 +41,25 @@ uvec2 add(uvec2 a, uint o)
 
 /* gpu_token_moe.c table_entry: weights, activations, outputs, vectors, ys
    floats apart, p0, p1 - word e on of T */
-void entry(U1 T, uint e, uvec2 w, uvec2 x, uvec2 y, uint nv, uint ys, uvec2 p0,
-           uvec2 p1)
-{
-    T.v[e] = w.x;
-    T.v[e + 1u] = w.y;
-    T.v[e + 2u] = x.x;
-    T.v[e + 3u] = x.y;
-    T.v[e + 4u] = y.x;
-    T.v[e + 5u] = y.y;
-    T.v[e + 6u] = nv;
-    T.v[e + 7u] = ys;
-    T.v[e + 8u] = p0.x;
-    T.v[e + 9u] = p0.y;
-    T.v[e + 10u] = p1.x;
-    T.v[e + 11u] = p1.y;
-}
+/* ENTRY a macro, not a function: AMD's Windows driver for Vega (23.19.25.06)
+   took 53 s to make each function taking a buffer reference (issue #85) */
+#define ENTRY(T_, E_, W_, X_, Y_, NV_, YS_, P0_, P1_)                          \
+    {                                                                          \
+        uint ee = (E_);                                                        \
+        uvec2 ww = (W_), xx = (X_), yy = (Y_), q0 = (P0_), q1 = (P1_);         \
+        T_.v[ee] = ww.x;                                                       \
+        T_.v[ee + 1u] = ww.y;                                                  \
+        T_.v[ee + 2u] = xx.x;                                                  \
+        T_.v[ee + 3u] = xx.y;                                                  \
+        T_.v[ee + 4u] = yy.x;                                                  \
+        T_.v[ee + 5u] = yy.y;                                                  \
+        T_.v[ee + 6u] = (NV_);                                                 \
+        T_.v[ee + 7u] = (YS_);                                                 \
+        T_.v[ee + 8u] = q0.x;                                                  \
+        T_.v[ee + 9u] = q0.y;                                                  \
+        T_.v[ee + 10u] = q1.x;                                                 \
+        T_.v[ee + 11u] = q1.y;                                                 \
+    }
 
 void main()
 {
@@ -109,12 +112,12 @@ void main()
         uint e = ids[i], a = cnt[e], nv = cnt[e + 1u] - a;
         uvec4 w0 = AT.v[3u * e], w1 = AT.v[3u * e + 1u], w2 = AT.v[3u * e + 2u];
         uvec2 x = add(p.b, p.xg + a * p.nbd * 320u), z = uvec2(0u);
-        entry(T1, 12u * (2u * i), w0.xy, x, add(p.b, p.egu + a * p.ep * 4u), nv,
-              p.ep, z, z);
-        entry(T1, 12u * (2u * i + 1u), w0.zw, x,
-              add(p.b, p.egu + (np + a) * p.ep * 4u), nv, p.ep, z, z);
-        entry(T2, 12u * i, w1.xy, add(p.b, p.eh + a * p.nbf * 320u),
-              add(p.b, p.dout + a * p.dm * 4u), nv, p.dm, w1.zw, w2.xy);
+        ENTRY(T1, 12u * (2u * i), w0.xy, x, add(p.b, p.egu + a * p.ep * 4u), nv,
+              p.ep, z, z)
+        ENTRY(T1, 12u * (2u * i + 1u), w0.zw, x,
+              add(p.b, p.egu + (np + a) * p.ep * 4u), nv, p.ep, z, z)
+        ENTRY(T2, 12u * i, w1.xy, add(p.b, p.eh + a * p.nbf * 320u),
+              add(p.b, p.dout + a * p.dm * 4u), nv, p.dm, w1.zw, w2.xy)
         uint u = 4u * (p.tiles1 + tile1[i]);
         for (uint v = 0u; v < nv; v += p.s1, u += 8u) {
             T1.v[u] = 2u * i;

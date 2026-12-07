@@ -838,6 +838,81 @@ static void quant_worker(void *arg, int tid, int n_threads)
     }
 }
 
+int janas_attn_k16(void)
+{
+#if defined(__x86_64__)
+    static int k = -1;
+    if (k < 0) {
+        int avx = __builtin_cpu_supports("avx2") &&
+                  __builtin_cpu_supports("fma") &&
+                  __builtin_cpu_supports("f16c");
+        k = avx ? 1 + janas_use_vnni() : 0; /* 1 AVX2, 2 VNNI, 3 AVX-512 */
+    }
+    return k;
+#else
+    return 0;
+#endif
+}
+
+void janas_attn_q16(const float *q, uint32_t hd, int16_t *qi, float *qs)
+{
+    float mx = 0.0f;
+    for (uint32_t i = 0; i < hd; i++) {
+        float v = q[i] < 0.0f ? -q[i] : q[i];
+        if (v > mx)
+            mx = v;
+    }
+    *qs = mx / 32767.0f;
+    float inv = mx > 0.0f ? 32767.0f / mx : 0.0f;
+    for (uint32_t i = 0; i < hd; i++)
+        qi[i] = (int16_t)lrintf(q[i] * inv);
+}
+
+void janas_attn_scores16(const int16_t *const *q, const float *qs,
+                         const int8_t *K, const float *ks, uint32_t nt,
+                         uint32_t hd, float scale, float *const *sc, int ns)
+{
+#if defined(__x86_64__)
+    int k = janas_attn_k16();
+    if (k == 3)
+        att_scores_i16_evnni(q, K, ks, nt, hd, qs, scale, sc, NULL, ns);
+    else if (k == 2)
+        att_scores_i16_vnni(q, K, ks, nt, hd, qs, scale, sc, NULL, ns);
+    else
+        att_scores_i16_avx2(q, K, ks, nt, hd, qs, scale, sc, NULL, ns);
+#else
+    att_scores_i16_ref(q, K, ks, nt, hd, qs, scale, sc, ns);
+#endif
+}
+
+void janas_attn_values16(float *const *w, const int8_t *V, uint32_t nt,
+                         uint32_t hd, float *const *out, int ns)
+{
+    const int32_t *wp[8];
+    float wsc[8];
+    for (int s = 0; s < ns; s++) {
+#if defined(__x86_64__)
+        att_wquant_avx2(w[s], nt);
+#else
+        att_wquant_ref(w[s], nt);
+#endif
+        wp[s] = (const int32_t *)w[s];
+        wsc[s] = w[s][ATT_CHUNK - 1];
+    }
+#if defined(__x86_64__)
+    int k = janas_attn_k16();
+    if (k == 3)
+        att_values_i16_evnni(wp, wsc, V, nt, hd, out, ns);
+    else if (k == 2)
+        att_values_i16_vnni(wp, wsc, V, nt, hd, out, ns);
+    else
+        att_values_i16_avx2(wp, wsc, V, nt, hd, out, ns);
+#else
+    att_values_i16_ref(wp, wsc, V, nt, hd, out, ns);
+#endif
+}
+_Static_assert(ATT_CHUNK == JANAS_ATTN_K16_ROWS, "values16's rows");
+
 /*
  * JANAS_ATTN_SKIPSTAT=1: how many chunks a row could have skipped, had it
  * known in advance which ones weigh nothing - their largest score more
@@ -1063,6 +1138,15 @@ void janas_attn_set_kv16(struct janas_attn *a, int on)
     a->kv16 = on != 0;
     if (a->kv16 && a->scores == JANAS_ATTN_INT16)
         a->scores = JANAS_ATTN_FLOAT; /* no integer path over 16-bit keys */
+}
+
+int janas_attn_int16_at(const struct janas_attn *a, uint32_t pos, uint32_t n)
+{
+    if (!a || a->kv16 || !a->qi)
+        return 0;
+    if (a->scores_auto && a->calibrated)
+        return pos >= a->from16[n > 1];
+    return a->scores == JANAS_ATTN_INT16;
 }
 
 int janas_attn_scores_mode(const struct janas_attn *a)

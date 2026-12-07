@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3 - unreleased
+
+- **Calibration**: the first time the servers start, the extension asks whether Janas calibrates the models on this computer - measures once which of the processor, the graphics card and the NPU runs each part of the work fastest, a few minutes for each model, some tens of minutes for the largest - recommending it; *Not now* asks again at the next start, *Never* does not. While a model is calibrated the status bar shows how far it is, and the servers are said ready after it. With a Janas newer than v2026.12.01 (`janas-setup serve --calibrate`).
+
 ## 0.1.2 - 12 November 2026
 
 - A model is downloaded with its progress in a notification (GB, MB/s), which can cancel it; the setting up goes on by itself when it is done. It ran in a terminal, and waited until that terminal was closed by hand.

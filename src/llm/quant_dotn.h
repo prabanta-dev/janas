@@ -2457,12 +2457,12 @@ DOTN(b32g_off)(const int TY)
 #else
     const int sgn = 0;
 #endif
-    return TY == JANAS_Q4_0                       ? 8
-           : TY == JANAS_Q2_0                     ? 1
-           : TY == JANAS_Q5_0                     ? 16
-           : TY == JANAS_MXFP4                    ? 12
-           : TY == JANAS_Q4_1 || TY == JANAS_Q5_1 ? 0
-                                                  : sgn;
+    return TY == JANAS_Q4_0                         ? 8
+           : TY == JANAS_Q2_0 || TY == JANAS_PTQ1_0 ? 1
+           : TY == JANAS_Q5_0                       ? 16
+           : TY == JANAS_MXFP4                      ? 12
+           : TY == JANAS_Q4_1 || TY == JANAS_Q5_1   ? 0
+                                                    : sgn;
 }
 
 static inline DOTN_TARGET __attribute__((always_inline)) size_t
@@ -2524,6 +2524,94 @@ DOTN(b32g_unpack)(const int TY, const uint8_t *blk)
     return q;
 }
 
+/* The eight registers' 8 x 8 int32 transposed: lane j of r[i] to lane i of
+   r[j]. */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(t8x8_epi32)(__m256i *r)
+{
+    __m256i a0 = _mm256_unpacklo_epi32(r[0], r[1]);
+    __m256i a1 = _mm256_unpackhi_epi32(r[0], r[1]);
+    __m256i a2 = _mm256_unpacklo_epi32(r[2], r[3]);
+    __m256i a3 = _mm256_unpackhi_epi32(r[2], r[3]);
+    __m256i a4 = _mm256_unpacklo_epi32(r[4], r[5]);
+    __m256i a5 = _mm256_unpackhi_epi32(r[4], r[5]);
+    __m256i a6 = _mm256_unpacklo_epi32(r[6], r[7]);
+    __m256i a7 = _mm256_unpackhi_epi32(r[6], r[7]);
+    __m256i b0 = _mm256_unpacklo_epi64(a0, a2);
+    __m256i b1 = _mm256_unpackhi_epi64(a0, a2);
+    __m256i b2 = _mm256_unpacklo_epi64(a1, a3);
+    __m256i b3 = _mm256_unpackhi_epi64(a1, a3);
+    __m256i b4 = _mm256_unpacklo_epi64(a4, a6);
+    __m256i b5 = _mm256_unpackhi_epi64(a4, a6);
+    __m256i b6 = _mm256_unpacklo_epi64(a5, a7);
+    __m256i b7 = _mm256_unpackhi_epi64(a5, a7);
+    r[0] = _mm256_permute2x128_si256(b0, b4, 0x20);
+    r[1] = _mm256_permute2x128_si256(b1, b5, 0x20);
+    r[2] = _mm256_permute2x128_si256(b2, b6, 0x20);
+    r[3] = _mm256_permute2x128_si256(b3, b7, 0x20);
+    r[4] = _mm256_permute2x128_si256(b0, b4, 0x31);
+    r[5] = _mm256_permute2x128_si256(b1, b5, 0x31);
+    r[6] = _mm256_permute2x128_si256(b2, b6, 0x31);
+    r[7] = _mm256_permute2x128_si256(b3, b7, 0x31);
+}
+
+/* The trits (0-2) of eight rows' PTQ1_0 blocks b[0..7], lane j row j's:
+   register 8 s + k holds dword k (weights 4 k .. 4 k + 3) of each row's
+   block of 32 s, stored at q (32 registers): the planes of ptq1_0_chunk,
+   transposed by rows instead of blocks. */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1_0_rows8)(const struct janas_block_ptq1_0 *const b[8], __m256i *q)
+{
+    const __m256i x80 = _mm256_set1_epi8((char)0x80),
+                  t1 = _mm256_set1_epi8(-43), t2 = _mm256_set1_epi8(42),
+                  z = _mm256_setzero_si256();
+    __m256i m[8];
+    _Pragma("GCC unroll 8") for (int j = 0; j < 8; j++)
+    {
+        const uint8_t *p = (const uint8_t *)b[j];
+        m[j] = _mm256_set_m128i(_mm_loadu_si128((const __m128i *)(p + 12)),
+                                _mm_loadu_si128((const __m128i *)p));
+    }
+    DOTN(t8x8_epi32)(m);
+#define PTQ1_T(v)                                                              \
+    _mm256_sub_epi8(_mm256_sub_epi8(z, _mm256_cmpgt_epi8(v, t1)),              \
+                    _mm256_cmpgt_epi8(v, t2))
+#define PTQ1_X3(v) v = _mm256_add_epi8(v, _mm256_add_epi8(v, v))
+    _Pragma("GCC unroll 8") for (int r = 0; r < 8; r++) m[r] =
+        _mm256_xor_si256(m[r], x80);
+    _Pragma("GCC unroll 5") for (int n = 0; n < 5; n++)
+    {
+        _Pragma("GCC unroll 4") for (int r = 0; r < 4; r++)
+        {
+            _mm256_storeu_si256(q + 4 * n + r, PTQ1_T(m[r]));
+            if (n < 4)
+                PTQ1_X3(m[r]);
+        }
+    }
+    _Pragma("GCC unroll 5") for (int n = 0; n < 5; n++)
+    {
+        _Pragma("GCC unroll 2") for (int i = 0; i < 2; i++)
+        {
+            _mm256_storeu_si256(q + 20 + 2 * n + i, PTQ1_T(m[5 + i]));
+            if (n < 4)
+                PTQ1_X3(m[5 + i]);
+        }
+    }
+    __m256i p[4];
+    _Pragma("GCC unroll 4") for (int n = 0; n < 4; n++)
+    {
+        p[n] = PTQ1_T(m[7]);
+        if (n < 3)
+            PTQ1_X3(m[7]);
+    }
+    _mm256_storeu_si256(
+        q + 30, _mm256_blend_epi16(p[0], _mm256_slli_epi32(p[1], 16), 0xaa));
+    _mm256_storeu_si256(
+        q + 31, _mm256_blend_epi16(p[2], _mm256_slli_epi32(p[3], 16), 0xaa));
+#undef PTQ1_T
+#undef PTQ1_X3
+}
+
 /* Groups [b0, b0 + n) of rows w[0..7] (each row's groups gs bytes apart:
    eight blocks of the type) into bk */
 static inline DOTN_TARGET __attribute__((always_inline)) void
@@ -2534,6 +2622,28 @@ DOTN(b32g_fill)(const int TY, const uint8_t *const *w, size_t b0, int n,
     const int dm = TY == JANAS_Q4_1 || TY == JANAS_Q5_1;
     for (int i = 0; i < n; i++) {
         struct b32g_blk *k = bk + i;
+        if (TY == JANAS_PTQ1_0) {
+            /* a block of 128: positions 4 kb4 .. 4 kb4 + 3. The eight rows'
+               blocks transposed (lane j row j's), their trits by planes as
+               ptq1_0_chunk takes them: register 8 s + k of a block, lane j,
+               is dword k of row j's block of 32 s - the tile's layout as
+               it is, t itself (0-2) for the offset of 1 */
+            for (int kb4 = 0; kb4 < 2; kb4++) {
+                const struct janas_block_ptq1_0 *b8[8];
+                _Pragma("GCC unroll 8") for (int j = 0; j < 8; j++)
+                {
+                    b8[j] = (const struct janas_block_ptq1_0 *)w[j] +
+                            (b0 + i) * 2 + kb4;
+                    float d = _cvtsh_ss(b8[j]->d);
+                    for (int s = 0; s < 4; s++) {
+                        k->d[4 * kb4 + s][j] = d;
+                        k->m[4 * kb4 + s][j] = 0.0f;
+                    }
+                }
+                DOTN(ptq1_0_rows8)(b8, (__m256i *)k->qs[4 * kb4]);
+            }
+            continue;
+        }
         if (TY == JANAS_Q2_0) {
             /* a block of 64: positions 2 kb2 and 2 kb2 + 1 */
             for (int kb2 = 0; kb2 < 4; kb2++) {
@@ -2590,8 +2700,10 @@ DOTN(b32g_tile)(const int TY, const struct b32g_blk *bk, int n, size_t b0,
     /* signed bytes (Q8_0, IQ4_NL): sign and abs; else the maddubs summed
        in int16, G at a time */
     const int sg = TY == JANAS_Q8_0 || TY == JANAS_IQ4_NL;
-    const int G =
-        TY == JANAS_Q4_0 || TY == JANAS_Q4_1 || TY == JANAS_Q2_0 ? 8 : 4;
+    const int G = TY == JANAS_Q4_0 || TY == JANAS_Q4_1 || TY == JANAS_Q2_0 ||
+                          TY == JANAS_PTQ1_0
+                      ? 8
+                      : 4;
 #endif
     for (int i = 0; i < n; i++) {
         const struct b32g_blk *k = bk + i;
@@ -2727,6 +2839,8 @@ DOTN(b32_gemm_t)(const int TY, const void *w, size_t row_bytes,
                     DOTN(gemm_ahead)(w, row_bytes,
                                      TY == JANAS_Q2_0
                                          ? 4 * sizeof(struct janas_block_q2_0)
+                                     : TY == JANAS_PTQ1_0
+                                         ? 2 * sizeof(struct janas_block_ptq1_0)
                                          : 8 * DOTN(b32g_size)(TY),
                                      g, rows, nb, b0, B32G_CHUNK);
                 const struct janas_block_q8k *xv = x + v0 * xs;
@@ -2756,6 +2870,170 @@ DOTN(b32_gemm_t)(const int TY, const void *w, size_t row_bytes,
     }
 }
 
+/*
+ * NVFP4 as tiles of eight rows (see b32_gemm): each 32 weights of a Q8_K
+ * group (two sub-blocks of 16, half an NVFP4 block) through the table plus
+ * 12, transposed four bytes at a time as b32g_fill does; each sub-block's
+ * sum apart (its four dwords), less 12 times its activations' (bsums32),
+ * exact. The floats are nvfp4_dot_ref's: an accumulator for each group,
+ * fma(d32 x the first sub-block's scale, its sum), then the second's, the
+ * positions summed as janas_hsum8: the same bits. The two scales of a
+ * group sit in b32g_blk's d and m.
+ */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(nvfp4g_fill)(const uint8_t *const *w, size_t b0, int n,
+                  struct b32g_blk *bk)
+{
+    const __m128i tbl =
+        _mm_add_epi8(_mm_loadu_si128((const __m128i *)janas_mxfp4_values),
+                     _mm_set1_epi8(12));
+    const __m128i m4 = _mm_set1_epi8(15);
+    for (int i = 0; i < n; i++) {
+        struct b32g_blk *k = bk + i;
+        for (int kb = 0; kb < 8; kb++) {
+            __m256i r[8];
+            _Pragma("GCC unroll 8") for (int j = 0; j < 8; j++)
+            {
+                const struct janas_block_nvfp4 *blk =
+                    (const struct janas_block_nvfp4 *)w[j] + (b0 + i) * 4 +
+                    kb / 2;
+                __m128i q =
+                    _mm_loadu_si128((const __m128i *)(blk->qs + 16 * (kb % 2)));
+                __m128i lo = _mm_shuffle_epi8(tbl, _mm_and_si128(q, m4));
+                __m128i hi = _mm_shuffle_epi8(
+                    tbl, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+                r[j] = _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi),
+                                        _mm_unpacklo_epi64(lo, hi));
+                k->d[kb][j] = ue4m3_tab[blk->d[2 * (kb % 2)]];
+                k->m[kb][j] = ue4m3_tab[blk->d[2 * (kb % 2) + 1]];
+            }
+            DOTN(gemm_t8)(r, k->qs[kb]);
+        }
+    }
+}
+
+/* T tokens on n groups from b0, as b32g_tile: 64 floats a token */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(nvfp4g_tile)(const struct b32g_blk *bk, int n, size_t b0,
+                  const struct janas_block_q8k *x, size_t xs, float *af,
+                  const int T)
+{
+#ifndef DOTN_HAS_VNNI
+    const __m256i ones = _mm256_set1_epi16(1);
+#endif
+    for (int i = 0; i < n; i++) {
+        const struct b32g_blk *k = bk + i;
+        size_t b = b0 + (size_t)i;
+        for (int kb = 0; kb < 8; kb++) {
+            __m256i s[2][8];
+            _Pragma("GCC unroll 2") for (int h = 0; h < 2; h++)
+            {
+                _Pragma("GCC unroll 8") for (int t = 0; t < T; t++) s[h][t] =
+                    _mm256_setzero_si256();
+#ifdef DOTN_HAS_VNNI
+                _Pragma("GCC unroll 4") for (int q = 4 * h; q < 4 * h + 4; q++)
+                {
+                    __m256i wv =
+                        _mm256_loadu_si256((const __m256i *)k->qs[kb][q]);
+                    _Pragma("GCC unroll 8") for (int t = 0; t < T; t++)
+                    {
+                        int32_t aw;
+                        memcpy(&aw,
+                               x[(size_t)t * xs + b].qs32 + 32 * kb + 4 * q, 4);
+                        s[h][t] =
+                            DOTN_DPBUSD(s[h][t], wv, _mm256_set1_epi32(aw));
+                    }
+                }
+#else
+                /* 0-24 times a byte, four pairs in int16: 4 x 2 x 24 x 128 */
+                __m256i a16[8];
+                _Pragma("GCC unroll 8") for (int t = 0; t < T; t++) a16[t] =
+                    _mm256_setzero_si256();
+                _Pragma("GCC unroll 4") for (int q = 4 * h; q < 4 * h + 4; q++)
+                {
+                    __m256i wv =
+                        _mm256_loadu_si256((const __m256i *)k->qs[kb][q]);
+                    _Pragma("GCC unroll 8") for (int t = 0; t < T; t++)
+                    {
+                        int32_t aw;
+                        memcpy(&aw,
+                               x[(size_t)t * xs + b].qs32 + 32 * kb + 4 * q, 4);
+                        a16[t] = _mm256_add_epi16(
+                            a16[t],
+                            _mm256_maddubs_epi16(wv, _mm256_set1_epi32(aw)));
+                    }
+                }
+                _Pragma("GCC unroll 8") for (int t = 0; t < T; t++) s[h][t] =
+                    _mm256_madd_epi16(a16[t], ones);
+#endif
+            }
+            __m256 da = _mm256_loadu_ps(k->d[kb]);
+            __m256 db = _mm256_loadu_ps(k->m[kb]);
+            _Pragma("GCC unroll 8") for (int t = 0; t < T; t++)
+            {
+                const struct janas_block_q8k *xb = x + (size_t)t * xs + b;
+                __m256 d8 = _mm256_set1_ps(xb->d32[kb]);
+                float *pa = af + 64 * t + 8 * kb;
+                __m256i ia = _mm256_sub_epi32(
+                    s[0][t], _mm256_set1_epi32(12 * xb->bsums32[2 * kb]));
+                __m256i ib = _mm256_sub_epi32(
+                    s[1][t], _mm256_set1_epi32(12 * xb->bsums32[2 * kb + 1]));
+                __m256 acc = _mm256_fmadd_ps(_mm256_mul_ps(d8, da),
+                                             _mm256_cvtepi32_ps(ia),
+                                             _mm256_loadu_ps(pa));
+                _mm256_storeu_ps(pa,
+                                 _mm256_fmadd_ps(_mm256_mul_ps(d8, db),
+                                                 _mm256_cvtepi32_ps(ib), acc));
+            }
+        }
+    }
+}
+
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(nvfp4_gemm)(const void *w, size_t row_bytes,
+                 const struct janas_block_q8k *x, size_t xs, size_t nv,
+                 size_t nb, size_t rows, float *y, size_t ys)
+{
+    struct b32g_blk bk[B32G_CHUNK];
+    float af[B32G_TOK * 64];
+    for (size_t g = 0; g < rows; g += 8) {
+        const uint8_t *wr[8];
+        for (int j = 0; j < 8; j++)
+            wr[j] = (const uint8_t *)w + (g + j) * row_bytes;
+        for (size_t v0 = 0; v0 < nv; v0 += B32G_TOK) {
+            size_t nt = nv - v0 < B32G_TOK ? nv - v0 : B32G_TOK;
+            memset(af, 0, nt * 64 * sizeof(float));
+            for (size_t b0 = 0; b0 < nb; b0 += B32G_CHUNK) {
+                int n = nb - b0 < B32G_CHUNK ? (int)(nb - b0) : B32G_CHUNK;
+                DOTN(nvfp4g_fill)(wr, b0, n, bk);
+                DOTN(gemm_ahead)(w, row_bytes,
+                                 4 * sizeof(struct janas_block_nvfp4), g, rows,
+                                 nb, b0, B32G_CHUNK);
+                const struct janas_block_q8k *xv = x + v0 * xs;
+                size_t t0 = 0;
+                for (; t0 + 4 <= nt; t0 += 4)
+                    DOTN(nvfp4g_tile)(bk, n, b0, xv + t0 * xs, xs, af + 64 * t0,
+                                      4);
+                if (nt - t0 == 3)
+                    DOTN(nvfp4g_tile)(bk, n, b0, xv + t0 * xs, xs, af + 64 * t0,
+                                      3);
+                else if (nt - t0 == 2)
+                    DOTN(nvfp4g_tile)(bk, n, b0, xv + t0 * xs, xs, af + 64 * t0,
+                                      2);
+                else if (nt - t0 == 1)
+                    DOTN(nvfp4g_tile)(bk, n, b0, xv + t0 * xs, xs, af + 64 * t0,
+                                      1);
+            }
+            for (size_t t = 0; t < nt; t++) {
+                float r[8];
+                _mm256_storeu_ps(r, DOTN(b32g_hsum8)(af + 64 * t));
+                for (int j = 0; j < 8; j++)
+                    y[g + j + (v0 + t) * ys] = r[j];
+            }
+        }
+    }
+}
+
 /* rows (a multiple of 8) of a type in blocks of 32 against nv vectors,
    y[r + v ys]: 1, or 0 for another type */
 static DOTN_TARGET int DOTN(b32_gemm)(int type, const void *w, size_t row_bytes,
@@ -2776,7 +3054,11 @@ static DOTN_TARGET int DOTN(b32_gemm)(int type, const void *w, size_t row_bytes,
         B32G(JANAS_Q4_1)
         B32G(JANAS_Q5_1)
         B32G(JANAS_Q2_0)
+        B32G(JANAS_PTQ1_0)
 #undef B32G
+    case JANAS_NVFP4:
+        DOTN(nvfp4_gemm)(w, row_bytes, x, xs, nv, nb, rows, y, ys);
+        return 1;
     }
     return 0;
 }
@@ -3369,37 +3651,6 @@ DOTN(q5_0_dotn_body)(const struct janas_block_q5_0 *w,
 #define B32XT 288 /* bytes a vector a group: 256 transposed, 8 int32 sums */
 #define B32XT_MAX (48 * 1024)
 
-/* The eight registers' 8 x 8 int32 transposed: lane j of r[i] to lane i of
-   r[j]. */
-static inline DOTN_TARGET __attribute__((always_inline)) void
-DOTN(t8x8_epi32)(__m256i *r)
-{
-    __m256i a0 = _mm256_unpacklo_epi32(r[0], r[1]);
-    __m256i a1 = _mm256_unpackhi_epi32(r[0], r[1]);
-    __m256i a2 = _mm256_unpacklo_epi32(r[2], r[3]);
-    __m256i a3 = _mm256_unpackhi_epi32(r[2], r[3]);
-    __m256i a4 = _mm256_unpacklo_epi32(r[4], r[5]);
-    __m256i a5 = _mm256_unpackhi_epi32(r[4], r[5]);
-    __m256i a6 = _mm256_unpacklo_epi32(r[6], r[7]);
-    __m256i a7 = _mm256_unpackhi_epi32(r[6], r[7]);
-    __m256i b0 = _mm256_unpacklo_epi64(a0, a2);
-    __m256i b1 = _mm256_unpackhi_epi64(a0, a2);
-    __m256i b2 = _mm256_unpacklo_epi64(a1, a3);
-    __m256i b3 = _mm256_unpackhi_epi64(a1, a3);
-    __m256i b4 = _mm256_unpacklo_epi64(a4, a6);
-    __m256i b5 = _mm256_unpackhi_epi64(a4, a6);
-    __m256i b6 = _mm256_unpacklo_epi64(a5, a7);
-    __m256i b7 = _mm256_unpackhi_epi64(a5, a7);
-    r[0] = _mm256_permute2x128_si256(b0, b4, 0x20);
-    r[1] = _mm256_permute2x128_si256(b1, b5, 0x20);
-    r[2] = _mm256_permute2x128_si256(b2, b6, 0x20);
-    r[3] = _mm256_permute2x128_si256(b3, b7, 0x20);
-    r[4] = _mm256_permute2x128_si256(b0, b4, 0x31);
-    r[5] = _mm256_permute2x128_si256(b1, b5, 0x31);
-    r[6] = _mm256_permute2x128_si256(b2, b6, 0x31);
-    r[7] = _mm256_permute2x128_si256(b3, b7, 0x31);
-}
-
 /* nv vectors' activations transposed (block j's dword r in lane j of
    register r) and their blocks' sums: vector v's group b at xt + B32XT (v
    nb + b). */
@@ -3782,6 +4033,481 @@ static DOTN_TARGET float DOTN(q2_0_dot)(const struct janas_block_q2_0 *w,
 }
 
 /*
+ * PTQ1_0 by chunks of eight blocks, 1024 weights (four groups of 256 of the
+ * activations; a row's last chunk may hold fewer, the blocks it lacks read as
+ * zeros and their activations as zeros, adding nothing). Int32 lane j is
+ * block j of the chunk, and the chunk goes in four passes s, one per block of
+ * 32 activations of every block: lane j, pass s, takes weights 32 s .. 32 s
+ * + 31 of block j against the activations of group 4 c + j / 2's block of 32
+ * k = 4 (j % 2) + s. Each block's 28 bytes, loaded as bytes 0-15 and 12-27,
+ * transposed (t8x8_epi32), leave register r holding bytes 4 r .. 4 r + 3 of
+ * every block: 0-3 qs[0-15], 5-6 qs[16-23], 7 qh and d. A byte's trit n is
+ * (3^n b mod 256) 3 >> 8, that is (m >= 86) + (m >= 171) for m = 3^n b mod
+ * 256: kept as m + 128, which times 3 is again m' + 128 modulo 256 (384 =
+ * 128 + 256), m goes from trit to trit by two byte additions and the two
+ * thresholds are two signed compares. The register of trit n of bytes 4 r ..
+ * 4 r + 3 holds weights 16 n + 4 r .. + 3 (qs[0-15]), or 80 + 8 n + 4 (r - 5)
+ * .. + 3 (qs[16-23]), or for qh 120 + 2 n and + 1: in every pass the eight
+ * registers hold the block's 32 weights in their order, as the activations
+ * transposed once for all the rows (ptq1_xt). A trit t goes to vpdpbusd as 2
+ * - t (0-2, unsigned): (t - 1) a = a - (2 - t) a. The four passes' products,
+ * exact integers, are then transposed into Q2_0's lanes - lane k of group g
+ * the block of 32 k of the group, from block 2 g + k / 4, pass k % 4 - and
+ * taken from the activations' sums there, and the float operations are
+ * Q2_0's, group after group: the same bits as janas_q2_0_dot_ref on the same
+ * weights (and its GPU kernels). Unpacking each block in the order of the
+ * activations held a core to 4.1 GB/s; this way 8.3 (1 Dec 2026).
+ */
+#define PTQ1_XT 1024 /* bytes a vector a chunk: 4 passes x 8 registers */
+#define PTQ1_XT_MAX (96 * 1024)
+
+/* nv vectors' activations, groups of 256 x .. x + nb, as ptq1_0_xt_acc reads
+   them: vector v's chunk c at xt + PTQ1_XT (v nc + c), nc = (nb + 3) / 4;
+   pass s at 256 s, its eight registers (lane j: activations 4 r .. 4 r + 3
+   of block k = 4 (j % 2) + s of group 4 c + j / 2); zeros past the last
+   group. */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1_xt)(const struct janas_block_q8k *x, size_t xs, size_t nv, size_t nb,
+              uint8_t *xt)
+{
+    size_t nc = (nb + 3) / 4;
+    for (size_t v = 0; v < nv; v++)
+        for (size_t c = 0; c < nc; c++) {
+            const struct janas_block_q8k *xb = x + v * xs + 4 * c;
+            uint8_t *o = xt + PTQ1_XT * (v * nc + c);
+            size_t ng = nb - 4 * c < 4 ? nb - 4 * c : 4;
+            for (int s = 0; s < 4; s++) {
+                __m256i r[8];
+                for (int j = 0; j < 8; j++)
+                    r[j] = (size_t)j / 2 < ng
+                               ? _mm256_loadu_si256(
+                                     (const __m256i *)(xb[j / 2].qs32 +
+                                                       32 * ((j % 2) * 4 + s)))
+                               : _mm256_setzero_si256();
+                DOTN(t8x8_epi32)(r);
+                _Pragma("GCC unroll 8") for (int j = 0; j < 8; j++)
+                    _mm256_storeu_si256((__m256i *)(o + 256 * s + 32 * j),
+                                        r[j]);
+            }
+        }
+}
+
+/* The eight blocks of a chunk as 2 - t, pass s in u[8 s .. 8 s + 7], and
+   their scales in Q2_0's lanes: dk[g] lanes 0-3 block 2 g's, 4-7 block 2 g
+   + 1's. */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1_0_chunk)(const struct janas_block_ptq1_0 *w, __m256i *u, __m256 *dk)
+{
+    const __m256i x80 = _mm256_set1_epi8((char)0x80),
+                  t1 = _mm256_set1_epi8(-43), t2 = _mm256_set1_epi8(42),
+                  two = _mm256_set1_epi8(2);
+    __m256i m[8];
+    _Pragma("GCC unroll 8") for (int j = 0; j < 8; j++)
+    {
+        const uint8_t *b = (const uint8_t *)(w + j);
+        m[j] = _mm256_set_m128i(_mm_loadu_si128((const __m128i *)(b + 12)),
+                                _mm_loadu_si128((const __m128i *)b));
+    }
+    DOTN(t8x8_epi32)(m);
+    __m256i dh = _mm256_srli_epi32(m[7], 16);
+    __m256 d8 = _mm256_cvtph_ps(_mm_packus_epi32(
+        _mm256_castsi256_si128(dh), _mm256_extracti128_si256(dh, 1)));
+    _Pragma("GCC unroll 4") for (int g = 0; g < 4; g++) dk[g] =
+        _mm256_permutevar8x32_ps(
+            d8, _mm256_setr_epi32(2 * g, 2 * g, 2 * g, 2 * g, 2 * g + 1,
+                                  2 * g + 1, 2 * g + 1, 2 * g + 1));
+#define PTQ1_U(v)                                                              \
+    _mm256_add_epi8(                                                           \
+        _mm256_add_epi8(_mm256_cmpgt_epi8(v, t1), _mm256_cmpgt_epi8(v, t2)),   \
+        two)
+#define PTQ1_X3(v) v = _mm256_add_epi8(v, _mm256_add_epi8(v, v))
+    _Pragma("GCC unroll 8") for (int r = 0; r < 8; r++) m[r] =
+        _mm256_xor_si256(m[r], x80);
+    /* qs[0-15]: trit n of register r, weights 16 n + 4 r */
+    _Pragma("GCC unroll 5") for (int n = 0; n < 5; n++)
+    {
+        _Pragma("GCC unroll 4") for (int r = 0; r < 4; r++)
+        {
+            u[4 * n + r] = PTQ1_U(m[r]);
+            if (n < 4)
+                PTQ1_X3(m[r]);
+        }
+    }
+    /* qs[16-23]: weights 80 + 8 n + 4 i, i = 0 (register 5), 1 (6) */
+    _Pragma("GCC unroll 5") for (int n = 0; n < 5; n++)
+    {
+        _Pragma("GCC unroll 2") for (int i = 0; i < 2; i++)
+        {
+            u[20 + 2 * n + i] = PTQ1_U(m[5 + i]);
+            if (n < 4)
+                PTQ1_X3(m[5 + i]);
+        }
+    }
+    /* qh: bytes 0 and 1 of register 7, weights 120 + 2 n and + 1: trits 0
+       and 1 side by side (120-123), then 2 and 3 (124-127) */
+    __m256i p[4];
+    _Pragma("GCC unroll 4") for (int n = 0; n < 4; n++)
+    {
+        p[n] = PTQ1_U(m[7]);
+        if (n < 3)
+            PTQ1_X3(m[7]);
+    }
+    u[30] = _mm256_blend_epi16(p[0], _mm256_slli_epi32(p[1], 16), 0xaa);
+    u[31] = _mm256_blend_epi16(p[2], _mm256_slli_epi32(p[3], 16), 0xaa);
+#undef PTQ1_U
+#undef PTQ1_X3
+}
+
+/* nc chunks of a row (w) against nv vectors transposed in xt (ptq1_xt), the
+   vectors themselves at x (vector v at x + v xs: their sums and scales),
+   into acc[v]; a chunk of fewer than eight blocks (nlast < 8) read through
+   a copy with zeros after them. */
+#ifdef DOTN_HAS_VNNI
+/*
+ * With vpdpbusd the trits are not taken out at all: t_n = (3 m_n -
+ * m_{n+1}) / 256 (m_{n+1} is 3 m_n less 256 t_n), so a pass's sum of t a is
+ * (3 sum m_n a - sum m_{n+1} a) / 256, exactly - two products of the bytes
+ * the chain makes anyway, against the two compares and two additions a
+ * register (m up to 255 times a: 32 products in an int32, vpdpbusd's sums
+ * do not saturate; maddubs' would, so AVX2 takes the trits out).
+ */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1_0_xt_acc_m)(const struct janas_block_ptq1_0 *w,
+                      const struct janas_block_q8k *x, size_t xs,
+                      const uint8_t *xt, size_t nc, size_t nlast, __m256 *acc,
+                      const int nv)
+{
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (size_t c = 0; c < nc; c++) {
+        const struct janas_block_ptq1_0 *wc = w + 8 * c;
+        struct janas_block_ptq1_0 pad[8];
+        size_t ng = 4;
+        if (c + 1 == nc && nlast < 8) {
+            memset(pad, 0, sizeof(pad));
+            memcpy(pad, wc, nlast * sizeof(*wc));
+            wc = pad;
+            ng = nlast / 2;
+        } else if (nv <= 2)
+            DOTN(prefetch_ahead)(wc, 8 * sizeof(*wc));
+        __m256i m[8];
+        _Pragma("GCC unroll 8") for (int j = 0; j < 8; j++)
+        {
+            const uint8_t *b = (const uint8_t *)(wc + j);
+            m[j] = _mm256_set_m128i(_mm_loadu_si128((const __m128i *)(b + 12)),
+                                    _mm_loadu_si128((const __m128i *)b));
+        }
+        DOTN(t8x8_epi32)(m);
+        __m256i dh = _mm256_srli_epi32(m[7], 16);
+        __m256 d8 = _mm256_cvtph_ps(_mm_packus_epi32(
+            _mm256_castsi256_si128(dh), _mm256_extracti128_si256(dh, 1)));
+#define PTQ1_X3(v) _mm256_add_epi8(v, _mm256_add_epi8(v, v))
+        __m256i p[8][4]; /* per vector, per pass: the sum of t a */
+        _Pragma("GCC unroll 4") for (int s = 0; s < 4; s++)
+        {
+            /* the pass's eight registers: m_n (M) and m_{n+1} (N) */
+            __m256i M[8], N[8];
+            if (s < 2) { /* qs[0-15], trits 2 s and 2 s + 1 */
+                _Pragma("GCC unroll 4") for (int r = 0; r < 4; r++)
+                {
+                    M[r] = m[r];
+                    N[r] = M[4 + r] = PTQ1_X3(M[r]);
+                    N[4 + r] = m[r] = PTQ1_X3(M[4 + r]);
+                }
+            } else if (s == 2) { /* trit 4 of qs[0-15], 0 and 1 of 16-23 */
+                _Pragma("GCC unroll 4") for (int r = 0; r < 4; r++)
+                {
+                    M[r] = m[r];
+                    N[r] = PTQ1_X3(M[r]);
+                }
+                _Pragma("GCC unroll 2") for (int i = 0; i < 2; i++)
+                {
+                    M[4 + i] = m[5 + i];
+                    N[4 + i] = M[6 + i] = PTQ1_X3(M[4 + i]);
+                    N[6 + i] = m[5 + i] = PTQ1_X3(M[6 + i]);
+                }
+            } else { /* trits 2-4 of qs[16-23], then qh's */
+                _Pragma("GCC unroll 3") for (int n = 0; n < 3; n++)
+                    _Pragma("GCC unroll 2") for (int i = 0; i < 2; i++)
+                {
+                    M[2 * n + i] = m[5 + i];
+                    N[2 * n + i] = m[5 + i] = PTQ1_X3(m[5 + i]);
+                }
+                __m256i q0 = m[7], q1 = PTQ1_X3(q0), q2 = PTQ1_X3(q1),
+                        q3 = PTQ1_X3(q2), q4 = PTQ1_X3(q3);
+                M[6] = _mm256_blend_epi16(q0, _mm256_slli_epi32(q1, 16), 0xaa);
+                N[6] = _mm256_blend_epi16(q1, _mm256_slli_epi32(q2, 16), 0xaa);
+                M[7] = _mm256_blend_epi16(q2, _mm256_slli_epi32(q3, 16), 0xaa);
+                N[7] = _mm256_blend_epi16(q3, _mm256_slli_epi32(q4, 16), 0xaa);
+            }
+            _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++)
+            {
+                const uint8_t *q =
+                    xt + PTQ1_XT * ((size_t)v * nc + c) + 256 * (size_t)s;
+                __m256i A0 = _mm256_setzero_si256(), A1 = A0, B0 = A0, B1 = A0;
+                _Pragma("GCC unroll 4") for (int k = 0; k < 8; k += 2)
+                {
+                    __m256i a0 =
+                        _mm256_loadu_si256((const __m256i *)(q + 32 * k));
+                    __m256i a1 =
+                        _mm256_loadu_si256((const __m256i *)(q + 32 * k + 32));
+                    A0 = DOTN_DPBUSD(A0, M[k], a0);
+                    B0 = DOTN_DPBUSD(B0, N[k], a0);
+                    A1 = DOTN_DPBUSD(A1, M[k + 1], a1);
+                    B1 = DOTN_DPBUSD(B1, N[k + 1], a1);
+                }
+                __m256i A = _mm256_add_epi32(A0, A1),
+                        B = _mm256_add_epi32(B0, B1);
+                p[v][s] = _mm256_srai_epi32(
+                    _mm256_sub_epi32(
+                        _mm256_add_epi32(A, _mm256_add_epi32(A, A)), B),
+                    8);
+            }
+        }
+#undef PTQ1_X3
+        __m256 dk[4];
+        _Pragma("GCC unroll 4") for (int g = 0; g < 4; g++) dk[g] =
+            _mm256_permutevar8x32_ps(
+                d8, _mm256_setr_epi32(2 * g, 2 * g, 2 * g, 2 * g, 2 * g + 1,
+                                      2 * g + 1, 2 * g + 1, 2 * g + 1));
+        _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++)
+        {
+            /* lane j of p[s] (block j, pass s) to lane 4 (j % 2) + s of
+               group j / 2 */
+            __m256i t0 = _mm256_unpacklo_epi32(p[v][0], p[v][1]);
+            __m256i t1 = _mm256_unpacklo_epi32(p[v][2], p[v][3]);
+            __m256i t2 = _mm256_unpackhi_epi32(p[v][0], p[v][1]);
+            __m256i t3 = _mm256_unpackhi_epi32(p[v][2], p[v][3]);
+            __m256i b0 = _mm256_unpacklo_epi64(t0, t1);
+            __m256i b1 = _mm256_unpackhi_epi64(t0, t1);
+            __m256i b2 = _mm256_unpacklo_epi64(t2, t3);
+            __m256i b3 = _mm256_unpackhi_epi64(t2, t3);
+            __m256i G[4] = {_mm256_permute2x128_si256(b0, b1, 0x20),
+                            _mm256_permute2x128_si256(b2, b3, 0x20),
+                            _mm256_permute2x128_si256(b0, b1, 0x31),
+                            _mm256_permute2x128_si256(b2, b3, 0x31)};
+            const struct janas_block_q8k *xg = x + (size_t)v * xs + 4 * c;
+            for (size_t g = 0; g < ng; g++) {
+                __m256i as8 = _mm256_madd_epi16(
+                    _mm256_loadu_si256((const __m256i *)xg[g].bsums32), ones);
+                acc[v] = _mm256_fmadd_ps(
+                    _mm256_mul_ps(dk[g], _mm256_loadu_ps(xg[g].d32)),
+                    _mm256_cvtepi32_ps(_mm256_sub_epi32(G[g], as8)), acc[v]);
+            }
+        }
+    }
+}
+#endif
+
+/* the trits taken out (ptq1_0_chunk): a product a register and vector */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1_0_xt_acc_u)(const struct janas_block_ptq1_0 *w,
+                      const struct janas_block_q8k *x, size_t xs,
+                      const uint8_t *xt, size_t nc, size_t nlast, __m256 *acc,
+                      const int nv)
+{
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (size_t c = 0; c < nc; c++) {
+        const struct janas_block_ptq1_0 *wc = w + 8 * c;
+        struct janas_block_ptq1_0 pad[8];
+        size_t ng = 4;
+        if (c + 1 == nc && nlast < 8) {
+            memset(pad, 0, sizeof(pad));
+            memcpy(pad, wc, nlast * sizeof(*wc));
+            wc = pad;
+            ng = nlast / 2;
+        } else if (nv <= 2)
+            DOTN(prefetch_ahead)(wc, 8 * sizeof(*wc));
+        __m256i u[32];
+        __m256 dk[4];
+        DOTN(ptq1_0_chunk)(wc, u, dk);
+        _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++)
+        {
+            const uint8_t *px = xt + PTQ1_XT * ((size_t)v * nc + c);
+            __m256i p[4];
+            _Pragma("GCC unroll 4") for (int s = 0; s < 4; s++)
+            {
+                const uint8_t *q = px + 256 * s;
+                const __m256i *uu = u + 8 * s;
+#define PTQ1_X(i) _mm256_loadu_si256((const __m256i *)(q + 32 * (i)))
+                __m256i a0 = DOTN_US2(uu[0], PTQ1_X(0), uu[1], PTQ1_X(1));
+                __m256i a1 = DOTN_US2(uu[2], PTQ1_X(2), uu[3], PTQ1_X(3));
+                __m256i a2 = DOTN_US2(uu[4], PTQ1_X(4), uu[5], PTQ1_X(5));
+                __m256i a3 = DOTN_US2(uu[6], PTQ1_X(6), uu[7], PTQ1_X(7));
+#undef PTQ1_X
+                p[s] = _mm256_add_epi32(_mm256_add_epi32(a0, a1),
+                                        _mm256_add_epi32(a2, a3));
+            }
+            /* lane j of p[s] (block j, pass s) to lane 4 (j % 2) + s of
+               group j / 2: G[g] = block 2 g's passes, then block 2 g + 1's */
+            __m256i t0 = _mm256_unpacklo_epi32(p[0], p[1]);
+            __m256i t1 = _mm256_unpacklo_epi32(p[2], p[3]);
+            __m256i t2 = _mm256_unpackhi_epi32(p[0], p[1]);
+            __m256i t3 = _mm256_unpackhi_epi32(p[2], p[3]);
+            __m256i b0 = _mm256_unpacklo_epi64(t0, t1); /* blocks 0 | 4 */
+            __m256i b1 = _mm256_unpackhi_epi64(t0, t1); /* 1 | 5 */
+            __m256i b2 = _mm256_unpacklo_epi64(t2, t3); /* 2 | 6 */
+            __m256i b3 = _mm256_unpackhi_epi64(t2, t3); /* 3 | 7 */
+            __m256i G[4] = {_mm256_permute2x128_si256(b0, b1, 0x20),
+                            _mm256_permute2x128_si256(b2, b3, 0x20),
+                            _mm256_permute2x128_si256(b0, b1, 0x31),
+                            _mm256_permute2x128_si256(b2, b3, 0x31)};
+            const struct janas_block_q8k *xg = x + (size_t)v * xs + 4 * c;
+            for (size_t g = 0; g < ng; g++) {
+                __m256i as8 = _mm256_madd_epi16(
+                    _mm256_loadu_si256((const __m256i *)xg[g].bsums32), ones);
+                acc[v] = _mm256_fmadd_ps(
+                    _mm256_mul_ps(dk[g], _mm256_loadu_ps(xg[g].d32)),
+                    _mm256_cvtepi32_ps(_mm256_sub_epi32(as8, G[g])), acc[v]);
+            }
+        }
+    }
+}
+
+/* nc chunks of a row against nv vectors (see above): with AVX-VNNI the
+   linear identity up to four vectors, where the trits' extraction costs as
+   much as a second product or more; the same integers either way */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1_0_xt_acc)(const struct janas_block_ptq1_0 *w,
+                    const struct janas_block_q8k *x, size_t xs,
+                    const uint8_t *xt, size_t nc, size_t nlast, __m256 *acc,
+                    const int nv)
+{
+#ifdef DOTN_HAS_VNNI
+    if (nv <= 4) {
+        DOTN(ptq1_0_xt_acc_m)(w, x, xs, xt, nc, nlast, acc, nv);
+        return;
+    }
+#endif
+    DOTN(ptq1_0_xt_acc_u)(w, x, xs, xt, nc, nlast, acc, nv);
+}
+
+/* one row against nv vectors whose transposition (ptq1_xt) is in xt */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1_0_xt_body)(const struct janas_block_ptq1_0 *w,
+                     const struct janas_block_q8k *x, size_t xs,
+                     const uint8_t *xt, size_t nb, float *out, const int nv)
+{
+    __m256 acc[8];
+    _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) acc[v] =
+        _mm256_setzero_ps();
+    size_t nc = (nb + 3) / 4, nlast = 2 * (nb - 4 * (nc - 1));
+    if (nb)
+        DOTN(ptq1_0_xt_acc)(w, x, xs, xt, nc, nlast, acc, nv);
+    _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) out[v] =
+        DOTN(hsum8_ps)(acc[v]);
+}
+
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1_0_xt_n)(const struct janas_block_ptq1_0 *w,
+                  const struct janas_block_q8k *x, size_t xs, const uint8_t *xt,
+                  size_t nb, float *out, int nv)
+{
+    switch (nv) {
+    case 8:
+        DOTN(ptq1_0_xt_body)(w, x, xs, xt, nb, out, 8);
+        break;
+    case 7:
+        DOTN(ptq1_0_xt_body)(w, x, xs, xt, nb, out, 7);
+        break;
+    case 6:
+        DOTN(ptq1_0_xt_body)(w, x, xs, xt, nb, out, 6);
+        break;
+    case 5:
+        DOTN(ptq1_0_xt_body)(w, x, xs, xt, nb, out, 5);
+        break;
+    case 4:
+        DOTN(ptq1_0_xt_body)(w, x, xs, xt, nb, out, 4);
+        break;
+    case 3:
+        DOTN(ptq1_0_xt_body)(w, x, xs, xt, nb, out, 3);
+        break;
+    case 2:
+        DOTN(ptq1_0_xt_body)(w, x, xs, xt, nb, out, 2);
+        break;
+    default:
+        DOTN(ptq1_0_xt_body)(w, x, xs, xt, nb, out, 1);
+    }
+}
+
+/* the vectors that fit in PTQ1_XT_MAX with rows of nb groups: up to 8, 0
+   if not one */
+static inline size_t DOTN(ptq1_xt_fit)(size_t nb)
+{
+    size_t per = PTQ1_XT * ((nb + 3) / 4);
+    size_t g = per ? PTQ1_XT_MAX / per : 8;
+    return g > 8 ? 8 : g;
+}
+
+/* rows PTQ1_0 rows of row_bytes from w against nv vectors (vector v at x + v
+   xs): y[r + v ys], up to eight vectors transposed at a time, as many as fit
+   in PTQ1_XT_MAX (17408 columns take 17 KB a vector). A row too long for
+   one vector's: by pieces of whole chunks, one row and vector at a time. */
+static DOTN_TARGET void DOTN(ptq1_0_multi_rows)(const void *w, size_t row_bytes,
+                                                const struct janas_block_q8k *x,
+                                                size_t xs, size_t nv, size_t nb,
+                                                size_t rows, float *y,
+                                                size_t ys)
+{
+    size_t g = DOTN(ptq1_xt_fit)(nb);
+    _Alignas(32) uint8_t xt[PTQ1_XT_MAX];
+    if (g == 0) {
+        /* pieces of whole chunks, each transposed and summed in order */
+        size_t pc = PTQ1_XT_MAX / PTQ1_XT, pb = 4 * pc;
+        for (size_t v = 0; v < nv; v++)
+            for (size_t r = 0; r < rows; r++) {
+                const struct janas_block_ptq1_0 *wr =
+                    (const void *)((const char *)w + r * row_bytes);
+                __m256 acc[1] = {_mm256_setzero_ps()};
+                for (size_t b0 = 0; b0 < nb; b0 += pb) {
+                    size_t n = nb - b0 < pb ? nb - b0 : pb;
+                    size_t nc = (n + 3) / 4;
+                    DOTN(ptq1_xt)(x + v * xs + b0, 0, 1, n, xt);
+                    DOTN(ptq1_0_xt_acc)(wr + 2 * b0, x + v * xs + b0, 0, xt, nc,
+                                        2 * (n - 4 * (nc - 1)), acc, 1);
+                }
+                y[r + v * ys] = DOTN(hsum8_ps)(acc[0]);
+            }
+        return;
+    }
+    for (size_t v0 = 0; v0 < nv; v0 += g) {
+        int n = nv - v0 < g ? (int)(nv - v0) : (int)g;
+        DOTN(ptq1_xt)(x + v0 * xs, xs, (size_t)n, nb, xt);
+        for (size_t r = 0; r < rows; r++) {
+            float o[8];
+            DOTN(ptq1_0_xt_n)
+            ((const void *)((const char *)w + r * row_bytes), x + v0 * xs, xs,
+             xt, nb, o, n);
+            for (int i = 0; i < n; i++)
+                y[r + (v0 + (size_t)i) * ys] = o[i];
+        }
+    }
+}
+
+static DOTN_TARGET void DOTN(ptq1_0_rows)(const void *w, size_t row_bytes,
+                                          const struct janas_block_q8k *x,
+                                          size_t nb, size_t rows, float *y)
+{
+    DOTN(ptq1_0_multi_rows)(w, row_bytes, x, 0, 1, nb, rows, y, 0);
+}
+
+static DOTN_TARGET void DOTN(ptq1_0_dotn)(const struct janas_block_ptq1_0 *w,
+                                          const struct janas_block_q8k *x,
+                                          size_t xs, int nv, size_t nb,
+                                          float *out)
+{
+    DOTN(ptq1_0_multi_rows)(w, 0, x, xs, (size_t)nv, nb, 1, out, 1);
+}
+
+static DOTN_TARGET float DOTN(ptq1_0_dot)(const struct janas_block_ptq1_0 *w,
+                                          const struct janas_block_q8k *x,
+                                          size_t nb)
+{
+    float r;
+    DOTN(ptq1_0_multi_rows)(w, 0, x, 0, 1, nb, 1, &r, 0);
+    return r;
+}
+
+/*
  * Q2_0 rows against vectors whose activations were reordered once for all
  * the rows: the experts of Qwen3.8-Flash-Next, on one vector while it
  * answers and on a few while it reads. Byte i of a block holds weights
@@ -4005,6 +4731,530 @@ static DOTN_TARGET void DOTN(q2_0_rows)(const void *w, size_t row_bytes,
         y[r] = DOTN(q2_0_dot_xp)(
             (const struct janas_block_q2_0 *)((const char *)w + r * row_bytes),
             x, xp, nb);
+}
+
+/*
+ * PTQ1_P: PTQ1_0 in panels of eight rows (janas_ptq1_0_to_panels), for the
+ * CPU. A panel's block of 128 weights is 224 bytes: six registers of codes
+ * (lane j row j's four bytes, byte b of register g holding the trits of
+ * weights 20 g + 4 n + b, n = 0-4: plane n of the register the eight rows'
+ * weights 20 g + 4 n .. + 3), then each row's two bytes of qh as PTQ1_0
+ * has them (weights 120 + 2 n + i), then the eight rows' d. The weights of
+ * 4 activations of the eight rows are one register, as the activations'
+ * broadcast dword meets them: no transposition, the rows the lanes. With
+ * vpdpbusd on one vector the trits are not taken out (t_n = (3 m_n -
+ * m_{n+1}) / 256, see ptq1_0_xt_acc_m); on more, or with AVX2, they are,
+ * once for all the vectors. Each block of 32 its exact sum, then Q2_0's float
+ * operations by row, each position's fma in turn: janas_ptq1_0_dot_ref's
+ * bits, row by row.
+ */
+#define PTQ1P_BLK 224
+
+/* the trits (0-2) of a panel's block, slot q in u[q]: the chain in one
+   register, each plane's trits as it comes */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1p_trits)(const uint8_t *pb, __m256i *u)
+{
+    const __m256i x80 = _mm256_set1_epi8((char)0x80),
+                  t1 = _mm256_set1_epi8(-43), t2 = _mm256_set1_epi8(42),
+                  z = _mm256_setzero_si256();
+#define PTQ1_X3(v) _mm256_add_epi8(v, _mm256_add_epi8(v, v))
+#define PTQ1_T(v)                                                              \
+    _mm256_sub_epi8(_mm256_sub_epi8(z, _mm256_cmpgt_epi8(v, t1)),              \
+                    _mm256_cmpgt_epi8(v, t2))
+    _Pragma("GCC unroll 6") for (int g = 0; g < 6; g++)
+    {
+        __m256i m = _mm256_xor_si256(
+            _mm256_loadu_si256((const __m256i *)(pb + 32 * g)), x80);
+        _Pragma("GCC unroll 5") for (int n = 0; n < 5; n++)
+        {
+            u[5 * g + n] = PTQ1_T(m);
+            if (n < 4)
+                m = PTQ1_X3(m); /* m + 128 times 3: again m' + 128 */
+        }
+    }
+    __m256i c = _mm256_xor_si256(
+        _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(pb + 192))),
+        x80);
+    __m256i p[4];
+    _Pragma("GCC unroll 4") for (int n = 0; n < 4; n++)
+    {
+        p[n] = PTQ1_T(c);
+        if (n < 3)
+            c = PTQ1_X3(c);
+    }
+    u[30] = _mm256_blend_epi16(p[0], _mm256_slli_epi32(p[1], 16), 0xaa);
+    u[31] = _mm256_blend_epi16(p[2], _mm256_slli_epi32(p[3], 16), 0xaa);
+#undef PTQ1_X3
+#undef PTQ1_T
+}
+
+/* one panel (eight rows at pw, blocks of PTQ1P_BLK) against T vectors:
+   y[j + t ys], the eight rows of each. bias: each block of 32's
+   activation sum, vector t's at bias + t nb 8, as the starting value of
+   its sums - 256 times it for the linear identity, less it for the trits -
+   so that each block of 32 ends as the integer to scale.
+   The slots of each block of 32 in the order ptq1p_ord gives - the sum of
+   a block of 32 is exact in any order - so that two registers of codes take
+   turns: each plane is the one before times 3, two additions that wait for
+   each other, and one register's five planes in a row were a chain the
+   products waited on (12.6 GB/s a core in the level-2 cache, 15.5 taking
+   turns, 16.9 with the activation sums from bias: 1 Dec 2026). */
+static const signed char DOTN(ptq1p_ord)[32] = {
+    0,  5,  1,  6,  2,  7,  3,  4,  10, 8,  11, 9,  12, 15, 13, 14,
+    16, 20, 17, 21, 18, 22, 19, 23, 25, 24, 26, 30, 27, 31, 28, 29};
+
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1p_panel)(const uint8_t *pw, const struct janas_block_q8k *x, size_t xs,
+                  size_t nb, float *y, size_t ys, const int T,
+                  const int32_t *bias)
+{
+    __m256 acc[4][8];
+    _Pragma("GCC unroll 4") for (int t = 0; t < T; t++)
+        _Pragma("GCC unroll 8") for (int k = 0; k < 8; k++) acc[t][k] =
+            _mm256_setzero_ps();
+    for (size_t bl = 0; bl < 2 * nb; bl++) {
+        const uint8_t *pb = pw + bl * PTQ1P_BLK;
+        size_t g = bl / 2;
+        int half = (int)(bl % 2);
+        if (T <= 2)
+            DOTN(prefetch_ahead)(pb, PTQ1P_BLK);
+        __m256 dv =
+            _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(pb + 208)));
+        /* the slots in order, each plane made as it is used: the chain in
+           one register, the vectors' sums in registers */
+        const __m256i x80 = _mm256_set1_epi8((char)0x80),
+                      t1 = _mm256_set1_epi8(-43), t2 = _mm256_set1_epi8(42),
+                      z = _mm256_setzero_si256();
+        __m256i qh =
+            _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(pb + 192)));
+        __m256i mr[6];
+        /* the linear identity (two products a vector) on one vector, the
+           trits taken out (one product a vector, the rest on the other
+           ports) from two on: vpdpbusd's port is the limit of the identity
+           there (on 14 threads, two vectors 45.0 GB/s taken out against
+           44.5, three 36.1 against 28.9: 1 Dec 2026) */
+#ifdef DOTN_HAS_VNNI
+        const int lin = T <= 1;
+#else
+        const int lin = 0;
+#endif
+        /* the linear sums in two chains each, even and odd slots, added
+           at the flush */
+        __m256i A[4], B[4], A2[4], B2[4], S[4];
+        _Pragma("GCC unroll 32") for (int i = 0; i < 32; i++)
+        {
+#define PTQ1_X3(v) _mm256_add_epi8(v, _mm256_add_epi8(v, v))
+            const int q = DOTN(ptq1p_ord)[i];
+            __m256i M, N;
+            if (q < 30) {
+                if (q % 5 == 0) { /* the trits' chain plus 128: (m + 128)
+                                     3 is m 3 + 128 modulo 256, so the
+                                     compares take it as it is */
+                    mr[q / 5] = _mm256_loadu_si256(
+                        (const __m256i *)(pb + 32 * (q / 5)));
+                    if (!lin)
+                        mr[q / 5] = _mm256_xor_si256(mr[q / 5], x80);
+                }
+                M = mr[q / 5];
+                N = PTQ1_X3(M);
+                mr[q / 5] = N;
+            } else { /* qh: trits 0 and 1 side by side, then 2 and 3 */
+                __m256i h0 = lin ? qh : _mm256_xor_si256(qh, x80);
+                __m256i c0 = q == 30 ? h0 : PTQ1_X3(PTQ1_X3(h0));
+                __m256i c1 = PTQ1_X3(c0), c2 = PTQ1_X3(c1);
+                M = _mm256_blend_epi16(c0, _mm256_slli_epi32(c1, 16), 0xaa);
+                N = _mm256_blend_epi16(c1, _mm256_slli_epi32(c2, 16), 0xaa);
+            }
+#undef PTQ1_X3
+            __m256i u = z;
+            if (!lin) {
+                u = _mm256_sub_epi8(
+                    _mm256_sub_epi8(z, _mm256_cmpgt_epi8(M, t1)),
+                    _mm256_cmpgt_epi8(M, t2));
+            }
+            _Pragma("GCC unroll 4") for (int t = 0; t < T; t++)
+            {
+                int32_t wa;
+                memcpy(&wa, x[(size_t)t * xs + g].qs32 + 128 * half + 4 * q, 4);
+                __m256i a = _mm256_set1_epi32(wa);
+#ifdef DOTN_HAS_VNNI
+                if (lin && i % 2 == 0) {
+                    A[t] = DOTN_DPBUSD(i % 8 == 0 ? z : A[t], M, a);
+                    B[t] = DOTN_DPBUSD(
+                        i % 8 == 0
+                            ? _mm256_set1_epi32(bias[((size_t)t * nb + g) * 8 +
+                                                     4 * (size_t)half + i / 8])
+                            : B[t],
+                        N, a);
+                } else if (lin) {
+                    A2[t] = DOTN_DPBUSD(i % 8 == 1 ? z : A2[t], M, a);
+                    B2[t] = DOTN_DPBUSD(i % 8 == 1 ? z : B2[t], N, a);
+                } else
+                    S[t] = DOTN_DPBUSD(
+                        i % 8 == 0
+                            ? _mm256_set1_epi32(bias[((size_t)t * nb + g) * 8 +
+                                                     4 * (size_t)half + i / 8])
+                            : S[t],
+                        u, a);
+#else
+                __m256i d = _mm256_madd_epi16(_mm256_maddubs_epi16(u, a),
+                                              _mm256_set1_epi16(1));
+                S[t] = _mm256_add_epi32(
+                    i % 8 == 0
+                        ? _mm256_set1_epi32(bias[((size_t)t * nb + g) * 8 +
+                                                 4 * (size_t)half + i / 8])
+                        : S[t],
+                    d);
+#endif
+            }
+            if (i % 8 == 7) {
+                _Pragma("GCC unroll 4") for (int t = 0; t < T; t++)
+                {
+                    const int pos = 4 * half + i / 8;
+                    if (lin) { /* B began at 256 times the sum: is */
+                        __m256i sa = _mm256_add_epi32(A[t], A2[t]),
+                                sb = _mm256_add_epi32(B[t], B2[t]);
+                        __m256i is = _mm256_srai_epi32(
+                            _mm256_sub_epi32(
+                                _mm256_add_epi32(sa, _mm256_add_epi32(sa, sa)),
+                                sb),
+                            8);
+                        acc[t][pos] = _mm256_fmadd_ps(
+                            _mm256_mul_ps(
+                                dv,
+                                _mm256_set1_ps(x[(size_t)t * xs + g].d32[pos])),
+                            _mm256_cvtepi32_ps(is), acc[t][pos]);
+                    } else /* S began less the sum: is */
+                        acc[t][pos] = _mm256_fmadd_ps(
+                            _mm256_mul_ps(
+                                dv,
+                                _mm256_set1_ps(x[(size_t)t * xs + g].d32[pos])),
+                            _mm256_cvtepi32_ps(S[t]), acc[t][pos]);
+                }
+            }
+        }
+    }
+    _Pragma("GCC unroll 4") for (int t = 0; t < T; t++)
+    {
+        __m256 r =
+            _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(acc[t][0], acc[t][4]),
+                                        _mm256_add_ps(acc[t][2], acc[t][6])),
+                          _mm256_add_ps(_mm256_add_ps(acc[t][1], acc[t][5]),
+                                        _mm256_add_ps(acc[t][3], acc[t][7])));
+        float o[8];
+        _mm256_storeu_ps(o, r);
+        for (int j = 0; j < 8; j++)
+            y[j + (size_t)t * ys] = o[j];
+    }
+}
+
+/* T vectors (x: the first's group, xs apart) against a panel's block's
+   trits u: their four positions' fmas into accb[t] */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1p_many_step)(const __m256i *u, const struct janas_block_q8k *x,
+                      size_t xs, int half, __m256 dv, __m256 (*accb)[8],
+                      const int T)
+{
+    _Pragma("GCC unroll 4") for (int p = 0; p < 4; p++)
+    {
+        __m256i s[4];
+        _Pragma("GCC unroll 4") for (int t = 0; t < T; t++) s[t] =
+            _mm256_setzero_si256();
+        _Pragma("GCC unroll 8") for (int q = 0; q < 8; q++)
+        {
+            _Pragma("GCC unroll 4") for (int t = 0; t < T; t++)
+            {
+                int32_t wa;
+                memcpy(&wa,
+                       x[(size_t)t * xs].qs32 + 128 * half + 32 * p + 4 * q, 4);
+#ifdef DOTN_HAS_VNNI
+                s[t] = DOTN_DPBUSD(s[t], u[8 * p + q], _mm256_set1_epi32(wa));
+#else
+                s[t] = _mm256_add_epi32(
+                    s[t],
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(
+                                          u[8 * p + q], _mm256_set1_epi32(wa)),
+                                      _mm256_set1_epi16(1)));
+#endif
+            }
+        }
+        int pos = 4 * half + p;
+        _Pragma("GCC unroll 4") for (int t = 0; t < T; t++)
+        {
+            const struct janas_block_q8k *xv = x + (size_t)t * xs;
+            int as = xv->bsums32[2 * pos] + xv->bsums32[2 * pos + 1];
+            accb[t][pos] =
+                _mm256_fmadd_ps(_mm256_mul_ps(dv, _mm256_set1_ps(xv->d32[pos])),
+                                _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                                    s[t], _mm256_set1_epi32(as))),
+                                accb[t][pos]);
+        }
+    }
+}
+
+/* many vectors: each block's trits taken out once (ptq1p_trits), then the
+   vectors one by one, their positions' accumulators in acc (8 a vector) */
+#define PTQ1P_TOK 64
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1p_panel_many)(const uint8_t *pw, const struct janas_block_q8k *x,
+                       size_t xs, size_t nb, float *y, size_t ys, size_t nv)
+{
+    __m256 accb[PTQ1P_TOK][8];
+    for (size_t v0 = 0; v0 < nv; v0 += PTQ1P_TOK) {
+        size_t n = nv - v0 < PTQ1P_TOK ? nv - v0 : PTQ1P_TOK;
+        for (size_t t = 0; t < n; t++)
+            for (int k = 0; k < 8; k++)
+                accb[t][k] = _mm256_setzero_ps();
+        for (size_t bl = 0; bl < 2 * nb; bl++) {
+            const uint8_t *pb = pw + bl * PTQ1P_BLK;
+            size_t g = bl / 2;
+            int half = (int)(bl % 2);
+            __m256 dv =
+                _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(pb + 208)));
+            __m256i u[32];
+            DOTN(ptq1p_trits)(pb, u);
+            size_t t0 = 0;
+            for (; t0 + 4 <= n; t0 += 4)
+                DOTN(ptq1p_many_step)(u, x + (v0 + t0) * xs + g, xs, half, dv,
+                                      accb + t0, 4);
+            switch (n - t0) {
+            case 3:
+                DOTN(ptq1p_many_step)(u, x + (v0 + t0) * xs + g, xs, half, dv,
+                                      accb + t0, 3);
+                break;
+            case 2:
+                DOTN(ptq1p_many_step)(u, x + (v0 + t0) * xs + g, xs, half, dv,
+                                      accb + t0, 2);
+                break;
+            case 1:
+                DOTN(ptq1p_many_step)(u, x + (v0 + t0) * xs + g, xs, half, dv,
+                                      accb + t0, 1);
+                break;
+            }
+        }
+        for (size_t t = 0; t < n; t++) {
+            __m256 *a = accb[t];
+            __m256 r = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(a[0], a[4]),
+                                                   _mm256_add_ps(a[2], a[6])),
+                                     _mm256_add_ps(_mm256_add_ps(a[1], a[5]),
+                                                   _mm256_add_ps(a[3], a[7])));
+            float o[8];
+            _mm256_storeu_ps(o, r);
+            for (int j = 0; j < 8; j++)
+                y[j + (v0 + t) * ys] = o[j];
+        }
+    }
+}
+
+/* T vectors against two panels' block trits (uA, uB: rows 0-7, 8-15):
+   each activation's broadcast meets both, the sums start from less the
+   block's activation sum (exact integers) */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1p_pair_step)(const __m256i *uA, const __m256i *uB,
+                      const struct janas_block_q8k *x, size_t xs,
+                      const int32_t *nas, size_t ns, int half, __m256 dA,
+                      __m256 dB, __m256 (*acc)[16], const int T)
+{
+    /* one position at a time: its 2 T sums in registers (unrolled over
+       the four positions they went to the stack, a store and a load for
+       every product) */
+    _Pragma("GCC unroll 1") for (int p = 0; p < 4; p++)
+    {
+        int pos = 4 * half + p;
+        __m256i sA[4], sB[4];
+        _Pragma("GCC unroll 4") for (int t = 0; t < T; t++) sA[t] = sB[t] =
+            _mm256_set1_epi32(nas[(size_t)t * ns + (size_t)pos]);
+        _Pragma("GCC unroll 8") for (int q = 0; q < 8; q++)
+        {
+            _Pragma("GCC unroll 4") for (int t = 0; t < T; t++)
+            {
+                int32_t wa;
+                memcpy(&wa,
+                       x[(size_t)t * xs].qs32 + 128 * half + 32 * p + 4 * q, 4);
+                __m256i a = _mm256_set1_epi32(wa);
+#ifdef DOTN_HAS_VNNI
+                sA[t] = DOTN_DPBUSD(sA[t], uA[8 * p + q], a);
+                sB[t] = DOTN_DPBUSD(sB[t], uB[8 * p + q], a);
+#else
+                const __m256i one = _mm256_set1_epi16(1);
+                sA[t] = _mm256_add_epi32(
+                    sA[t], _mm256_madd_epi16(
+                               _mm256_maddubs_epi16(uA[8 * p + q], a), one));
+                sB[t] = _mm256_add_epi32(
+                    sB[t], _mm256_madd_epi16(
+                               _mm256_maddubs_epi16(uB[8 * p + q], a), one));
+#endif
+            }
+        }
+        _Pragma("GCC unroll 4") for (int t = 0; t < T; t++)
+        {
+            __m256 d8 = _mm256_set1_ps(x[(size_t)t * xs].d32[pos]);
+            acc[t][pos] = _mm256_fmadd_ps(
+                _mm256_mul_ps(dA, d8), _mm256_cvtepi32_ps(sA[t]), acc[t][pos]);
+            acc[t][8 + pos] =
+                _mm256_fmadd_ps(_mm256_mul_ps(dB, d8),
+                                _mm256_cvtepi32_ps(sB[t]), acc[t][8 + pos]);
+        }
+    }
+}
+
+/* two panels (pw, pw + 8 rows) against many vectors: y rows 0-15 */
+#define PTQ1P_TOK2 64
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(ptq1p_pair_many)(const uint8_t *pw, size_t panel_bytes,
+                      const struct janas_block_q8k *x, size_t xs, size_t nb,
+                      float *y, size_t ys, size_t nv, const int32_t *nas)
+{
+    __m256 acc[PTQ1P_TOK2][16];
+    for (size_t v0 = 0; v0 < nv; v0 += PTQ1P_TOK2) {
+        size_t n = nv - v0 < PTQ1P_TOK2 ? nv - v0 : PTQ1P_TOK2;
+        for (size_t t = 0; t < n; t++)
+            for (int k = 0; k < 16; k++)
+                acc[t][k] = _mm256_setzero_ps();
+        for (size_t bl = 0; bl < 2 * nb; bl++) {
+            const uint8_t *pa = pw + bl * PTQ1P_BLK,
+                          *pb = pw + panel_bytes + bl * PTQ1P_BLK;
+            size_t g = bl / 2;
+            int half = (int)(bl % 2);
+            __m256 dA = _mm256_cvtph_ps(
+                       _mm_loadu_si128((const __m128i *)(pa + 208))),
+                   dB = _mm256_cvtph_ps(
+                       _mm_loadu_si128((const __m128i *)(pb + 208)));
+            __m256i uA[32], uB[32];
+            DOTN(ptq1p_trits)(pa, uA);
+            DOTN(ptq1p_trits)(pb, uB);
+            const struct janas_block_q8k *xg = x + v0 * xs + g;
+            size_t t0 = 0;
+            for (; t0 + 4 <= n; t0 += 4)
+                DOTN(ptq1p_pair_step)(uA, uB, xg + t0 * xs, xs,
+                                      nas + ((v0 + t0) * nb + g) * 8, nb * 8,
+                                      half, dA, dB, acc + t0, 4);
+            switch (n - t0) {
+            case 3:
+                DOTN(ptq1p_pair_step)(uA, uB, xg + t0 * xs, xs,
+                                      nas + ((v0 + t0) * nb + g) * 8, nb * 8,
+                                      half, dA, dB, acc + t0, 3);
+                break;
+            case 2:
+                DOTN(ptq1p_pair_step)(uA, uB, xg + t0 * xs, xs,
+                                      nas + ((v0 + t0) * nb + g) * 8, nb * 8,
+                                      half, dA, dB, acc + t0, 2);
+                break;
+            case 1:
+                DOTN(ptq1p_pair_step)(uA, uB, xg + t0 * xs, xs,
+                                      nas + ((v0 + t0) * nb + g) * 8, nb * 8,
+                                      half, dA, dB, acc + t0, 1);
+                break;
+            }
+        }
+        for (size_t t = 0; t < n; t++)
+            for (int h = 0; h < 2; h++) {
+                __m256 *a = acc[t] + 8 * h;
+                __m256 r =
+                    _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(a[0], a[4]),
+                                                _mm256_add_ps(a[2], a[6])),
+                                  _mm256_add_ps(_mm256_add_ps(a[1], a[5]),
+                                                _mm256_add_ps(a[3], a[7])));
+                float o[8];
+                _mm256_storeu_ps(o, r);
+                for (int j = 0; j < 8; j++)
+                    y[8 * h + j + (v0 + t) * ys] = o[j];
+            }
+    }
+}
+
+/* rows (a multiple of eight) of PTQ1_P from w (a panel's first row; a row
+   row_bytes, a panel 8 row_bytes) against nv vectors: y[r + v ys] */
+static DOTN_TARGET void DOTN(ptq1p_multi_rows)(const void *w, size_t row_bytes,
+                                               const struct janas_block_q8k *x,
+                                               size_t xs, size_t nv, size_t nb,
+                                               size_t rows, float *y, size_t ys)
+{
+    /* many vectors: each block of 32's activation sum, negated, ready for
+       a broadcast (nv x nb x 8) */
+    int32_t *nas = NULL;
+    /* up to four vectors: each block of 32's activation sum as the sums'
+       starting value (ptq1p_panel) - 256 times it for the linear identity
+       (one vector with vpdpbusd), less it for the trits */
+#ifdef DOTN_HAS_VNNI
+    const int lin_shift = nv <= 1;
+#else
+    const int lin_shift = 0;
+#endif
+    _Alignas(32) int32_t bias_small[4 * 64 * 8];
+    int32_t *bias = NULL;
+    if (nv <= 4) {
+        bias =
+            nv * nb <= 256
+                ? bias_small
+                : janas_aligned_alloc(64, nv * nb * 8 * sizeof(int32_t) + 64);
+        if (!bias)
+            abort();
+        const __m256i ones = _mm256_set1_epi16(1);
+        for (size_t v = 0; v < nv; v++)
+            for (size_t b = 0; b < nb; b++) {
+                __m256i as = _mm256_madd_epi16(
+                    _mm256_loadu_si256((const __m256i *)x[v * xs + b].bsums32),
+                    ones);
+                _mm256_storeu_si256(
+                    (__m256i *)(bias + (v * nb + b) * 8),
+                    lin_shift ? _mm256_slli_epi32(as, 8)
+                              : _mm256_sub_epi32(_mm256_setzero_si256(), as));
+            }
+    }
+    if (nv > 4) {
+        const __m256i ones = _mm256_set1_epi16(1);
+        nas = janas_aligned_alloc(64, nv * nb * 8 * sizeof(int32_t) + 64);
+        if (!nas)
+            abort();
+        for (size_t v = 0; v < nv; v++)
+            for (size_t b = 0; b < nb; b++)
+                _mm256_storeu_si256(
+                    (__m256i *)(nas + (v * nb + b) * 8),
+                    _mm256_sub_epi32(
+                        _mm256_setzero_si256(),
+                        _mm256_madd_epi16(
+                            _mm256_loadu_si256(
+                                (const __m256i *)x[v * xs + b].bsums32),
+                            ones)));
+    }
+    for (size_t r = 0; r < rows; r += 8) {
+        const uint8_t *pw = (const uint8_t *)w + r * row_bytes;
+        float *yr = y + r;
+        if (nv > 4) {
+            if (r + 16 <= rows) { /* two panels: the broadcasts shared */
+                DOTN(ptq1p_pair_many)(pw, 8 * row_bytes, x, xs, nb, yr, ys, nv,
+                                      nas);
+                r += 8;
+            } else
+                DOTN(ptq1p_panel_many)(pw, x, xs, nb, yr, ys, nv);
+            continue;
+        }
+        switch (nv) {
+        case 4:
+            DOTN(ptq1p_panel)(pw, x, xs, nb, yr, ys, 4, bias);
+            break;
+        case 3:
+            DOTN(ptq1p_panel)(pw, x, xs, nb, yr, ys, 3, bias);
+            break;
+        case 2:
+            DOTN(ptq1p_panel)(pw, x, xs, nb, yr, ys, 2, bias);
+            break;
+        default:
+            DOTN(ptq1p_panel)(pw, x, xs, nb, yr, ys, 1, bias);
+        }
+    }
+    janas_aligned_free(nas);
+    if (bias && bias != bias_small)
+        janas_aligned_free(bias);
+}
+
+static DOTN_TARGET void DOTN(ptq1p_rows)(const void *w, size_t row_bytes,
+                                         const struct janas_block_q8k *x,
+                                         size_t nb, size_t rows, float *y)
+{
+    DOTN(ptq1p_multi_rows)(w, row_bytes, x, 0, 1, nb, rows, y, 0);
 }
 
 /* The 16 scales of a Q3_K block, -32..31, as q3k_scales() gives them,

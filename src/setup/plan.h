@@ -23,6 +23,8 @@ struct setup_plan {
     const struct janas_model_file *complete; /* NULL: none can */
     int code_port, complete_port;            /* the same when the same model */
     unsigned ctx;
+    int calibrate; /* the servers calibrate their models (--calibrate);
+                      -1 not asked yet */
 };
 
 /* What the user named instead of a proposal (janas-setup editor --code,
@@ -53,7 +55,11 @@ struct setup_saved {
     char code_name[128], complete_name[128];
     int code_port, complete_port;
     unsigned ctx;
+    int calibrate; /* 1 yes, 0 no, -1 a plan saved before it was asked */
 };
 int setup_plan_load(struct setup_saved *s);
+
+/* The answer of setup_calib_ask added to a saved plan: 0 or -1. */
+int setup_plan_set_calibrate(int yes);
 
 #endif

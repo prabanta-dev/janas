@@ -17,6 +17,7 @@ Airports are found by IATA or ICAO code, by city, or by the names people use ("T
 |---|---|---|
 | positions, altitude, speed | [adsb.lol](https://adsb.lol) (Open Database License), [adsb.fi](https://adsb.fi) when it does not answer | none |
 | a callsign's route, without a key | [adsbdb.com](https://www.adsbdb.com) | none |
+| the way a plane chosen on the map has flown (its trail) | [The OpenSky Network](https://opensky-network.org) (for research and non-commercial use), asked by the map's view alone (`flight_track`, not offered to the model) | none |
 | schedules and times | [AviationStack](https://aviationstack.com) | yours, free: 100 calls a month |
 | airports, cities, seas | [OurAirports](https://ourairports.com) (public domain), [GeoNames](https://www.geonames.org) (CC BY 4.0), [Natural Earth](https://www.naturalearthdata.com) (public domain), built into the program by `tools/gen_geo` | - |
 
@@ -41,6 +42,12 @@ or in another file named by `--config FILE` or `JANAS_FLIGHTS_CONFIG`, or in the
 - An aircraft flies several flights a day: a live position is given to a flight only when the aircraft with its transponder is on its route and heading for its destination, or on the ground at the right airport.
 - A question about a number brings its codeshares too (AZ1731 and Volotea's V76064, the same flight): the number asked is the one answered, and in a list the others show as "also sold as".
 
+## On a map
+
+In Brebus, and in any client that shows MCP Apps' views, `flights_over` and `flights_nearby` show the aircraft on a map (`ui://flights/map`, `views/map.html`): each a small plane turned along its track, coloured by its height (on the ground, below 10,000 ft, up to 30,000, higher; an emergency code in red), the sea or the circle asked about in sight, the list under the map; a click on a plane or a line shows its type, registration, route, height and speed. The map is drawn in the page from Natural Earth's land (public domain), fetched from nowhere.
+
+The networks count requests (adsb.lol 500 a day for an address, adsb.fi one a second), so the view asks little and foresees the rest. Each question takes in the widest circle they answer, 460 km around the map's centre: moving and zooming inside it asks nothing. Every plane heard of is kept, in sight or not, and moves between answers from what it was last seen doing - along the great circle of its track at its speed, its turn (`trate`, degrees a second) carried on to the heading set on its autopilot (`sel_hdg`), its climb or descent (`rate`, feet a minute) to the height set there (`sel_alt`), numbers the service gives a view alone - for up to 10 minutes; it goes 10 minutes after its last position (30 on the ground), or once three answers that covered where it should be did not have it. *Auto update every*: *as needed* (the default) asks once a minute, and with a plane chosen by its phase: every 10 seconds taking off, landing, climbing or turning, every minute cruising, sooner when it was found far from where it was foreseen, less often when few requests are left. The service keeps to the network that answered, asks one out of its requests no more until they come back, and gives the view what is left (`quota`: left, limit, window), shown in a ring beside the update controls.
+
 ## Running it
 
 ```sh
@@ -59,6 +66,9 @@ claude mcp add flights -e JANAS_AVIATIONSTACK_KEY=YOUR_KEY -- /path/to/janas-fli
 ```
 
 ## What has been run
+
+28 November 2026, in an isolated Brebus with Chromium, over the Tyrrhenian Sea: after 95 seconds without data, 66 planes were where the view foresaw them within 0.4 km (the median; nine in ten within 1.8 km), where standing still they would have been 19.7 km off (24.2 for nine in ten); moving inside the circle asked, to Madrid and back, and 95 seconds of waiting took 4 requests, and the Tyrrhenian's planes were there on coming back; the ring said adsb.lol's 228 used of 500 a day.
+
 
 1 October 2026:
 

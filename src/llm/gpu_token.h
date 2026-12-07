@@ -79,13 +79,15 @@ struct janas_gpu_tok_layer {
        norms, [0] before the token mixer and [1] before the feed-forward:
        each stream's norm (hc x dm), down (rank x hc dm), up (hc dm x rank)
        and inject (hc x hc dm), bf16; on its n-gram layer the key product
-       (hc dm x dm), the value (dm x dm, bf16), the key's, query's and
+       (hc dm x dm), the value (dm x dm: bf16 in ng_value, or quantized in
+       ng_value_q, its rows 0 where it is bf16), the key's, query's and
        conv's norms (hc dm each) and the conv's taps (hc dm x kernel,
        channel-major) */
     const float *hc_norm[2];
     const uint16_t *hc_down[2], *hc_up[2], *hc_inject[2];
     struct janas_matvec_task ng_key;
     const uint16_t *ng_value;
+    struct janas_matvec_task ng_value_q;
     const float *ng_nk, *ng_nq, *ng_nc, *ng_conv;
     /* qwen4exp's indexer on an attention layer (the model's ix_heads; or
        NULL): its query and key products (ix_heads ix_dim x dm and ix_dim x
@@ -130,6 +132,16 @@ struct janas_gpu_tok_model {
        model's double buffer): n_rec x nv x ds x ds sixteen-bit numbers and
        n_rec x (d_conv - 1) x conv_ch floats */
     int gated_q;
+    /* weights in a rotated basis (prism.hadamard, hadamard.h): hd_block 0
+       if not; else the activations of every product but the experts'
+       turned before they are quantized (hd_rot.comp): blocks of hd_block,
+       times hd_scale, the signs of width hd_w[i] at hd_sg[i] (+1 or -1
+       floats where the GPU reads them; NULL: none), a Gated DeltaNet's
+       output regrouped (hd_phd values a head, hd_pnk key groups, hd_prep
+       heads a group; hd_prep < 2: as it is) */
+    uint32_t hd_block, hd_w[4], hd_phd, hd_pnk, hd_prep;
+    float hd_scale;
+    const float *hd_sg[4];
     uint32_t n_rec, ds, nv, nkh, d_conv, conv_ch, d_inner;
     int vmap_mod;
     uint16_t *ssm_state;

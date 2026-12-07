@@ -258,6 +258,21 @@ struct janas_block_q2_0 {
     uint8_t qs[16];
 };
 
+/*
+ * PTQ1_0 (PrismML's type 143): 128 weights d * (t - 1), t a trit (0-2),
+ * five to a byte in qs and four in qh, base 3 with the most significant
+ * first, stored scaled up as ceil(v 256 / 243): trit n of byte b is
+ * ((uint8_t)(b 3^n) 3) >> 8. Weight e < 80 is trit e / 16 of qs[e % 16],
+ * e < 120 trit (e - 80) / 8 of qs[16 + (e - 80) % 8], the last eight trit
+ * (e - 120) / 2 of qh[(e - 120) % 2]. The fp16 scale comes last. Two blocks
+ * cover a Q8_K block. The ternary Bonsai's weights at 1.75 bits each.
+ */
+struct janas_block_ptq1_0 {
+    uint8_t qs[24];
+    uint8_t qh[2];
+    uint16_t d; /* fp16 */
+};
+
 struct janas_block_q6k {
     uint8_t ql[JANAS_QK / 2];
     uint8_t qh[JANAS_QK / 4];
@@ -312,6 +327,7 @@ _Static_assert(sizeof(struct janas_block_q5_1) == 24, "q5_1 block size");
 _Static_assert(sizeof(struct janas_block_q4_1) == 20, "q4_1 block size");
 _Static_assert(sizeof(struct janas_block_q5_0) == 22, "q5_0 block size");
 _Static_assert(sizeof(struct janas_block_q2_0) == 18, "q2_0 block size");
+_Static_assert(sizeof(struct janas_block_ptq1_0) == 28, "ptq1_0 block size");
 _Static_assert(sizeof(struct janas_block_nvfp4) == 36, "nvfp4 block size");
 _Static_assert(sizeof(struct janas_block_iq3xxs) == 98, "iq3_xxs block size");
 _Static_assert(sizeof(struct janas_block_iq2xxs) == 66, "iq2_xxs block size");
@@ -345,9 +361,10 @@ enum janas_qtype {
     JANAS_IQ1_S = 19, /* 50 bytes per 256 weights */
     JANAS_IQ1_M = 29, /* 56 */
     JANAS_IQ4_XS = 23,
-    JANAS_MXFP4 = 39, /* sizes per 256 weights: 8 blocks, 136 bytes */
-    JANAS_NVFP4 = 40, /* 4 blocks of 64, 144 bytes */
-    JANAS_Q2_0 = 42,  /* 4 blocks of 64, 72 bytes */
+    JANAS_MXFP4 = 39,   /* sizes per 256 weights: 8 blocks, 136 bytes */
+    JANAS_NVFP4 = 40,   /* 4 blocks of 64, 144 bytes */
+    JANAS_Q2_0 = 42,    /* 4 blocks of 64, 72 bytes */
+    JANAS_PTQ1_0 = 143, /* PrismML's: 2 blocks of 128, 56 bytes */
     /* Janas' own, outside the GGUF numbering: the high plane of a Q6_K row
        cut into bit planes. Its block size counts that plane alone; the other
        two are JANAS_Q6KP_PLANE bytes each and are passed separately. */
@@ -360,8 +377,25 @@ enum janas_qtype {
        at the depth its contribution earns (janas_q6kpn_axpy). The block size
        counts the base plane alone, as JANAS_Q6_K_P's; the matrix's bytes add
        the channels' floats. */
-    JANAS_Q6_K_PN = 215
+    JANAS_Q6_K_PN = 215,
+    /* Janas' own: PTQ1_0 in panels of eight rows for the CPU (quant_dotn.h
+       ptq1p_*, janas_ptq1_0_to_panels): a panel's block of 128 weights 224
+       bytes, six registers of codes with the rows as lanes, the rows' qh,
+       their d - the bytes of the eight rows' PTQ1_0 blocks, moved. Rows of
+       a matrix a multiple of 8, taken eight at a time (janas_dot_rows and
+       janas_dot_multi_rows only); the same bits as PTQ1_0. */
+    JANAS_PTQ1_P = 216
 };
+
+/* rows (a multiple of 8) of PTQ1_0, cols weights each, into PTQ1_P at dst
+   (the same bytes; dst may not be src) */
+/* Row r of a matrix in panels (cols wide) back as a PTQ1_0 row in dst: its
+   trits, qh and d, each byte of five trits written as PrismML writes it -
+   the same products, for the heads that copy rows (a vocabulary's, the
+   drafts'). */
+void janas_ptq1_p_row(const void *panels, size_t cols, size_t r, void *dst);
+void janas_ptq1_0_to_panels(const void *src, size_t rows, size_t cols,
+                            void *dst);
 
 /* Bytes of one 256-weight block of the type, 0 if unsupported. */
 size_t janas_qtype_block_size(int type);
@@ -409,6 +443,11 @@ float janas_dot(int type, const void *w, const struct janas_block_q8k *x,
  * to be unpacked whole - a token embedding, say.
  */
 void janas_dequantize(int type, const void *w, float *y, size_t n);
+
+/* rows of cols weights from w, as janas_dequantize, PTQ1_P's panels too
+   (rows from a panel's first, a multiple of 8) */
+void janas_dequantize_rows(int type, const void *w, size_t rows, size_t cols,
+                           float *y);
 
 /*
  * The dot products of `rows` consecutive weight rows (row r at w + r *
@@ -713,6 +752,15 @@ float janas_q2_0_dot(const struct janas_block_q2_0 *w,
                      const struct janas_block_q8k *x, size_t nb);
 float janas_q2_0_dot_ref(const struct janas_block_q2_0 *w,
                          const struct janas_block_q8k *x, size_t nb);
+/* PTQ1_0 (nb groups of two blocks): Q2_0's arithmetic, a lane for each
+   block of 32 activations, a block's d in its four lanes - on the same
+   ternary weights the bits of their Q2_0 */
+void janas_ptq1_0_dequantize(const struct janas_block_ptq1_0 *x, float *y,
+                             size_t n);
+float janas_ptq1_0_dot(const struct janas_block_ptq1_0 *w,
+                       const struct janas_block_q8k *x, size_t nb);
+float janas_ptq1_0_dot_ref(const struct janas_block_ptq1_0 *w,
+                           const struct janas_block_q8k *x, size_t nb);
 float janas_q8_0_dot(const struct janas_block_q8_0 *w,
                      const struct janas_block_q8k *x, size_t nb);
 float janas_q8_0_dot_ref(const struct janas_block_q8_0 *w,

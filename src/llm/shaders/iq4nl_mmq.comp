@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
 #version 450
-// The fast prompt for IQ4_NL (KIND 0), MXFP4 (1), Q5_0 (2) and Q2_0 (3):
+// The fast prompt for IQ4_NL (KIND 0), MXFP4 (1), Q5_0 (2), Q2_0 (3) and
+// PTQ1_0 (4: each quarter of a block of 128 a group, its trits less 1, the
+// block's d; b32_matvec.comp's KIND 8) and PTQ1_P (5: the same from Janas'
+// panels of eight rows, b32_matvec.comp's KIND 9; rows of whole groups):
 // q80_mmq.comp's tiling and activations (blocks of 32), a group's weights
 // its 16 bytes of nibbles through the sixteen signed levels of its table
 // (weights 0-15 the low nibbles, 16-31 the high), its scale the block's d
@@ -23,7 +26,7 @@ layout(constant_id = 0) const uint NV = 8; // unused: the table's constants
 layout(constant_id = 1) const uint SG = 8;
 layout(constant_id = 2) const uint KIND = 0;
 /* bytes a group of 32 weights (Q2_0: half a block) */
-const uint S = KIND == 3u ? 9u : KIND == 2u ? 22u : KIND == 1u ? 17u : 18u;
+const uint S = KIND == 4u || KIND == 5u ? 7u : KIND == 3u ? 9u : KIND == 2u ? 22u : KIND == 1u ? 17u : 18u;
 
 const uint BM = 64u, BN = 64u, BK = 32u, KS = 4u;
 const uint WM = 32u, WN = 32u, TM = 2u, TN = 2u, WARP = 32u;
@@ -50,11 +53,13 @@ shared ACache sa[BM * KS];
 shared BCache sb[BN * KS];
 
 // word i of the 32-bit words from byte off of w
-uint bword(U1 W, uint off, uint i)
-{
-    uint a = (off >> 2) + i, sh = 8u * (off & 3u);
-    return sh != 0u ? (W.v[a] >> sh) | (W.v[a + 1u] << (32u - sh)) : W.v[a];
-}
+/* a macro, not a function: AMD's Windows driver for Vega (23.19.25.06)
+   took 53 s to make each function taking a buffer reference (issue #85) */
+#define bword(W, off, i)                                                       \
+    (((off) & 3u) != 0u                                                        \
+         ? ((W).v[((off) >> 2) + (i)] >> (8u * ((off) & 3u))) |                \
+               ((W).v[((off) >> 2) + (i) + 1u] << (32u - 8u * ((off) & 3u)))   \
+         : (W).v[((off) >> 2) + (i)])
 
 const int IQ4[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
                             1, 13, 25, 38, 53, 69, 89, 113);
@@ -83,6 +88,53 @@ uint spread2(uint b)
     return (t | (t << 6)) & 0x03030303u;
 }
 
+/* the trits (0-2) of weights e0 .. e0 + 3 of the PTQ1_0 block at byte bo,
+   a byte each (quant.c ptq1_0_value) */
+/* trit e's byte of the block (low 8 bits) and its place in it (n, above) */
+uint ptq1_pos(uint e)
+{
+    if (e < 80u)
+        return e % 16u | (e / 16u) << 8;
+    if (e < 120u)
+        return 16u + (e - 80u) % 8u | ((e - 80u) / 8u) << 8;
+    return 24u + (e - 120u) % 2u | ((e - 120u) / 2u) << 8;
+}
+
+/* trits e0 .. e0 + 3 from their bytes b (one a byte of b), the bytes read
+   by the caller (issue #85: no buffer reference given to a function) */
+uint ptq1_word(uint b, uint e0)
+{
+    const uint P3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint r = 0u;
+    for (uint l = 0; l < 4u; l++) {
+        uint m = (((b >> (8u * l)) & 0xffu) * P3[ptq1_pos(e0 + l) >> 8]) & 0xffu;
+        r |= ((m * 3u) >> 8) << (8u * l);
+    }
+    return r;
+}
+#define PTQ1_BYTE(W, bo, e, l) ((bword(W, (bo) + (ptq1_pos((e) + (l)) & 0xffu), 0u) & 0xffu) << (8u * (l)))
+
+/* the trits of weights e0 .. e0 + 3 (a multiple of 4) of row j's block of
+   the PTQ1_P panel at word pw (b32_matvec.comp's ptq1p_word) */
+uint ptq1p_word(uint c, uint e0)
+{
+    const uint P3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint r = 0u;
+    for (uint l = 0; l < 4u; l++) {
+        uint e = e0 + l, b, n;
+        if (e < 120u) {
+            b = (c >> (8u * l)) & 0xffu;
+            n = (e % 20u) / 4u;
+        } else {
+            b = (c >> (8u * ((e - 120u) % 2u))) & 0xffu;
+            n = (e - 120u) / 2u;
+        }
+        uint m = (b * P3[n]) & 0xffu;
+        r |= ((m * 3u) >> 8) << (8u * l);
+    }
+    return r;
+}
+
 /* c taken from each byte of v (bytes of 0 to 127, results as signed) */
 uint sub_bytes(uint v, uint c)
 {
@@ -90,9 +142,8 @@ uint sub_bytes(uint v, uint c)
 }
 
 /* the scale of the block at byte off */
-float scale(U1 W, uint off)
+float scale(uint w)
 {
-    uint w = bword(W, off, 0u);
     return KIND == 1u ? uintBitsToFloat((w & 0xffu) < 2u ? 0x00200000u << (w & 0xffu)
                                                           : ((w & 0xffu) - 1u) << 23)
                       : unpackHalf2x16(w & 0xffffu).x;
@@ -127,6 +178,34 @@ void main()
                         continue;
                     }
                     uint off = (r * ngroups + g) * S;
+                    if (KIND == 5u) {
+                        /* the panel's block of 128 (56 words), row j's */
+                        uint j = r % 8u, pw = (r / 8u) * ngroups * 14u + (g / 4u) * 56u;
+                        [[unroll]] for (uint t = 0; t < 2u; t++) {
+                            uint kw = 2u * iqs + t, e0 = 32u * (g % 4u) + 4u * kw;
+                            uint c = e0 < 120u ? W1.v[pw + 8u * (e0 / 20u) + j]
+                                               : W1.v[pw + 48u + j / 2u] >> (16u * (j % 2u));
+                            sa[k * BM + rl + l].qs[kw] =
+                                int(sub_bytes(ptq1p_word(c, e0), 0x01010101u));
+                        }
+                        if (iqs == 0u)
+                            sa[k * BM + rl + l].d =
+                                unpackHalf2x16(W1.v[pw + 52u + j / 2u] >> (16u * (j % 2u))).x;
+                        continue;
+                    }
+                    if (KIND == 4u) {
+                        /* the block's first byte, its quarter's trits */
+                        uint bo = off - (g % 4u) * S;
+                        [[unroll]] for (uint t = 0; t < 2u; t++) {
+                            uint kw = 2u * iqs + t, e0 = 32u * (g % 4u) + 4u * kw;
+                            uint b = PTQ1_BYTE(W1, bo, e0, 0u) | PTQ1_BYTE(W1, bo, e0, 1u) |
+                                     PTQ1_BYTE(W1, bo, e0, 2u) | PTQ1_BYTE(W1, bo, e0, 3u);
+                            sa[k * BM + rl + l].qs[kw] = int(sub_bytes(ptq1_word(b, e0), 0x01010101u));
+                        }
+                        if (iqs == 0u)
+                            sa[k * BM + rl + l].d = unpackHalf2x16(bword(W1, bo + 26u, 0u) & 0xffffu).x;
+                        continue;
+                    }
                     if (KIND == 3u) {
                         /* the block's first byte, its half's quants */
                         uint bo = off - (g % 2u) * S, qo = bo + 2u + 8u * (g % 2u);
@@ -137,7 +216,7 @@ void main()
                                 int(sub_bytes(spread2((q >> (8u * (kw % 4u))) & 0xffu), 0x01010101u));
                         }
                         if (iqs == 0u)
-                            sa[k * BM + rl + l].d = scale(W1, bo);
+                            sa[k * BM + rl + l].d = scale(bword(W1, bo, 0u));
                         continue;
                     }
                     uint qh = KIND == 2u ? bword(W1, off + 2u, 0u) : 0u;
@@ -151,7 +230,7 @@ void main()
                         sa[k * BM + rl + l].qs[kw] = int(nib);
                     }
                     if (iqs == 0u)
-                        sa[k * BM + rl + l].d = scale(W1, off);
+                        sa[k * BM + rl + l].d = scale(bword(W1, off, 0u));
                 }
             }
         }

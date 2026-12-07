@@ -53,8 +53,9 @@ extern "C" {
 #define JANAS_LLM_ELIMIT (-9) /* the prompt is longer than max_input */
 
 /* Power modes: eco never uses the GPU where it would only buy speed with
-   power; max uses whatever is fastest; auto is max on mains power and eco
-   on battery. */
+   power; max uses whatever is fastest; auto is max: the engine does not
+   follow the power source, which would override the user's own energy
+   settings (until December 2026 auto was eco on battery). */
 #define JANAS_LLM_MODE_AUTO 0
 #define JANAS_LLM_MODE_ECO 1
 #define JANAS_LLM_MODE_MAX 2
@@ -135,6 +136,12 @@ struct janas_llm_params {
      * own choice and stand whatever this says.
      */
     int32_t min_quality;
+    /* 1: no multi-token prediction at all, not even the block a model's
+       own file carries (Ternary-Bonsai-2.5-27B's -mtp files, the Qwen3.5
+       and Qwen3.6 mixtures), which is otherwise loaded with it; mtp_path
+       is then left alone too. 0: mtp_path's block, or the file's own
+       (default) */
+    int32_t no_mtp;
 };
 
 /*
@@ -228,6 +235,85 @@ JANAS_LLM_API int32_t janas_llm_tuning(const janas_llm *llm, char *buf,
                                        int32_t cap, int32_t *len);
 
 /*
+ * Calibration: for each kind of pass the engine tries the configurations
+ * the machine offers - threads, GPU, NPU - and keeps the fastest; where a
+ * GPU or an NPU only matches the CPU, that one, which draws less power. The
+ * choices are saved per machine and model, and never revisited on the
+ * engine's own: janas_llm_retune forgets them (a new GPU, a new driver).
+ * Without a calibration the tries are made on the passes of use, each one
+ * a pass slower than it needs to be, over a session or more.
+ *
+ * janas_llm_calibrate runs the tries now, on passes of its own over a text
+ * of its own (prompts of 2,048 tokens or the context, then single tokens,
+ * drafts' and short turns' passes), until every kind of pass has its
+ * choice: from a few minutes on a small model to some tens on a large one
+ * or a slow disk (janas_llm_calibrate_long). It needs the model's own
+ * conversation free: call it before janas_llm_chat_create, after
+ * janas_llm_chat_reset, or after janas_llm_chat_destroy (JANAS_LLM_EBUSY
+ * otherwise). fn, which may be NULL,
+ * is called after every pass with where it stands; returning nonzero stops
+ * the calibration, which then returns JANAS_LLM_OK with the tries made so
+ * far saved (the next one goes on from them).
+ */
+#define JANAS_LLM_CAL_LOADING 0 /* the expert cache still filling: waiting */
+#define JANAS_LLM_CAL_TRYING 1  /* a pass has been run */
+#define JANAS_LLM_CAL_DONE 2    /* every kind of pass has its choice */
+struct janas_llm_calibration {
+    int32_t size;     /* sizeof(struct janas_llm_calibration) */
+    int32_t stage;    /* JANAS_LLM_CAL_* */
+    int32_t kind;     /* the pass: 0 one token (replies), 1 two to sixteen
+                         (drafts' checks), 2 a prompt's blocks, 3 a short
+                         turn; -1 none */
+    int32_t threads;  /* what it ran on: threads, 0 none */
+    char devices[24]; /* "CPU", "CPU + GPU", "CPU + NPU", "CPU + GPU + NPU",
+                         "CPU alone" (without the GPU's fast prompt) */
+    double fraction;  /* of the tries, 0 to 1 */
+    double seconds;   /* since the calibration began */
+};
+typedef int32_t (*janas_llm_calibrate_fn)(
+    void *user, const struct janas_llm_calibration *where);
+JANAS_LLM_API int32_t janas_llm_calibrate(janas_llm *llm,
+                                          janas_llm_calibrate_fn fn,
+                                          void *user);
+/* 2 when every kind of pass has its choice (calibrated, or saved before),
+   1 when some tries were made, 0 when none; a negative error. */
+JANAS_LLM_API int32_t janas_llm_tuned(const janas_llm *llm);
+/* This model's saved choices on this machine forgotten, the tries to be
+   made again (janas_llm_calibrate, or the passes of use). */
+JANAS_LLM_API int32_t janas_llm_retune(janas_llm *llm);
+/* 1 when the calibration may well take some tens of minutes (a model
+   larger than the memory, or a large one), 0 a few minutes: a guess for
+   the user's warning, not a measure. */
+JANAS_LLM_API int32_t janas_llm_calibrate_long(const janas_llm *llm);
+/* What the energy-saving mode (JANAS_LLM_MODE_ECO: no GPU) costs, from the
+   calibration's measures: *prompt and *reply get how much longer a
+   prompt's blocks and a reply's tokens take, as a fraction (0.25: a
+   quarter longer; 0: as fast), or -1 when not measured. So that a front
+   end tells the user what the choice costs before it is made. */
+JANAS_LLM_API int32_t janas_llm_eco_cost(const janas_llm *llm, double *prompt,
+                                         double *reply);
+
+/*
+ * The hardware the choices depend on, a line each: "cpu: ...", "memory:
+ * ...", "gpu: ..." (with its driver), "npu: ..." ("none", or "?" where this
+ * start does not know: a device left off by a setting). The record of the
+ * hardware the choices were made on is kept in ~/.cache/janas/hardware.txt:
+ * janas_llm_hardware_check returns 0 when the machine is as recorded, 1
+ * when it changed - a GPU, a driver, the memory: buf then has a line per
+ * change, "gpu: before -> now", and the saved choices may no longer be the
+ * best, so a front end offers to calibrate again (janas_llm_retune, then
+ * janas_llm_calibrate) - and 2 when there is no record yet.
+ * janas_llm_hardware_accept records the machine as it is now: after a
+ * calibration, or when the user keeps the choices all the same. Text as for
+ * janas_llm_name.
+ */
+JANAS_LLM_API int32_t janas_llm_hardware(const janas_llm *llm, char *buf,
+                                         int32_t cap, int32_t *len);
+JANAS_LLM_API int32_t janas_llm_hardware_check(const janas_llm *llm, char *buf,
+                                               int32_t cap, int32_t *len);
+JANAS_LLM_API int32_t janas_llm_hardware_accept(const janas_llm *llm);
+
+/*
  * How many experts every token uses, of the count the model was trained with
  * (*used and *most, either may be NULL). Using fewer reads fewer bytes per
  * token, so replies come faster and lose a little quality: the experts left
@@ -315,12 +401,20 @@ JANAS_LLM_API int32_t janas_llm_token_text(const janas_llm *llm, int32_t id,
                                            char *buf, int32_t cap,
                                            int32_t *len);
 
+/*
+ * A conversation's parameters. The sampling's, where negative (the
+ * default, -1), are the model's own: what its makers recommend, as its
+ * file says (general.sampling.*, which llama.cpp's converter takes from
+ * the model's generation_config.json), and Janas's where it says nothing
+ * - temperature 0.7, top_k 20, top_p 0.8, min_p 0, no repetition penalty,
+ * no mirostat. janas_llm_chat_sampling says what a chat samples with.
+ */
 struct janas_llm_chat_params {
     uint32_t size;     /* sizeof(struct janas_llm_chat_params) */
-    float temperature; /* 0: always the most likely token (default 0.7) */
-    int32_t top_k;     /* 0: no limit (default 20) */
-    float top_p;       /* default 0.8 */
-    float min_p;       /* default 0 */
+    float temperature; /* 0: always the most likely token */
+    int32_t top_k;     /* 0: no limit */
+    float top_p;       /* 1: no limit */
+    float min_p;       /* 0: no limit */
     uint64_t seed;     /* 0: a new one each chat (default) */
     int32_t speculate; /* 1: draft tokens ahead when it pays, with the
                           MTP block if open, else from the context
@@ -361,10 +455,59 @@ struct janas_llm_chat_params {
        max_answer and max_reply still limit; the sentence is reasoning, a
        dozen tokens past the limit. 0: no limit (default) */
     int32_t max_reasoning;
+    /*
+     * llama.cpp's sampling, with its names and meanings, all off unless
+     * set (or the model's, where negative and its file says).
+     * repeat_penalty: a token among the last repeat_last_n has its logit
+     * divided by it when positive, multiplied when not (1: off);
+     * repeat_last_n: that window, which presence_penalty and
+     * frequency_penalty then count in too (0: the whole reply).
+     */
+    float repeat_penalty;
+    int32_t repeat_last_n;
+    float typical_p;   /* locally typical sampling (1: off) */
+    float top_n_sigma; /* the logits within n standard deviations of the
+                          best (0: off) */
+    /* XTC: with this probability, every choice more likely than the
+       threshold but the least likely of them is left out (0: off) */
+    float xtc_probability, xtc_threshold; /* threshold: default 0.1 */
+    /* DRY: a token that would go on repeating a run of the last
+       dry_last_n tokens (0: the whole reply) longer than
+       dry_allowed_length loses dry_multiplier x dry_base^(length -
+       allowed) of its logit; runs stop at dry_breakers' tokens, a JSON
+       array of strings ("": llama.cpp's ["\n", ":", "\"", "*"]) */
+    float dry_multiplier;                   /* 0: off */
+    float dry_base;                         /* default 1.75 */
+    int32_t dry_allowed_length, dry_last_n; /* default 2, 0 */
+    char dry_breakers[256];
+    /* mirostat 1 or 2 in place of top_k, top_p...: the surprise tau
+       aimed at, learned at the rate eta (0: off; default 5, 0.1) */
+    int32_t mirostat;
+    float mirostat_tau, mirostat_eta;
+    /* the temperature +- dynatemp_range, hotter where the model is unsure
+       (the entropy, to dynatemp_exponent: default 1); 0: off */
+    float dynatemp_range, dynatemp_exponent;
+    /* the order of the stages, llama.cpp's names separated by ';'
+       ("penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature",
+       llama.cpp's own order) or its letters ("edskypmxt"); penalties and
+       dry change the whole row first wherever they stand. "": the model's
+       (general.sampling.sequence), or Janas's, top_n_sigma, top_k, typ_p,
+       temperature, top_p, min_p, xtc. */
+    char samplers[128];
 };
 
 JANAS_LLM_API void
 janas_llm_chat_params_default(struct janas_llm_chat_params *p);
+/* What c samples with: its parameters with the model's own in place of
+   the negative ones, and Janas's where the model says nothing; samplers
+   holds the order in llama.cpp's names. */
+JANAS_LLM_API int32_t janas_llm_chat_sampling(
+    const janas_llm_chat *c, struct janas_llm_chat_params *out);
+/* The same for parameters p of a chat on this model (NULL: the defaults,
+   which are the model's recommendation itself). */
+JANAS_LLM_API int32_t janas_llm_sampling(const janas_llm *llm,
+                                         const struct janas_llm_chat_params *p,
+                                         struct janas_llm_chat_params *out);
 
 /* A conversation with the model (one at a time per model). p may be NULL. */
 JANAS_LLM_API int32_t
@@ -681,6 +824,62 @@ JANAS_LLM_API int32_t janas_llm_chat_tools(janas_llm_chat *c, const char *json,
  */
 JANAS_LLM_API int32_t janas_llm_chat_tools_add(janas_llm_chat *c,
                                                const char *json, int32_t len);
+
+/*
+ * The chat template. Every conversation is written as the model's chat
+ * template writes it (the one in its file, run by Janas's own Jinja
+ * interpreter), its special tokens read only where the template writes
+ * them; a model whose file has none is written in Janas's format for its
+ * family.
+ *
+ * janas_llm_template: the template's text, the one in use
+ * (JANAS_LLM_TEMPLATE_USED: the model's, or the one put in its place) or
+ * the file's (JANAS_LLM_TEMPLATE_FILE); JANAS_LLM_EMODEL when there is
+ * none, with why. janas_llm_set_template: a template of the caller's in
+ * place of the model's for every chat (NULL: the model's again), before
+ * the chats begin; JANAS_LLM_EINVAL, with the line, when it cannot be
+ * read. janas_llm_chat_template: the same for one chat, over the model's.
+ * janas_llm_chat_template_kwargs: what the template is given besides the
+ * conversation (Hugging Face's chat_template_kwargs), a JSON object whose
+ * members become its variables (NULL: none): {"enable_thinking": false},
+ * {"reasoning_effort": "high"}... over Janas's own (add_generation_prompt,
+ * bos_token, eos_token, and the reasoning's switch as the template names
+ * it when the chat's thinking says on or off).
+ *
+ * janas_llm_reasoning_efforts: the reasoning efforts the template in use
+ * lists, as it names them, apart by commas ("xhigh,high,low,off" for
+ * Qwen4), empty when it lists none. Asked by reasoning_effort in
+ * janas_llm_chat_template_kwargs, an effort the template does not list
+ * becomes the nearest of those it does, by the usual names (none, minimal,
+ * low, medium, high, xhigh, max; the higher of two as near: medium is
+ * high on Qwen4), and a chat whose thinking is off is given its "off" or
+ * "none": a template that refuses a name it does not list, or reasoning
+ * at an effort of off, is never asked for either.
+ */
+/*
+ * What Janas cannot do of what the model can, said rather than worked
+ * around in silence: one line each (a file with no chat template, a
+ * template that writes tool calls or reasoning in a form Janas does not
+ * read in replies), empty when there is nothing; for a program to show,
+ * and its user to report (Brebus does both).
+ */
+JANAS_LLM_API int32_t janas_llm_limits(const janas_llm *llm, char *buf,
+                                       int32_t cap, int32_t *len);
+
+#define JANAS_LLM_TEMPLATE_USED 0
+#define JANAS_LLM_TEMPLATE_FILE 1
+JANAS_LLM_API int32_t janas_llm_template(const janas_llm *llm, int32_t which,
+                                         char *buf, int32_t cap, int32_t *len);
+JANAS_LLM_API int32_t janas_llm_set_template(janas_llm *llm, const char *text,
+                                             int32_t len);
+JANAS_LLM_API int32_t janas_llm_chat_template(janas_llm_chat *c,
+                                              const char *text, int32_t len);
+JANAS_LLM_API int32_t janas_llm_chat_template_kwargs(janas_llm_chat *c,
+                                                     const char *json,
+                                                     int32_t len);
+JANAS_LLM_API int32_t janas_llm_reasoning_efforts(const janas_llm *llm,
+                                                  char *buf, int32_t cap,
+                                                  int32_t *len);
 
 /*
  * A request on the side, between two replies: a system message (NULL:

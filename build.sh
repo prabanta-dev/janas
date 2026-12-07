@@ -278,6 +278,7 @@ clean()
         rm -f "$BIN"/*"$SUFFIX" "$BIN"/*"$SUFFIX".node
         return
     fi
+    rm -rf "$BIN/brebus-lang"
     for f in "$BIN"/*; do
         [ -e "$f" ] || continue
         case "$f" in
@@ -304,6 +305,12 @@ clean-test)
 esac
 
 mkdir -p "$OBJ" "$BIN"
+
+# Brebus's languages but English (src/brebus/lang/*.json: data, read and
+# checked by brebus, lang.c) beside the programs, as the packages put them
+rm -rf "$BIN/brebus-lang"
+mkdir -p "$BIN/brebus-lang"
+cp src/brebus/lang/*.json "$BIN/brebus-lang/"
 
 # GPU shaders (src/*/shaders/*.comp) as SPIR-V in C arrays; without
 # glslangValidator, or without the Vulkan headers, the library is built
@@ -522,7 +529,7 @@ mkdir -p "$GEN"
 # the replies), or a part of its own (src/<tool>/page/: Brebus's page, its
 # looks and its scripts), where a line says <!--#include web/<file>--> or
 # <!--#include <tool>/page/<file>-->.
-web_newest=$(find src/web src/*/page -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1)
+web_newest=$(find src/web src/*/page src/*/catalog -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1)
 for html in src/*/*.html; do
     [ -f "$html" ] || continue
     d=$(basename "$(dirname "$html")")
@@ -759,6 +766,8 @@ while IFS= read -r src; do
     # the TLS layer reads Mbed TLS's headers, as the system's: their
     # warnings are not Janas's to fix
     [ "$src" = src/common/mcp_tls.c ] && extra=("${MBEDTLS_INC[@]/#-I/-isystem}")
+    # the release's signature (release_sig.c): PSA's ECDSA
+    [ "$src" = src/common/release_sig.c ] && extra=("${MBEDTLS_INC[@]/#-I/-isystem}")
     # HTTPS in front of libmicrohttpd: its headers too
     [ "$src" = src/common/mhd_tls.c ] &&
         extra=("${MBEDTLS_INC[@]/#-I/-isystem}" "${TP_INC[@]}")
@@ -779,6 +788,8 @@ if [ "$VARIANT" = release ]; then
         */common_mcp_*.o) mcp_objs+=("$o") ;;
         */common_hf_*.o) ;; # for the tools, with libjanas.a only
         */common_mhd_*.o) ;; # for the programs that serve, the same
+        # a release's signature and what updates read of one: Brebus's
+        */common_release_sig.o | */common_update_rel.o) ;;
         # what the services share (src/services/common/): theirs only
         */services_*.o) ;;
         # the JSON reader and the strict reading of words, the sockets and
@@ -954,6 +965,41 @@ for src in tests/*.c tools/*.c src/*/main.c src/services/*/main.c; do
                 exit 2
             fi
         fi
+    fi
+    # a service's views (MCP Apps): views/<name>.html, each a C string
+    # VIEW_<name> in views.h, a line <!--include FILE--> replaced by
+    # src/services/common/views/FILE (the views' protocol, the map, the
+    # world's land); made every time, as cheap as it is
+    if [ "$(basename "$src")" = main.c ] && [ -d "$dir/views" ]; then
+        sk="$OBJ/skill/$(basename "$dir")"
+        mkdir -p "$sk"
+        skill+=(-I"$sk")
+        {
+            echo "/* made by build.sh from $dir/views */"
+            for v in "$dir"/views/*.html; do
+                n=$(basename "$v" .html)
+                awk -v name="$n" -v common=src/services/common/views '
+                    function emit(line,   i, c) {
+                        # cut first, escaped after: a cut never splits \"
+                        for (i = 1; i <= length(line); i += 4000) {
+                            c = substr(line, i, 4000)
+                            gsub(/\\/, "\\\\", c); gsub(/"/, "\\\"", c)
+                            printf "    \"%s\"\n", c
+                        }
+                        printf "    \"\\n\"\n"
+                    }
+                    BEGIN { printf "static const char VIEW_%s[] =\n", name }
+                    /^[ \t]*<!--include [A-Za-z0-9_.-]+-->[ \t]*$/ {
+                        f = $0; sub(/^[ \t]*<!--include /, "", f); sub(/-->[ \t]*$/, "", f)
+                        f = common "/" f
+                        while ((getline l < f) > 0) emit(l)
+                        close(f)
+                        next
+                    }
+                    { emit($0) }
+                    END { print "    ;" }' "$v"
+            done
+        } >"$sk/views.h"
     fi
     echo "LD  $exe"
     start=("${START[@]}")

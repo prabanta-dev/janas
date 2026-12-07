@@ -83,10 +83,13 @@ static int check(const char *file, const char *want, const char *who)
     return -1;
 }
 
-/* gguf2jns from the first part into out */
-static int convert(const char *first, const char *out)
+/* gguf2jns from the first part into out, in panels where the catalog
+   says (PTQ1_P) */
+static int convert(const char *first, const char *out, int panels)
 {
-    char *argv[] = {"gguf2jns", (char *)first, (char *)out, NULL};
+    char *plain[] = {"gguf2jns", (char *)first, (char *)out, NULL};
+    char *pan[] = {"gguf2jns", "--panels", (char *)first, (char *)out, NULL};
+    char **argv = panels ? pan : plain;
     printf("== converting (gguf2jns)\n");
     fflush(stdout);
     return get_run("gguf2jns", argv) == 0 ? 0 : -1;
@@ -132,7 +135,7 @@ static int from_gguf(const struct janas_model_entry *m, const char *dir,
                 return 1;
         snprintf(flat, sizeof(flat), "%s.flat", out);
         const char *conv = m->jns_sha ? flat : out;
-        if (convert(first, conv) != 0 ||
+        if (convert(first, conv, m->panels) != 0 ||
             check(conv, m->flat_sha, "gguf2jns") != 0)
             return 1;
         if (!keep)
@@ -177,7 +180,7 @@ static int from_gguf(const struct janas_model_entry *m, const char *dir,
             if (get_fetch(m->repo, m->extra_src, dir, m->extra_src_sha, 0) != 0)
                 return 1;
             get_local(src, sizeof(src), dir, m->extra_src);
-            if (convert(src, xout) != 0 ||
+            if (convert(src, xout, 0) != 0 ||
                 check(xout, m->extra_sha, "gguf2jns (assistant)") != 0)
                 return 1;
             if (!keep)
@@ -343,7 +346,8 @@ static int from_hf(const char *spec, const char *dir, int keep)
     if (get_fetch(repo, path, dir, NULL, 0) != 0)
         return 1;
     remove(from);
-    if (convert(local, out) != 0)
+    /* PTQ1_0 in panels (PTQ1_P): the same bits, faster on the CPU */
+    if (convert(local, out, 1) != 0)
         return 1;
     if (!keep)
         remove(local);

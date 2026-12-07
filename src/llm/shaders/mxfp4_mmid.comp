@@ -47,11 +47,13 @@ uint lv(uint w)
 }
 
 // word i of the 32-bit words from byte off of w
-uint bword(U1 W, uint off, uint i)
-{
-    uint a = (off >> 2) + i, sh = 8u * (off & 3u);
-    return sh != 0u ? (W.v[a] >> sh) | (W.v[a + 1u] << (32u - sh)) : W.v[a];
-}
+/* a macro, not a function: AMD's Windows driver for Vega (23.19.25.06)
+   took 53 s to make each function taking a buffer reference (issue #85) */
+#define bword(W, off, i)                                                       \
+    (((off) & 3u) != 0u                                                        \
+         ? ((W).v[((off) >> 2) + (i)] >> (8u * ((off) & 3u))) |                \
+               ((W).v[((off) >> 2) + (i) + 1u] << (32u - 8u * ((off) & 3u)))   \
+         : (W).v[((off) >> 2) + (i)])
 
 /* an E8M0 byte as MXFP4's scale, 2^(e - 128) (quant.c janas_e8m0_half) */
 float e8m0_half(uint e)

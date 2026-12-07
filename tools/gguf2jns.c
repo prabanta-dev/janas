@@ -44,7 +44,12 @@
  * The file written is the one the Python converter it replaced wrote, byte
  * for byte (JNS version 2): the fingerprints in MODELS.md hold for both.
  *
- * Usage: gguf2jns <model.gguf> <model.jns>
+ * --panels (or JANAS_PANELS=1): PTQ1_0's matrices of the products (all
+ * but the token embedding, rows a multiple of eight) written as PTQ1_P,
+ * Janas' panels of eight rows (quant.h, janas_ptq1_0_to_panels): the same
+ * bytes moved, the same bits computed, on the CPU, the GPU and the NPU.
+ *
+ * Usage: gguf2jns [--panels] <model.gguf> <model.jns>
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -90,6 +95,10 @@ struct tensor {
     uint32_t new_type; /* MXFP4 is written as Q8_0 */
     uint32_t unperm;   /* Llama's attn_q, attn_k: their heads, rows to put
                           back in the checkpoint's order */
+    /* one of two matrices llama.cpp's converter fused by their rows
+       (split_fused): its name, and where its rows start in the fused one */
+    char alias[64];
+    uint64_t src_off;
 };
 
 /* A matrix of a slot: from which tensor, where in an expert's part of it,
@@ -196,6 +205,89 @@ static void open_part(const char *path)
 
 /* Copies n bytes of a tensor's data, from its offset src, to dst in the
    output; with crc, their CRC-32 carried on. */
+/*
+ * Matrices llama.cpp's converter writes fused by their rows, since its
+ * Qwen4 (December 2026), each read by one product there and the rows then
+ * taken apart: the hyper-connections' down and inject, a DeltaNet layer's
+ * qkv and gate (z), its beta and alpha. Janas-LLM reads them apart, as the
+ * files before had them: each becomes two tensors of the JNS with the
+ * names it had, the same bytes. 0 rows of the first: not one of them.
+ */
+static const struct {
+    const char *fused, *a, *b;
+} FUSED[] = {
+    {"hc_attn_down_inject.weight", "hc_attn_down.weight",
+     "hc_attn_inject.weight"},
+    {"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight"},
+    {"attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight"},
+    {"ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight"}};
+
+static uint64_t meta_or(const struct janas_gguf *g, const char *arch,
+                        const char *key)
+{
+    char k[128];
+    uint64_t v = 0;
+    snprintf(k, sizeof k, "%s.%s", arch, key);
+    if (janas_gguf_uint(g, k, &v) != 0)
+        die("%s missing, for a fused tensor", k);
+    return v;
+}
+
+static size_t split_fused(struct tensor **res, size_t n,
+                          const struct janas_gguf *g, const char *arch)
+{
+    size_t out = n;
+    for (size_t i = 0; i < out; i++) {
+        struct tensor *t = res[i];
+        if (t->alias[0])
+            continue;
+        char *name = str_dup(&t->t->name);
+        size_t nl = strlen(name);
+        int k = -1;
+        for (int f = 0; f < (int)(sizeof FUSED / sizeof *FUSED); f++) {
+            size_t fl = strlen(FUSED[f].fused);
+            if (nl > fl + 1 && name[nl - fl - 1] == '.' &&
+                !strcmp(name + nl - fl, FUSED[f].fused))
+                k = f;
+        }
+        if (k < 0) {
+            free(name);
+            continue;
+        }
+        uint64_t rows = t->t->dims[1], a;
+        if (t->t->n_dims != 2 || rows < 2 || t->t->bytes % rows)
+            die("%s: unexpected shape", name);
+        a = k < 2    ? meta_or(g, arch, "hyper_connection.low_rank")
+            : k == 2 ? rows - meta_or(g, arch, "ssm.inner_size")
+                     : rows / 2;
+        if (a == 0 || a >= rows || (k == 3 && rows % 2))
+            die("%s: rows that do not part as its two matrices", name);
+        uint64_t rb = t->t->bytes / rows;
+        struct tensor *b = malloc(sizeof *b);
+        if (!b)
+            die("%s", "out of memory");
+        *b = *t;
+        size_t stem = nl - strlen(FUSED[k].fused);
+        snprintf(t->alias, sizeof t->alias, "%.*s%s", (int)stem, name,
+                 FUSED[k].a);
+        snprintf(b->alias, sizeof b->alias, "%.*s%s", (int)stem, name,
+                 FUSED[k].b);
+        t->src_off = 0;
+        t->new_dims[1] = a;
+        t->new_bytes = a * rb;
+        b->src_off = a * rb;
+        b->new_dims[1] = rows - a;
+        b->new_bytes = (rows - a) * rb;
+        /* b right after t: the file's order */
+        memmove(res + i + 2, res + i + 1, (out - i - 1) * sizeof *res);
+        res[i + 1] = b;
+        out++;
+        i++;
+        free(name);
+    }
+    return out;
+}
+
 static uint32_t copy(const struct tensor *t, uint64_t src, uint64_t n,
                      uint64_t dst, uint32_t crc, int with_crc)
 {
@@ -236,6 +328,38 @@ static uint32_t crc_zeros(uint32_t crc, uint64_t n)
 }
 
 static uint8_t *obuf; /* rows widened, before they are written */
+
+/* --panels or JANAS_PANELS=1: PTQ1_0's product matrices as PTQ1_P (see
+   the top) */
+static int panels_arg;
+static int panels_on(void)
+{
+    const char *e = getenv("JANAS_PANELS");
+    return panels_arg || (e && atoi(e) > 0);
+}
+
+/* rows rows of PTQ1_0 (rb bytes, cols weights each) at src of t, to dst as
+   PTQ1_P */
+static uint32_t copy_panels(const struct tensor *t, uint64_t src, uint64_t rows,
+                            uint64_t rb, uint64_t cols, uint64_t dst,
+                            uint32_t crc, int with_crc)
+{
+    uint8_t *in = malloc(rows * rb), *out = malloc(rows * rb);
+    if (!in || !out)
+        die("%s", "out of memory");
+    if (pread(parts[t->part].fd, in, rows * rb, (off_t)(t->base + src)) !=
+        (ssize_t)(rows * rb))
+        die("%s", "unexpected end of the GGUF file");
+    janas_ptq1_0_to_panels(in, rows, cols, out);
+    if (with_crc)
+        crc = janas_crc32(crc, out, rows * rb);
+    if (pwrite(out_fd, out, rows * rb, (off_t)dst) != (ssize_t)(rows * rb))
+        die("write failed: %s", strerror(errno));
+    copied += rows * rb;
+    free(in);
+    free(out);
+    return crc;
+}
 
 /*
  * rows rows of rb bytes at src of t, to dst as new_rows rows of new_rb
@@ -341,8 +465,12 @@ static int by_place(const void *a, const void *b)
 
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "--panels")) {
+        panels_arg = 1;
+        argc--, argv++;
+    }
     if (argc != 3) {
-        fprintf(stderr, "usage: gguf2jns <model.gguf> <model.jns>\n"
+        fprintf(stderr, "usage: gguf2jns [--panels] <model.gguf> <model.jns>\n"
                         "  a model split into name-0000N-of-0000M.gguf is "
                         "read from all its parts: give the first\n");
         return 2;
@@ -491,12 +619,14 @@ int main(int argc, char **argv)
                 die("%s: a row the engine cannot read at this width", key);
             uint64_t new_rb = rb * new_cols / cols;
             off = align_up(off, MATRIX_ALIGN);
-            layers[l].m[p] =
-                (struct janas_jns_matrix){.type = t->t->type,
-                                          .rows = (uint32_t)new_rows,
-                                          .cols = (uint32_t)new_cols,
-                                          .offset = off,
-                                          .bytes = new_rows * new_rb};
+            int pan = panels_on() && t->t->type == JANAS_PTQ1_0 &&
+                      new_rows == rows && new_cols == cols && rows % 8 == 0;
+            layers[l].m[p] = (struct janas_jns_matrix){
+                .type = pan ? JANAS_PTQ1_P : t->t->type,
+                .rows = (uint32_t)new_rows,
+                .cols = (uint32_t)new_cols,
+                .offset = off,
+                .bytes = new_rows * new_rb};
             off += new_rows * new_rb;
             t->expert = 1;
             mats[l][p] =
@@ -512,7 +642,7 @@ int main(int argc, char **argv)
     }
 
     /* the resident tensors, in the order of the files */
-    struct tensor **resident = malloc((n_tensors + 1) * sizeof(*resident));
+    struct tensor **resident = malloc((2 * n_tensors + 1) * sizeof(*resident));
     size_t n_res = 0;
     if (!resident)
         die("%s", "out of memory");
@@ -548,6 +678,13 @@ int main(int argc, char **argv)
                 t->t->bytes % t->t->dims[1])
                 die("%s: unexpected shape", name);
         }
+        if (panels_on() && t->t->type == JANAS_PTQ1_0 && t->t->n_dims == 2 &&
+            t->t->dims[1] % 8 == 0 && strcmp(name, "token_embd.weight") &&
+            !(gu || dn) && !llama_heads) {
+            t->new_type = JANAS_PTQ1_P; /* the same bytes, moved */
+            free(name);
+            continue;
+        }
         if (t->t->type == GGUF_MXFP4) {
             if (t->t->bytes % MXFP4_BLOCK || t->t->dims[0] % 32 ||
                 (t->t->n_dims == 2 && (gu || dn) &&
@@ -575,6 +712,10 @@ int main(int argc, char **argv)
         t->new_rb = t->rb * t->new_dims[0] / cols;
         t->new_bytes = t->new_rows * t->new_rb;
     }
+
+    /* fused matrices written apart (after the widening above, which
+       none of them takes) */
+    n_res = split_fused(resident, n_res, g0, arch);
 
     /* layout */
     uint64_t metadata_bytes = 8 + (g0->kv_end - g0->kv_start);
@@ -629,8 +770,15 @@ int main(int argc, char **argv)
 
     for (size_t i = 0; i < n_res; i++) {
         const struct tensor *t = resident[i];
-        if (t->unperm)
+        if (t->alias[0]) /* one of a fused pair: its rows as they are */
+            copy(t, t->t->offset + t->src_off, t->new_bytes, t->new_offset, 0,
+                 0);
+        else if (t->unperm)
             copy_unpermuted(t, t->new_offset);
+        else if (t->new_type == JANAS_PTQ1_P)
+            copy_panels(t, t->t->offset, t->t->dims[1],
+                        t->t->bytes / t->t->dims[1], t->t->dims[0],
+                        t->new_offset, 0, 0);
         else if (t->new_type != t->t->type)
             copy_mxfp4(t, t->t->offset, t->t->bytes, t->new_offset);
         else if (t->new_bytes != t->t->bytes)
@@ -656,9 +804,14 @@ int main(int argc, char **argv)
                 if (m->offset > end) /* padding inside the slot is zero */
                     crc = crc_zeros(crc, m->offset - end);
                 const struct src_matrix *s = &mats[l][p];
-                crc = copy_rows(s->t, s->t->t->offset + e * s->per + s->off,
-                                s->rows, s->rb, s->new_rows, s->new_rb,
-                                slot + m->offset, crc, 1);
+                if (m->type == JANAS_PTQ1_P)
+                    crc = copy_panels(
+                        s->t, s->t->t->offset + e * s->per + s->off, s->rows,
+                        s->rb, m->cols, slot + m->offset, crc, 1);
+                else
+                    crc = copy_rows(s->t, s->t->t->offset + e * s->per + s->off,
+                                    s->rows, s->rb, s->new_rows, s->new_rb,
+                                    slot + m->offset, crc, 1);
                 end = m->offset + m->bytes;
             }
             crc = crc_zeros(crc, layers[l].slot_bytes - end);
@@ -691,7 +844,10 @@ int main(int argc, char **argv)
             char *name = str_dup(&t->name);
             die("tensor name too long: %s", name);
         }
-        memcpy(d.name, t->name.p, t->name.n);
+        if (resident[i]->alias[0])
+            snprintf(d.name, sizeof(d.name), "%s", resident[i]->alias);
+        else
+            memcpy(d.name, t->name.p, t->name.n);
         d.type = resident[i]->new_type;
         d.n_dims = t->n_dims;
         memcpy(d.dims, t->dims, sizeof(d.dims));

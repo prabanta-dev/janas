@@ -80,6 +80,8 @@ static inline int drv_b32_kind(int type)
            : type == JANAS_Q5_0   ? 5
            : type == JANAS_Q2_0   ? 6
            : type == JANAS_NVFP4  ? 7
+           : type == JANAS_PTQ1_0 ? 8
+           : type == JANAS_PTQ1_P ? 9
                                   : -1;
 }
 

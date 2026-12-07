@@ -495,6 +495,12 @@ static enum MHD_Result dispatch(struct srv_req *r)
                   : 0;
         return (enum MHD_Result)srv_reply_json(r, 200, j, (size_t)n);
     }
+    /* the model's calibration (calibration.c) */
+    if (!strncmp(r->path, "/janas/calibration", 18)) {
+        int rc = srv_calibration_route(r);
+        if (rc >= 0)
+            return (enum MHD_Result)rc;
+    }
     /* llama.cpp's route for filling in code, which editors' extensions
        made for it ask: not OpenAI's, so not in routes.inc */
     if (strcmp(r->path, "/infill") == 0 && strcmp(r->method, "POST") == 0)

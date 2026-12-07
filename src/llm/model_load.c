@@ -731,11 +731,20 @@ static int init_draft_head(struct janas_llm_model *m, uint32_t base)
     return janas_m_init_draft_head(
         m, data(m, m->output),
         m->d_model / JANAS_QK * janas_qtype_block_size((int)m->output->type),
-        base);
+        base, m->output->type == JANAS_PTQ1_P);
+}
+
+void janas_m_head_row(const uint8_t *src, size_t row_bytes, int panels,
+                      size_t cols, uint32_t t, uint8_t *dst)
+{
+    if (panels)
+        janas_ptq1_p_row(src, cols, t, dst);
+    else
+        memcpy(dst, src + (size_t)t * row_bytes, row_bytes);
 }
 
 int janas_m_init_draft_head(struct janas_llm_model *m, const uint8_t *src,
-                            size_t row_bytes, uint32_t base)
+                            size_t row_bytes, uint32_t base, int panels)
 {
     if (base > m->n_vocab)
         base = m->n_vocab;
@@ -748,7 +757,13 @@ int janas_m_init_draft_head(struct janas_llm_model *m, const uint8_t *src,
     m->dh_logits = malloc(m->dh_cap * sizeof(float));
     if (!m->dh_w || !m->dh_ids || !m->dh_in || !m->dh_logits)
         return -1;
-    memcpy(m->dh_w, src, (size_t)base * m->dh_row);
+    m->dh_panels = panels;
+    if (panels)
+        for (uint32_t i = 0; i < base; i++)
+            janas_ptq1_p_row(src, m->d_model, i,
+                             m->dh_w + (size_t)i * row_bytes);
+    else
+        memcpy(m->dh_w, src, (size_t)base * m->dh_row);
     for (uint32_t i = 0; i < base; i++) {
         m->dh_ids[i] = (int32_t)i;
         m->dh_in[i] = 1;
@@ -1080,19 +1095,38 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
        context stops there and the caller is told (janas_llm_describe) */
     m->n_ctx_train = 0;
     meta_u32(m, "context_length", &m->n_ctx_train);
+    /* a rope scaling this engine does not apply (DeepSeek-V4's YaRN is
+       applied, model_ds4.c): its longer context is not had, the length
+       before it is the most; said (janas_llm_model_rope_unread) */
+    {
+        char key[128], type[16] = "";
+        snprintf(key, sizeof key, "%.32s.rope.scaling.type", m->j.h.arch);
+        m->rope_unread[0] = 0;
+        if (!m->a->ds4 &&
+            janas_jns_meta_str(&m->j, key, type, sizeof type) == 0 && type[0] &&
+            strcmp(type, "none") != 0) {
+            uint32_t orig = 0;
+            snprintf(m->rope_unread, sizeof m->rope_unread, "%s", type);
+            if (meta_u32(m, "rope.scaling.original_context_length", &orig) ==
+                    0 &&
+                orig && (!m->n_ctx_train || orig < m->n_ctx_train))
+                m->n_ctx_train = orig;
+        }
+    }
     m->n_ctx = o->n_ctx;
     if (m->n_ctx_train && m->n_ctx > m->n_ctx_train)
         m->n_ctx = m->n_ctx_train;
     /* Gemma 4's assistant is opened last, over the caches it reads */
-    int assist = o->mtp_path && janas_m_assist_is(o->mtp_path);
+    int assist = o->mtp_path && !o->no_mtp && janas_m_assist_is(o->mtp_path);
     /* the draft head's lowest token ids: the caller's, JANAS_DRAFT_VOCAB
        (to experiment), or 32768 */
     uint32_t dvocab = o->draft_vocab ? o->draft_vocab : 32768;
     if (getenv("JANAS_DRAFT_VOCAB") && atol(getenv("JANAS_DRAFT_VOCAB")) > 0)
         dvocab = (uint32_t)atol(getenv("JANAS_DRAFT_VOCAB"));
-    if (o->mtp_path && !assist && load_mtp(m, o->mtp_path, err, err_len) != 0)
+    if (o->mtp_path && !assist && !o->no_mtp &&
+        load_mtp(m, o->mtp_path, err, err_len) != 0)
         goto fail;
-    if (!m->mtp && m->j.h.n_layer > m->n_layer &&
+    if (!m->mtp && !o->no_mtp && m->j.h.n_layer > m->n_layer &&
         load_mtp_internal(m, err, err_len) != 0)
         goto fail;
     {
@@ -1546,6 +1580,45 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             init_draft_head(m, dvocab) != 0)
             goto fail;
     }
+    /* weights in a rotated basis (prism.hadamard, the ternary Bonsai):
+       qwen3.5's dense layers only, an MTP block (its own file, or the
+       file's last layer as in Bonsai 2.5) never rotated: its products run
+       with hd_off and the model's head turns its output (model.c), every
+       product's input turned on the CPU before it is quantized
+       (janas_m_hd_quant); the token on the GPU whole and the NPU's layers and
+       feed-forward, which quantize on their side, left off
+     */
+    {
+        uint32_t nf = 1; /* the head */
+        for (uint32_t l = 0; l < m->n_layer; l++)
+            nf += (m->layers[l].rec ? 3 : 4) + 3;
+        if (janas_hadamard_open(&m->hd, &m->j, m->n_layer, nf, err, err_len) !=
+            0)
+            goto fail;
+        if (m->hd.block) {
+            int bad =
+                m->a->rec != JANAS_REC_Q35 || !m->a->attn_gate ||
+                m->n_expert != 1 || m->output == m->tok_embd ||
+                !m->hd.inverse_embd || janas_hadamard_width_ok(&m->hd, dm) ||
+                janas_hadamard_width_ok(&m->hd, ff) ||
+                janas_hadamard_width_ok(&m->hd, m->d_inner) ||
+                (m->vmap_mod
+                     ? janas_hadamard_gdn(&m->hd, m->d_inner, m->n_vh, m->n_kh)
+                     : 0);
+            for (uint32_t l = 0; l < m->n_layer && !bad; l++)
+                bad = !m->layers[l].rec &&
+                      janas_hadamard_width_ok(&m->hd,
+                                              m->n_head * m->layers[l].hd);
+            if (!m->vmap_mod) /* value heads already grouped */
+                m->hd.perm_hd = 0;
+            if (bad) {
+                snprintf(err, err_len,
+                         "weights in a rotated basis (prism.hadamard) on a "
+                         "model this engine does not turn them for");
+                goto fail;
+            }
+        }
+    }
     if (m->gpu) {
         /* optional: without it (or if the weights cannot be shared with
            it) everything runs on the CPU, with the same results. Memory
@@ -1597,6 +1670,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     if (m) {
         m->cur = &m->seq0; /* the model's own pictures, its own state */
         janas_m_media_free(m);
+        janas_hadamard_close(&m->hd);
     }
     if (janas_m_exp_tracing())
         janas_m_exp_report();
@@ -1709,6 +1783,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     janas_m_gate_free(m);
     janas_m_ana_free(m);
     janas_aligned_free(m->qkvz_split);
+    janas_aligned_free(m->hd_gsg);
     janas_m_neurons_free(m);
     free(m->xq);
     free(m->attq);
@@ -1815,6 +1890,11 @@ const char *janas_llm_model_gpu_why(const struct janas_llm_model *m)
 uint32_t janas_llm_model_n_ctx(const struct janas_llm_model *m)
 {
     return m->n_ctx;
+}
+
+const char *janas_llm_model_rope_unread(const struct janas_llm_model *m)
+{
+    return m->rope_unread;
 }
 
 uint32_t janas_llm_model_n_ctx_train(const struct janas_llm_model *m)
@@ -2059,12 +2139,18 @@ void janas_m_arena_to_gpu(struct janas_llm_model *m)
      * keeps a mixture's experts off it for good - Qwen3-30B-A3B's warm-up
      * loads the 5,620 of its 6,144 its prompts use, and the rest never come
      * (9 Oct 2026). Only the fast prompt gives the GPU experts (gpu.c
-     * experts_id), so only with it, or with JANAS_GPU_ARENA_INPLACE=1.
+     * experts_id), so only with it, or with JANAS_GPU_ARENA_INPLACE=1; and
+     * the whole token (JANAS_GPU_TOKEN=1), which moves a complete cache to
+     * the driver's memory below but with a cache that never holds every
+     * expert waited for it for good: Qwen4-35B-A3B's 19.5 GB of experts in
+     * a cache of 12 GiB, every reply on the products shared with the CPU
+     * (6 Dec 2026).
      */
     int in_place =
-        !a && (janas_gpu_fast_prompt() || getenv("JANAS_GPU_ARENA_INPLACE")) &&
-        janas_gpu_shares_host(m->gpu) && !getenv("JANAS_GPU_ALLOC") &&
-        !getenv("JANAS_GPU_TOKEN");
+        !a &&
+        (janas_gpu_fast_prompt() || getenv("JANAS_GPU_ARENA_INPLACE") ||
+         getenv("JANAS_GPU_TOKEN")) &&
+        janas_gpu_shares_host(m->gpu) && !getenv("JANAS_GPU_ALLOC");
     if (in_place) {
         a = janas_expert_cache_arena(m->cache, &bytes);
 #ifdef MADV_POPULATE_WRITE
@@ -2083,7 +2169,7 @@ void janas_m_arena_to_gpu(struct janas_llm_model *m)
     if (getenv("JANAS_GPU_EXPERTS") && atoi(getenv("JANAS_GPU_EXPERTS")) == 0)
         m->arena_gpu = -1;
     else if ((getenv("JANAS_GPU_ALLOC") || getenv("JANAS_GPU_TOKEN")) &&
-             janas_gpu_shares_host(m->gpu) &&
+             !in_place && janas_gpu_shares_host(m->gpu) &&
              (own = janas_gpu_alloc(m->gpu, bytes)) &&
              janas_expert_cache_rebase(m->cache, own) == 0) {
         /* moved into the GPU driver's memory, which it reads faster than

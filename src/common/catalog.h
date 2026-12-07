@@ -49,6 +49,8 @@ struct janas_model_entry {
     const char *extra_out;
     const char *extra_sha;
     int ram_gb;        /* the smallest machine it is meant for */
+    int panels;        /* 1: converted with gguf2jns --panels (PTQ1_0's
+                          products as PTQ1_P) */
     int not_chat;      /* 1: not a chat model (embeddings) */
     int speech;        /* 1: speech to text (Whisper), for the server's
                           --speech-model; converted from safetensors, so

@@ -42,16 +42,15 @@ static int ours(NSURL *u)
 
 /* ---- the page's navigation: Brebus's own pages here, another site's in
    the browser only when a click asked for a new window ---- */
-@interface BrebusDelegate : NSObject <WKNavigationDelegate, WKUIDelegate,
-                                      NSWindowDelegate>
+@interface BrebusDelegate
+    : NSObject <WKNavigationDelegate, WKUIDelegate, NSWindowDelegate>
 @end
 
 @implementation BrebusDelegate
 
 - (void)webView:(WKWebView *)view
     decidePolicyForNavigationAction:(WKNavigationAction *)a
-                    decisionHandler:
-                        (void (^)(WKNavigationActionPolicy))decide
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decide
 {
     (void)view;
     NSURL *u = a.request.URL;
@@ -64,7 +63,8 @@ static int ours(NSURL *u)
     /* a frame going elsewhere (an artifact's, sandboxed, opens no window)
        goes nowhere, even when clicked: its address may carry what the
        artifact read */
-    if (a.targetFrame == nil && a.navigationType == WKNavigationTypeLinkActivated)
+    if (a.targetFrame == nil &&
+        a.navigationType == WKNavigationTypeLinkActivated)
         brebus_open_outside(u.absoluteString.UTF8String);
     decide(WKNavigationActionPolicyCancel);
 }
@@ -86,14 +86,14 @@ static int ours(NSURL *u)
             brebus_open_outside(u.absoluteString.UTF8String);
         return nil;
     }
-    NSWindow *w = [[NSWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, 1100, 760)
-                  styleMask:NSWindowStyleMaskTitled |
-                            NSWindowStyleMaskClosable |
-                            NSWindowStyleMaskResizable |
-                            NSWindowStyleMaskMiniaturizable
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
+    NSWindow *w =
+        [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1100, 760)
+                                    styleMask:NSWindowStyleMaskTitled |
+                                              NSWindowStyleMaskClosable |
+                                              NSWindowStyleMaskResizable |
+                                              NSWindowStyleMaskMiniaturizable
+                                      backing:NSBackingStoreBuffered
+                                        defer:NO];
     w.title = @"Brebus";
     w.releasedWhenClosed = NO;
     WKWebView *nv = [[WKWebView alloc] initWithFrame:w.contentView.bounds
@@ -180,8 +180,8 @@ void brebus_window_set_closer(void (*steps)(void (*say)(const char *)))
 static void say(const char *text)
 {
     NSString *js = [NSString
-        stringWithFormat:@"window.brebusClosing && window.brebusClosing(\"%s\")",
-                         text];
+        stringWithFormat:
+            @"window.brebusClosing && window.brebusClosing(\"%s\")", text];
     dispatch_async(dispatch_get_main_queue(), ^{
       [main_view evaluateJavaScript:js completionHandler:nil];
     });
@@ -254,6 +254,27 @@ int brebus_window_zoom(double z)
 
 /* the menus macOS's keys go through: without Edit's, Cmd+C and Cmd+V do
    nothing in the page */
+/* the menus' words in the system's language, when Brebus speaks it (as
+   the page, page/lang/) */
+static NSString *M(NSString *en)
+{
+    static NSDictionary *it;
+    if (!it)
+        it = @{
+            @"Hide Brebus" : @"Nascondi Brebus",
+            @"Quit Brebus" : @"Esci da Brebus",
+            @"Edit" : @"Modifica",
+            @"Undo" : @"Annulla",
+            @"Redo" : @"Ripeti",
+            @"Cut" : @"Taglia",
+            @"Copy" : @"Copia",
+            @"Paste" : @"Incolla",
+            @"Select All" : @"Seleziona tutto"
+        };
+    NSString *l = [NSLocale preferredLanguages].firstObject;
+    return [l hasPrefix:@"it"] && it[en] ? it[en] : en;
+}
+
 static void menus(void)
 {
     NSMenu *bar = [NSMenu new];
@@ -261,26 +282,24 @@ static void menus(void)
     [bar addItem:app];
     [bar addItem:edit];
     NSMenu *am = [NSMenu new];
-    [am addItemWithTitle:@"Hide Brebus"
+    [am addItemWithTitle:M(@"Hide Brebus")
                   action:@selector(hide:)
            keyEquivalent:@"h"];
     [am addItem:[NSMenuItem separatorItem]];
-    [am addItemWithTitle:@"Quit Brebus"
+    [am addItemWithTitle:M(@"Quit Brebus")
                   action:@selector(performClose:)
            keyEquivalent:@"q"];
     app.submenu = am;
-    NSMenu *em = [[NSMenu alloc] initWithTitle:@"Edit"];
-    [em addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
-    [em addItemWithTitle:@"Redo"
-                  action:@selector(redo:)
-           keyEquivalent:@"Z"];
+    NSMenu *em = [[NSMenu alloc] initWithTitle:M(@"Edit")];
+    [em addItemWithTitle:M(@"Undo") action:@selector(undo:) keyEquivalent:@"z"];
+    [em addItemWithTitle:M(@"Redo") action:@selector(redo:) keyEquivalent:@"Z"];
     [em addItem:[NSMenuItem separatorItem]];
-    [em addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
-    [em addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
-    [em addItemWithTitle:@"Paste"
+    [em addItemWithTitle:M(@"Cut") action:@selector(cut:) keyEquivalent:@"x"];
+    [em addItemWithTitle:M(@"Copy") action:@selector(copy:) keyEquivalent:@"c"];
+    [em addItemWithTitle:M(@"Paste")
                   action:@selector(paste:)
            keyEquivalent:@"v"];
-    [em addItemWithTitle:@"Select All"
+    [em addItemWithTitle:M(@"Select All")
                   action:@selector(selectAll:)
            keyEquivalent:@"a"];
     edit.submenu = em;
@@ -326,8 +345,22 @@ int brebus_window(const char *url, volatile sig_atomic_t *quit, char *why,
         main_view.navigationDelegate = delegate;
         main_view.UIDelegate = delegate;
         main_win.contentView = main_view;
-        /* "?window": the page knows it is the window's, its zoom its own */
-        NSString *start = [NSString stringWithFormat:@"%s?window", url];
+        /* "?window": the page knows it is the window's, its zoom its own;
+           lang= the system's languages, which the page speaks */
+        NSMutableArray *langs = [NSMutableArray array];
+        for (NSString *l in [NSLocale preferredLanguages]) {
+            NSString *s =
+                [[l componentsSeparatedByCharactersInSet:
+                        [[NSCharacterSet characterSetWithCharactersInString:
+                                             @"abcdefghijklmnopqrstuvwxyz"
+                                             @"ABCDEFGHIJKLMNOPQRSTUVWXYZ-"]
+                            invertedSet]] componentsJoinedByString:@""];
+            if (s.length >= 2)
+                [langs addObject:s];
+        }
+        NSString *start =
+            [NSString stringWithFormat:@"%s?window&lang=%@", url,
+                                       [langs componentsJoinedByString:@","]];
         [main_view loadRequest:[NSURLRequest
                                    requestWithURL:[NSURL URLWithString:start]]];
         /* where it was when it closed (the whole frame, as kept), or in the

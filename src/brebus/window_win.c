@@ -485,9 +485,13 @@ int brebus_window(const char *url, volatile sig_atomic_t *quit, char *why,
     }
     MultiByteToWideChar(CP_UTF8, 0, url, -1, own,
                         (int)(sizeof own / sizeof *own));
-    /* "?window": the page knows it is the window's, its zoom its own */
-    static WCHAR start[100];
-    _snwprintf(start, sizeof start / sizeof *start, L"%ls?window", own);
+    /* "?window": the page knows it is the window's, its zoom its own;
+       lang= the system's languages, which the page speaks */
+    static WCHAR start[300];
+    char langs[160];
+    brebus_sys_langs(langs, sizeof langs);
+    _snwprintf(start, sizeof start / sizeof *start, L"%ls?window&lang=%hs", own,
+               langs);
     start[sizeof start / sizeof *start - 1] = 0;
     start_url = start;
     stop = quit;

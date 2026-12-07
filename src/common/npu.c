@@ -11,7 +11,8 @@
  *
  * JANAS_NPU_LOADER names the Level Zero loader to open (default
  * libze_loader.so.1, on Windows ze_loader.dll, which Intel's drivers put in
- * System32): the NPU's driver may need a newer loader than the system's. ZE_INTEL_NPU_CACHE_SIZE, the driver's, is set to 0 unless set.
+ * System32): the NPU's driver may need a newer loader than the system's.
+ * ZE_INTEL_NPU_CACHE_SIZE, the driver's, is set to 0 unless set.
  */
 #include "npu.h"
 #include "npu_amd.h"
@@ -375,6 +376,11 @@ static void cache_store(struct janas_npu *u, ze_graph_handle_t graph,
 const char *janas_npu_name(const struct janas_npu *u)
 {
     return u->name;
+}
+
+uint32_t janas_npu_driver(const struct janas_npu *u)
+{
+    return u->driver_known ? u->driver_version : 0;
 }
 
 void *janas_npu_alloc(struct janas_npu *u, size_t bytes)
@@ -841,6 +847,11 @@ const char *janas_npu_name(const struct janas_npu *u)
 {
     (void)u;
     return "";
+}
+uint32_t janas_npu_driver(const struct janas_npu *u)
+{
+    (void)u;
+    return 0;
 }
 void *janas_npu_alloc(struct janas_npu *u, size_t bytes)
 {

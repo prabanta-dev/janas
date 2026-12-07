@@ -512,7 +512,13 @@ KERNEL q80_matvec(KARGS(u16) KARG_ROW)
    then the nibbles through MXFP4's table), 5 Q5_0 (d, qh, nibbles; q - 16),
    6 Q2_0 (18 bytes for 64 weights: d, two bits a weight; q - 1), 7 NVFP4
    (36 bytes for 64 weights: four UE4M3 scales, sub-block s's codes in bytes
-   8s to 8s + 7) - each block's integer dot in one fma into the accumulator
+   8s to 8s + 7), 8 PTQ1_0 (28 bytes for 128 weights: trits five a byte,
+   then d; q - 1, each quarter of a block a block of 32), 9 PTQ1_P (Janas'
+   panels of PTQ1_0, eight rows interleaved, a panel's block of 128 224
+   bytes: row j's codes the four bytes at 32 g + 4 j, g 0-5, its qh at
+   192 + 2 j, its d at 208 + 2 j; the same trits and d, rows a multiple of
+   8) - each block's
+   integer dot in one fma into the accumulator
    of its place in the group of eight, Q4_1/Q5_1's minimum in accumulators
    of their own, the eight added as janas_hsum8 does. Rows of whole groups
    of 256; the activations in blocks of 32 (the Q8_K's qs32, bsums32, d32).
@@ -550,6 +556,50 @@ INLINE u32 spread2(u32 b)
     u32 t = (b | (b << 12)) & 0x000f000fu;
     return (t | (t << 6)) & 0x03030303u;
 }
+/* the trits (0-2) of weights e0 .. e0 + 3 of the PTQ1_0 block at G, a
+   byte each (quant.c ptq1_0_value) */
+INLINE u32 ptq1_word(GLOBAL const u8 *G, u32 e0)
+{
+    const u32 P3[5] = {1u, 3u, 9u, 27u, 81u};
+    u32 r = 0;
+    for (u32 l = 0; l < 4u; l++) {
+        u32 e = e0 + l, bi, n;
+        if (e < 80u) {
+            bi = e % 16u;
+            n = e / 16u;
+        } else if (e < 120u) {
+            bi = 16u + (e - 80u) % 8u;
+            n = (e - 80u) / 8u;
+        } else {
+            bi = 24u + (e - 120u) % 2u;
+            n = (e - 120u) / 2u;
+        }
+        u32 m = ((u32)G[bi] * P3[n]) & 0xffu;
+        r |= ((m * 3u) >> 8) << (8u * l);
+    }
+    return r;
+}
+/* the trits of weights e0 .. e0 + 3 (a multiple of 4) of row j's block
+   of the PTQ1_P panel at P: byte b of code word g weight 20 g + 4 n + b as
+   trit n; past 120 qh's, as PTQ1_0's */
+INLINE u32 ptq1p_word(GLOBAL const u8 *P, u32 j, u32 e0)
+{
+    const u32 P3[5] = {1u, 3u, 9u, 27u, 81u};
+    u32 r = 0;
+    for (u32 l = 0; l < 4u; l++) {
+        u32 e = e0 + l, b, n;
+        if (e < 120u) {
+            b = P[32u * (e / 20u) + 4u * j + e % 4u];
+            n = (e % 20u) / 4u;
+        } else {
+            b = P[192u + 2u * j + (e - 120u) % 2u];
+            n = (e - 120u) / 2u;
+        }
+        u32 m = (b * P3[n]) & 0xffu;
+        r |= ((m * 3u) >> 8) << (8u * l);
+    }
+    return r;
+}
 INLINE u32 table4(u32 w, u32 kind) /* each byte's nibble through the table */
 {
     const int IQ4[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
@@ -576,19 +626,22 @@ KERNEL b32_matvec(KARGS(u8) KARG_KIND KARG_ROW)
     if (row >= rows)
         return;
     /* bytes of a block of 32 (Q2_0: half a block) */
-    u32 S = kind == 7u ? 18u : kind == 6u ? 9u : kind == 5u ? 22u
+    u32 S = kind >= 8u ? 7u : kind == 7u ? 18u : kind == 6u ? 9u : kind == 5u ? 22u
           : kind == 4u ? 17u : kind == 3u ? 24u : kind == 2u ? 20u : 18u;
     u32 GB = 8u * S;
     int dm = kind == 2u || kind == 3u, tab = kind == 1u || kind == 4u || kind == 7u;
     int five = kind == 3u || kind == 5u;
-    int off = kind == 0u ? 8 : kind == 5u ? 16 : kind == 6u ? 1 : 0;
+    int off = kind == 0u ? 8 : kind == 5u ? 16 : kind == 6u || kind >= 8u ? 1 : 0;
+    u32 pj = row % 8u; /* PTQ1_P: the row in its panel */
     for (u32 v = 0; v < nv; v++) {
-        GLOBAL const u8 *G = w + (U64)row * nb * GB;
+        GLOBAL const u8 *G = kind == 9u ? w + (U64)(row / 8u) * 8u * nb * GB
+                                         : w + (U64)row * nb * GB;
         GLOBAL const u32 *X = x + (U64)v * xs * GPU_BLOCK_WORDS;
         float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0}, accm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (u32 b = 0; b < nb; b++, G += GB, X += GPU_BLOCK_WORDS)
+        for (u32 b = 0; b < nb; b++, G += kind == 9u ? 8u * GB : GB, X += GPU_BLOCK_WORDS)
             for (u32 k = 0; k < 8u; k++) {
-                u32 B = kind == 6u || kind == 7u ? 2u * S * (k / 2u) : S * k;
+                u32 B = kind == 8u ? 28u * (k / 4u)
+                        : kind == 6u || kind == 7u ? 2u * S * (k / 2u) : S * k;
                 u32 qb = kind == 6u   ? B + 2u + 8u * (k % 2u)
                          : kind == 7u ? B + 4u + 16u * (k % 2u)
                                       : B + S - 16u;
@@ -599,13 +652,29 @@ KERNEL b32_matvec(KARGS(u8) KARG_KIND KARG_ROW)
                     m = ue4m3_half(G[sb + 1u]);
                 } else if (kind == 4u)
                     d = e8m0_half(G[B]);
+                else if (kind == 8u)
+                    d = h2f((u32)G[B + 26u] | ((u32)G[B + 27u] << 8));
+                else if (kind == 9u)
+                    d = h2f((u32)G[224u * (k / 4u) + 208u + 2u * pj] |
+                            ((u32)G[224u * (k / 4u) + 209u + 2u * pj] << 8));
                 else {
                     d = h2f((u32)G[B] | ((u32)G[B + 1u] << 8));
                     if (dm)
                         m = h2f((u32)G[B + 2u] | ((u32)G[B + 3u] << 8));
                 }
                 u32 lo[4], hi[4];
-                if (kind == 6u) {
+                if (kind == 9u) {
+                    GLOBAL const u8 *P = G + 224u * (k / 4u);
+                    for (u32 j = 0; j < 4u; j++) {
+                        lo[j] = ptq1p_word(P, pj, 32u * (k % 4u) + 4u * j);
+                        hi[j] = ptq1p_word(P, pj, 32u * (k % 4u) + 16u + 4u * j);
+                    }
+                } else if (kind == 8u) {
+                    for (u32 j = 0; j < 4u; j++) {
+                        lo[j] = ptq1_word(G + B, 32u * (k % 4u) + 4u * j);
+                        hi[j] = ptq1_word(G + B, 32u * (k % 4u) + 16u + 4u * j);
+                    }
+                } else if (kind == 6u) {
                     u32 q0 = le32(G + qb), q1 = le32(G + qb + 4u);
                     for (u32 j = 0; j < 4u; j++) {
                         lo[j] = spread2((q0 >> (8u * j)) & 0xffu);

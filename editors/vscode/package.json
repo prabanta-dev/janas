@@ -2,7 +2,7 @@
   "name": "janas",
   "displayName": "Janas",
   "description": "Code with a model of your own machine: Janas-LLM installed, its models chosen for your memory, and Continue, llama.vscode or Cline set up to use them. Nothing leaves the machine.",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "publisher": "prabanta-dev",
   "icon": "media/icon.png",
   "license": "GPL-3.0-or-later",

@@ -20,6 +20,7 @@
 #include "common/pool.h"
 #include "gpu.h"
 #include "gpu_token.h"
+#include "hadamard.h"
 #include "jns.h"
 #include "jmath.h"
 #include "quant.h"
@@ -189,10 +190,17 @@ struct janas_llm_model {
        other threads, then the efficiency cores; the tuner picks a prefix
        (and whether the GPU helps) for each kind of pass */
     int p_cores, p_threads, all_threads;
+    /* one thread per performance core and the efficiency cores (the
+       siblings, listed between them, left out): their count, 0 where the
+       machine has no such choice */
+    int nosmt_threads;
     struct janas_tuner tuner;
     double last_pass_s; /* janas_llm_model_pass_seconds */
     char tune_key[768];
-    int gpu_use;             /* the current pass may use the GPU */
+    int tune_forget;   /* janas_llm_model_retune: the saved choices left out */
+    int calibrating;   /* janas_llm_model_calibrate at work */
+    int cal_last_cand; /* the candidate of the last pass, for its reports */
+    int gpu_use;       /* the current pass may use the GPU */
     struct janas_gpu *gpu;   /* optional, for products over blocks */
     struct janas_m_npu *npu; /* optional (JANAS_NPU=1), model_npu.c */
     int npu_use;             /* the current pass may use the NPU */
@@ -230,6 +238,10 @@ struct janas_llm_model {
     struct janas_expert_cache *cache;
 
     const struct janas_arch *a; /* what this architecture has (arch.h) */
+    struct janas_hadamard hd;   /* weights in a rotated basis (hadamard.h) */
+    /* 1 while a draft head's block runs: its weights are its own, not
+       rotated (the model's embedding and output head still are) */
+    int hd_off;
     uint32_t n_layer, d_model, n_head, n_head_kv, head_dim, n_rot, n_expert, k,
         n_vocab, n_ctx, d_ff, n_attn, n_rec;
     uint32_t ff_buf; /* rows of a pair's buffers: d_ff, or a wider shared
@@ -322,6 +334,7 @@ struct janas_llm_model {
        it was built with (a change and it is built again) */
     struct janas_gpu_tok *gtok;
     uint8_t *qkvz_split; /* the layers' qkv_split and z_split (aligned) */
+    float *hd_gsg; /* the rotation's signs as floats, for the GPU (aligned) */
     struct janas_gpu_tok_model gtok_md;
     struct janas_gpu_tok_layer *gtok_layers;
     struct janas_gpu_tok_layer *gblk_layers; /* the weights as they are,
@@ -354,6 +367,10 @@ struct janas_llm_model {
        where that one left them, in the other buffer */
     int rec_cont;
     uint32_t n_ctx_train; /* what the model was trained for, 0 if unsaid */
+    /* a rope scaling the file asks for that the engine does not apply
+       (YaRN, linear: rope.scaling.type), or "": the context is then held
+       to the length before it (rope.scaling.original_context_length) */
+    char rope_unread[16];
     /* the conversation's state: seq0, the model's own; cur, the one a
        single pass runs (janas_llm_model_forward) */
     struct janas_seq seq0, *cur;
@@ -410,6 +427,7 @@ struct janas_llm_model {
      * token seen in the context, at a fraction of the full head's reads.
      */
     uint8_t *dh_w, *dh_in; /* rows; per token id: 1 if in the head */
+    int dh_panels;         /* dh_src in PTQ1_P's panels: rows as PTQ1_0 */
     const uint8_t *dh_src; /* the full head the rows come from */
     int32_t *dh_ids;
     uint32_t dh_n, dh_cap;
@@ -597,8 +615,27 @@ struct janas_llm_model {
     uint16_t *ix_raw;
     float *ix_pool, *ix_qs, *ix_kb, *ix_xb, *ix_score;
     uint32_t *ix_sel, *ix_pos;
+    /* a token's scores of each head, its heads' sums; each thread's scratch
+       for a prompt's blocks (ix_nscr 0: not made yet, -1: none) */
+    float *ix_sc, *ix_part; /* ... and its pieces' rows */
+    double *ix_sum;
+    struct janas_qsa_scr *ix_scr;
+    int ix_nscr;
 
     double phase[JANAS_PH_COUNT];
+};
+
+/* a thread's scratch for qwen4exp's sparse attention in a prompt's block
+   (model_qsa.c): blocks' scores, a copy of them, the positions chosen, the
+   heads' scores and their sums; with JANAS_QSA_INT16 the queries at
+   sixteen bits, their scales and a group's rows of weights */
+struct janas_qsa_scr {
+    float *score, *tmp;
+    uint32_t *pos;
+    float *sc, *part;
+    double *sum;
+    int16_t *qi;
+    float *qs, *wb;
 };
 
 /* Shared by the files of the forward pass (model*.c). */
@@ -851,6 +888,15 @@ uint32_t *janas_m_profile_read(const struct janas_llm_model *m, size_t *used);
 void janas_m_profile_write(const struct janas_llm_model *m);
 /* the profile and the tuner written, now and then while in use */
 void janas_m_save_state(struct janas_llm_model *m, int force);
+/* nvec vectors of n values (xs floats apart) rotated and quantized as
+   janas_hadamard_quantize does (y: ys groups apart), their blocks shared
+   out among the threads; with gate (gs floats apart) each value is first
+   multiplied in place by the sigmoid of its gate (qwen3next's attention
+   output). The same bits as one thread. */
+void janas_m_hd_quantize(struct janas_llm_model *m, float *x, size_t xs,
+                         const float *gate, size_t gs,
+                         struct janas_block_q8k *y, size_t ys, uint32_t n,
+                         uint32_t nvec, int perm, int det);
 void janas_m_norm_quant(struct janas_llm_model *m, const float *w,
                         uint32_t first, uint32_t n);
 void janas_m_residual(struct janas_llm_model *m, uint32_t n);
@@ -874,7 +920,11 @@ void janas_m_embed(struct janas_llm_model *m, int32_t token, float *x);
 double janas_m_exp_sum(const float *l, uint32_t n, float mx);
 /* the draft head: the first base rows of the head src (rows of row_bytes) */
 int janas_m_init_draft_head(struct janas_llm_model *m, const uint8_t *src,
-                            size_t row_bytes, uint32_t base);
+                            size_t row_bytes, uint32_t base, int panels);
+/* A head's row t from src (row_bytes a row): copied, or out of PTQ1_P's
+   panels (cols wide) as a PTQ1_0 row if panels */
+void janas_m_head_row(const uint8_t *src, size_t row_bytes, int panels,
+                      size_t cols, uint32_t t, uint8_t *dst);
 int janas_m_assist_is(const char *path);
 int janas_m_assist_load(struct janas_llm_model *m, const char *path,
                         int attn_scores, char *err, size_t err_len);

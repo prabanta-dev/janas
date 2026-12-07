@@ -46,6 +46,10 @@ struct janas_http_head {
        Content-Disposition, printable, or empty: for a proxy to pass on */
     char csp[2048];
     char disposition[512];
+    /* what the server says of its limits (X-RateLimit-Limit, -Remaining,
+       -Reset, its window "w=", Retry-After), in requests and seconds; -1
+       where it says nothing */
+    long rl_limit, rl_left, rl_reset, rl_window, retry_after;
 };
 
 /* The head in the first n bytes: its length (up to and with the blank

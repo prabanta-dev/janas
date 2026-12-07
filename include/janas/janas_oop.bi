@@ -121,6 +121,10 @@ end type
 '' A conversation's parameters: janas_llm_chat_params with the library's
 '' defaults (options.Temperature = 0, options.max_reply = 400,
 '' options.Thinking = Janas.ThinkMode.Off).
+'' The sampling fields left at -1 (temperature, top_k, top_p, min_p,
+'' repeat_penalty, repeat_last_n, xtc_probability, xtc_threshold, mirostat,
+'' mirostat_tau, mirostat_eta) are the model's own; Chat.Sampling says what
+'' a chat ends up with.
 type ChatOptions extends janas_llm_chat_params
     declare constructor()
 end type
@@ -200,6 +204,20 @@ public:
     '' the system message Janas's programs give it
     declare const property DefaultSystem() as string
     declare const property Tuning() as string
+    '' the calibration (janas_llm_calibrate): 2 when every kind of pass has
+    '' its choice, 1 some tries, 0 none; Calibrate runs it now, progress
+    '' (may be 0) told after every pass; CalibrateLong: it may well take
+    '' some tens of minutes
+    declare const property Tuned() as long
+    declare const property CalibrateLong() as boolean
+    declare function Calibrate(byval progress as janas_llm_calibrate_fn = 0, _
+                               byval user as any ptr = 0, _
+                               byval retune as boolean = false) as boolean
+    '' the hardware the choices depend on: 0 as recorded, 1 changed
+    '' (changes says how), 2 no record yet, -1 an error
+    declare function Hardware(byref text as string, _
+                              byref changes as string) as long
+    declare function AcceptHardware() as boolean
     declare const property Reasons() as boolean
     declare property Mode(byval power as PowerMode)
     declare property Gpu(byval allowed as boolean)
@@ -262,6 +280,9 @@ public:
     '' one parameter at a time, from the next reply on
     declare property Temperature(byval t as single)
     declare property MaxReply(byval limit as long)
+    '' the order of the sampling stages, llama.cpp's names by ';' ("": the
+    '' model's, else Janas's)
+    declare property Samplers(byref order as const string)
     declare property Thinking(byval think as ThinkMode)
     '' the system message, before the first message (or after Reset)
     declare property System(byref text as const string)
@@ -285,6 +306,10 @@ public:
     declare function ReadReply(byref handler as ReplyHandler) as boolean
     declare function Ask(byref text as const string) as string
     declare const function Stats() as ReplyStats
+    '' what it samples with: its options, the model's own in place of those
+    '' left negative and Janas's where the model says nothing, samplers in
+    '' llama.cpp's names
+    declare function Sampling() as ChatOptions
     declare function Reset() as boolean
     '' tools: OpenAI's JSON array; whether the model calls them; the calls
     '' of the reply and what they answered (SendResults, in their order)
@@ -733,6 +758,48 @@ property Model.Tuning() as string
     return TakeText(cast(TextGetter, @janas_llm_tuning), hs->llm, rc)
 end property
 
+property Model.Tuned() as long
+    if this.IsOpen = false then return 0
+    return janas_llm_tuned(hs->llm)
+end property
+
+property Model.CalibrateLong() as boolean
+    return this.IsOpen andalso janas_llm_calibrate_long(hs->llm) = 1
+end property
+
+function Model.Calibrate(byval progress as janas_llm_calibrate_fn, _
+                         byval user as any ptr, _
+                         byval retune as boolean) as boolean
+    if this.IsOpen = false then return Fail(JANAS_LLM_EINVAL)
+    if retune then janas_llm_retune(hs->llm)
+    dim as long rc = janas_llm_calibrate(hs->llm, progress, user)
+    if rc <> JANAS_LLM_OK then return Fail(rc)
+    return Done_()
+end function
+
+function Model.Hardware(byref text as string, byref changes as string) as long
+    text = "" : changes = ""
+    if this.IsOpen = false then Fail(JANAS_LLM_EINVAL) : return -1
+    dim as zstring * 2048 buf
+    dim as long n = 0
+    if janas_llm_hardware(hs->llm, @buf, sizeof(buf), @n) <> JANAS_LLM_OK then
+        Fail(JANAS_LLM_EFAIL) : return -1
+    end if
+    text = buf
+    dim as long rc = janas_llm_hardware_check(hs->llm, @buf, sizeof(buf), @n)
+    if rc < 0 then Fail(rc) : return -1
+    changes = buf
+    Done_()
+    return rc
+end function
+
+function Model.AcceptHardware() as boolean
+    if this.IsOpen = false then return Fail(JANAS_LLM_EINVAL)
+    dim as long rc = janas_llm_hardware_accept(hs->llm)
+    if rc <> JANAS_LLM_OK then return Fail(rc)
+    return Done_()
+end function
+
 property Model.Reasons() as boolean
     return this.IsOpen andalso janas_llm_reasons(hs->llm) <> 0
 end property
@@ -990,6 +1057,12 @@ property Chat.MaxReply(byval limit as long)
     SetOptions(settings)
 end property
 
+property Chat.Samplers(byref order as const string)
+    dim as ChatOptions settings = current
+    settings.samplers = left(order, sizeof(settings.samplers) - 1)
+    SetOptions(settings)
+end property
+
 property Chat.Thinking(byval think as ThinkMode)
     dim as ChatOptions settings = current
     settings.thinking = think
@@ -1133,6 +1206,15 @@ function Chat.Stats() as ReplyStats
         janas_llm_chat_stats(hs->chat, cast(janas_llm_chat_stats ptr, @st))
     end if
     return st
+end function
+
+function Chat.Sampling() as ChatOptions
+    dim as ChatOptions settings
+    if Closed() then return settings
+    dim as long rc = janas_llm_chat_sampling(hs->chat, _
+                        cast(janas_llm_chat_params ptr, @settings))
+    if rc <> JANAS_LLM_OK then Fail(rc) else Done_()
+    return settings
 end function
 
 function Chat.Reset() as boolean

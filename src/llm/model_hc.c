@@ -858,6 +858,16 @@ int janas_m_hc_layers(struct janas_llm_model *m, const int32_t *tokens,
                 nn += (double)v[i] * v[i];
             fprintf(stderr, "l_out-%-3u norm %10.4f  %9.4f %9.4f %9.4f %9.4f\n",
                     l, sqrt(nn), v[0], v[1], v[2], v[3]);
+            /* JANAS_TRACE=3: every stream, the first one first */
+            for (uint32_t st = 0; m->trace >= 3 && st < m->hc_n; st++) {
+                const float *w = m->hc_res + (size_t)(n - 1) * hd + st * dm;
+                double sn = 0;
+                for (size_t i = 0; i < dm; i++)
+                    sn += (double)w[i] * w[i];
+                fprintf(stderr,
+                        "l_stream-%u-%-3u norm %10.4f  %9.4f %9.4f %9.4f\n", st,
+                        l, sqrt(sn), w[0], w[1], w[2]);
+            }
         }
     }
     return 0;

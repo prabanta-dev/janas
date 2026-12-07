@@ -422,6 +422,8 @@ int janas_cuda_can(const struct janas_cuda *c,
 {
     if (c->broken || !kernel_of(c, t->type) || t->cols % JANAS_QK)
         return 0;
+    if (t->type == JANAS_PTQ1_P && t->rows % 8) /* whole panels */
+        return 0;
     size_t nb = t->cols / JANAS_QK, nv = t->n_vec ? t->n_vec : 1;
     if (nv * nb * GPU_BLOCK > X_STAGE || nv * t->rows * 4 > Y_STAGE)
         return 0;

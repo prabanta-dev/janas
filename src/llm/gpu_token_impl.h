@@ -58,6 +58,7 @@ struct push_am {
     uint32_t gate[2];
     uint32_t list[2];    /* as push_at's */
     uint32_t ls, window; /* window: as push_at's, the runs before it left */
+    uint32_t xf[2];      /* the outputs as floats too, if set */
 };
 /* the Gated DeltaNet shaders (gdn_*.comp) */
 struct push_gconv {
@@ -91,7 +92,14 @@ struct push_ggate {
     uint32_t att[2], z[2], w[2], q256[2], q32[2], bd[2], lb[2], ld[2], pos[2];
     uint32_t d, nv;
     float eps;
-    uint32_t sig; /* sigmoid(z) in place of SiLU(z) (qwen4exp) */
+    uint32_t sig;   /* sigmoid(z) in place of SiLU(z) (qwen4exp) */
+    uint32_t xf[2]; /* the outputs as floats too, if set */
+};
+struct push_hd { /* hd_rot.comp */
+    uint32_t x[2], y[2], sg[2];
+    uint32_t d, xs, ys, b;
+    float scale;
+    uint32_t phd, pnk, prep;
 };
 struct push_dm { /* gpu.c's dense_mm.comp */
     uint32_t w[2], x[2], y[2];
@@ -188,6 +196,17 @@ _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
    a KV head of hd numbers: all of them, or (Gemma 4's full layers, 16 of
    512) the most of a divisor of gt that its shared memory holds, at most
    16 (the query scales' array, sqs); 0: none */
+/* JANAS_GPU_Q16=1 and a head of hd numbers: q at sixteen bits
+   (gpu_token_rec.c) */
+int janas_gt_q16_on(uint32_t hd);
+/* attn_decode.comp's constant 2: its G query heads, 256 with q at
+   sixteen bits, 512 with the cache's numbers at sixteen bits - fixed when
+   the pipeline is made, so the eight-bit way has neither's code nor its
+   shared memory */
+static inline uint32_t janas_gt_att_kind(uint32_t g, uint32_t hd, int kv16)
+{
+    return g | (!kv16 && janas_gt_q16_on(hd) ? 256u : 0u) | (kv16 ? 512u : 0u);
+}
 static inline uint32_t janas_gt_att_g(uint32_t gt, uint32_t hd)
 {
     for (uint32_t g = gt < 16 ? gt : 16; g >= 1; g--)
@@ -280,13 +299,24 @@ struct janas_gpu_tok {
     uint64_t pass_tokens; /* ... and their tokens */
     VkShaderModule sm_nq, sm_qk, sm_at, sm_am;
     VkPipeline p_nq, p_qk, p_at, p_am;
+    /* weights in a rotated basis (md's hd_*): hd_rot.comp, expert_act.comp
+       KIND 2 (gpu.c's pipeaf: the activation as floats), the signs'
+       addresses, a vector's
+       floats before (o_hdx) and after (o_hdy) the turn */
+    VkShaderModule sm_hd;
+    VkPipeline p_hd;
+    uint32_t hd_block, hd_w[4], hd_phd, hd_pnk, hd_prep;
+    float hd_scale;
+    VkDeviceAddress hd_sg[4];
+    size_t o_hdx, o_hdy;
     /* the attention of a second kind of layer (Gemma 4), whose query
        heads a workgroup takes (attn_decode.comp G) are at_g[1], p_at's
        at_g[0] */
     VkShaderModule sm_at2, sm_pa;
     VkPipeline p_at2, p_pa; /* p_pa: ple_act.comp */
     uint32_t at_g[2];
-    int gelu; /* the feed-forward's activation: md's */
+    uint32_t at_hd[2]; /* and the head's numbers of each kind */
+    int gelu;          /* the feed-forward's activation: md's */
     /* qwen3.5's recurrent layers (sm_gb: the betas and decays of a short
        block, sm_gx: those of a long one's raw dot products) */
     VkShaderModule sm_gc, sm_gs, sm_gl, sm_gr, sm_gg, sm_gb, sm_gx;
@@ -456,6 +486,10 @@ void janas_gt_rec_norm_quant_p(struct janas_gpu *g, struct janas_gpu_tok *t,
                                VkDeviceAddress xo, VkDeviceAddress xn,
                                uint32_t d, float eps, uint32_t n, float os,
                                float ps);
+void janas_gt_rec_hd(struct janas_gpu *g, struct janas_gpu_tok *t,
+                     VkPipeline *bound, VkDeviceAddress x, uint32_t d,
+                     uint32_t n, int perm, VkDeviceAddress q256,
+                     VkDeviceAddress q32, int det);
 int janas_gt_rec_gemma_moe(struct janas_gpu *g, struct janas_gpu_tok *t,
                            const struct janas_gpu_tok_model *md,
                            const struct janas_gpu_tok_layer *ly,

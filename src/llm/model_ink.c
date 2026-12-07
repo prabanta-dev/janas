@@ -36,6 +36,7 @@
  */
 #define _GNU_SOURCE
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -594,7 +595,125 @@ struct att_job {
     const struct ink_layer *L;
     struct janas_ink_seq *s;
     uint32_t slot, n, pos0, global;
+    atomic_uint next; /* the next item taken */
 };
+
+/*
+ * The attention's arithmetic, written once as eight lanes: a dot of n
+ * floats (n a multiple of 8) is lane l's fma chain over the elements
+ * l, l + 8, ..., then ((l0 + l1) + (l2 + l3)) + ((l4 + l5) + (l6 + l7));
+ * e^x is janas_exp_det's. The AVX2 code takes eight dots at a time with
+ * the same lanes and the same tree, so it and the plain C give the same
+ * bits, whatever else is in the eight.
+ */
+static float dot_lanes(const float *a, const float *b, uint32_t n)
+{
+    float l[8] = {0};
+    for (uint32_t i = 0; i < n; i += 8)
+        for (int k = 0; k < 8; k++)
+            l[k] = fmaf(a[i + k], b[i + k], l[k]);
+    return ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]));
+}
+
+#if defined(__x86_64__)
+#include <immintrin.h>
+/* a against b[0..7], each dot_lanes(a, b[k], n), into out */
+__attribute__((target("avx2,fma"))) static void
+dot8_avx2(const float *a, const float *const *b, uint32_t n, float *out)
+{
+    __m256 s[8];
+    for (int k = 0; k < 8; k++)
+        s[k] = _mm256_setzero_ps();
+    for (uint32_t i = 0; i < n; i += 8) {
+        __m256 av = _mm256_loadu_ps(a + i);
+        for (int k = 0; k < 8; k++)
+            s[k] = _mm256_fmadd_ps(av, _mm256_loadu_ps(b[k] + i), s[k]);
+    }
+    __m256 h0 =
+        _mm256_hadd_ps(_mm256_hadd_ps(s[0], s[1]), _mm256_hadd_ps(s[2], s[3]));
+    __m256 h1 =
+        _mm256_hadd_ps(_mm256_hadd_ps(s[4], s[5]), _mm256_hadd_ps(s[6], s[7]));
+    _mm256_storeu_ps(out, _mm256_add_ps(_mm256_permute2f128_ps(h0, h1, 0x20),
+                                        _mm256_permute2f128_ps(h0, h1, 0x31)));
+}
+
+/* janas_exp_det of each of x[0..7] */
+__attribute__((target("avx2,fma"))) static void exp8_avx2(float *x)
+{
+    _mm256_storeu_ps(x, janas_exp8(_mm256_loadu_ps(x)));
+}
+
+/* o[0..HD) = fma(e, v, o), HD of them */
+__attribute__((target("avx2,fma"))) static void axpy_hd_avx2(float *o, float e,
+                                                             const float *v)
+{
+    __m256 ev = _mm256_set1_ps(e);
+    for (uint32_t c = 0; c < HD; c += 8)
+        _mm256_storeu_ps(o + c, _mm256_fmadd_ps(ev, _mm256_loadu_ps(v + c),
+                                                _mm256_loadu_ps(o + c)));
+}
+
+static int att_avx2(void)
+{
+    static _Atomic int once = -1; /* the pool's threads all ask */
+    int v = atomic_load_explicit(&once, memory_order_relaxed);
+    if (v < 0) {
+        v = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+        atomic_store_explicit(&once, v, memory_order_relaxed);
+    }
+    return v;
+}
+#endif /* elsewhere the plain loops below, att_avx2 never asked */
+
+/* dot_lanes(a, b[k], n) for k < cnt (b[cnt..7] may be anything readable) */
+static void dot8(const float *a, const float *const *b, int cnt, uint32_t n,
+                 float *out)
+{
+#if defined(__x86_64__)
+    if (att_avx2()) {
+        dot8_avx2(a, b, n, out);
+        return;
+    }
+#endif
+    for (int k = 0; k < cnt; k++)
+        out[k] = dot_lanes(a, b[k], n);
+}
+
+static void exp8(float *x, int cnt)
+{
+#if defined(__x86_64__)
+    if (att_avx2()) {
+        exp8_avx2(x);
+        return;
+    }
+#endif
+    for (int k = 0; k < cnt; k++)
+        x[k] = janas_exp_det(x[k]);
+}
+
+static void axpy_hd(float *o, float e, const float *v)
+{
+#if defined(__x86_64__)
+    if (att_avx2()) {
+        axpy_hd_avx2(o, e, v);
+        return;
+    }
+#endif
+    for (uint32_t c = 0; c < HD; c++)
+        o[c] = fmaf(e, v[c], o[c]);
+}
+
+/* Attention in tiles: an item is TQ queries of one head, which read each
+   key and value once for all of them (the keys of a global layer at 8192
+   positions are 32 MB, past the caches: read again for every query and
+   head they made the prompt's reading slow down with its length). The
+   keys come in tiles of KT at fixed positions (multiples of KT), each
+   query's softmax kept online across them (its running maximum, sum and
+   output, the sink its start): a query's arithmetic is the same whatever
+   else is in its tile, so a block and the token alone give the same
+   bits. A query's position profile is made only for the distances it
+   reaches. */
+enum { TQ = 16, KT = 64 };
 
 static void att_worker(void *arg, int tid, int n_threads)
 {
@@ -602,40 +721,109 @@ static void att_worker(void *arg, int tid, int n_threads)
     struct janas_llm_model *m = a->m;
     struct janas_ink *d = m->ink;
     const struct ink_layer *L = a->L;
-    float *sc = d->work + (size_t)tid * d->work_per,
-          *prof = sc + d->work_per - XR;
+    float *w = d->work + (size_t)tid * d->work_per;
+    float *prof = w;                    /* [TQ][XR] */
+    float *sc = prof + (size_t)TQ * XR; /* [TQ][KT] */
+    float *acc = sc + (size_t)TQ * KT;  /* [TQ][HD] */
+    float *mx = acc + (size_t)TQ * HD;  /* [TQ] */
+    float *sum = mx + TQ;               /* [TQ] */
     const float *K = a->s->K[a->slot], *V = a->s->V[a->slot];
     uint32_t cap = a->global ? m->n_ctx : a->s->lcap;
     const float qs = 1.0f / sqrtf((float)HD);
-    for (uint32_t it = (uint32_t)tid; it < a->n * H;
-         it += (uint32_t)n_threads) {
-        uint32_t j = it / H, h = it % H, g = h / (H / HKV);
-        uint32_t pos = a->pos0 + j;
-        const float *q = d->q + (size_t)j * QD + (size_t)h * HD;
-        const float *r = d->rel + (size_t)j * H * DR + (size_t)h * DR;
-        for (uint32_t x = 0; x < XR; x++)
-            prof[x] = janas_dot_f32(r, L->rel_tab + (size_t)x * DR, DR);
-        uint32_t lo = a->global ? 0 : (pos + 1 > WIN ? pos + 1 - WIN : 0);
-        float mx = d->sink[(size_t)j * H + h];
-        for (uint32_t p = lo; p <= pos; p++) {
-            const float *k = K + (size_t)(p % cap) * KVD + (size_t)g * HD;
-            uint32_t dist = pos - p;
-            float s =
-                janas_dot_f32(q, k, HD) * qs + (dist < XR ? prof[dist] : 0.0f);
-            sc[p - lo] = s;
-            if (s > mx)
-                mx = s;
+    uint32_t tiles = (a->n + TQ - 1) / TQ;
+    (void)n_threads;
+    /* taken one at a time, the last tiles (the most keys) first: no thread
+       left with the heavy ones at the end; an item's arithmetic is its own,
+       whichever thread does it */
+    for (;;) {
+        uint32_t it =
+            atomic_fetch_add_explicit(&a->next, 1, memory_order_relaxed);
+        if (it >= tiles * H)
+            break;
+        uint32_t t = tiles - 1 - it / H, h = it % H, g = h / (H / HKV);
+        uint32_t j0 = t * TQ, nq = a->n - j0 < TQ ? a->n - j0 : TQ;
+        uint32_t first = a->pos0 + j0, last = first + nq - 1;
+        /* each query's position profile, its sink as the softmax's start */
+        for (uint32_t i = 0; i < nq; i++) {
+            const float *r =
+                d->rel + (size_t)(j0 + i) * H * DR + (size_t)h * DR;
+            uint32_t reach = first + i + 1 < XR ? first + i + 1 : XR;
+            for (uint32_t x = 0; x < reach; x += 8) {
+                const float *rows[8];
+                for (int k = 0; k < 8; k++)
+                    rows[k] =
+                        L->rel_tab + (size_t)(x + k < XR ? x + k : x) * DR;
+                float out[8];
+                int cnt = reach - x < 8 ? (int)(reach - x) : 8;
+                dot8(r, rows, cnt, DR, out);
+                memcpy(prof + (size_t)i * XR + x, out, cnt * sizeof(float));
+            }
+            mx[i] = d->sink[(size_t)(j0 + i) * H + h];
+            sum[i] = 1.0f;
+            memset(acc + (size_t)i * HD, 0, HD * sizeof(float));
         }
-        float sum = expf(d->sink[(size_t)j * H + h] - mx);
-        for (uint32_t p = lo; p <= pos; p++)
-            sum += sc[p - lo] = expf(sc[p - lo] - mx);
-        float *o = d->o + (size_t)j * QD + (size_t)h * HD;
-        memset(o, 0, HD * sizeof(float));
-        for (uint32_t p = lo; p <= pos; p++) {
-            float w = sc[p - lo] / sum;
-            const float *v = V + (size_t)(p % cap) * KVD + (size_t)g * HD;
+        uint32_t lo_all =
+            a->global ? 0 : (first + 1 > WIN ? first + 1 - WIN : 0);
+        for (uint32_t t0 = lo_all / KT * KT; t0 <= last; t0 += KT) {
+            uint32_t t1 = t0 + KT - 1;
+            /* the scores of the tile's keys, a key read once for the
+               queries that see it */
+            for (uint32_t i = 0; i < nq; i++) {
+                uint32_t pos = first + i;
+                uint32_t lo =
+                    a->global ? 0 : (pos + 1 > WIN ? pos + 1 - WIN : 0);
+                uint32_t p0 = t0 > lo ? t0 : lo, p1 = t1 < pos ? t1 : pos;
+                if (p0 > p1)
+                    continue;
+                const float *q = d->q + (size_t)(j0 + i) * QD + (size_t)h * HD;
+                const float *pr = prof + (size_t)i * XR;
+                float *si = sc + (size_t)i * KT, tmax = -INFINITY;
+                for (uint32_t p = p0; p <= p1; p += 8) {
+                    const float *ks[8];
+                    int cnt = p1 - p + 1 < 8 ? (int)(p1 - p + 1) : 8;
+                    for (int k = 0; k < 8; k++)
+                        ks[k] = K +
+                                (size_t)((k < cnt ? p + k : p) % cap) * KVD +
+                                (size_t)g * HD;
+                    float out[8];
+                    dot8(q, ks, cnt, HD, out);
+                    for (int k = 0; k < cnt; k++) {
+                        uint32_t dist = pos - (p + k);
+                        float s = out[k] * qs + (dist < XR ? pr[dist] : 0.0f);
+                        si[p + k - t0] = s;
+                        if (s > tmax)
+                            tmax = s;
+                    }
+                }
+                /* a new maximum: what was summed so far scaled to it */
+                float *o = acc + (size_t)i * HD;
+                if (tmax > mx[i]) {
+                    float f = janas_exp_det(mx[i] - tmax);
+                    sum[i] *= f;
+                    for (uint32_t c = 0; c < HD; c++)
+                        o[c] *= f;
+                    mx[i] = tmax;
+                }
+                for (uint32_t p = p0; p <= p1; p += 8) {
+                    int cnt = p1 - p + 1 < 8 ? (int)(p1 - p + 1) : 8;
+                    float e[8];
+                    for (int k = 0; k < 8; k++)
+                        e[k] = k < cnt ? si[p + k - t0] - mx[i] : 0.0f;
+                    exp8(e, cnt);
+                    for (int k = 0; k < cnt; k++) {
+                        const float *v =
+                            V + (size_t)((p + k) % cap) * KVD + (size_t)g * HD;
+                        sum[i] += e[k];
+                        axpy_hd(o, e[k], v);
+                    }
+                }
+            }
+        }
+        for (uint32_t i = 0; i < nq; i++) {
+            float *o = d->o + (size_t)(j0 + i) * QD + (size_t)h * HD;
+            const float inv = 1.0f / sum[i];
             for (uint32_t c = 0; c < HD; c++)
-                o[c] += w * v[c];
+                o[c] = acc[(size_t)i * HD + c] * inv;
         }
     }
 }
@@ -789,6 +977,7 @@ static int layer(struct janas_llm_model *m, uint32_t l, uint32_t slot,
                          .n = n,
                          .pos0 = pos0,
                          .global = (uint32_t)slot_global(slot)};
+    atomic_init(&aj.next, 0);
     janas_pool_run(m->compute, att_worker, &aj);
     tsum(m, l, "kqv_out", d->o, n, QD);
     /* gated, projected, its conv */
@@ -884,9 +1073,10 @@ int janas_m_ink_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
     if (!s || pos0 + n > m->n_ctx || n > m->blk)
         return -1;
     if (!d->work) {
-        /* a thread's scores (the whole context) and position profile */
+        /* a thread's tile: its queries' position profiles, scores of a
+           tile of keys, outputs, maxima and sums */
         d->n_threads = (uint32_t)janas_pool_size(m->compute);
-        d->work_per = m->n_ctx + XR;
+        d->work_per = TQ * (XR + KT + HD + 2);
         if (!(d->work =
                   malloc((size_t)d->n_threads * d->work_per * sizeof(float))))
             return -1;

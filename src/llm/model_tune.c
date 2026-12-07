@@ -102,15 +102,18 @@ static void user_devices(struct janas_llm_model *m, int on[])
 /*
  * The tuner's candidates: every usable core - the performance cores with
  * all their threads and the efficiency cores, not the low-power island,
- * which the layout leaves out - one thread per performance core, and the
- * performance cores' threads alone; each with and without the GPU if there
- * is one. On the development laptop (6 performance cores, 8 efficiency)
- * every core was the fastest or level on six models; on an i9-14900HX (8
- * and 16) every thread replied at 9.9 tokens/s where 16 gave 24.7 (issue
- * #13), and on a 9950X3D one thread per core was 4-15% ahead (#15). So the
- * first passes of each kind try them all and the tuner keeps the threads
- * of the fastest (tuner.h: settled once, never tried again at a longer
- * context, which had moved chats onto fewer cores than they could use).
+ * which the layout leaves out - one thread per performance core, the
+ * performance cores' threads alone, and where there are both siblings and
+ * efficiency cores one thread per performance core with the efficiency
+ * cores (a reply of Ternary-Bonsai-2-27B on the laptop: 8.1 tokens/s on
+ * those 14 threads, 7.4-7.6 on 6, 12 or 20); each with and without the GPU
+ * if there is one. On the development laptop (6 performance cores, 8
+ * efficiency) every core was the fastest or level on six models; on an
+ * i9-14900HX (8 and 16) every thread replied at 9.9 tokens/s where 16 gave 24.7
+ * (issue #13), and on a 9950X3D one thread per core was 4-15% ahead (#15). So
+ * the first passes of each kind try them all and the tuner keeps the threads of
+ * the fastest (tuner.h: settled once, never tried again at a longer context,
+ * which had moved chats onto fewer cores than they could use).
  * JANAS_TUNE_THREADS=0 keeps every core without trying the others;
  * JANAS_TUNE=0 turns tuning off; JANAS_BLOCK_THREADS fixes the threads for
  * blocks (and turns it off too); JANAS_GPU_ALWAYS=1 makes the GPU variants
@@ -121,10 +124,17 @@ static void user_devices(struct janas_llm_model *m, int on[])
 void janas_m_init_tuner(struct janas_llm_model *m)
 {
     struct janas_tune_cand c[JANAS_TUNE_MAX_CANDS];
-    int n = 0, opts[3] = {m->all_threads, m->p_cores, m->p_threads};
+    int e_threads = m->all_threads - m->p_threads,
+        nosmt = m->p_threads > m->p_cores && e_threads > 0
+                    ? m->p_cores + e_threads
+                    : 0;
+    if (nosmt == m->all_threads || nosmt == m->p_cores || nosmt == m->p_threads)
+        nosmt = 0; /* a count the others have: they are told by it */
+    m->nosmt_threads = nosmt;
+    int n = 0, opts[4] = {m->all_threads, m->p_cores, m->p_threads, nosmt};
     const char *bt = getenv("JANAS_BLOCK_THREADS"), *tn = getenv("JANAS_TUNE"),
                *tt = getenv("JANAS_TUNE_THREADS");
-    int n_opts = tt && atoi(tt) == 0 ? 1 : 3;
+    int n_opts = tt && atoi(tt) == 0 ? 1 : nosmt ? 4 : 3;
     int block = bt && atoi(bt) > 0 ? atoi(bt) : m->all_threads;
     if (block > m->all_threads)
         block = m->all_threads;
@@ -239,15 +249,18 @@ void janas_m_init_tuner(struct janas_llm_model *m)
        the GPU may take replies, so that choices saved without it do not
        stand in for the tries; "v3" since blocks are timed with their
        waits for the disk (model.c), which choices timed without are not
-       comparable to */
+       comparable to; "v4" since a device's first pass is not counted and
+       the choices are never revisited (tuner.h), with the file's bytes:
+       the name alone gave every quantization of a model the same */
     char cpu[128], name[128] = "";
     janas_cpu_name(cpu, sizeof(cpu));
     janas_jns_meta_str(&m->j, "general.name", name, sizeof(name));
-    int w =
-        snprintf(m->tune_key, sizeof(m->tune_key), "v3|%s|%d/%d/%d|%s%s%s|%s|",
-                 cpu, m->p_cores, m->p_threads, m->all_threads,
-                 m->gpu && !m->gpu_off ? janas_gpu_name(m->gpu) : "no GPU",
-                 one ? " 1g" : "", fast ? " f" : "", name);
+    int w = snprintf(m->tune_key, sizeof(m->tune_key),
+                     "v4|%s|%d/%d/%d|%s%s%s|%s %llu|", cpu, m->p_cores,
+                     m->p_threads, m->all_threads,
+                     m->gpu && !m->gpu_off ? janas_gpu_name(m->gpu) : "no GPU",
+                     one ? " 1g" : "", fast ? " f" : "", name,
+                     (unsigned long long)m->j.h.file_bytes);
     /* the user's devices, when chosen: their own saved choices */
     if ((on[0] || on[1] || on[2]) && w > 0 && (size_t)w < sizeof(m->tune_key))
         w += snprintf(m->tune_key + w, sizeof(m->tune_key) - (size_t)w,
@@ -256,7 +269,8 @@ void janas_m_init_tuner(struct janas_llm_model *m)
         w += snprintf(m->tune_key + w, sizeof(m->tune_key) - (size_t)w,
                       "%d%s%s%s,", c[k].threads, c[k].gpu ? "g" : "",
                       c[k].npu ? "n" : "", c[k].alone ? "a" : "");
-    janas_tuner_load(&m->tuner, m->tune_key);
+    if (!m->tune_forget)
+        janas_tuner_load(&m->tuner, m->tune_key);
 }
 
 /* Threads and GPU of a candidate, for the passes that follow, of nv
@@ -270,7 +284,11 @@ void janas_m_apply_candidate(struct janas_llm_model *m, int cand, uint32_t nv)
 {
     /* a borrowed pool belongs to the model that made it: a drafting model
        setting its own thread count would set the target's too */
-    if (m->own_compute)
+    if (m->own_compute && m->nosmt_threads &&
+        m->tuner.cand[cand].threads == m->nosmt_threads)
+        janas_pool_set_active_skip(m->compute, m->all_threads, m->p_cores,
+                                   m->p_threads);
+    else if (m->own_compute)
         janas_pool_set_active(m->compute, m->tuner.cand[cand].threads);
     m->gpu_use = m->tuner.cand[cand].gpu;
     /* a block the tuner gives the CPU alone */

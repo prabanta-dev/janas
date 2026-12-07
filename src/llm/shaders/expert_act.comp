@@ -11,6 +11,8 @@
 // blocks of 32 instead (norm_quant.comp's q32: eight groups of 32 quants,
 // each with its own scale, the sums of 16, the eight scales), as
 // janas_q8k_quantize_det makes qs32, bsums32 and d32.
+// KIND 2: h itself, floats, at x (weights in a rotated basis: turned by
+// hd_rot.comp, then quantized).
 // One workgroup per 256-value block; gate and up of block b of item i at
 // g[(i * nb + b) * 256 ...], u likewise; the output block at x.
 #extension GL_EXT_buffer_reference : require
@@ -92,6 +94,10 @@ void main()
     precise float s = recip_det(1.0 + e);
     precise float gs = gv * s;
     precise float h = gs * uv;
+    if (KIND == 2u) {
+        X.v[blk * 256u + t] = floatBitsToUint(h);
+        return;
+    }
     if (KIND == 1u) {
         /* each group of 32 its largest magnitude and scale */
         float mc = subgroupClusteredMax(abs(h), 8u);

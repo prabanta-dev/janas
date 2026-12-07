@@ -85,6 +85,16 @@ int janas_url_parse(const char *url, struct janas_url *u, char *err,
     return 0;
 }
 
+/* The number a value starts with (up to 12 digits), or -1. */
+static long lead_num(const char *v, size_t n)
+{
+    long x = 0;
+    size_t i = 0;
+    for (; i < n && i < 12 && v[i] >= '0' && v[i] <= '9'; i++)
+        x = x * 10 + (v[i] - '0');
+    return i && (i == n || v[i] == ',' || v[i] == ';' || v[i] == ' ') ? x : -1;
+}
+
 /* One header line: its value when the name is name, else NULL. */
 static const char *header_value(const char *line, size_t n, const char *name,
                                 size_t *vn)
@@ -105,6 +115,7 @@ long janas_http_head_parse(const char *p, size_t n, struct janas_http_head *h)
 {
     memset(h, 0, sizeof(*h));
     h->length = -1;
+    h->rl_limit = h->rl_left = h->rl_reset = h->rl_window = h->retry_after = -1;
     size_t end = 0;
     for (size_t i = 0; i + 1 < n; i++)
         if (p[i] == '\n' &&
@@ -186,6 +197,20 @@ long janas_http_head_parse(const char *p, size_t n, struct janas_http_head *h)
                         (unsigned char)v[i] > 0x7e)
                         to[0] = 0;
             }
+        } else if ((v = header_value(line, ln, "X-RateLimit-Limit", &vn))) {
+            /* "500" or "500, 500;w=86400" (the IETF draft's policy) */
+            h->rl_limit = lead_num(v, vn);
+            for (size_t i = 0; i + 2 < vn; i++)
+                if (v[i] == 'w' && v[i + 1] == '=') {
+                    h->rl_window = lead_num(v + i + 2, vn - i - 2);
+                    break;
+                }
+        } else if ((v = header_value(line, ln, "X-RateLimit-Remaining", &vn))) {
+            h->rl_left = lead_num(v, vn);
+        } else if ((v = header_value(line, ln, "X-RateLimit-Reset", &vn))) {
+            h->rl_reset = lead_num(v, vn);
+        } else if ((v = header_value(line, ln, "Retry-After", &vn))) {
+            h->retry_after = lead_num(v, vn); /* seconds (a date: -1) */
         } else if ((v = header_value(line, ln, "Mcp-Session-Id", &vn))) {
             if (vn < sizeof(h->session)) {
                 memcpy(h->session, v, vn);
@@ -628,13 +653,16 @@ int janas_http_request(struct janas_http *h, const struct janas_url *u,
         janas_buf_printf(&q, "%s %s HTTP/1.1\r\n", method, u->path);
     janas_buf_printf(&q, "Host: %s%s%s%s%s\r\n", v6 ? "[" : "", u->host,
                      v6 ? "]" : "", dflt ? "" : ":", dflt ? "" : u->port);
-    /* the program's own User-Agent, when it gives one (MET Norway asks
-       for one that names the program and how to reach its authors) */
+    /* the program's own User-Agent, when it gives one; else Janas's, with
+       its version and where to reach its authors, as the public services
+       ask (Nominatim, MET Norway, Wikimedia, aviationweather.gov...) */
     int agent = 0;
     for (size_t i = 0; i < n_headers; i++)
         agent |= strncasecmp(headers[i], "User-Agent:", 11) == 0;
     janas_buf_printf(&q, "Content-Length: %zu\r\nConnection: close\r\n%s", n,
-                     agent ? "" : "User-Agent: janas\r\n");
+                     agent ? ""
+                           : "User-Agent: janas/" JANAS_VERSION
+                             " (+https://github.com/prabanta-dev/janas)\r\n");
     for (size_t i = 0; i < n_headers; i++)
         janas_buf_printf(&q, "%s\r\n", headers[i]);
     janas_buf_puts(&q, "\r\n");

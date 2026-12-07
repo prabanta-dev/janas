@@ -31,4 +31,12 @@ int janas_https_get_policy(const char *url,
                            int timeout_ms, struct janas_buf *out, char *err,
                            size_t err_len);
 
+/* What the server of the last GET of this thread said of its limits
+   (common/mcp_http.h: rl_limit, rl_left, rl_reset, rl_window, retry_after;
+   -1 where it said nothing, all -1 before any). */
+struct janas_https_rate {
+    long limit, left, reset, window, retry_after;
+};
+void janas_https_last_rate(struct janas_https_rate *r);
+
 #endif

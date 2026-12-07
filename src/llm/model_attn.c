@@ -44,7 +44,12 @@ static void norm_quant_tok(struct janas_llm_model *m, const float *w,
 {
     uint32_t dm = m->d_model;
     rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm, w, dm, m->eps);
-    janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * (dm / JANAS_QK), dm);
+    if (m->hd.block && !m->hd_off) /* rotated: xn stays (beta, alpha) */
+        janas_hadamard_quantize(&m->hd, m->xn + (size_t)j * dm,
+                                m->xq + j * (dm / JANAS_QK), dm, 0, 0);
+    else
+        janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * (dm / JANAS_QK),
+                           dm);
 }
 
 static void norm_quant_worker(void *arg, int tid, int n_threads)
@@ -55,9 +60,78 @@ static void norm_quant_worker(void *arg, int tid, int n_threads)
         norm_quant_tok(t->m, t->w, j);
 }
 
+struct hdq_job {
+    struct janas_llm_model *m;
+    float *x;
+    size_t xs;
+    const float *gate;
+    size_t gs;
+    struct janas_block_q8k *y;
+    size_t ys;
+    uint32_t n, nvec;
+    int perm, det;
+};
+
+static void hdq_worker(void *arg, int tid, int n_threads)
+{
+    struct hdq_job *q = arg;
+    uint32_t b = q->m->hd.block, nb = q->n / b, total = q->nvec * nb;
+    for (uint32_t k = (uint32_t)tid; k < total; k += (uint32_t)n_threads) {
+        uint32_t j = k / nb, o = k % nb * b;
+        float *x = q->x + (size_t)j * q->xs;
+        if (q->gate) {
+            const float *g = q->gate + (size_t)j * q->gs;
+            for (uint32_t i = o; i < o + b; i++)
+                x[i] *= sigmoid(g[i]);
+        }
+        janas_hadamard_quantize_part(&q->m->hd, x, q->y + (size_t)j * q->ys,
+                                     q->n, q->perm, q->det, o, o + b);
+    }
+}
+
+/*
+ * A token's activations rotated before a product were the caller's alone,
+ * the other threads waiting: on Ternary-Bonsai-2-27B 39-127 us before each
+ * product of a reply's token (the attention's output gate, 6144 sigmoids,
+ * the longest), now a block of the rotation a thread.
+ */
+void janas_m_hd_quantize(struct janas_llm_model *m, float *x, size_t xs,
+                         const float *gate, size_t gs,
+                         struct janas_block_q8k *y, size_t ys, uint32_t n,
+                         uint32_t nvec, int perm, int det)
+{
+    struct hdq_job q = {.m = m,
+                        .x = x,
+                        .xs = xs,
+                        .gate = gate,
+                        .gs = gs,
+                        .y = y,
+                        .ys = ys,
+                        .n = n,
+                        .nvec = nvec,
+                        .perm = perm,
+                        .det = det};
+    if (n / m->hd.block * nvec < 2)
+        hdq_worker(&q, 0, 1);
+    else
+        janas_pool_run(m->compute, hdq_worker, &q);
+}
+
 void janas_m_norm_quant(struct janas_llm_model *m, const float *w,
                         uint32_t first, uint32_t n)
 {
+    uint32_t dm = m->d_model;
+    if (n - first < 2 && m->hd.block && !m->hd_off) {
+        /* rotated: the norm alone, then the blocks on the threads */
+        for (uint32_t j = first; j < n; j++)
+            rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm, w, dm,
+                     m->eps);
+        if (n > first)
+            janas_m_hd_quantize(m, m->xn + (size_t)first * dm, dm, NULL, 0,
+                                m->xq + first * (dm / JANAS_QK), dm / JANAS_QK,
+                                dm, n - first, 0, 0);
+        return;
+    }
     if (n - first < 2) {
         for (uint32_t j = first; j < n; j++)
             norm_quant_tok(m, w, j);
@@ -166,7 +240,11 @@ static void att_out_tok(struct janas_llm_model *m, const struct layer *ly,
         for (uint32_t i = 0; i < qd; i++)
             a[i] *= sigmoid(g[i]);
     }
-    janas_q8k_quantize(a, m->attq + j * (qd / JANAS_QK), qd);
+    if (m->hd.block && !m->hd_off)
+        janas_hadamard_quantize(&m->hd, a, m->attq + j * (qd / JANAS_QK), qd, 0,
+                                0);
+    else
+        janas_q8k_quantize(a, m->attq + j * (qd / JANAS_QK), qd);
 }
 
 static void att_out_worker(void *arg, int tid, int n_threads)
@@ -220,6 +298,9 @@ void janas_m_residual(struct janas_llm_model *m, uint32_t n)
     janas_pool_run(m->compute, residual_worker, &t);
 }
 
+static void attn_core(struct janas_llm_model *m, const struct layer *ly,
+                      uint32_t n, uint32_t pos0, double ta, uint32_t dense);
+
 /* Attention layer on the normalized block in xn / xq; output added to x. */
 void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                         uint32_t n, uint32_t pos0)
@@ -255,9 +336,18 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
     janas_m_products(m, janas_m_gpu(m, 0), t, (size_t)nt);
     if (nt == 2) /* Gemma 4's full layers: V is K, before K's norm */
         memcpy(m->vv, m->kk, (size_t)n * kvd * sizeof(float));
-    janas_m_attn_core(m, ly, n, pos0, ta);
     /* qwen4exp: past its budget, the sparse attention - not in its MTP
-       block, whose indexer is left unused: dense, as llama.cpp's */
+       block, whose indexer is left unused: dense, as llama.cpp's. The
+       dense attention only for the tokens within the budget, the position
+       (keep + 1) * r - 2 the last (janas_m_qsa): until 6 Dec 2026 every
+       token's was computed over all its positions, then written over */
+    uint32_t dense = n;
+    if (m->ix_heads && ly->ix_q) {
+        uint64_t lim =
+            (uint64_t)(m->ix_top / m->ix_ratio + 1) * m->ix_ratio - 1;
+        dense = pos0 >= lim ? 0 : lim - pos0 < n ? (uint32_t)(lim - pos0) : n;
+    }
+    attn_core(m, ly, n, pos0, ta, dense);
     if (m->ix_heads && ly->ix_q)
         janas_m_qsa(m, ly, n, pos0);
     if (m->npu) /* the NPU's calibration (JANAS_NPU_A8=1) */
@@ -265,7 +355,10 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
     double tc = now();
     /* the output gate (qwen3next) goes with the quantization now */
     struct tok_job tj = {.m = m, .ly = ly, .n = n};
-    if (n < 2)
+    if (n < 2 && m->hd.block && !m->hd_off)
+        janas_m_hd_quantize(m, m->att, qd, m->a->attn_gate ? m->qgate : NULL,
+                            qd, m->attq, qd / JANAS_QK, qd, n, 0, 0);
+    else if (n < 2)
         for (uint32_t j = 0; j < n; j++)
             att_out_tok(m, ly, j);
     else
@@ -288,8 +381,11 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
    (products done): q's and k's norms, RoPE, the keys and values into the
    cache, the attention into m->att. ta: when the layer began (its q, k and
    v counted with it). */
-void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
-                       uint32_t n, uint32_t pos0, double ta)
+/* dense: the tokens of the block whose dense attention is wanted, from the
+   first (all of them but where the sparse attention follows: past its
+   budget a token's output is the sparse one, written over it whole) */
+static void attn_core(struct janas_llm_model *m, const struct layer *ly,
+                      uint32_t n, uint32_t pos0, double ta, uint32_t dense)
 {
     uint32_t hd = ly->hd, qd = m->n_head * hd, kvd = ly->n_kv * hd;
     /* the pieces of the pass, each on its own sequence's keys and values
@@ -340,10 +436,10 @@ void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
         int8_t *vc = sq->vcache + m->kv_off[ly->slot];
         float *kcs = sq->kscale + m->ks_off[ly->slot];
         float *vcs = sq->vscale + m->ks_off[ly->slot];
-        for (uint32_t s = 0; s < pt->n; s += JANAS_LLM_MAX_BLOCK) {
-            uint32_t len = pt->n - s < JANAS_LLM_MAX_BLOCK
-                               ? pt->n - s
-                               : JANAS_LLM_MAX_BLOCK;
+        uint32_t nd = !many && dense < pt->n ? dense : pt->n;
+        for (uint32_t s = 0; s < nd; s += JANAS_LLM_MAX_BLOCK) {
+            uint32_t len =
+                nd - s < JANAS_LLM_MAX_BLOCK ? nd - s : JANAS_LLM_MAX_BLOCK;
             if (both)
                 janas_attn_set_last(ly->swa ? m->attn_swa : m->attn,
                                     m->att_last + s);
@@ -354,4 +450,10 @@ void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
     }
     m->phase[JANAS_PH_ATTN] += now() - tb;
     trace_row(m, "kqv_out", m->att + (size_t)(n - 1) * qd, qd);
+}
+
+void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
+                       uint32_t n, uint32_t pos0, double ta)
+{
+    attn_core(m, ly, n, pos0, ta, n);
 }

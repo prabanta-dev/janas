@@ -53,9 +53,10 @@ static void convert_x(uint8_t *dst, const struct janas_block_q8k *x, size_t nv,
 /* b32_matvec's kind of a type, -1 for the others */
 static int b32_kind(int type)
 {
-    static const int k[] = {JANAS_Q4_0,  JANAS_IQ4_NL, JANAS_Q4_1, JANAS_Q5_1,
-                            JANAS_MXFP4, JANAS_Q5_0,   JANAS_Q2_0, JANAS_NVFP4};
-    for (int i = 0; i < 8; i++)
+    static const int k[] = {JANAS_Q4_0,   JANAS_IQ4_NL, JANAS_Q4_1, JANAS_Q5_1,
+                            JANAS_MXFP4,  JANAS_Q5_0,   JANAS_Q2_0, JANAS_NVFP4,
+                            JANAS_PTQ1_0, JANAS_PTQ1_P};
+    for (int i = 0; i < 10; i++)
         if (k[i] == type)
             return i;
     return -1;
@@ -64,11 +65,13 @@ static int b32_kind(int type)
 /* sensible scales in a group of 256 weights of the 32-block kinds */
 static void b32_scales(uint8_t *g, int kind)
 {
-    static const unsigned S[8] = {18, 18, 20, 24, 17, 22, 18, 36};
-    unsigned n = kind == 6 || kind == 7 ? 4 : 8; /* blocks in the group */
+    static const unsigned S[9] = {18, 18, 20, 24, 17, 22, 18, 36, 28};
+    unsigned n = kind == 8 ? 2 : kind == 6 || kind == 7 ? 4 : 8; /* blocks */
     for (unsigned i = 0, at = 0; i < n; i++, at += S[kind]) {
         uint16_t d = janas_fp32_to_fp16(0.0005f + (rnd() % 1000) * 1e-5f);
-        if (kind == 4)
+        if (kind == 8)
+            memcpy(g + at + 26, &d, 2); /* PTQ1_0: d after the trits */
+        else if (kind == 4)
             g[at] = (uint8_t)(118 + rnd() % 12); /* E8M0: 2^-10 to 2^1 */
         else if (kind == 7)
             for (int j = 0; j < 4; j++) /* UE4M3: exponents 1 to 13 */
@@ -87,6 +90,12 @@ static void b32_scales(uint8_t *g, int kind)
 static int check(struct janas_pool *pool, int type, size_t rows, size_t cols,
                  size_t nv)
 {
+    /* PTQ1_P: PTQ1_0's random rows, whole panels of eight, put in panels */
+    int panels = type == JANAS_PTQ1_P;
+    if (panels) {
+        type = JANAS_PTQ1_0;
+        rows -= rows % 8;
+    }
     size_t nb = cols / JANAS_QK, bb = janas_qtype_row_bytes(type, JANAS_QK);
     size_t wbytes = rows * nb * bb;
     uint8_t *w = janas_aligned_alloc(64, wbytes + 64);
@@ -112,6 +121,13 @@ static int check(struct janas_pool *pool, int type, size_t rows, size_t cols,
             memcpy(blk + 2, &m, 2);
         } else
             memcpy(blk + bb - 2, &d, 2); /* Q6_K, Q3_K: d last */
+    }
+    if (panels) {
+        uint8_t *p = janas_aligned_alloc(64, wbytes + 64);
+        janas_ptq1_0_to_panels(w, rows, cols, p);
+        janas_aligned_free(w);
+        w = p;
+        type = JANAS_PTQ1_P;
     }
     float *xf = malloc(nv * cols * sizeof(float));
     for (size_t i = 0; i < nv * cols; i++)
@@ -183,9 +199,10 @@ int main(void)
         {37, 256}, {64, 512}, {129, 1024}, {16, 2816}, {300, 2048}};
     int fails = 0, runs = 0;
     static const int types[] = {
-        JANAS_Q4_K, JANAS_Q5_K,   JANAS_Q6_K,  JANAS_Q3_K,  JANAS_Q8_0,
-        JANAS_Q4_0, JANAS_IQ4_NL, JANAS_Q4_1,  JANAS_Q5_1,  JANAS_MXFP4,
-        JANAS_Q5_0, JANAS_Q2_0,   JANAS_NVFP4, JANAS_IQ4_XS};
+        JANAS_Q4_K,  JANAS_Q5_K,   JANAS_Q6_K,   JANAS_Q3_K,
+        JANAS_Q8_0,  JANAS_Q4_0,   JANAS_IQ4_NL, JANAS_Q4_1,
+        JANAS_Q5_1,  JANAS_MXFP4,  JANAS_Q5_0,   JANAS_Q2_0,
+        JANAS_NVFP4, JANAS_IQ4_XS, JANAS_PTQ1_0, JANAS_PTQ1_P};
     for (size_t ty = 0; ty < sizeof types / sizeof *types; ty++)
         for (size_t s = 0; s < sizeof shapes / sizeof *shapes; s++)
             for (size_t nv = 1; nv <= 5; nv += 2) {

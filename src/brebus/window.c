@@ -151,9 +151,10 @@ static char pick_title[200], pick_path[4096];
 static int pick_run(P data)
 {
     (void)data;
-    /* GTK_FILE_CHOOSER_ACTION_OPEN 0, SELECT_FOLDER 2; ACCEPT -3 */
+    /* GTK_FILE_CHOOSER_ACTION_OPEN 0, SELECT_FOLDER 2; ACCEPT -3; the
+       buttons GTK's own, in the system's language */
     P d = w.gtk_file_chooser_native_new(pick_title, main_win, pick_kind ? 0 : 2,
-                                        "Choose", "Cancel");
+                                        NULL, NULL);
     char path[4096] = "";
     if (d) {
         if (w.gtk_native_dialog_run(d) == -3) {
@@ -484,9 +485,11 @@ int brebus_window(const char *url, volatile sig_atomic_t *quit, char *why,
                             0);
     main_view = view;
     w.gtk_container_add(win, view);
-    /* "?window": the page knows it is the window's, its zoom its own */
-    char start[200];
-    snprintf(start, sizeof start, "%s?window", url);
+    /* "?window": the page knows it is the window's, its zoom its own;
+       lang= the system's languages, which the page speaks */
+    char start[400], langs[160];
+    brebus_sys_langs(langs, sizeof langs);
+    snprintf(start, sizeof start, "%s?window&lang=%s", url, langs);
     w.webkit_web_view_load_uri(view, start);
     /* where it was when it closed, or maximized the first time (on Wayland
        the compositor places it: only the size and the maximized state

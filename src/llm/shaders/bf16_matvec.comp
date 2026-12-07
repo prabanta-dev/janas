@@ -30,11 +30,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO
 layout(push_constant) uniform P { uvec2 w, x, y; uint rows, cols, nv, xs, ys; float scale; } p;
 
 /* weight i, from its bf16 bits */
-float wt(U1 W, uint i)
-{
-    uint u = W.v[i >> 1];
-    return uintBitsToFloat((i & 1u) != 0u ? u & 0xffff0000u : u << 16);
-}
+/* a macro, not a function: AMD's Windows driver for Vega (23.19.25.06)
+   took 53 s to make each function taking a buffer reference (issue #85) */
+#define wt(W, i)                                                               \
+    uintBitsToFloat(((i) & 1u) != 0u ? (W).v[(i) >> 1] & 0xffff0000u : (W).v[(i) >> 1] << 16)
 
 void main()
 {

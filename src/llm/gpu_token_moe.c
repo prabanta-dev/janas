@@ -828,8 +828,11 @@ int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
         }
         /* past the first: the segment's products of the experts, then the
            rest - the CPU computing its experts between the two
-           submissions, the GPU its own (qwen4exp's streams whole) */
-        int split = s && !md->hc;
+           submissions, the GPU its own. qwen4exp's streams too: until 6 Dec
+           2026 they went whole, the rows of the experts the card's tier
+           lacked never computed (on a card with memory of its own the top
+           token was the CPU's at 4 positions of 60) */
+        int split = s != 0;
         VkCommandBuffer *a = &(*seg)[2 * s], *b = &(*seg)[2 * s + 1];
         if ((!*a && janas_gt_make_cb(g, t, md, a, n, first, hi, nch, (int)s,
                                      split) != 0) ||

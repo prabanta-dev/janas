@@ -49,11 +49,14 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
 {
     if (!m->gpu || m->gpu_off)
         return "no GPU";
+    /* weights in a rotated basis: the shaders turn the activations of up to
+       four widths (hd_rot.comp) */
+    if (m->hd.block && m->hd.n_width > 4)
+        return "weights in a rotated basis with more than four widths";
     /* a card with memory of its own: the state copied there and back
-       (sync_state); not yet qwen4exp's rings and indexer, which the CPU's
-       passes read in between */
-    if (!janas_gpu_shares_host(m->gpu) && (m->a->hc || m->ix_heads))
-        return "qwen4exp's streams on a card with memory of its own";
+       (sync_state), qwen4exp's n-gram ring and indexer's keys with it, and
+       between a block's pieces the attention's inputs the GPU kept and the
+       keys the CPU made of them (ix_piece) */
     /* qwen3.5: its recurrent layers and gated queries; an MTP block or a
        drafting model gets the final hidden states. qwen3next's are the
        same layers, its q|k|v and z apart as llama.cpp writes them since
@@ -90,9 +93,8 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
                         return "mixes of the streams of a type the GPU does "
                                "not take";
             }
-        if (m->ng_layer < m->n_layer &&
-            m->layers[m->ng_layer].ng_value->type != 30)
-            return "n-gram values not in bf16";
+        /* the n-gram values bf16, or quantized as the key (Qwen4's files
+           at four bits): gpu_token.c asks whether the GPU takes the type */
     }
     if (!m->cache)
         return "no feed-forward weights";
@@ -387,7 +389,7 @@ static void gtok_routed(void *ctx, uint32_t layer, uint32_t n, uint32_t k,
     struct janas_llm_model *m = ctx;
     if (m->route_fn)
         m->route_fn(m->route_ctx, layer, n, k, ids);
-    if (m->use_count) {
+    if (m->use_count && !m->calibrating) { /* not the calibration's text */
         uint8_t seen[4096] = {0}; /* n_expert <= 4096, checked at load */
         for (uint32_t p = 0; p < n * k; p++)
             if (!seen[ids[p]]) {
@@ -559,6 +561,58 @@ static int sync_state(struct janas_llm_model *m, int to_device)
             janas_gpu_sync(g, m->cur->log_decay, lb, to_device) != 0)
             return -1;
     }
+    /* qwen4exp: the n-gram ring, written by the passes of both; the
+       indexer's raw keys and pooled blocks, written by the CPU only (its
+       passes, and ix_piece after the GPU's): sent, never brought back over
+       the CPU's newer ones */
+    if (m->gtok_ng_in &&
+        janas_gpu_sync(g, m->ng_hist,
+                       (size_t)m->ng_cap * m->hc_n * m->d_model * 4,
+                       to_device) != 0)
+        return -1;
+    if (m->gtok_ix_in && to_device) {
+        size_t nbk = (m->n_ctx + m->ix_ratio - 1) / m->ix_ratio;
+        if (janas_gpu_sync(g, m->ix_raw,
+                           (size_t)m->n_attn * m->n_ctx * m->ix_dim * 2,
+                           1) != 0 ||
+            janas_gpu_sync(g, m->ix_pool,
+                           (size_t)m->n_attn * nbk * m->ix_dim * 4, 1) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* qwen4exp on a card with memory of its own, after a piece of k tokens
+   from p0 (before 1: the attention's inputs it kept, brought back for the
+   indexer's keys; after 0: the keys and the blocks they completed, sent for
+   the next piece). 0, or -1. */
+static int ix_piece(struct janas_llm_model *m, uint32_t p0, uint32_t k,
+                    int before)
+{
+    if (!m->gtok_dev || !m->gtok_att_in)
+        return 0;
+    uint32_t d = m->ix_dim, r = m->ix_ratio, dm = m->d_model;
+    size_t nbk = (m->n_ctx + r - 1) / r;
+    uint32_t b0 = p0 / r, b1 = (p0 + k) / r; /* blocks complete by now */
+    for (uint32_t l = 0; l < m->n_layer; l++) {
+        const struct layer *ly = &m->layers[l];
+        if (ly->rec)
+            continue;
+        size_t s = ly->slot;
+        int rc =
+            before
+                ? janas_gpu_sync(m->gpu,
+                                 m->gtok_att_in + s * JANAS_GPU_TOK_BLOCK * dm,
+                                 (size_t)k * dm * sizeof(float), 0)
+                : janas_gpu_sync(m->gpu, m->ix_raw + (s * m->n_ctx + p0) * d,
+                                 (size_t)k * d * 2, 1) |
+                      (b1 > b0 ? janas_gpu_sync(m->gpu,
+                                                m->ix_pool + (s * nbk + b0) * d,
+                                                (size_t)(b1 - b0) * d * 4, 1)
+                               : 0);
+        if (rc != 0)
+            return -1;
+    }
     return 0;
 }
 
@@ -654,6 +708,46 @@ static int split_qkvz(struct janas_llm_model *m, char *err, size_t len)
     return 0;
 }
 
+/* Weights in a rotated basis: the signs of each width as floats, +1 or -1,
+   where the GPU reads them (m->hd_gsg), into md. */
+static int hd_for_gpu(struct janas_llm_model *m, struct janas_gpu_tok_model *md,
+                      char *err, size_t len)
+{
+    size_t tot = 0;
+    for (uint32_t w = 0; w < m->hd.n_width; w++)
+        tot += m->hd.sign[w] ? m->hd.width[w] : 0;
+    if (!m->hd_gsg && tot) {
+        size_t bytes = (tot * sizeof(float) + 4095) / 4096 * 4096;
+        float *s = janas_aligned_alloc(4096, bytes);
+        if (!s) {
+            snprintf(err, len, "out of memory");
+            return -1;
+        }
+        size_t at = 0;
+        for (uint32_t w = 0; w < m->hd.n_width; w++)
+            for (uint32_t i = 0; m->hd.sign[w] && i < m->hd.width[w]; i++)
+                s[at++] = m->hd.sign[w][i] < 0 ? -1.0f : 1.0f;
+        if (janas_gpu_import(m->gpu, s, bytes) != 0) {
+            janas_aligned_free(s);
+            snprintf(err, len, "the rotation's signs cannot reach the GPU");
+            return -1;
+        }
+        m->hd_gsg = s;
+    }
+    md->hd_block = m->hd.block;
+    md->hd_scale = m->hd.scale;
+    md->hd_phd = m->hd.perm_hd;
+    md->hd_pnk = m->hd.perm_nk;
+    md->hd_prep = m->hd.perm_hd ? m->hd.perm_rep : 0;
+    size_t at = 0;
+    for (uint32_t w = 0; w < m->hd.n_width && w < 4; w++) {
+        md->hd_w[w] = m->hd.width[w];
+        md->hd_sg[w] = m->hd.sign[w] ? m->hd_gsg + at : NULL;
+        at += m->hd.sign[w] ? m->hd.width[w] : 0;
+    }
+    return 0;
+}
+
 static int build(struct janas_llm_model *m, char *err, size_t len)
 {
     uint32_t dm = m->d_model;
@@ -728,7 +822,10 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
             }
             if (l == m->ng_layer) {
                 g->ng_key = task_of(m, ly->ng_key, m->hc_n * dm, dm);
-                g->ng_value = data(m, ly->ng_value);
+                if (ly->ng_value->type == 30)
+                    g->ng_value = data(m, ly->ng_value);
+                else /* Qwen4's quantized files: like the key's */
+                    g->ng_value_q = task_of(m, ly->ng_value, dm, dm);
                 g->ng_nk = f32(m, ly->ng_nkey);
                 g->ng_nq = f32(m, ly->ng_nquery);
                 g->ng_nc = f32(m, ly->ng_nconv);
@@ -960,6 +1057,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .ng_layer = m->n_layer};
     if (m->a->hc && hc_build(m, err, len) != 0)
         return -1;
+    if (m->hd.block && hd_for_gpu(m, &m->gtok_md, err, len) != 0)
+        return -1;
     free(m->gblk_layers);
     m->gblk_layers = NULL;
     if (!moe && getenv("JANAS_GPU_REPACK") &&
@@ -1017,17 +1116,37 @@ int janas_m_gpu_token_asked(void)
     return asked;
 }
 
+/* JANAS_GPU_VERBOSE: why a pass asked of the GPU whole went elsewhere,
+   once for each reason (a forced reply that ran at 5 tokens/s said
+   nothing, 6 Dec 2026) */
+static int quiet_no(const char *why)
+{
+    static const char *said[8];
+    static int n_said;
+    if (!getenv("JANAS_GPU_VERBOSE"))
+        return -1;
+    for (int i = 0; i < n_said; i++)
+        if (said[i] == why)
+            return -1;
+    if (n_said < 8)
+        said[n_said++] = why;
+    fprintf(stderr, "janas: pass not whole on the GPU: %s\n", why);
+    return -1;
+}
+
 int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
                       int all, float *logits)
 {
-    if (m->gtok_state < 0 || m->a->ds4 || m->a->ink)
+    if (m->gtok_state < 0)
+        return quiet_no("it failed or was refused before");
+    if (m->a->ds4 || m->a->ink)
         return -1;
     /* a picture whose tokens attend both ways: the CPU's attention */
     if (m->cur->n_media && janas_m_media_both(m, pos, n))
         return -1;
     /* a block the tuner gave the CPU alone */
     if (m->prompt_cpu)
-        return -1;
+        return quiet_no("the tuner gave the block to the CPU alone");
     /* JANAS_GPU_TOKEN=1: tokens, and blocks with JANAS_GPU_BLOCK=1. With the
        fast prompt a prompt's blocks (from JANAS_GPU_FAST_N tokens) come
        here by themselves, JANAS_GPU_BLOCK=0 aside: the whole block in one
@@ -1074,18 +1193,18 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
                 !janas_gpu_shares_host(m->gpu) && !m->lp_cpu &&
                 !(n > 1 && m->prompts_off_gpu);
     if (!prompt && !short_pass && !whole && !(tok && (n == 1 || blocks > 0)))
-        return -1;
+        return quiet_no("not asked for (JANAS_GPU_TOKEN=1 asks for tokens)");
     /* a recurrent model: the GPU replays first what forward() asks (the
        m->cur->replay tokens of the last call that were kept, at most
        JANAS_GPU_TOK_MAX_REPLAY) and logs a block short enough to be taken
        back, as the CPU's path does, in the same log */
     if (m->a->rec && m->cur->replay > JANAS_GPU_TOK_MAX_REPLAY)
-        return -1;
+        return quiet_no("more tokens to replay than the GPU logs");
     const char *why = not_for_gpu(m);
     if (why) {
         /* the arena may reach the GPU later: wait for it, say nothing */
         if (m->gtok_state == 0 && m->arena_gpu == 0 && m->gpu && !m->gpu_off)
-            return -1;
+            return quiet_no("the weights not on the GPU yet");
         /* asked for, not by itself; or JANAS_GPU_VERBOSE */
         if (m->gtok_state == 0 && (tok || getenv("JANAS_GPU_VERBOSE")))
             fprintf(stderr, "janas: no whole token on the GPU: %s\n", why);
@@ -1178,6 +1297,8 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
         m->gtok_runs[n == 1 ? 0 : n <= 16 ? 1 : 2]++;
         /* qwen4exp: the indexer's keys of the piece's positions, from each
            attention layer's input the GPU kept */
+        if (ix_piece(m, pos + j, k, 1) != 0)
+            return -2; /* the GPU's state is past the host's */
         for (uint32_t l = 0; m->gtok_att_in && l < m->n_layer; l++)
             if (!m->layers[l].rec)
                 janas_m_qsa_keys(m, &m->layers[l],
@@ -1185,6 +1306,8 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
                                                       JANAS_GPU_TOK_BLOCK *
                                                       m->d_model,
                                  k, pos + j);
+        if (ix_piece(m, pos + j, k, 0) != 0)
+            return -2;
     }
     if (m->hc_n)
         m->ng_hi = pos + n;
