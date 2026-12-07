@@ -21,7 +21,7 @@ tar xf janas-linux-x86_64.tar.gz && cd janas
 
 **Or on Windows** 10 (1903 or later) and 11, x86-64: download [janas-windows-x86_64.zip](https://github.com/prabanta-dev/janas/releases/latest/download/janas-windows-x86_64.zip), unpack it, and in a terminal in its `janas` folder run `.\janas-chat`. Its figures there: [below](#on-windows). On 64-bit ARM (Snapdragon X and the other Copilot+ PCs): [janas-windows-aarch64.zip](https://github.com/prabanta-dev/janas/releases/latest/download/janas-windows-aarch64.zip), tested on GitHub's Windows on ARM machines.
 
-**Or on macOS** 14 and later on Apple Silicon, the CPU alone for now (Apple's GPU through Metal comes later): [janas-macos-arm64.tar.gz](https://github.com/prabanta-dev/janas/releases/latest/download/janas-macos-arm64.tar.gz), built and tested on GitHub's Macs. The programs are not signed by Apple yet: after unpacking, `xattr -dr com.apple.quarantine janas` in a terminal lets them start (or System Settings, Privacy & Security, *Open Anyway*), then `cd janas && ./janas-chat`.
+**Or on macOS** 14 and later on Apple Silicon, with Apple's GPU through Metal: [janas-macos-arm64.tar.gz](https://github.com/prabanta-dev/janas/releases/latest/download/janas-macos-arm64.tar.gz), built and tested on GitHub's Macs. The programs are not signed by Apple yet: after unpacking, `xattr -dr com.apple.quarantine janas` in a terminal lets them start (or System Settings, Privacy & Security, *Open Anyway*), then `cd janas && ./janas-chat`.
 
 The models come already converted from [Hugging Face](https://huggingface.co/prabanta-dev); building from the sources: [Getting started](#getting-started).
 
