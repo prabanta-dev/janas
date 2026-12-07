@@ -32,6 +32,9 @@ jobs:
       - name: Build
         run: bash ./build.sh release build
 
+      - name: The suite
+        run: bash ./build.sh release test 2>&1 | tail -25
+
       - name: gpu_check through vk_metal
         run: JANAS_GPU=1 JANAS_GPU_VERBOSE=1 timeout 1500 bin/arm64-darwin/gpu_check 2>&1 | tail -60
 
@@ -103,6 +106,14 @@ jobs:
           screencapture -x brebus-window.png; echo "screenshot: $?"
           ps -ax -o pid,etime,command | grep -i "[b]rebus" | head
           mkdir -p shots && cp brebus-window.png shots/ 2>/dev/null
+          # a reply through the model Brebus loaded (its janas-server, the
+          # GPU on Metal), then the window again
+          curl -s -m 300 http://127.0.0.1:41415/v1/chat/completions \
+            -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Name three rivers of Italy, one line each."}],"max_tokens":200,"reasoning_effort":"none"}' \
+            | python3 -c "import json,sys; r=json.load(sys.stdin); print(r['choices'][0]['message']['content']); print(r.get('usage'))"
+          curl -s -m 10 http://127.0.0.1:41415/janas/status | head -c 1500; echo
+          screencapture -x shots/brebus-window-2.png
           ls ~/Library/Logs 2>/dev/null | head
 
       - name: The screenshots
