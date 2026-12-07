@@ -159,7 +159,8 @@ static int scan(const char *path, const struct stat *st, int kind,
     (void)ftw;
     size_t n = strlen(path);
     if (kind != FTW_F || n < 3 || strstr(path, "third_party") ||
-        (strcmp(path + n - 2, ".c") && strcmp(path + n - 2, ".h")) ||
+        (strcmp(path + n - 2, ".c") && strcmp(path + n - 2, ".h") &&
+         strcmp(path + n - 2, ".m")) || /* Objective-C: macOS's */
         strstr(path, "env_names.c"))
         return 0;
     FILE *f = fopen(path, "r");
