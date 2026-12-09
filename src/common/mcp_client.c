@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include "common/cache_dir.h"
 #include "common/mcp_config.h"
 #include "common/mcp_oauth.h"
 
@@ -389,24 +390,14 @@ static int32_t list_tools(struct janas_mcp *m)
     return JANAS_MCP_OK; /* enough pages: the rest is let go */
 }
 
-/* ~/.cache/janas/mcp/<name>.log, the directories made on the way. */
+/* mcp/<name>.log in the cache's directory (common/cache_dir.h), the
+   directories made on the way. */
 static void log_path(struct janas_mcp *m)
 {
-    const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
     char dir[900];
     m->log[0] = 0;
-    if (xdg && *xdg)
-        snprintf(dir, sizeof(dir), "%s/janas", xdg);
-    else if (home && *home)
-        snprintf(dir, sizeof(dir), "%s/.cache/janas", home);
-    else
+    if (janas_cache_dir(dir, sizeof(dir), 1) != 0)
         return;
-    if (!xdg || !*xdg) {
-        char up[900];
-        snprintf(up, sizeof(up), "%s/.cache", home);
-        mkdir(up, 0700);
-    }
-    mkdir(dir, 0700);
     size_t l = strlen(dir);
     snprintf(dir + l, sizeof(dir) - l, "/mcp");
     mkdir(dir, 0700);

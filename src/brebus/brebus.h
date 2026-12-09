@@ -87,6 +87,9 @@ struct brebus {
     int n_users;
     void *mhd; /* the HTTP daemon */
     char models_dir[4096];
+    /* the cache's folder chosen in the settings, "" for Janas's default
+       (common/cache_dir.h); under mu */
+    char cache_dir[4096];
     char bin_dir[4096];  /* where brebus is: janas-server beside it */
     char data_dir[4096]; /* ~/.local/share/janas/brebus */
     char ws[4096];       /* the workspace (workspace.c), "" until chosen;
@@ -589,6 +592,12 @@ void brebus_update_status(struct brebus *b, struct janas_buf *out);
 int brebus_update_action(struct brebus *b, const char *body, size_t n,
                          struct janas_buf *out);
 int brebus_models_dir_set(struct brebus *b, const char *path, int save);
+/* server.c: the folder of Janas's cache chosen (settings.json's
+   _cache_dir; "" or NULL: the default), made if missing and given to every
+   program Brebus starts from then on as JANAS_CACHE_DIR: 0, or -1; the
+   folder in use and the one chosen, as fields of a JSON object */
+int brebus_cache_dir_set(struct brebus *b, const char *path, int save);
+void brebus_cache_dir_json(struct brebus *b, struct janas_buf *o);
 /* MCP Apps: a view of a server's tool, its page and the policy it is
    served with; 0, or -1 with why */
 /* tiles: Brebus's own address of OpenStreetMap's tiles (".../brebus/tile/"),

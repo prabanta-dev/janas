@@ -137,6 +137,12 @@ float janas_llm_model_miss_skip(const struct janas_llm_model *m);
  * *seconds is left at zero, for callers that timed a synchronous filling.
  */
 uint64_t janas_llm_model_warm(const struct janas_llm_model *m, double *seconds);
+
+/* Whether the expert cache has a slot for every expert, so that once it is
+   filled nothing is read from the disk; *held the bytes of its slots, *all
+   those every expert would take. Either pointer may be NULL. */
+int janas_llm_model_in_memory(const struct janas_llm_model *m, uint64_t *held,
+                              uint64_t *all);
 uint64_t janas_llm_model_warm_done(const struct janas_llm_model *m);
 
 /* True while the cache is still being filled in the background: what a pass

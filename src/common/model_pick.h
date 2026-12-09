@@ -59,7 +59,8 @@ const char *janas_model_pick_draft(const struct janas_model_pick *mp, char *buf,
    catalog names, beside it (none if it names none: a file that merely fits
    may be another model's - Qwen3-Coder-Next took Qwen3-Next-80B's, and
    drafted slower than from the conversation); otherwise the one
-   janas_llm_find_mtp finds beside it. The path in buf, or NULL. */
+   janas_llm_find_mtp finds beside it, and on stderr why a file beside it
+   was not taken. The path in buf, or NULL. */
 const char *janas_model_pick_mtp(const struct janas_model_pick *mp, char *buf,
                                  size_t len);
 

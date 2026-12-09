@@ -312,6 +312,7 @@ static enum MHD_Result handler(void *cls, struct MHD_Connection *conn,
                                          "/brebus/python/install",
                                          "/brebus/python/remove",
                                          "/brebus/autostart",
+                                         "/brebus/cache-dir",
                                          "/brebus/update"};
         for (size_t i = 0; i < sizeof NO / sizeof *NO; i++)
             if (!strcmp(url, NO[i]) &&
@@ -743,6 +744,21 @@ routes:
         janas_buf_printf(&o, "{\"ok\": %s, \"autostart\": %s}",
                          rc ? "false" : "true",
                          brebus_autostart_on() ? "true" : "false");
+        return json(conn, rc ? 400 : 200, &o);
+    }
+    if (post && !strcmp(url, "/brebus/cache-dir")) {
+        /* {"path": "..."}: the cache's folder; "" for the default */
+        char err[160];
+        struct janas_json_doc *d =
+            r->body.n ? janas_json_parse(r->body.p, r->body.n, err, sizeof err)
+                      : NULL;
+        const struct janas_json *v = d ? janas_json_root(d) : NULL;
+        const char *p = v ? janas_json_str(janas_json_get(v, "path")) : NULL;
+        int rc = d && p ? brebus_cache_dir_set(b, p, 1) : -1;
+        janas_json_free(d);
+        janas_buf_printf(&o, "{\"ok\": %s", rc ? "false" : "true");
+        brebus_cache_dir_json(b, &o);
+        janas_buf_puts(&o, "}");
         return json(conn, rc ? 400 : 200, &o);
     }
     if (get && !strcmp(url, "/brebus/update")) {

@@ -862,7 +862,12 @@ int32_t janas_llm_chat_prepare(janas_llm_chat *c, int32_t *done, int32_t *total)
     }
     int r = 0;
     if (c->prepared == 1) {
+        double t0 = janas_api_now();
+        uint32_t p0 = janas_llm_session_computed(c->s);
         r = janas_llm_session_prefill_step(c->s);
+        if (r >= 0 && janas_llm_session_computed(c->s) > p0)
+            janas_api_pf_note(c, janas_llm_session_computed(c->s) - p0,
+                              janas_api_now() - t0);
         if (r < 0) {
             janas_api_unprepare(c);
             return janas_api_fail(JANAS_LLM_EFAIL,

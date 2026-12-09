@@ -354,4 +354,9 @@ double janas_package_joules(void)
     return -1; /* not readable without a driver */
 }
 
+double janas_run_wait_seconds(void)
+{
+    return -1; /* not told */
+}
+
 #endif /* _WIN32 */

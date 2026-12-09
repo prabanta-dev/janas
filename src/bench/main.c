@@ -5,9 +5,10 @@
  * it: prefill and decoding speed for every configuration the engine can
  * use (thread counts, GPU), on the same text, and the choices the engine
  * makes from them. The measurements also fill the engine's tuning profile
- * (~/.cache/janas/), so the next start is tuned already.
+ * (~/.cache/janas/, or --cache-dir), so the next start is tuned already.
  *
- * Usage: janas-bench [<model>] [--models <dir>] [--mtp <file> | --no-mtp]
+ * Usage: janas-bench [<model>] [--models <dir>] [--cache-dir <dir>]
+ *                    [--mtp <file> | --no-mtp]
  *                    [--prompt <tokens>] [--gen <tokens>] [--ctx <tokens>]
  *                    [--cache <GiB>] [--reserve <GiB>]
  *                    [--rounds <n>] (default 3, alternating the order)
@@ -57,9 +58,11 @@
 #include <time.h>
 
 #include "share.h"
+#include "common/cache_dir.h"
 #include "common/devices.h"
 #include "common/env_names.h"
 #include "common/model_pick.h"
+#include "common/pool.h"
 #include "common/sysinfo.h"
 #include "llm/quant.h"
 #include "common/words.h"
@@ -168,20 +171,39 @@ static int measure(struct janas_llm_model *m, const int32_t *prompt,
     return 0;
 }
 
+/* A configuration's name in the table: its threads and devices. */
+static void config_name(char *name, size_t len, int th, int gp, int np, int al)
+{
+    snprintf(name, len, "%d threads%s", th,
+             al         ? ", CPU alone"
+             : gp && np ? " + GPU + NPU"
+             : gp       ? " + GPU"
+             : np       ? " + NPU"
+                        : "");
+}
+
 /* An ordinary request, nothing in it to copy from. */
 static const char *QUESTION =
     "Explain in plain words how bread is made at home, from the flour to "
     "the oven, for someone who has never baked.";
 
 /* A reply of n_gen tokens to QUESTION through the chat, drafts from the
-   MTP block, greedy or sampled as the chat samples (with a fixed seed):
-   its rate, and the drafts made and kept. */
-static int measure_chat(janas_llm *llm, uint32_t n_gen, int sampled,
+   MTP block, greedy, or sampled as the chat samples (with a fixed seed):
+   sampled with the parameters the chat resolves for this model (its own,
+   or Janas's), given here so that what runs is what the report says. Its
+   rate, and the drafts made and kept. */
+static int measure_chat(janas_llm *llm, uint32_t n_gen,
+                        const struct janas_llm_chat_params *sampled,
                         double *rate, uint64_t *drafted, uint64_t *accepted)
 {
     struct janas_llm_chat_params cp;
     janas_llm_chat_params_default(&cp);
-    if (!sampled)
+    if (sampled) {
+        cp.temperature = sampled->temperature;
+        cp.top_k = sampled->top_k;
+        cp.top_p = sampled->top_p;
+        cp.min_p = sampled->min_p;
+    } else
         cp.temperature = 0;
     cp.seed = 20260926;
     cp.speculate = 1;
@@ -214,14 +236,17 @@ int main(int argc, char **argv)
         (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
         fprintf(stderr,
                 "usage: janas-bench [<model>] [--models <dir>] "
-                "[--mtp <file> | --no-mtp] [--prompt <tokens>] "
-                "[--gen <tokens>] [--ctx <tokens>] [--cache <GiB>] "
-                "[--reserve <GiB>] [--rounds <n>] [--settle <seconds>] "
-                "[--no-npu] [--prompt-on <devices>] [--drafts-on <devices>] "
-                "[--reply-on <devices>] [--npu-int8] [--gpu-profile] "
-                "[--retune] [--share]\n"
+                "[--cache-dir <dir>] [--mtp <file> | --no-mtp] "
+                "[--prompt <tokens>] [--gen <tokens>] [--ctx <tokens>] "
+                "[--cache <GiB>] [--reserve <GiB>] [--rounds <n>] "
+                "[--settle <seconds>] [--no-npu] [--prompt-on <devices>] "
+                "[--drafts-on <devices>] [--reply-on <devices>] "
+                "[--npu-int8] [--gpu-profile] [--retune] [--share]\n"
                 "<model>: a .jns file, or a name of the models Janas knows "
                 "(downloaded if it is not there yet); none: the list\n"
+                "--cache-dir: where Janas keeps what it learns about this "
+                "machine and its models (default: JANAS_CACHE_DIR, or "
+                "~/.cache/janas)\n"
                 "<devices>: auto (default), cpu, gpu, npu, npu+gpu (both in "
                 "each pass), or a list apart by commas to choose from\n"
                 "--retune: the choices saved for this model left aside, "
@@ -245,7 +270,7 @@ int main(int argc, char **argv)
         "--gen",       "--ctx",      "--rounds",   "--cache",
         "--reserve",   "--settle",   "--no-npu",   "--prompt-on",
         "--drafts-on", "--reply-on", "--npu-int8", "--gpu-profile",
-        "--retune",    "--share"};
+        "--retune",    "--share",    "--cache-dir"};
     for (int i = 1; i < argc; i += 2) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         char why[200] = "";
@@ -297,8 +322,12 @@ int main(int argc, char **argv)
             p.mtp_path = v;
         else if (strcmp(a, "--models") == 0 && v)
             models = v;
-        else if (strcmp(a, "--prompt") == 0 || strcmp(a, "--gen") == 0 ||
-                 strcmp(a, "--ctx") == 0 || strcmp(a, "--rounds") == 0) {
+        else if (strcmp(a, "--cache-dir") == 0 && v) {
+            /* read when the model opens, and by the tuner */
+            if (janas_cache_dir_set(v) != 0)
+                snprintf(why, sizeof why, "not a directory's name");
+        } else if (strcmp(a, "--prompt") == 0 || strcmp(a, "--gen") == 0 ||
+                   strcmp(a, "--ctx") == 0 || strcmp(a, "--rounds") == 0) {
             if (janas_word_int(v, 1, UINT32_MAX, &x, why, sizeof why) == 0) {
                 if (a[2] == 'p')
                     n_prompt = (uint32_t)x;
@@ -442,8 +471,14 @@ int main(int argc, char **argv)
         return 1;
     }
     int has_mtp = janas_llm_model_has_mtp(m);
+    /* what the chat samples with on this model: its defaults are -1, "the
+       model's own", resolved from the model's file, or Janas's where it
+       says nothing (the report printed the -1s, issue #84) */
     struct janas_llm_chat_params cp;
-    janas_llm_chat_params_default(&cp);
+    if (janas_llm_sampling(llm, NULL, &cp) != JANAS_LLM_OK) {
+        out("cannot resolve the chat's sampling: %s\n", janas_llm_last_error());
+        return 1;
+    }
     out("test:    prompt %u tokens of prose%s, %u generated tokens, greedy",
         n_prompt,
         n_once >= (long)n_prompt ? " (not repeated)"
@@ -452,8 +487,9 @@ int main(int argc, char **argv)
     if (has_mtp)
         out(";\n         with MTP drafts: a chat reply of as many tokens, "
             "greedy and sampled\n         as the chat samples (temperature "
-            "%.2g, top-k %d, top-p %.2g), no reasoning",
-            cp.temperature, cp.top_k, cp.top_p);
+            "%.2g, top-k %d, top-p %.2g, min-p %.2g%s), no reasoning",
+            cp.temperature, cp.top_k, cp.top_p, cp.min_p,
+            cp.temperature > 0 ? "" : ": greedy too, as the model asks");
     out("\n\n");
 
     /* warm-up: the expert cache filled by the same work */
@@ -535,13 +571,25 @@ int main(int argc, char **argv)
         struct janas_expert_cache_stats s0, s1;
         janas_expert_cache_stats(janas_llm_model_cache(m), &s0);
         struct run r = {0};
+        /* JANAS_POOLTRACE=1: the thread pool's sites, configuration by
+           configuration, on stderr (the warm-ups left out) */
+        if (getenv("JANAS_POOLTRACE"))
+            janas_pool_trace_reset();
+        double tr0 = now();
         if (measure(m, prompt, n_prompt, n_gen, &r.prefill, &r.decode) != 0 ||
             (has_mtp && !al[c] &&
-             (measure_chat(llm, n_gen, 0, &r.mtp, &drafted, &accepted) != 0 ||
-              measure_chat(llm, n_gen, 1, &r.mtp_s, &drafted_s, &accepted_s) !=
-                  0))) {
+             (measure_chat(llm, n_gen, NULL, &r.mtp, &drafted, &accepted) !=
+                  0 ||
+              measure_chat(llm, n_gen, &cp, &r.mtp_s, &drafted_s,
+                           &accepted_s) != 0))) {
             out("generation failed\n");
             return 1;
+        }
+        if (getenv("JANAS_POOLTRACE")) {
+            char name[64], what[96];
+            config_name(name, sizeof(name), th[c], gp[c], np[c], al[c]);
+            snprintf(what, sizeof(what), "%s, round %d", name, k / nc + 1);
+            janas_pool_trace_report(what, now() - tr0);
         }
         janas_expert_cache_stats(janas_llm_model_cache(m), &s1);
         uint64_t req = s1.requests - s0.requests;
@@ -561,12 +609,7 @@ int main(int argc, char **argv)
         char name[64];
         if (!rows[c])
             continue;
-        snprintf(name, sizeof(name), "%d threads%s", th[c],
-                 al[c]            ? ", CPU alone"
-                 : gp[c] && np[c] ? " + GPU + NPU"
-                 : gp[c]          ? " + GPU"
-                 : np[c]          ? " + NPU"
-                                  : "");
+        config_name(name, sizeof(name), th[c], gp[c], np[c], al[c]);
         char mt[32] = "", ms[32] = "", dec[32] = "-";
         if (has_mtp && !al[c]) {
             snprintf(mt, sizeof(mt), "%.1f tok/s", r->mtp);

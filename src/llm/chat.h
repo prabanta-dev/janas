@@ -154,7 +154,7 @@ struct janas_llm {
        whether the GPU is given work is a thing that changes */
     uint64_t cache_bytes, reserve_bytes;
     int n_compute;
-    char arch[32], bits[192], warm[64];
+    char arch[32], bits[192], warm[256];
     char name[96];
     int32_t mode;
     int gpu_wanted;    /* the caller's say, on top of what the mode decides */
@@ -350,6 +350,23 @@ struct janas_llm_chat {
     int32_t n_disk, cap_disk;
     uint64_t disk_max, disk_bytes;
     char *disk_dir;
+    /* what the files may write in a calendar day, across every model
+       (keep-written.txt beside their directories), and whether the caller
+       set it; the seconds a file must spare to be written (api_keep_disk.c) */
+    uint64_t disk_day;
+    int disk_day_set;
+    double disk_min_s;
+    /* what was done on the disk since the caller last asked
+       (janas_llm_chat_keep_disk_note) */
+    struct disk_news {
+        int32_t written, unchanged, cheap, over_day, taken;
+        uint64_t written_bytes, taken_bytes, taken_tokens;
+        double taken_s, spared_s;
+    } disk_news;
+    /* the prompt's blocks of at least 64 tokens read so far: seconds and
+       tokens, what reading a conversation again would cost here */
+    double pf_seconds, pf_tokens;
+    double pf_prior; /* seconds a token, as a chat before measured them */
     uint32_t loaded; /* tokens the last conversation loaded had, before its
                         reply */
     float *top_lp;
@@ -552,6 +569,11 @@ struct janas_llm_saved *janas_api_disk_take(janas_llm_chat *c, int32_t i,
 void janas_api_disk_put(janas_llm_chat *c, const struct janas_llm_saved *sv,
                         int prefix);
 void janas_api_disk_close(janas_llm_chat *c);
+/* api_keep_disk.c: a block of n tokens of a prompt read in dt seconds,
+   noted for the cost of reading a conversation again; and that cost, for
+   n tokens (negative: nothing measured yet) */
+void janas_api_pf_note(janas_llm_chat *c, uint32_t n, double dt);
+double janas_api_pf_cost(const janas_llm_chat *c, uint32_t n);
 void janas_api_keep_free(janas_llm_chat *c);
 
 /* api_sampling.c: the model's recommended sampling read from its file;

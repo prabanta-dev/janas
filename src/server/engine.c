@@ -12,6 +12,7 @@
  * several replies (n, best_of) runs them one after the other on the same
  * prompt, which is then read once where the model can go back over it.
  */
+#include "common/pool.h"
 #include "common/sysinfo.h"
 #include "server.h"
 #include "llm/nucleus.h"
@@ -38,6 +39,7 @@ struct slot {
 };
 
 struct srv_engine {
+    double opened; /* when the model was opened, for JANAS_POOLTRACE */
     janas_llm *llm;
     janas_llm *emb;  /* the embedding model, or NULL */
     janas_llm *spec; /* Nucleus mode: the Specialist, or NULL */
@@ -70,6 +72,14 @@ struct srv_engine {
     int cal_asked, cal_retune, cal_stop;
     struct srv_calibration cal;
 };
+
+/* seconds, for JANAS_POOLTRACE's wall */
+static double srv_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
 
 struct srv_job *srv_job_new(void)
 {
@@ -677,6 +687,24 @@ static int32_t embed(struct srv_engine *e, struct srv_job *j)
     return rc;
 }
 
+/* What the kept conversations did on the disk, logged a line each: a
+   disk wears with what is written to it, and whoever runs the server
+   should know. */
+static void disk_log(janas_llm_chat *c)
+{
+    char b[1024];
+    int32_t n = 0;
+    if (!c || janas_llm_chat_keep_disk_note(c, b, sizeof(b), &n) != 0 || n <= 0)
+        return;
+    for (char *l = b, *nl; *l; l = nl) {
+        nl = strchr(l, '\n');
+        int k = nl ? (int)(nl - l) : (int)strlen(l);
+        nl = nl ? nl + 1 : l + k;
+        if (k > 0)
+            fprintf(stderr, "janas-server: %.*s\n", k, l);
+    }
+}
+
 static void run(struct srv_engine *e, struct srv_job *j)
 {
     int32_t rc = setup(e->chat, j);
@@ -724,6 +752,7 @@ static void run(struct srv_engine *e, struct srv_job *j)
                 k, cancelled ? ", cancelled" : "", kept, (double)kb / (1 << 20),
                 files, (double)fb / (1 << 20));
     }
+    disk_log(e->chat);
 }
 
 /* Where the jobs still waiting stand in the queue. Under e->mu. */
@@ -761,6 +790,7 @@ static void job_end(struct srv_engine *e, struct srv_job *j, int32_t rc, int k)
                 "generated in %d replies%s, beside other requests\n",
                 j->st.prompt_tokens, j->st.cached_tokens, j->completion_tokens,
                 k, cancelled ? ", cancelled" : "");
+    disk_log(e->chat);
     srv_job_release(j);
 }
 
@@ -1137,13 +1167,16 @@ struct srv_engine *srv_engine_start(const struct srv_config *cfg, char *err,
     static char mtp_found[4096];
     struct janas_llm_params lp = cfg->llm;
     lp.no_mtp = cfg->no_mtp; /* the block inside the model's file too */
-    if (!lp.mtp_path && !cfg->no_mtp &&
-        janas_llm_find_mtp(cfg->model_path, mtp_found, sizeof(mtp_found)) ==
-            JANAS_LLM_OK) {
+    int32_t frc =
+        lp.mtp_path || cfg->no_mtp
+            ? JANAS_LLM_EOPEN
+            : janas_llm_find_mtp(cfg->model_path, mtp_found, sizeof(mtp_found));
+    if (frc == JANAS_LLM_OK) {
         lp.mtp_path = mtp_found;
         fprintf(stderr, "janas-server: multi-token prediction from %s\n",
                 mtp_found);
-    }
+    } else if (frc == JANAS_LLM_EMODEL) /* a file beside it not taken */
+        fprintf(stderr, "janas-server: %s\n", janas_llm_last_error());
     if (janas_llm_open(cfg->model_path, &lp, &e->llm) != JANAS_LLM_OK ||
         janas_llm_chat_create(e->llm, NULL, &e->chat) != JANAS_LLM_OK) {
         snprintf(err, err_len, "%s", janas_llm_last_error());
@@ -1151,10 +1184,14 @@ struct srv_engine *srv_engine_start(const struct srv_config *cfg, char *err,
         free(e);
         return NULL;
     }
+    e->opened = srv_now();
     if (janas_llm_chat_keep(e->chat, cfg->keep, cfg->keep_bytes) !=
             JANAS_LLM_OK ||
         (cfg->keep > 0 &&
-         janas_llm_chat_keep_disk(e->chat, cfg->keep_disk) != JANAS_LLM_OK)) {
+         janas_llm_chat_keep_disk(e->chat, cfg->keep_disk) != JANAS_LLM_OK) ||
+        (cfg->keep_day != UINT64_MAX &&
+         janas_llm_chat_keep_disk_day(e->chat, cfg->keep_day) !=
+             JANAS_LLM_OK)) {
         snprintf(err, err_len, "%s", janas_llm_last_error());
         janas_llm_chat_destroy(e->chat);
         janas_llm_close(e->llm);
@@ -1377,8 +1414,19 @@ void srv_engine_stop(struct srv_engine *e)
         srv_job_release(j);
         j = nx;
     }
+    /* JANAS_POOLTRACE=1: the thread pool's sites over the server's life,
+       on stderr, before the model closes (its pools hold the time between
+       runs); the engine's thread has stopped */
+    if (getenv("JANAS_POOLTRACE"))
+        janas_pool_trace_report("janas-server, from the model's opening",
+                                srv_now() - e->opened);
     for (int i = 1; i < MAX_SLOTS; i++)
         janas_llm_chat_destroy(e->par[i]);
+    /* what is worth keeping for the next start written, and logged */
+    if (e->chat) {
+        janas_llm_chat_keep_disk_flush(e->chat);
+        disk_log(e->chat);
+    }
     janas_llm_chat_destroy(e->chat);
     janas_llm_close(e->llm);
     janas_llm_close(e->spec); /* after the model: its chat holds one here */

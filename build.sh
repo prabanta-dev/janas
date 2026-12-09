@@ -830,8 +830,10 @@ if [ "$VARIANT" = release ]; then
         # what the services share (src/services/common/): theirs only
         */services_*.o) ;;
         # the JSON reader and the strict reading of words, the sockets and
-        # the programs started, what Windows lacks of POSIX: both
+        # the programs started, the cache's directory, what Windows lacks of
+        # POSIX: both
         */llm_json.o | */common_words.o | */common_sock.o | */common_proc.o | \
+            */common_cache_dir.o | \
             */common_proc_win.o | */common_win_compat.o | */common_win_posix.o | \
             */common_mac_posix.o)
             mcp_objs+=("$o") llm_objs+=("$o") ;;

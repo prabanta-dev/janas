@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/cache_dir.h"
 #include "janas/llm.h"
 #include "llm/json.h"
 #include "score.h"
@@ -80,6 +81,9 @@ static void usage(void)
             "file: none)\n"
             "  --temp <t>  --top-k <k>  --top-p <p>  --max <tokens>\n"
             "                   sampling (default 0.7, 50, 0.95, 512)\n"
+            "  --cache-dir <dir>  where Janas keeps what it learns about this\n"
+            "                   machine and its models (default:\n"
+            "                   JANAS_CACHE_DIR, or ~/.cache/janas)\n"
             "  --quiet          no progress on the standard error\n");
 }
 
@@ -494,7 +498,15 @@ int main(int argc, char **argv)
             o.max = atoi(v);
         else if (TAKES("--molecules"))
             o.molecules = v;
-        else if (!strcmp(a, "--strict"))
+        else if (TAKES("--cache-dir")) {
+            if (janas_cache_dir_set(v) != 0) {
+                fprintf(stderr,
+                        "janas-nsm: --cache-dir: %s is not a "
+                        "directory's name\n",
+                        v);
+                return 2;
+            }
+        } else if (!strcmp(a, "--strict"))
             o.strict = 1;
         else if (!strcmp(a, "--quiet"))
             o.quiet = 1;

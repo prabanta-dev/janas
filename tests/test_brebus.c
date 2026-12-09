@@ -239,6 +239,24 @@ int main(void)
           "a model that is not there: %d %s", st, o.p);
     st = ask("POST", "/brebus/server/start", "{}", own, &o);
     CHECK(st == 400, "no model named: %d", st);
+    /* the cache's folder: one chosen, made, said in the machine's answer;
+       a relative one refused; empty, the default again */
+    char cdir[4400], cbody[4500];
+    struct stat cst;
+    snprintf(cdir, sizeof cdir, "%s/cache/chosen", dir);
+    snprintf(cbody, sizeof cbody, "{\"path\": \"%s\"}", cdir);
+    st = ask("POST", "/brebus/cache-dir", cbody, own, &o);
+    CHECK(st == 200 && strstr(o.p, "/cache/chosen\", \"cache_dir_set\": \"") &&
+              stat(cdir, &cst) == 0 && S_ISDIR(cst.st_mode),
+          "the cache's folder chosen: %d %s", st, o.p);
+    st = ask("GET", "/brebus/machine", NULL, NULL, &o);
+    CHECK(st == 200 && strstr(o.p, "/cache/chosen\"}"),
+          "the cache's folder in the machine's answer: %d %s", st, o.p);
+    st = ask("POST", "/brebus/cache-dir", "{\"path\": \"relative\"}", own, &o);
+    CHECK(st == 400, "a relative cache's folder taken: %d %s", st, o.p);
+    st = ask("POST", "/brebus/cache-dir", "{\"path\": \"\"}", own, &o);
+    CHECK(st == 200 && strstr(o.p, "\"cache_dir_set\": \"\"}"),
+          "the cache's folder back to the default: %d %s", st, o.p);
     st = ask("GET", "/brebus/server", NULL, NULL, &o);
     CHECK(st == 200 && strstr(o.p, "\"running\": false"), "server: %d %s", st,
           o.p);

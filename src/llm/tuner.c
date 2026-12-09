@@ -15,6 +15,12 @@
 #define WARM_PASSES 1 /* first pass of a class per session: not measured */
 #define MARGIN 0.97   /* an alternative must beat the default by 3% */
 #define TRIES 3       /* measurements of each candidate before choosing */
+/* a try this many times slower than the median of the class's last tries
+   on the same devices is dropped (outlier); a saved choice whose first
+   STALE_PASSES passes all cost this many times more or less than when it
+   was saved is measured again (check_saved) */
+#define OUTLIER 3.0
+#define STALE_PASSES 3
 
 /* JANAS_TUNE_TRACE=1: the threads settled, every try of an alternative
    after that (against the choice's mean) and the threads moved, on
@@ -238,8 +244,20 @@ int janas_tuner_best(const struct janas_tuner *t, int cls)
 {
     /* the fastest, but candidates within MARGIN of it are level -
        measurements are noisy - and among them the devices that draw the
-       least power, then the default, then the fastest (4 Dec 2026: the
-       best performance, the NPU or GPU where they only match the CPU).
+       least power, then the threads that use the least of the CPU's weaker
+       resources (janas_tune_cand.weight), then the default, then the
+       fastest (4 Dec 2026: the best performance, the NPU or GPU where they
+       only match the CPU). The threads: a sibling thread shares its core,
+       an efficiency core is slower and shares a cache, and both draw
+       power; on the development laptop (Core Ultra 9 185H, 6 performance
+       cores with siblings, 8 efficiency cores) Qwen3.6-35B-A3B's passes of
+       2-16 and 17-63 tokens chose 14 threads (25.2 and 14.2 ms a token)
+       where 6 measured about the same, and on the 6 performance cores one
+       thread each against two wrote 10.9-11.1 tokens/s against 10.1-11.0
+       and verified 2 tokens in 124-132 ms against 137-172 (9 Dec 2026); a
+       Ryzen 7 4800H's verifications went to its 16 threads where 8 were
+       faster. So more threads, or weaker ones, are kept only when they
+       beat the lighter candidate by the margin.
        The default's mean counts from its first measurement: waiting for
        all its tries let any alternative tried three times win, even a
        slower one - Qwen3.5-2B's blocks went to 20 threads (3.68 ms a
@@ -261,8 +279,10 @@ int janas_tuner_best(const struct janas_tuner *t, int cls)
             best = i;
             continue;
         }
-        int a = thirst(&t->cand[i]), b = thirst(&t->cand[best]);
+        int a = thirst(&t->cand[i]), b = thirst(&t->cand[best]),
+            wa = t->cand[i].weight, wb = t->cand[best].weight;
         if (a != b                        ? a < b
+            : wa != wb                    ? wa < wb
             : (i == def) != (best == def) ? i == def
                                           : k->cost[i] < k->cost[best])
             best = i;
@@ -469,10 +489,11 @@ int janas_tuner_pick(struct janas_tuner *t, int cls)
     return janas_tuner_best(t, cls);
 }
 
-int janas_tuner_chosen(const struct janas_tuner *t, int cls)
+/* whether the class has made its choice, a forced candidate apart */
+static int made(const struct janas_tuner *t, int cls)
 {
     const struct janas_tune_state *k = &t->cls[cls];
-    if (t->fixed || t->forced >= 0)
+    if (t->fixed)
         return 1;
     if (!k->threads || k->pend >= 0)
         return 0;
@@ -480,6 +501,11 @@ int janas_tuner_chosen(const struct janas_tuner *t, int cls)
         if (usable(t, cls, i) && k->tried[i] < TRIES)
             return 0;
     return 1;
+}
+
+int janas_tuner_chosen(const struct janas_tuner *t, int cls)
+{
+    return t->forced >= 0 || made(t, cls);
 }
 
 double janas_tuner_without_gpu(const struct janas_tuner *t, int cls)
@@ -560,6 +586,148 @@ static void record_pass(struct janas_tuner *t, int cls, int cand,
     t->cls[cls].tried[cand]++;
 }
 
+/*
+ * A try that ran while something else held the machine. The engine also
+ * asks the system whether the cores were busy (janas_tuner_busy, from
+ * model.c), but not every system tells, and a burst shorter than a pass's
+ * sampling slips through: a try more than OUTLIER times slower than the
+ * median of the class's last tries on the same devices is dropped too, and
+ * made again later. Not for blocks, whose cost grows with their depth in
+ * the context (three times 2,048 tokens on) and whose tries are measured
+ * against a reference around them instead (record_between). A candidate
+ * that is that slow every time is kept after JANAS_TUNE_DROPS drops: what
+ * it measures is then what it does. Issue #84: a calibration on a busy Ryzen
+ * AI 7 H 350 saved a single token at 748.8 ms where it took 77.5.
+ */
+static int outlier(struct janas_tuner *t, int cls, int cand, double sec)
+{
+    struct janas_tune_state *k = &t->cls[cls];
+    if (cls == 2 || k->dropped[cand] >= JANAS_TUNE_DROPS)
+        return 0;
+    uint8_t d = (uint8_t)devices_of(&t->cand[cand]);
+    double v[JANAS_TUNE_HIST];
+    int n = 0,
+        m = k->n_seen < JANAS_TUNE_HIST ? (int)k->n_seen : JANAS_TUNE_HIST;
+    for (int i = 0; i < m; i++)
+        if (k->seen_dev[i] == d) {
+            int j = n++;
+            for (; j > 0 && v[j - 1] > k->seen[i]; j--)
+                v[j] = v[j - 1];
+            v[j] = k->seen[i];
+        }
+    if (n < 2)
+        return 0;
+    double med = n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    if (sec <= OUTLIER * med)
+        return 0;
+    k->dropped[cand]++;
+    if (tracing())
+        fprintf(stderr,
+                "tune class %d pass %u: try %d threads%s dropped, %.2f ms "
+                "against a median of %.2f\n",
+                cls, k->passes, t->cand[cand].threads,
+                janas_tune_devices(&t->cand[cand]), 1e3 * sec, 1e3 * med);
+    return 1;
+}
+
+/* a try counted, for the median of the next ones */
+static void seen_add(struct janas_tuner *t, int cls, int cand, double sec)
+{
+    struct janas_tune_state *k = &t->cls[cls];
+    int h = (int)(k->n_seen++ % JANAS_TUNE_HIST);
+    k->seen[h] = sec;
+    k->seen_dev[h] = (uint8_t)devices_of(&t->cand[cand]);
+}
+
+/* A class measured from the start, its default and warm devices kept */
+static void reset_class(struct janas_tuner *t, int cls)
+{
+    struct janas_tune_state *k = &t->cls[cls];
+    int def = k->def;
+    unsigned warm = k->warm;
+    uint32_t passes = k->passes;
+    memset(k, 0, sizeof(*k));
+    k->def = def;
+    k->warm = warm;
+    k->passes = passes;
+    k->alone = k->dev = -1;
+    k->ref = k->pend = -1;
+}
+
+/*
+ * A choice loaded from the file, checked on the first STALE_PASSES passes
+ * that run it: if every one of them costs more than OUTLIER times less or
+ * more than it did when saved, the saved figures were measured on another
+ * machine than this one is now - most likely a busy one (issue #84, a
+ * single token saved at 9.4 times what it took) - and the class is
+ * measured again, at once, instead of keeping them for good. Blocks only
+ * when they now cost less: their cost grows with the depth in the context
+ * and the first blocks of a session wait for a cold cache, which a saved
+ * mean does not have. Passes on a busy machine are not checks
+ * (janas_tuner_busy). Returns 1 when the class starts over.
+ */
+static int check_saved(struct janas_tuner *t, int cls, int cand, double sec)
+{
+    struct janas_tune_state *k = &t->cls[cls];
+    if (!janas_tuner_chosen(t, cls)) {
+        k->verify = 0; /* still exploring: measured anyway */
+        return 0;
+    }
+    int b = janas_tuner_best(t, cls);
+    if (cand != b || k->cost[b] <= 0)
+        return 0;
+    if (k->saved <= 0)
+        k->saved = k->cost[b];
+    double r = sec / k->saved;
+    k->off += r < 1 / OUTLIER || (cls != 2 && r > OUTLIER);
+    if (--k->verify > 0 || k->off < STALE_PASSES)
+        return 0;
+    if (tracing())
+        fprintf(stderr,
+                "tune class %d pass %u: the saved choice, %d threads%s, "
+                "saved at %.2f ms a token, now %.2f: measured again\n",
+                cls, k->passes, t->cand[b].threads,
+                janas_tune_devices(&t->cand[b]), 1e3 * k->saved, 1e3 * sec);
+    reset_class(t, cls);
+    return 1;
+}
+
+int janas_tuner_measuring(const struct janas_tuner *t, int cls)
+{
+    /* forced passes too (janas-bench's rows): they are measured all the
+       same, and give the costs the choice is made from */
+    if (cls < 0 || cls >= JANAS_TUNE_CLASSES || t->fixed)
+        return 0;
+    return t->cls[cls].verify > 0 || !made(t, cls);
+}
+
+int janas_tuner_busy(struct janas_tuner *t, int cls, int cand)
+{
+    struct janas_tune_state *k = &t->cls[cls];
+    if (t->fixed || k->passes <= WARM_PASSES)
+        return 0; /* recorded as it is: not measured */
+    if (t->forced < 0) {
+        /* the pass ran: its devices are warm, whether it counts or not */
+        if (!(k->warm & dev_bit(&t->cand[cand]))) {
+            k->warm |= dev_bit(&t->cand[cand]);
+            return 1;
+        }
+        if (made(t, cls))
+            return k->verify > 0; /* a check waits for a free machine */
+    } else if (made(t, cls))
+        return 0;
+    if (k->dropped[cand] >= JANAS_TUNE_DROPS)
+        return 0;
+    k->dropped[cand]++;
+    if (tracing())
+        fprintf(stderr,
+                "tune class %d pass %u: try %d threads%s dropped, the "
+                "machine was busy\n",
+                cls, k->passes, t->cand[cand].threads,
+                janas_tune_devices(&t->cand[cand]));
+    return 1;
+}
+
 void janas_tuner_record_at(struct janas_tuner *t, int cls, int cand,
                            double sec_per_token, uint32_t pos)
 {
@@ -570,41 +738,26 @@ void janas_tuner_record_at(struct janas_tuner *t, int cls, int cand,
         t->cls[cls].warm |= dev_bit(&t->cand[cand]);
         return;
     }
+    if (t->forced < 0 && t->cls[cls].verify > 0 &&
+        check_saved(t, cls, cand, sec_per_token))
+        return;
     if (between(t, cls)) {
         record_between(t, cls, cand, sec_per_token, pos);
         return;
     }
     /* the other kinds of pass, while exploring: a device's first pass is
-       not counted either (the blocks' at the verdict, record_between) */
-    if (t->trying && t->forced < 0 && cold(t, cls, cand))
+       not counted either (the blocks' at the verdict, record_between), nor
+       a try far slower than the others (outlier) */
+    if (t->trying && t->forced < 0 &&
+        (cold(t, cls, cand) || outlier(t, cls, cand, sec_per_token)))
         return;
+    if (t->trying)
+        seen_add(t, cls, cand, sec_per_token);
     record_pass(t, cls, cand, sec_per_token);
 }
 
-int janas_cache_dir(char *path, size_t len, int create)
-{
-    const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-    int n = xdg && *xdg ? snprintf(path, len, "%s/janas", xdg)
-            : home      ? snprintf(path, len, "%s/.cache/janas", home)
-                        : -1;
-    if (n < 0 || (size_t)n + 32 > len)
-        return -1;
-    if (create) {
-        /* every level that is missing, not only the last two: a cache
-           home given by XDG_CACHE_HOME need not exist yet */
-        for (char *c = path + 1; *c; c++)
-            if (*c == '/') {
-                *c = 0;
-                mkdir(path, 0755);
-                *c = '/';
-            }
-        if (mkdir(path, 0755) != 0 && errno != EEXIST)
-            return -1;
-    }
-    return 0;
-}
-
-/* ~/.cache/janas/tuning.txt (XDG_CACHE_HOME honoured), created if needed. */
+/* tuning.txt in the cache's directory (common/cache_dir.h), made if
+   needed. */
 static int tuning_path(char *path, size_t len, int create)
 {
     if (janas_cache_dir(path, len, create) != 0)
@@ -628,6 +781,7 @@ void janas_tuner_load(struct janas_tuner *t, const char *key)
     if (!f)
         return;
     size_t kl = strlen(key);
+    int loaded = 0;
     while (fgets(line, sizeof(line), f)) {
         int cls, cand;
         double cost;
@@ -640,8 +794,16 @@ void janas_tuner_load(struct janas_tuner *t, const char *key)
             continue;
         t->cls[cls].cost[cand] = cost;
         t->cls[cls].tried[cand] = tries;
+        loaded |= 1 << cls;
     }
     fclose(f);
+    /* each class's choice checked on its first passes (check_saved) */
+    for (int k = 0; k < JANAS_TUNE_CLASSES; k++)
+        if (loaded >> k & 1) {
+            t->cls[k].verify = STALE_PASSES;
+            t->cls[k].off = 0;
+            t->cls[k].saved = 0;
+        }
     /* the threads settled: a line of their own, candidate -1; whether the
        CPU reads blocks alone, candidate -2 */
     if (!(f = fopen(path, "r")))

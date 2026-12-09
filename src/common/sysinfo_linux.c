@@ -405,4 +405,34 @@ double janas_package_joules(void)
     return ((double)uj + (double)atomic_load(&wraps) * (double)range) * 1e-6;
 }
 
+double janas_run_wait_seconds(void)
+{
+    /* /proc/self/task/<tid>/schedstat: time on a processor, time waiting
+       on a run queue (ns), slices */
+    DIR *d = opendir("/proc/self/task");
+    if (!d)
+        return -1;
+    double sum = 0;
+    int any = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9')
+            continue;
+        char path[96];
+        snprintf(path, sizeof(path), "/proc/self/task/%.40s/schedstat",
+                 e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f)
+            continue;
+        unsigned long long run, wait;
+        if (fscanf(f, "%llu %llu", &run, &wait) == 2) {
+            sum += (double)wait * 1e-9;
+            any = 1;
+        }
+        fclose(f);
+    }
+    closedir(d);
+    return any ? sum : -1;
+}
+
 #endif /* __linux__ */

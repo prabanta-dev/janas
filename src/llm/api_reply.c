@@ -167,8 +167,11 @@ static int read_input(janas_llm_chat *c)
     int r = janas_llm_session_prefill_step(c->s);
     c->input_cpu += cpu_now() - c0;
     uint32_t p1 = janas_llm_session_computed(c->s);
-    if (r >= 0 && p1 > p0)
-        eta_note(c, p0, p1 - p0, janas_api_now() - t0);
+    if (r >= 0 && p1 > p0) {
+        double dt = janas_api_now() - t0;
+        eta_note(c, p0, p1 - p0, dt);
+        janas_api_pf_note(c, p1 - p0, dt);
+    }
     if (r == 0 && c->keep_prompt) {
         c->keep_prompt = 0;
         janas_api_keep_prompt(c); /* read already: only kept */

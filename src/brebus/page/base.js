@@ -224,6 +224,7 @@ async function load() {
     pyState = await r.json();
     await readTools(); load();
   };
+  cacheShow(m);
   $("#autost").onchange = async (e) => {
     const r = await fetch("/brebus/autostart", {method: "POST", body: JSON.stringify({on: e.target.checked})});
     const j = await r.json();

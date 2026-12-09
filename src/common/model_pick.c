@@ -356,5 +356,11 @@ const char *janas_model_pick_mtp(const struct janas_model_pick *cm, char *buf,
         snprintf(buf, len, "%s/%s", cm->dir, cm->entry->extra_out);
         return is_file(buf) ? buf : NULL;
     }
-    return janas_llm_find_mtp(cm->path, buf, len) == JANAS_LLM_OK ? buf : NULL;
+    int32_t rc = janas_llm_find_mtp(cm->path, buf, len);
+    /* a file beside the model not taken: why, once (the chat looks twice
+       when it calibrates) */
+    static int said;
+    if (rc == JANAS_LLM_EMODEL && !said++)
+        fprintf(stderr, "%s\n", janas_llm_last_error());
+    return rc == JANAS_LLM_OK ? buf : NULL;
 }

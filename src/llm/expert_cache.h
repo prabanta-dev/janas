@@ -136,7 +136,9 @@ int janas_expert_cache_warm(struct janas_expert_cache *c,
  * for it: the most used experts are read first, in batches, and a request
  * from the caller is served between two of them. It stops on its own when
  * the cache has no empty slot left, so it never evicts anything. counts is
- * copied. Returns 0, or -1 if it cannot start.
+ * copied, and may be NULL (no profile). Where the cache has a slot for every
+ * expert, the experts without a count follow, in the file's order, so that
+ * all of them end up in memory. Returns 0, or -1 if it cannot start.
  */
 int janas_expert_cache_warm_background(struct janas_expert_cache *c,
                                        const uint32_t *counts);
@@ -151,6 +153,12 @@ int janas_expert_cache_warm_background(struct janas_expert_cache *c,
  * ends below total and stays there.
  */
 int janas_expert_cache_warming(const struct janas_expert_cache *c);
+
+/* Whether the cache has a slot for every expert (those of an MTP block with
+   slots apart included); *held the bytes of its slots, *all those every
+   expert would take at its level. Either pointer may be NULL. */
+int janas_expert_cache_holds_all(const struct janas_expert_cache *c,
+                                 uint64_t *held, uint64_t *all);
 
 /* Experts loaded by the background filling so far, and how many it means
    to load (0 and 0 when none was started). */

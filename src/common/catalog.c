@@ -239,16 +239,17 @@ const struct janas_model_entry janas_catalog[] = {
      .extra = JANAS_EXTRA_BLOCK,
      .extra_src = "mtp-Qwen4-35B-A3B-Q8_0.gguf",
      .extra_src_sha =
-         "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4",
+         "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
      .extra_out = "qwen4-35b-a3b-gq4km-mtp-q8.jns",
      .extra_sha =
-         "801834aa4a9c0cf5b069cf484007f4c2e2dc8828d8e4e09ac9cd926fe04fb69d",
+         "03a192fc68b4f222f50a3fe57b1835b94953f7fe51978946a4d3dcb16b55bf11",
      .ram_gb = 32},
     /* Apache 2.0. Converted on 5 December 2026 from ggml-org's first
        Q4_K_M, a single file of 36.0 GB quantized with an importance matrix
        (SHA-256 064e8f1c...), which their repository no longer has:
        published converted only, so --from-gguf has no file to start
-       from */
+       from. The MTP blocks of both: from Qwen's updated block (7 Dec 2026,
+       ggml-org's mtp-Qwen4-35B-A3B-Q8_0.gguf 26cf4dec...), issue #87 */
     {.name = "qwen4-35b-a3b-imatrix",
      .what = "Qwen4-35B-A3B, ggml-org's first Q4_K_M, with an importance "
              "matrix, and its MTP block",
@@ -261,10 +262,10 @@ const struct janas_model_entry janas_catalog[] = {
      .extra = JANAS_EXTRA_BLOCK,
      .extra_src = "mtp-Qwen4-35B-A3B-Q8_0.gguf",
      .extra_src_sha =
-         "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4",
+         "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
      .extra_out = "qwen4-35b-a3b-q4km-mtp-q8.jns",
      .extra_sha =
-         "426ae19d11d4733131e8703c59de068f81bbc65d7750b0afd267586f1b6c7753",
+         "45eb35bbe3db136c40c9394421711f5ebcc8f975909b971668c0650ff637cf74",
      .ram_gb = 32},
     {.name = "qwen3-30b-a3b",
      .what = "Qwen3-30B-A3B, mixture of experts",

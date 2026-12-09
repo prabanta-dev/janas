@@ -26,7 +26,7 @@ static void str(struct janas_buf *o, const char *s)
     janas_json_write_str(o, s, strlen(s));
 }
 
-static void machine(struct janas_buf *o)
+static void machine(struct brebus *b, struct janas_buf *o)
 {
     char cpu[256], feat[512];
     janas_cpu_name(cpu, sizeof cpu);
@@ -39,11 +39,13 @@ static void machine(struct janas_buf *o)
     str(o, feat);
     janas_buf_printf(o,
                      ", \"memory_total\": %llu, \"memory_available\": %llu, "
-                     "\"mains\": %d, \"autostart\": %s}",
+                     "\"mains\": %d, \"autostart\": %s",
                      (unsigned long long)janas_mem_total(),
                      (unsigned long long)janas_mem_available(),
                      janas_on_mains(),
                      brebus_autostart_on() ? "true" : "false");
+    brebus_cache_dir_json(b, o);
+    janas_buf_puts(o, "}");
 }
 
 /* whether a model sees pictures: a .vision.jns beside it whose name is a
@@ -334,7 +336,7 @@ int brebus_model_card(struct brebus *b, const char *name, struct janas_buf *out)
 int brebus_api(struct brebus *b, const char *what, struct janas_buf *out)
 {
     if (!strcmp(what, "machine"))
-        machine(out);
+        machine(b, out);
     else if (!strcmp(what, "models"))
         models(b, out);
     else if (!strcmp(what, "catalog"))

@@ -586,6 +586,42 @@ static void ring_written(struct janas_llm_model *m, uint32_t pos0, uint32_t n)
     }
 }
 
+/*
+ * Whether a pass the tuner measures ran while other programs held the
+ * cores: the time its threads waited, ready to run, for a processor,
+ * summed over them, is more than BUSY_SHARE of the pass's time (wait0:
+ * janas_run_wait_seconds before it, wall its time). Summed, not averaged:
+ * the threads meet at the end of every product, so one thread kept
+ * waiting holds up all of them. On a free machine they wait for next to
+ * nothing - each is pinned to a processor of its own. On the development
+ * laptop with other work running (load 11 on 22 processors, 9 Dec 2026)
+ * Qwen3.5-2B's single tokens took 23 ms on 6 threads, waiting 6-28% of a
+ * pass, and 54-75 ms on 20, waiting 70-170%: the efficiency cores were the
+ * ones taken. A calibration on a busy machine saved a single token at 9.4
+ * times its cost (issue #84). JANAS_TUNE_TRACE=2: the share of every pass
+ * watched, on stderr.
+ */
+#define BUSY_SHARE 0.20
+
+static int busy_pass(const struct janas_llm_model *m, int cls, int cand,
+                     double wait0, double wall)
+{
+    double w = janas_run_wait_seconds();
+    if (w < 0 || wall <= 0)
+        return 0;
+    double share = (w - wait0) / wall;
+    static int trace = -1;
+    if (trace < 0)
+        trace =
+            getenv("JANAS_TUNE_TRACE") ? atoi(getenv("JANAS_TUNE_TRACE")) : 0;
+    if (trace >= 2)
+        fprintf(
+            stderr, "tune class %d: %d threads%s waited %.0f%% of %.2f ms\n",
+            cls, m->tuner.cand[cand].threads,
+            janas_tune_devices(&m->tuner.cand[cand]), 100 * share, 1e3 * wall);
+    return share > BUSY_SHARE;
+}
+
 int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
                             uint32_t n, uint32_t pos0, float *logits,
                             int all_logits)
@@ -600,8 +636,15 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
     int cls = janas_tune_class(n), cand = janas_tuner_pick(&m->tuner, cls);
     m->cal_last_cand = cand;
     janas_m_apply_candidate(m, cand, n);
-    /* a token measured without the time spent waiting for experts read
-       from disk: it depends on the cache, not on the configuration. Not a
+    /* a token, and a pass of a few (a reply's drafts verified), measured
+       without the time spent waiting for experts read from disk: it
+       depends on the cache, not on the configuration, and the draft
+       planner compares the two - a verification timed with its waits
+       against a token timed without looked twice as dear where the cache
+       is small, and the planner all but stopped drafting (issue #84:
+       Qwen3.6-35B-A3B with an expert cache of 4 GiB, 8 verifications in
+       128 tokens instead of 50, 11.4 tokens/s instead of 13.9), while the
+       tuner chose the threads of those passes on the disk's noise. Not a
        block: there the side chosen - a card's whole pass or the CPU's - is
        what reads, and how much (gpu_token_moe.c); without its wait the
        whole pass was timed at 0.9 ms a token where it took 3.7, and kept
@@ -609,6 +652,11 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
        read at 385-400 (issue #50, 16 Nov 2026) */
     struct janas_expert_cache_stats c0, c1;
     janas_expert_cache_stats(m->cache, &c0);
+    /* while the tuner measures this kind of pass, whether other programs
+       held the cores: how long the process's threads waited, ready, for a
+       processor (busy_pass) */
+    double w0 =
+        janas_tuner_measuring(&m->tuner, cls) ? janas_run_wait_seconds() : -1;
     double k0 = janas_llm_model_npu_compile_seconds(m), t0 = now();
     m->one_part = (struct janas_llm_part){
         .seq = m->cur, .tokens = tokens, .n = n, .pos0 = pos0};
@@ -619,9 +667,10 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
     int r = forward(m, tokens, n, pos0, logits, all_logits);
     m->n_parts = 0;
     double dt = now() - t0;
+    int busy = w0 >= 0 && busy_pass(m, cls, cand, w0, dt);
     janas_m_npu_pass_end(m);
     janas_expert_cache_stats(m->cache, &c1);
-    if (n == 1)
+    if (cls != 2)
         dt -= c1.wait_seconds - c0.wait_seconds;
     /* nor the NPU's first compilation of a matrix: once a session */
     dt -= janas_llm_model_npu_compile_seconds(m) - k0;
@@ -632,7 +681,8 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
     if (lp)
         long_prompt_end(m, r == 0 && dt > 0 ? dt / n : 0,
                         m->gtok_runs[2] > runs0);
-    if (r == 0 && dt > 0 && !janas_llm_model_settling(m))
+    if (r == 0 && dt > 0 && !janas_llm_model_settling(m) &&
+        !(busy && janas_tuner_busy(&m->tuner, cls, cand)))
         janas_tuner_record_at(&m->tuner, cls, cand, dt / n, pos0);
     if (r == 0 && n == 1 && m->pf_mode == 1)
         prefetch_decide(m, &c0, &c1);

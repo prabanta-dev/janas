@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| `tools/gguf2jns` | GGUF → the `.jns` format the engine reads |
+| `tools/gguf2jns` | GGUF → the `.jns` format the engine reads; a GGUF that keeps the multi-token prediction block as its last block, for a model whose engine reads the block from a file of its own (unsloth's Qwen4-35B-A3B), becomes the model without it and the block as `<model>-mtp.jns` beside it (`--no-mtp`: the block left out); `--dry-run` says what would be written |
 | `tools/hf2gguf` | a Llama 3 checkpoint from Hugging Face (safetensors), with a PEFT LoRA adapter merged into it if given, → a bf16 GGUF that llama.cpp's `llama-quantize` quantizes and `gguf2jns` converts |
 | `tools/hf2jns_mtp` | the multi-token prediction block, from the original checkpoint: its shards, or just the block's tensors from Hugging Face (`hf:<owner>/<repo>`); or from a GGUF file of the block alone (unsloth's `mtp-*.gguf` of Qwen3.8-Flash-Next), copied as it is |
 | `tools/jns_planes` | rewrites a model with the experts' down matrix in bit planes, so a machine short of memory can read part of it |

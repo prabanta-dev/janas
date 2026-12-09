@@ -860,7 +860,10 @@ int janas_expert_cache_warm_background(struct janas_expert_cache *c,
         c->warm_counts = c->warm_order = NULL;
         return -1;
     }
-    memcpy(c->warm_counts, counts, n_keys * sizeof(uint32_t));
+    if (counts)
+        memcpy(c->warm_counts, counts, n_keys * sizeof(uint32_t));
+    else
+        memset(c->warm_counts, 0, n_keys * sizeof(uint32_t));
     size_t n = 0;
     for (size_t k = 0; k < n_keys; k++)
         if (c->warm_counts[k])
@@ -872,6 +875,16 @@ int janas_expert_cache_warm_background(struct janas_expert_cache *c,
         c->warm_order[i] = c->warm_order[n - 1 - i];
         c->warm_order[n - 1 - i] = t;
     }
+    /* a cache with a slot for every expert takes the rest too, after the
+       profile's, in the file's order: once it is full nothing is read from
+       the disk while the model answers. Until 9 Dec 2026 an expert the
+       profile did not list was read during the reply that first asked for
+       it (Qwen3-4B, a fresh profile: 1.63 GB read during the first prompt
+       with a cache of 4 GiB for 2.5 GB) */
+    if (c->n_slots >= n_keys)
+        for (size_t k = 0; k < n_keys; k++)
+            if (!c->warm_counts[k])
+                c->warm_order[n++] = (uint32_t)k;
     c->warm_n = n < c->n_slots ? n : c->n_slots;
     atomic_store(&c->warm_done, 0);
     atomic_store(&c->warm_total, c->warm_n);
@@ -974,6 +987,26 @@ uint64_t janas_expert_cache_loads(const struct janas_expert_cache *c)
 {
     uint64_t n = atomic_load(&((struct janas_expert_cache *)c)->loads);
     return c->wide ? n + janas_expert_cache_loads(c->wide) : n;
+}
+
+int janas_expert_cache_holds_all(const struct janas_expert_cache *c,
+                                 uint64_t *held, uint64_t *all)
+{
+    size_t keys = (size_t)(c->n_layer - c->first) * c->j->h.n_expert;
+    uint64_t h = (uint64_t)c->n_slots * c->slot_bytes,
+             a = (uint64_t)keys * c->slot_bytes;
+    int yes = c->n_slots >= keys;
+    if (c->wide) {
+        uint64_t wh, wa;
+        yes &= janas_expert_cache_holds_all(c->wide, &wh, &wa);
+        h += wh;
+        a += wa;
+    }
+    if (held)
+        *held = h;
+    if (all)
+        *all = a;
+    return yes;
 }
 
 int janas_expert_cache_warming(const struct janas_expert_cache *c)

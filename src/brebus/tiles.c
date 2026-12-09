@@ -20,6 +20,7 @@
 #include <time.h>
 
 #include "brebus.h"
+#include "common/cache_dir.h"
 #include "common/catalog.h"
 #include "common/mcp_http.h"
 
@@ -30,18 +31,10 @@
 #define WEEK (7 * 24 * 3600)
 #define MAX_TILE (1u << 20)
 
-/* the cache's folder: $XDG_CACHE_HOME/janas/tiles or ~/.cache/janas/tiles
-   (Windows: the local application data, through win_compat's getenv) */
+/* the cache's folder: tiles in Janas's cache (common/cache_dir.h) */
 static int cache_dir(char *out, size_t n)
 {
-    const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-    if (xdg && *xdg)
-        snprintf(out, n, "%s/janas/tiles", xdg);
-    else if (home && *home)
-        snprintf(out, n, "%s/.cache/janas/tiles", home);
-    else
-        return -1;
-    return 0;
+    return janas_cache_sub(out, n, "tiles", 0);
 }
 
 static int slurp(const char *path, struct janas_buf *out)

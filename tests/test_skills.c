@@ -118,9 +118,10 @@ int main(int argc, char **argv)
     snprintf(d, sizeof d, "%s/sk", root);
 
     const char *av[] = {exe, "--dir", d};
-    const char *env[] = {cfg, cache};
+    /* the cache XDG_CACHE_HOME names, not one of the caller's */
+    const char *env[] = {cfg, cache, "JANAS_CACHE_DIR="};
     janas_mcp *m = NULL;
-    if (janas_mcp_open_command("skills", 3, av, 2, env, 20, &m) !=
+    if (janas_mcp_open_command("skills", 3, av, 3, env, 20, &m) !=
         JANAS_MCP_OK) {
         printf("FAIL: %s not started: %s\n", exe, janas_mcp_last_error());
         rm_rf(root);

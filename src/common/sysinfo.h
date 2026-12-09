@@ -76,6 +76,12 @@ uint64_t janas_rss_bytes(void);
    busy. */
 double janas_cpu_seconds(void);
 
+/* How long the process's threads have waited, summed, to be given a
+   processor they were ready to run on, in seconds (-1 if the system does
+   not tell: Linux's schedstat only). Its growth over a pass divided by the
+   pass's time and threads is the share of it other programs took. */
+double janas_run_wait_seconds(void);
+
 /* The logical processors the system runs (1 if unknown). */
 int janas_cpu_count(void);
 

@@ -156,8 +156,8 @@ d9c9dd94ef2e52391613db98c2e34c574341c48ab8752454696534d0f69a29ca  qwen3.8-flash-
 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634  Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf
 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7  Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf
 c59db03ae920a349ddc801af5176e737d44d96e6f3659ad63fab181b886a20dc  qwen4-35b-a3b-gq4km.jns   (gguf2jns)
-665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4  mtp-Qwen4-35B-A3B-Q8_0.gguf
-801834aa4a9c0cf5b069cf484007f4c2e2dc8828d8e4e09ac9cd926fe04fb69d  qwen4-35b-a3b-gq4km-mtp-q8.jns   (hf2jns_mtp)
+26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2  mtp-Qwen4-35B-A3B-Q8_0.gguf
+03a192fc68b4f222f50a3fe57b1835b94953f7fe51978946a4d3dcb16b55bf11  qwen4-35b-a3b-gq4km-mtp-q8.jns   (hf2jns_mtp)
 ```
 
 **Qwen4-35B-A3B with an importance matrix** (`qwen4-35b-a3b-imatrix`), a quantization of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache 2.0, on its page), from the first Q4_K_M that [`ggml-org/Qwen4-35B-A3B-GGUF`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) published on 4 December 2026: a single file of 36,007,915,136 bytes, quantized with an importance matrix, downloaded that day and kept here. The repository no longer has it in any revision: its Q4_K_M is now three parts of 32.9 GB, without an importance matrix and with the n-gram table in IQ4_NL, a different file. So this one cannot be rebuilt from what is published, and is published converted, with the fingerprint of the GGUF it came from. Converted in one step on 5 December 2026. Its multi-token prediction block is ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf` (the same bytes in every revision of the repository), copied by `hf2jns_mtp` with the converted model. Both files are in [`prabanta-dev/Qwen4-35B-A3B-JNS`](https://huggingface.co/prabanta-dev/Qwen4-35B-A3B-JNS) with the Apache 2.0 licence (`janas-get qwen4-35b-a3b-imatrix`).
@@ -165,8 +165,8 @@ c59db03ae920a349ddc801af5176e737d44d96e6f3659ad63fab181b886a20dc  qwen4-35b-a3b-
 ```
 064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea  Qwen4-35B-A3B-Q4_K_M.gguf   (no longer published)
 c12b76778dbb75e7f09d3ad5ad7da3aea0d916cf495934b4afb67d12fcfe5bd1  qwen4-35b-a3b-q4km.jns   (gguf2jns)
-665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4  mtp-Qwen4-35B-A3B-Q8_0.gguf
-426ae19d11d4733131e8703c59de068f81bbc65d7750b0afd267586f1b6c7753  qwen4-35b-a3b-q4km-mtp-q8.jns   (hf2jns_mtp)
+26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2  mtp-Qwen4-35B-A3B-Q8_0.gguf
+45eb35bbe3db136c40c9394421711f5ebcc8f975909b971668c0650ff637cf74  qwen4-35b-a3b-q4km-mtp-q8.jns   (hf2jns_mtp)
 ```
 
 **Qwen3-30B-A3B**, from [`Qwen/Qwen3-30B-A3B-GGUF`](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF):

@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/cache_dir.h"
 #include "common/catalog.h"
 #include "common/sysinfo.h"
 #include "calib.h"
@@ -51,6 +52,10 @@ static void usage(void)
             "                          [--editor vscode|vscodium]\n"
             "       janas-setup serve [--monitor] [--calibrate | "
             "--no-calibrate]\n"
+            "  --cache-dir DIR  (with either) where Janas keeps what it\n"
+            "           learns about this machine and its models, the\n"
+            "           servers' too (default: JANAS_CACHE_DIR, or\n"
+            "           ~/.cache/janas)\n"
             "  editor   give the models installed here to VS Code's and\n"
             "           VSCodium's extensions (Continue, llama.vscode, "
             "Cline...)\n"
@@ -369,6 +374,21 @@ static int editor(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
+    /* --cache-dir, wherever it is: for this program and the servers it
+       starts, taken out of the words the commands read */
+    int k = 0;
+    for (int i = 0; i < argc; i++)
+        if (i > 0 && !strcmp(argv[i], "--cache-dir")) {
+            if (i + 1 >= argc || janas_cache_dir_set(argv[i + 1]) != 0) {
+                fprintf(stderr, "janas-setup: --cache-dir: a directory's "
+                                "name is missing\n");
+                return 2;
+            }
+            i++;
+        } else
+            argv[k++] = argv[i];
+    argc = k;
+    argv[argc] = NULL;
     if (argc >= 2 && !strcmp(argv[1], "editor"))
         return editor(argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "serve")) {

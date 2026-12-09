@@ -72,13 +72,25 @@ size_t janas_gpu_local_room(const struct janas_gpu *g)
         return janas_cuda_local_room(g->cuda);
     if (!g || g->broken || !g->discrete)
         return 0;
-    /* the largest heap of the card's own memory, 85% of it: the desktop
-       and other programs keep the rest */
+    /* the largest heap of the card's own memory: what the driver says is
+       free for this process (VK_EXT_memory_budget: the other programs'
+       share already left out), less a margin of 2% of the heap, at least
+       512 MiB; where it does not say, 85% of the heap less what this
+       process holds. 85% left 14 GB unused on a card of 96 */
     VkDeviceSize heap = 0;
+    uint32_t hi = 0;
     for (uint32_t i = 0; i < g->mp.memoryHeapCount; i++)
         if ((g->mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
-            g->mp.memoryHeaps[i].size > heap)
+            g->mp.memoryHeaps[i].size > heap) {
             heap = g->mp.memoryHeaps[i].size;
+            hi = i;
+        }
+    size_t free_now = janas_g_heap_free((struct janas_gpu *)g, hi);
+    if (free_now != SIZE_MAX) {
+        size_t margin =
+            heap / 50 > (512u << 20) ? (size_t)(heap / 50) : (size_t)512u << 20;
+        return free_now > margin ? free_now - margin : 0;
+    }
     VkDeviceSize keep = heap / 100 * 85;
     return keep > g->local_bytes ? (size_t)(keep - g->local_bytes) : 0;
 }

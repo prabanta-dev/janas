@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "common/cache_dir.h"
 #include "common/env_names.h"
 #include "common/words.h"
 #include "serve.h"
@@ -48,6 +49,9 @@ static void usage(void)
             "  --ctx <tokens>   context length (default 16384)\n"
             "  --cache <GiB>    RAM for streamed experts (default: automatic)\n"
             "  --reserve <GiB>  memory left to other programs\n"
+            "  --cache-dir <dir>  where Janas keeps what it learns about\n"
+            "                   this machine and its models (default:\n"
+            "                   JANAS_CACHE_DIR, or ~/.cache/janas)\n"
             "  --temp <t>       default temperature (0.7)\n"
             "  --max <tokens>   default longest answer (2048)\n"
             "  --think <on|off> reasoning before answering, for models that\n"
@@ -101,9 +105,9 @@ int main(int argc, char **argv)
             continue;
         }
         static const char *const options[] = {
-            "--embedding-model", "--mtp",  "--ctx", "--cache",
-            "--reserve",         "--temp", "--max", "--think",
-            "--timeout",         "--help"};
+            "--embedding-model", "--mtp",       "--ctx", "--cache",
+            "--reserve",         "--temp",      "--max", "--think",
+            "--timeout",         "--cache-dir", "--help"};
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             usage();
             return 0;
@@ -151,6 +155,9 @@ int main(int argc, char **argv)
         } else if (strcmp(a, "--timeout") == 0) {
             if (janas_word_int(v, 0, 86400 * 7, &x, why, sizeof why) == 0)
                 d.call_seconds = (int)x;
+        } else if (strcmp(a, "--cache-dir") == 0) {
+            if (janas_cache_dir_set(v) != 0)
+                snprintf(why, sizeof why, "not a directory's name");
         }
         if (why[0]) {
             fprintf(stderr, "janas-mcp: %s: %s\n", a, why);

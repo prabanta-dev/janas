@@ -234,7 +234,8 @@ void janas_m_npu_open(struct janas_llm_model *m)
     }
     /* the compiled matrices kept across sessions: their preparation is
        paid once, until the cache is deleted - in JANAS_NPU_CACHE, or
-       ~/.cache/janas/npu (XDG_CACHE_HOME honoured); JANAS_NPU_CACHE= (empty)
+       npu in the cache's directory (JANAS_CACHE_DIR, else ~/.cache/janas,
+       XDG_CACHE_HOME honoured); JANAS_NPU_CACHE= (empty)
        keeps none */
     const char *c = getenv("JANAS_NPU_CACHE");
     char dir[1024];

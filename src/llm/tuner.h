@@ -12,13 +12,21 @@
  * model, and measured again only when the user asks (a new GPU, a new
  * driver), never on the engine's own initiative - nor does it follow the
  * power source or the heat, which would override the user's own energy
- * settings (4 Dec 2026).
+ * settings (4 Dec 2026). Save where the figures saved were wrong: a try
+ * made while other programs held the cores is not counted, and a saved
+ * choice whose first passes in a session all cost three times less (or
+ * more) than saved is measured again (issue #84: a calibration on a busy
+ * machine saved a single token at 748.8 ms where it took 77.5; 9 Dec 2026).
  */
 #ifndef JANAS_LLM_TUNER_H
 #define JANAS_LLM_TUNER_H
 
 #include <stddef.h>
 #include <stdint.h>
+
+/* janas_cache_dir: where the engine keeps what it learns about this
+   machine */
+#include "common/cache_dir.h"
 
 /* one token; 2-16 (verification); blocks of JANAS_TUNE_BLOCK and more;
    17 to JANAS_TUNE_BLOCK - 1 (a chat's short turns). The short blocks
@@ -36,6 +44,12 @@ struct janas_tune_cand {
     int npu;     /* the NPU takes the blocks' products it can (blocks only) */
     int alone;   /* blocks only: the CPU alone, without the GPU's fast
                     prompt (which reads them in the other candidates) */
+    /* how much of the CPU's weaker resources its threads use, the least
+       first: one thread per performance core 0, the performance cores'
+       threads with their siblings 1, one thread per performance core and
+       the efficiency cores 2, every thread 3. Of candidates that measure
+       level the lightest is kept (tuner.c, janas_tuner_best) */
+    int weight;
 };
 
 /* " + GPU", " + NPU", " + GPU + NPU" or "": a candidate's devices */
@@ -93,6 +107,20 @@ struct janas_tuner {
         int8_t hc[JANAS_TUNE_HIST];
         double ref_s, pend_s, pend_prev;
         uint32_t ref_pos, pend_pos;
+        /* the last tries counted (one token, 2-16 and 17-63 tokens), with
+           their devices (dev_bit): a try far slower than their median on
+           the same devices ran while something else held the machine and
+           is dropped, at most JANAS_TUNE_DROPS times per candidate
+           (tuner.c, outlier) */
+        double seen[JANAS_TUNE_HIST];
+        uint8_t seen_dev[JANAS_TUNE_HIST];
+        uint32_t n_seen;
+        uint8_t dropped[JANAS_TUNE_MAX_CANDS];
+        /* a choice loaded from the file: the passes left to check it
+           against what it cost when saved (saved, 0 until the first), and
+           how many of them were far off it (tuner.c, check_saved) */
+        int verify, off;
+        double saved;
     } cls[JANAS_TUNE_CLASSES];
 };
 
@@ -111,6 +139,19 @@ void janas_tuner_record(struct janas_tuner *t, int cls, int cand,
    fall (a new prompt). janas_tuner_record: positions unknown. */
 void janas_tuner_record_at(struct janas_tuner *t, int cls, int cand,
                            double sec_per_token, uint32_t pos);
+
+/* Whether the passes of a class are still measured to make or check a
+   choice (forced passes too, while the class has not chosen): only then is
+   it worth seeing whether the machine was busy. */
+int janas_tuner_measuring(const struct janas_tuner *t, int cls);
+/* The last pass of the class, on cand, ran while other programs held the
+   cores. Returns 1 when it is not to be counted - a try is made again later
+   (at most JANAS_TUNE_DROPS times per candidate, then counted: a machine
+   that is always busy is what there is to measure), a check of a saved
+   choice waits for a pass on a free machine - 0 when the caller records it
+   all the same (janas_tuner_record_at). */
+int janas_tuner_busy(struct janas_tuner *t, int cls, int cand);
+#define JANAS_TUNE_DROPS 3
 
 /* Every pass on candidate cand (measured all the same), -1 to stop. */
 void janas_tuner_force(struct janas_tuner *t, int cand);
@@ -137,13 +178,6 @@ int janas_tuner_chosen(const struct janas_tuner *t, int cls);
    (too few tries) */
 double janas_tuner_without_gpu(const struct janas_tuner *t, int cls);
 double janas_tuner_progress(const struct janas_tuner *t, int cls);
-
-/*
- * ~/.cache/janas (XDG_CACHE_HOME honoured), where the engine keeps what it
- * learns about this machine. With create the directory is made if missing.
- * Returns 0, or -1 if there is no place to put it.
- */
-int janas_cache_dir(char *path, size_t len, int create);
 
 /* Saved choices, under a key naming machine, model and candidates. */
 void janas_tuner_load(struct janas_tuner *t, const char *key);

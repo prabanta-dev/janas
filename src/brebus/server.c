@@ -36,6 +36,7 @@
 #endif
 
 #include "brebus.h"
+#include "common/cache_dir.h"
 #include "common/catalog.h"
 #include "common/devices.h"
 #include "common/mcp_http.h"
@@ -807,31 +808,25 @@ void brebus_idle_start(struct brebus *b)
         pthread_detach(t);
 }
 
-int brebus_models_dir_set(struct brebus *b, const char *path, int save)
+/* settings.json's key set to the string v, beside what the page keeps
+   there: 0, or -1 */
+static int settings_key(struct brebus *b, const char *key, const char *v)
 {
-    char real[4096];
-    struct stat st;
-    if (!janas_path_real(path, real) || stat(real, &st) != 0 ||
-        !S_ISDIR(st.st_mode) || strlen(real) >= sizeof b->models_dir)
-        return -1;
-    pthread_mutex_lock(&b->mu);
-    snprintf(b->models_dir, sizeof b->models_dir, "%s", real);
-    pthread_mutex_unlock(&b->mu);
-    if (!save)
-        return 0;
-    /* kept in settings.json, beside what the page keeps there */
     struct janas_buf f = {0}, o = {0};
     char err[160];
+    size_t kn = strlen(key);
     brebus_settings_get(b, &f);
     struct janas_json_doc *d =
         f.n ? janas_json_parse(f.p, f.n, err, sizeof err) : NULL;
     const struct janas_json *root = d ? janas_json_root(d) : NULL;
-    janas_buf_puts(&o, "{\"_models_dir\": ");
-    str(&o, real);
+    janas_buf_puts(&o, "{");
+    janas_json_write_str(&o, key, kn);
+    janas_buf_puts(&o, ": ");
+    str(&o, v);
     for (const struct janas_json *e =
              root && root->type == JANAS_JSON_OBJECT ? root->child : NULL;
          e; e = e->next) {
-        if (e->key_n == 11 && !memcmp(e->key, "_models_dir", 11))
+        if (e->key_n == kn && !memcmp(e->key, key, kn))
             continue;
         janas_buf_puts(&o, ", ");
         janas_json_write_str(&o, e->key, e->key_n);
@@ -844,6 +839,68 @@ int brebus_models_dir_set(struct brebus *b, const char *path, int save)
     janas_buf_free(&f);
     janas_buf_free(&o);
     return rc;
+}
+
+int brebus_models_dir_set(struct brebus *b, const char *path, int save)
+{
+    char real[4096];
+    struct stat st;
+    if (!janas_path_real(path, real) || stat(real, &st) != 0 ||
+        !S_ISDIR(st.st_mode) || strlen(real) >= sizeof b->models_dir)
+        return -1;
+    pthread_mutex_lock(&b->mu);
+    snprintf(b->models_dir, sizeof b->models_dir, "%s", real);
+    pthread_mutex_unlock(&b->mu);
+    /* kept in settings.json, beside what the page keeps there */
+    return save ? settings_key(b, "_models_dir", real) : 0;
+}
+
+int brebus_cache_dir_set(struct brebus *b, const char *path, int save)
+{
+    /* the value Brebus was started with, back when the setting is
+       emptied: the default, or what its environment said */
+    static char given[4096];
+    static int seen;
+    pthread_mutex_lock(&b->mu);
+    if (!seen) {
+        const char *e = getenv("JANAS_CACHE_DIR");
+        snprintf(given, sizeof given, "%s", e ? e : "");
+        seen = 1;
+    }
+    pthread_mutex_unlock(&b->mu);
+    char real[4096] = "";
+    if (path && *path) {
+        struct stat st;
+        /* made if it is not there yet, every level */
+        if (!janas_path_abs(path) || janas_mkdirs(path) != 0 ||
+            !janas_path_real(path, real) || stat(real, &st) != 0 ||
+            !S_ISDIR(st.st_mode) || strlen(real) >= sizeof b->cache_dir)
+            return -1;
+    }
+    pthread_mutex_lock(&b->mu);
+    snprintf(b->cache_dir, sizeof b->cache_dir, "%s", real);
+    /* for Brebus's own cache (the map's tiles) and every program it
+       starts from now on: the servers of the models loaded next, the
+       services, the MCP servers. The variable is there from the start
+       (main.c), so this only changes its value. */
+    setenv("JANAS_CACHE_DIR", real[0] ? real : given, 1);
+    pthread_mutex_unlock(&b->mu);
+    return save ? settings_key(b, "_cache_dir", real) : 0;
+}
+
+/* the cache's directory in use, and the one chosen in the settings ("" for
+   the default), as JSON's fields after the ones before */
+void brebus_cache_dir_json(struct brebus *b, struct janas_buf *o)
+{
+    char dir[4096];
+    pthread_mutex_lock(&b->mu);
+    if (janas_cache_dir(dir, sizeof dir, 0) != 0)
+        dir[0] = 0;
+    janas_buf_puts(o, ", \"cache_dir\": ");
+    str(o, dir);
+    janas_buf_puts(o, ", \"cache_dir_set\": ");
+    str(o, b->cache_dir);
+    pthread_mutex_unlock(&b->mu);
 }
 
 /* what the engine of the model loaded chose for this computer (the devices

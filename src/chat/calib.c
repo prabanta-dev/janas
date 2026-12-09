@@ -11,21 +11,16 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "common/cache_dir.h"
 #include "common/catalog.h"
 #include "llm/jns.h"
 #include "llm/model.h"
 
 static int calib_path(char *buf, size_t len, const char *key)
 {
-    const char *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
     char dir[2048];
-    if (x && *x)
-        snprintf(dir, sizeof dir, "%s/janas", x);
-    else if (h && *h)
-        snprintf(dir, sizeof dir, "%s/.cache/janas", h);
-    else
+    if (janas_cache_dir(dir, sizeof dir, 1) != 0)
         return -1;
-    janas_mkdirs(dir);
     int n = snprintf(buf, len, "%s/calib-%s.txt", dir, key);
     return n > 0 && (size_t)n < len ? 0 : -1;
 }

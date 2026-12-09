@@ -39,6 +39,8 @@ An expert a token asks for is either in a slot already, or it is read from the f
 
 The first prompt fills it: the experts a prompt asks for are the ones its reply will ask for, most of the time, and the cache fills with the rest in the background.
 
+Where the whole model fits in memory, the cache has a slot for every expert, and the background filling reads them all - the ones this machine used most first, then the rest in the file's order - while you read and type: once it is done, nothing is read from the disk while the model answers. The model's line says which case it is: "the whole model in memory (N GB), loading in the background", or how many GB of experts are in memory and that the rest is read from the disk as needed. The memory left to other programs (a fifth of the machine's, `--reserve`) is never given to the cache; where only that margin keeps the model from fitting, the line says how much more it would take.
+
 *The balance: with a 21.4 GiB cache, 95% of the experts Qwen3-Next-80B's tokens asked for were found in memory (94.8%, 21 October 2026). Five in a hundred of a token's 480 is 25 experts, about 50 MB read from the SSD for each token.*
 
 ### Reading before being asked
@@ -63,7 +65,7 @@ A prompt is read in blocks of tokens, where the arithmetic counts more than the 
 
 ### Measured, not guessed
 
-How many threads write a reply, how many read a prompt, whether the GPU takes part in the short passes: the engine tries the configurations the machine offers - on passes of its own when the model is calibrated, otherwise on the first passes of each kind - keeps the fastest, each device's first pass, which runs cold, left out, and remembers its choices for the machine and the model in `~/.cache/janas`, never changing them without being asked ([the calibration](chat.md)). Where the GPU or the NPU is within 3% of the fastest, it is kept: it draws less power than the processor. Here it settled on all 20 threads for Qwen3-Next-80B's replies; on an i9-14900HX every thread wrote at less than half the speed of the performance cores' 16.
+How many threads write a reply, how many read a prompt, whether the GPU takes part in the short passes: the engine tries the configurations the machine offers - on passes of its own when the model is calibrated, otherwise on the first passes of each kind - keeps the fastest, each device's first pass, which runs cold, left out, and remembers its choices for the machine and the model in `~/.cache/janas` (or the directory `JANAS_CACHE_DIR` or `--cache-dir` names), never changing them without being asked ([the calibration](chat.md)). Where the GPU or the NPU is within 3% of the fastest, it is kept: it draws less power than the processor. Here it settled on all 20 threads for Qwen3-Next-80B's replies; on an i9-14900HX every thread wrote at less than half the speed of the performance cores' 16.
 
 ## The proof
 

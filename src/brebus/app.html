@@ -221,6 +221,13 @@
       <label class="tog"><input type="checkbox" id="autost"> Start Brebus in the background
         <span class="note">When you log in, Brebus starts without its window and loads the model the chat used last, with its settings, so that other programs (an editor, a script, another chat app) can use it at once through its server. Brebus's own window opens onto it when you start it.</span></label>
     </div>
+    <h3>Cache</h3>
+    <div class="card prefs">
+      <div class="dirrow"><input id="cachedir" readonly aria-label="The cache's folder" title="The folder where Janas keeps what it learns about this computer and the models">
+        <button class="act quiet" id="cachechg" title="Keep the cache in another folder (one with more room, a faster disk…)">Change…</button>
+        <button class="act quiet" id="cachedef" title="Back to Janas's own folder for it" hidden>Default</button></div>
+      <p class="note">What Janas learns about this computer and each model, so that the next start is tuned and quick: the choices measured, the experts used most, the long instructions read once. A new folder holds for the models loaded from then on; what the old one has stays there.</p>
+    </div>
     <h3>Updates</h3>
     <div class="card prefs" id="updcard">
       <p><label>New versions of Brebus and Janas

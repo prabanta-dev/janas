@@ -181,7 +181,9 @@ uint32_t janas_api_keep_system(janas_llm_chat *c, uint32_t from)
         sys < KEEP_MIN || from >= sys || sys >= c->n_ids ||
         janas_llm_session_append(c->s, c->ids + from, sys - from) != 0)
         return from;
+    double t0 = janas_api_now();
     if (janas_llm_session_prefill(c->s) == 0) {
+        janas_api_pf_note(c, sys - from, janas_api_now() - t0);
         keep_current(c, 1);
         evict(c);
     }
@@ -225,16 +227,9 @@ void janas_api_keep_prefix(janas_llm_chat *c)
 
 void janas_api_keep_free(janas_llm_chat *c)
 {
-    /* with a disk, what is kept goes there, and the conversation too */
-    if (c->disk_dir) {
-        struct janas_llm_saved *cur = janas_llm_session_save(c->s);
-        if (cur) {
-            janas_api_disk_put(c, cur, 0);
-            janas_llm_saved_free(cur);
-        }
-        for (int32_t i = 0; i < c->n_kept; i++)
-            janas_api_disk_put(c, c->kept[i].sv, c->kept[i].prefix);
-    }
+    /* with a disk, what is kept goes there, and the conversation too, where
+       it pays (api_keep_disk.c) */
+    janas_llm_chat_keep_disk_flush(c);
     while (c->n_kept > 0)
         drop(c, c->n_kept - 1);
     free(c->kept);

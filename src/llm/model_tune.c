@@ -99,6 +99,18 @@ static void user_devices(struct janas_llm_model *m, int on[])
         janas_gpu_set_min_n(m->gpu, 1);
 }
 
+/* How much of the CPU's weaker resources a thread count uses (tuner.h,
+   janas_tune_cand.weight): one thread per performance core 0, with their
+   siblings 1, one per performance core and the efficiency cores 2, every
+   thread (or any other count) 3 */
+static int threads_weight(const struct janas_llm_model *m, int threads)
+{
+    return threads == m->p_cores                             ? 0
+           : threads == m->p_threads                         ? 1
+           : m->nosmt_threads && threads == m->nosmt_threads ? 2
+                                                             : 3;
+}
+
 /*
  * The tuner's candidates: every usable core - the performance cores with
  * all their threads and the efficiency cores, not the low-power island,
@@ -114,6 +126,11 @@ static void user_devices(struct janas_llm_model *m, int on[])
  * the first passes of each kind try them all and the tuner keeps the threads of
  * the fastest (tuner.h: settled once, never tried again at a longer context,
  * which had moved chats onto fewer cores than they could use).
+ * Of candidates that measure level the tuner keeps the one with the
+ * fewest and strongest threads (janas_tune_cand.weight): one thread per
+ * performance core, then their siblings too, then the efficiency cores
+ * without the siblings, then every thread - a heavier one must beat a
+ * lighter one by the tuner's margin to be chosen (tuner.c).
  * JANAS_TUNE_THREADS=0 keeps every core without trying the others;
  * JANAS_TUNE=0 turns tuning off; JANAS_BLOCK_THREADS fixes the threads for
  * blocks (and turns it off too); JANAS_GPU_ALWAYS=1 makes the GPU variants
@@ -149,7 +166,10 @@ void janas_m_init_tuner(struct janas_llm_model *m)
                            c[k].npu == npu;
                 if (!dup && n < JANAS_TUNE_MAX_CANDS)
                     c[n++] = (struct janas_tune_cand){
-                        .threads = opts[i], .gpu = gpu, .npu = npu};
+                        .threads = opts[i],
+                        .gpu = gpu,
+                        .npu = npu,
+                        .weight = threads_weight(m, opts[i])};
             }
     int on[JANAS_DEVICES_OPTIONS];
     user_devices(m, on);
@@ -161,6 +181,21 @@ void janas_m_init_tuner(struct janas_llm_model *m)
         if (!c[k].gpu && c[k].threads == block)
             def[1] = def[2] = def[3] = k;
     }
+    /* passes of a few tokens (a reply's drafts verified, a chat's short
+       turns) start on one thread per performance core where the CPU has
+       siblings or efficiency cores: what they run on before and while the
+       tuner measures, and where it stays when the others only match it. On
+       the development laptop (Core Ultra 9 185H: 6 performance cores with
+       siblings, 8 efficiency cores) Qwen3.6-35B-A3B verified 2 tokens in
+       124-132 ms on 6 threads, 137-172 on the 12 of the performance cores,
+       and its passes of 2-16 and 17-63 tokens measured about the same on 6
+       as on the 14 the tuner chose; a Ryzen 7 4800H (8 cores, 16 threads)
+       verified faster on 8 than on the 16 it was given (9 Dec 2026). Blocks
+       keep their defaults: nothing measured on them says otherwise */
+    if (!bt && m->p_cores > 0 && m->p_cores < m->all_threads)
+        for (int k = 0; k < n; k++)
+            if (!c[k].gpu && !c[k].npu && c[k].threads == m->p_cores)
+                def[1] = def[3] = k;
     /* JANAS_GPU_ALWAYS=1: the GPU variant as the default for passes over
        several tokens (tests, and with JANAS_TUNE=0 a fixed GPU setup) */
     /* with the fast prompt the GPU computes nearly all of a block, and the
@@ -211,7 +246,8 @@ void janas_m_init_tuner(struct janas_llm_model *m)
                 break;
             }
     if (bt && block != c[def[1]].threads && n < JANAS_TUNE_MAX_CANDS) {
-        c[n] = (struct janas_tune_cand){.threads = block, .gpu = 0};
+        c[n] = (struct janas_tune_cand){
+            .threads = block, .gpu = 0, .weight = threads_weight(m, block)};
         def[1] = def[2] = def[3] = n++;
     }
     /* with the fast prompt, which reads a prompt's blocks in every
@@ -224,7 +260,10 @@ void janas_m_init_tuner(struct janas_llm_model *m)
         for (int k = 0; k < n; k++)
             dup |= c[k].alone && c[k].threads == opts[i];
         if (!dup)
-            c[n++] = (struct janas_tune_cand){.threads = opts[i], .alone = 1};
+            c[n++] =
+                (struct janas_tune_cand){.threads = opts[i],
+                                         .alone = 1,
+                                         .weight = threads_weight(m, opts[i])};
     }
     janas_tuner_init(&m->tuner, c, n, def, (tn && atoi(tn) == 0) || bt);
     janas_tuner_allow_gpu(&m->tuner, 1);
@@ -251,12 +290,20 @@ void janas_m_init_tuner(struct janas_llm_model *m)
        waits for the disk (model.c), which choices timed without are not
        comparable to; "v4" since a device's first pass is not counted and
        the choices are never revisited (tuner.h), with the file's bytes:
-       the name alone gave every quantization of a model the same */
+       the name alone gave every quantization of a model the same; "v5"
+       since the passes of 2 to 63 tokens are timed without those waits
+       again (model.c, issue #84): the threads chosen for them on the
+       disk's noise are measured again; "v6" since level candidates go to
+       the fewest and strongest threads, passes of a few tokens start on one
+       thread per performance core, and tries made on a busy machine are
+       dropped (tuner.c): choices saved by the old rules, some on a busy
+       machine (issue #84, a single token saved at 748.8 ms where it took
+       77.5), are measured again */
     char cpu[128], name[128] = "";
     janas_cpu_name(cpu, sizeof(cpu));
     janas_jns_meta_str(&m->j, "general.name", name, sizeof(name));
     int w = snprintf(m->tune_key, sizeof(m->tune_key),
-                     "v4|%s|%d/%d/%d|%s%s%s|%s %llu|", cpu, m->p_cores,
+                     "v6|%s|%d/%d/%d|%s%s%s|%s %llu|", cpu, m->p_cores,
                      m->p_threads, m->all_threads,
                      m->gpu && !m->gpu_off ? janas_gpu_name(m->gpu) : "no GPU",
                      one ? " 1g" : "", fast ? " f" : "", name,

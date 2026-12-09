@@ -12,6 +12,7 @@
 #include "containers.h"
 #include "vectors.h"
 
+#include "common/cache_dir.h"
 #include "common/devices.h"
 #include "common/mhd_tls.h"
 #include "common/sandbox.h"
@@ -125,7 +126,18 @@ static void usage(FILE *f)
         "  --no-store        keep them in memory only, until it stops\n"
         "  --keep-disk GIB   disk for them below the memory, so that they\n"
         "                    outlive the server: a long system message and\n"
-        "                    tools are read once (default 8; 0: none)\n"
+        "                    tools are read once (default 8; 0: none).\n"
+        "                    Only those that spare at least 10 s and read\n"
+        "                    back three times quicker are written; the log\n"
+        "                    says what was written and read\n"
+        "  --keep-disk-day GIB\n"
+        "                    at most this written there a day, for every\n"
+        "                    model and program together, to spare the SSD\n"
+        "                    (default 4; 0: never write, still read)\n"
+        "  --cache-dir DIR   where Janas keeps what it learns about this\n"
+        "                    machine and its models, and the conversations\n"
+        "                    of --keep-disk (default: JANAS_CACHE_DIR, or\n"
+        "                    ~/.cache/janas)\n"
         "  --queue N         requests allowed to wait (default 16)\n"
         "  --parallel N      replies written at once, every weight read once\n"
         "                    for all of them (default: as many as the free\n"
@@ -228,6 +240,8 @@ static const char *const OPTIONS[] = {"--help",
                                       "--keep",
                                       "--keep-memory",
                                       "--keep-disk",
+                                      "--cache-dir",
+                                      "--keep-disk-day",
                                       "--store",
                                       "--no-store",
                                       "--queue",
@@ -363,6 +377,7 @@ int main(int argc, char **argv)
     c->max_queue = 16;
     c->keep = 8;
     c->keep_disk = (uint64_t)8 << 30;
+    c->keep_day = UINT64_MAX;
     c->fim_prefix = 2048;
     c->fim_suffix = 8;
     c->fim_max = 256;
@@ -467,6 +482,18 @@ int main(int argc, char **argv)
                 (uint64_t)(real(argc, argv, &i, 0, 1 << 20) * (1 << 30));
         } else if (!strcmp(a, "--keep-disk")) {
             c->keep_disk =
+                (uint64_t)(real(argc, argv, &i, 0, 1 << 20) * (1 << 30));
+        } else if (!strcmp(a, "--cache-dir")) {
+            const char *d = arg(argc, argv, &i);
+            if (janas_cache_dir_set(d) != 0) {
+                fprintf(stderr,
+                        "janas-server: --cache-dir: %s is not a directory's "
+                        "name\n",
+                        d);
+                exit(2);
+            }
+        } else if (!strcmp(a, "--keep-disk-day")) {
+            c->keep_day =
                 (uint64_t)(real(argc, argv, &i, 0, 1 << 20) * (1 << 30));
         } else if (!strcmp(a, "--store")) {
             c->store_dir = arg(argc, argv, &i);

@@ -49,7 +49,21 @@
  * Janas' panels of eight rows (quant.h, janas_ptq1_0_to_panels): the same
  * bytes moved, the same bits computed, on the CPU, the GPU and the NPU.
  *
- * Usage: gguf2jns [--panels] <model.gguf> <model.jns>
+ * A GGUF that keeps its multi-token prediction (MTP) block as its last
+ * block (<arch>.nextn_predict_layers, unsloth's Qwen4-35B-A3B, issue #86),
+ * of an architecture whose engine does not read the block from the model's
+ * file (no nextn_in_file in src/llm/arch.c; qwen35moe's does, and its files
+ * are written whole as before), is written as the model without it - the
+ * first block_count - nextn blocks, block_count so in the metadata,
+ * nextn_predict_layers left out and the arrays of one item a block cut to
+ * the blocks written, as the files that keep the block apart have them - and
+ * the block as the file beside it the engine takes it from, <model>-mtp.jns,
+ * as hf2jns_mtp writes it from such a file of its own (mtp_block.h).
+ * --no-mtp leaves the block out and writes no file of it.
+ *
+ * --dry-run: what would be written, and nothing written.
+ *
+ * Usage: gguf2jns [--panels] [--no-mtp] [--dry-run] <model.gguf> <model.jns>
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -58,9 +72,11 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "llm/arch.h"
 #include "llm/gguf.h"
 #include "llm/jns.h"
 #include "llm/quant.h"
+#include "mtp_block.h"
 
 #define ALIGN 4096
 #define MATRIX_ALIGN 256
@@ -115,6 +131,7 @@ struct part {
 };
 
 static struct part parts[MAX_PARTS];
+static const char *part_path[MAX_PARTS];
 static int n_parts;
 static struct tensor *tensors;
 static size_t n_tensors;
@@ -192,6 +209,8 @@ static void open_part(const char *path)
     p->fd = open(path, O_RDONLY | O_CLOEXEC);
     if (p->fd < 0)
         die("%s: cannot open", path);
+    if (!(part_path[n_parts] = strdup(path)))
+        die("%s", "out of memory");
     struct tensor *grown =
         realloc(tensors, (n_tensors + p->g.n_tensors) * sizeof(*grown));
     if (!grown && p->g.n_tensors)
@@ -463,16 +482,145 @@ static int by_place(const void *a, const void *b)
     return x->t->offset < y->t->offset ? -1 : x->t->offset > y->t->offset;
 }
 
+/* The block a tensor's name is of (blk.N.*), or -1. */
+static long long block_of(const struct janas_gguf_str *name)
+{
+    if (name->n < 6 || memcmp(name->p, "blk.", 4) != 0)
+        return -1;
+    long long b = 0;
+    size_t i = 4;
+    for (; i < name->n && name->p[i] >= '0' && name->p[i] <= '9' && b < 1000000;
+         i++)
+        b = b * 10 + (name->p[i] - '0');
+    return i > 4 && i < name->n && name->p[i] == '.' ? b : -1;
+}
+
+/* The bytes of one item of a GGUF value type of fixed size, 0 if not. */
+static size_t item_bytes(uint32_t type)
+{
+    static const uint8_t n[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    return type < 13 ? n[type] : 0;
+}
+
+/*
+ * The metadata region of the JNS: the count of the GGUF's pairs and their
+ * bytes as they are; with n_layer below the file's n_block blocks (the MTP
+ * block left out), <arch>.block_count says n_layer,
+ * <arch>.nextn_predict_layers is left out, and each <arch>.* array of
+ * n_block numbers keeps its first n_layer.
+ */
+static uint8_t *metadata(const struct janas_gguf *g, const char *arch,
+                         uint64_t n_block, uint64_t n_layer, uint64_t *bytes)
+{
+    uint64_t raw = g->kv_end - g->kv_start;
+    uint8_t *meta = malloc(8 + raw);
+    if (!meta)
+        die("%s", "out of memory");
+    if (n_layer == n_block) {
+        memcpy(meta, &g->n_kv, 8);
+        memcpy(meta + 8, g->head + g->kv_start, raw);
+        *bytes = 8 + raw;
+        return meta;
+    }
+    char bc[160], nx[160], pre[160];
+    snprintf(bc, sizeof(bc), "%s.block_count", arch);
+    snprintf(nx, sizeof(nx), "%s.nextn_predict_layers", arch);
+    snprintf(pre, sizeof(pre), "%s.", arch);
+    uint64_t n = 0, at = 8;
+    for (uint64_t i = 0; i < g->n_kv; i++) {
+        const struct janas_gguf_kv *kv = &g->kv[i];
+        const uint8_t *start = (const uint8_t *)kv->key.p - 8;
+        const uint8_t *end = i + 1 < g->n_kv
+                                 ? (const uint8_t *)g->kv[i + 1].key.p - 8
+                                 : g->head + g->kv_end;
+        uint64_t head = (uint64_t)(kv->val - start); /* key and type */
+        int is = kv->key.n == strlen(bc) && !memcmp(kv->key.p, bc, kv->key.n);
+        if (kv->key.n == strlen(nx) && !memcmp(kv->key.p, nx, kv->key.n))
+            continue;
+        uint32_t et = 0;
+        uint64_t items = 0;
+        if (kv->type == 9) {
+            memcpy(&et, kv->val, 4);
+            memcpy(&items, kv->val + 4, 8);
+        }
+        if (is) {
+            size_t k = item_bytes(kv->type);
+            if (k == 0 || kv->type == 6 || kv->type == 12)
+                die("%s: not an integer", bc);
+            memcpy(meta + at, start, head);
+            memcpy(meta + at + head, &n_layer, k); /* little-endian */
+            at += head + k;
+        } else if (kv->type == 9 && items == n_block && item_bytes(et) &&
+                   kv->key.n > strlen(pre) &&
+                   !memcmp(kv->key.p, pre, strlen(pre))) {
+            memcpy(meta + at, start, head + 4);
+            memcpy(meta + at + head + 4, &n_layer, 8);
+            memcpy(meta + at + head + 12, kv->val + 12,
+                   n_layer * item_bytes(et));
+            at += head + 12 + n_layer * item_bytes(et);
+        } else {
+            memcpy(meta + at, start, (size_t)(end - start));
+            at += (uint64_t)(end - start);
+        }
+        n++;
+    }
+    memcpy(meta, &n, 8);
+    *bytes = at;
+    return meta;
+}
+
+/* The MTP block of the GGUF, as the file beside the model just written
+   (mtp_block.h); 0 when written, -1 if not (the reason said). */
+static int write_mtp(const char *model, const char *path)
+{
+    struct janas_jns j;
+    char err[256];
+    if (janas_jns_open(model, &j, err, sizeof(err)) != 0) {
+        fprintf(stderr, "gguf2jns: %s: %s\n", model, err);
+        return -1;
+    }
+    jmp_buf back;
+    if (setjmp(back)) {
+        mtp_catch = NULL;
+        mtp_gguf_close();
+        janas_jns_close(&j);
+        remove(path);
+        return -1;
+    }
+    mtp_prog = "gguf2jns";
+    mtp_catch = &back;
+    struct janas_jns_layer ly = {0};
+    mtp_gguf_collect(&j, part_path, n_parts, &ly);
+    mtp_write(&j, &ly, mtp_gguf_slot, path);
+    mtp_catch = NULL;
+    mtp_gguf_close();
+    janas_jns_close(&j);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc == 4 && !strcmp(argv[1], "--panels")) {
-        panels_arg = 1;
-        argc--, argv++;
+    int no_mtp = 0, dry = 0;
+    for (; argc > 1 && !strncmp(argv[1], "--", 2); argc--, argv++) {
+        if (!strcmp(argv[1], "--panels"))
+            panels_arg = 1;
+        else if (!strcmp(argv[1], "--no-mtp"))
+            no_mtp = 1;
+        else if (!strcmp(argv[1], "--dry-run"))
+            dry = 1;
+        else
+            break;
     }
     if (argc != 3) {
-        fprintf(stderr, "usage: gguf2jns [--panels] <model.gguf> <model.jns>\n"
-                        "  a model split into name-0000N-of-0000M.gguf is "
-                        "read from all its parts: give the first\n");
+        fprintf(stderr,
+                "usage: gguf2jns [--panels] [--no-mtp] [--dry-run] "
+                "<model.gguf> <model.jns>\n"
+                "  a model split into name-0000N-of-0000M.gguf is read from "
+                "all its parts: give the first\n"
+                "  --no-mtp: an MTP block kept as the file's last block, "
+                "which the engine reads from a file of its own, is left out "
+                "and not written as <model>-mtp.jns\n"
+                "  --dry-run: say what would be written, write nothing\n");
         return 2;
     }
     const char *src = argv[1], *dst = argv[2];
@@ -509,6 +657,36 @@ int main(int argc, char **argv)
     char key[160];
     snprintf(key, sizeof(key), "%s.block_count", arch);
     uint64_t n_layer = need_uint(g0, key);
+    /* an MTP block kept as the last block, which the engine reads from a
+       file of its own (see the top) */
+    const uint64_t n_block = n_layer;
+    uint64_t nextn = 0;
+    snprintf(key, sizeof(key), "%s.nextn_predict_layers", arch);
+    janas_gguf_uint(g0, key, &nextn);
+    const struct janas_arch *ea = janas_arch_find(arch, (unsigned)strlen(arch));
+    const int cut = nextn > 0 && nextn < n_layer && ea && !ea->nextn_in_file;
+    /* the engines that read such a block as hf2jns_mtp writes it */
+    const int mtp_file =
+        cut && !no_mtp &&
+        (!strcmp(arch, "qwen4exp") || !strcmp(arch, "qwen3next"));
+    if (cut) {
+        n_layer -= nextn;
+        uint64_t nt = 0, nb = 0;
+        for (size_t i = 0; i < n_tensors; i++)
+            if (block_of(&tensors[i].t->name) >= (long long)n_layer) {
+                nt++;
+                nb += tensors[i].t->bytes;
+            }
+        printf("%s: %llu blocks, the last %llu the MTP block (blk.%llu, %llu "
+               "tensors, %.2f GB): the model is written with %llu, %s\n",
+               arch, (unsigned long long)n_block, (unsigned long long)nextn,
+               (unsigned long long)n_layer, (unsigned long long)nt, nb / 1e9,
+               (unsigned long long)n_layer,
+               mtp_file ? "the block as a file of its own beside it"
+               : no_mtp ? "the block left out (--no-mtp)"
+                        : "the block left out (no file of its own for this "
+                          "architecture)");
+    }
     /* a dense model is a mixture with one expert and no router: the engine
        gives it weight 1 through the same softmax, and the feed-forward of a
        layer becomes its only slot */
@@ -652,6 +830,9 @@ int main(int argc, char **argv)
         char *name = str_dup(nm);
         int shadowed = find(name) != &tensors[i];
         free(name);
+        /* the MTP block left out of the model */
+        if (cut && block_of(nm) >= (long long)n_layer)
+            continue;
         if (!tensors[i].expert && !shadowed)
             resident[n_res++] = &tensors[i];
     }
@@ -717,8 +898,18 @@ int main(int argc, char **argv)
        none of them takes) */
     n_res = split_fused(resident, n_res, g0, arch);
 
+    /* copied as it is, and the JNS reader takes no array of arrays */
+    for (uint64_t i = 0; i < g0->n_kv; i++) {
+        uint32_t et;
+        if (g0->kv[i].type == 9 && (memcpy(&et, g0->kv[i].val, 4), et == 9))
+            die("%s: an array of arrays in the metadata, which a JNS file "
+                "cannot hold",
+                src);
+    }
+    uint64_t metadata_bytes;
+    uint8_t *meta = metadata(g0, arch, n_block, n_layer, &metadata_bytes);
+
     /* layout */
-    uint64_t metadata_bytes = 8 + (g0->kv_end - g0->kv_start);
     uint64_t layer_table = ALIGN;
     uint64_t expert_table =
         layer_table + sizeof(struct janas_jns_layer_v2) * n_layer;
@@ -759,6 +950,11 @@ int main(int argc, char **argv)
            "experts %.2f GB\n",
            arch, (unsigned long long)n_layer, what, (unsigned long long)d_model,
            n_res, resident_bytes / 1e9, experts_bytes / 1e9);
+    if (dry) {
+        printf("--dry-run: %s not written (%.2f GB), metadata %llu bytes\n",
+               dst, file_bytes / 1e9, (unsigned long long)metadata_bytes);
+        return 0;
+    }
 
     out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (out_fd < 0 || ftruncate(out_fd, (off_t)file_bytes) != 0)
@@ -857,19 +1053,6 @@ int main(int argc, char **argv)
         d.bytes = resident[i]->new_bytes;
         memcpy(tbl + (tensor_dir - layer_table) + i * sizeof(d), &d, sizeof(d));
     }
-    /* copied as it is, and the JNS reader takes no array of arrays */
-    for (uint64_t i = 0; i < g0->n_kv; i++) {
-        uint32_t et;
-        if (g0->kv[i].type == 9 && (memcpy(&et, g0->kv[i].val, 4), et == 9))
-            die("%s: an array of arrays in the metadata, which a JNS file "
-                "cannot hold",
-                src);
-    }
-    uint8_t *meta = malloc(metadata_bytes);
-    if (!meta)
-        die("%s", "out of memory");
-    memcpy(meta, &g0->n_kv, 8);
-    memcpy(meta + 8, g0->head + g0->kv_start, metadata_bytes - 8);
     if (pwrite(out_fd, tbl, tbl_len, (off_t)layer_table) != (ssize_t)tbl_len ||
         pwrite(out_fd, meta, metadata_bytes, (off_t)metadata_offset) !=
             (ssize_t)metadata_bytes)
@@ -904,6 +1087,30 @@ int main(int argc, char **argv)
         die("write failed: %s", strerror(errno));
     printf("written %s: %.2f GB\n", dst, file_bytes / 1e9);
 
+    /* the MTP block beside it: x.jns -> x-mtp.jns */
+    int status = 0;
+    if (mtp_file) {
+        size_t dl = strlen(dst);
+        int ext = dl > 4 && !strcmp(dst + dl - 4, ".jns");
+        char *mtp = malloc(dl + 9);
+        if (!mtp)
+            die("%s", "out of memory");
+        snprintf(mtp, dl + 9, "%.*s-mtp.jns", (int)(ext ? dl - 4 : dl), dst);
+        fflush(stdout); /* before a failure's lines on stderr */
+        if (write_mtp(dst, mtp) == 0)
+            printf("the MTP block (blk.%llu) written beside it: %s; the "
+                   "engine finds it there\n",
+                   (unsigned long long)n_layer, mtp);
+        else {
+            fprintf(stderr,
+                    "gguf2jns: the MTP block not written; %s is complete "
+                    "without it\n",
+                    dst);
+            status = 1;
+        }
+        free(mtp);
+    }
+
     free(meta);
     free(tbl);
     free(buf);
@@ -919,6 +1126,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < n_parts; i++) {
         close(parts[i].fd);
         janas_gguf_free(&parts[i].g);
+        free((char *)part_path[i]);
     }
-    return 0;
+    return status;
 }

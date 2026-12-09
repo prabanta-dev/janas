@@ -67,6 +67,9 @@ struct srv_config {
     uint64_t keep_bytes;      /* memory for them; 0: automatic */
     uint64_t keep_disk;       /* disk for them, below the memory; 0: none
                                  (default 8 GiB) */
+    uint64_t keep_day;        /* written there a day at most, every model
+                                 together; UINT64_MAX: the library's default
+                                 (4 GiB, JANAS_KEEP_DISK_DAY) */
     int no_web;               /* refuse the web_search tool (Responses) */
     int code_interpreter;     /* run code (code_interpreter, containers) */
     const char *code_python;  /* the python3 of the cage, NULL: the system's */

@@ -785,6 +785,16 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
             cache = avail > need + ((uint64_t)1 << 30) ? avail - need
                                                        : (uint64_t)1 << 30;
     }
+    /* the room the experts could have with the margin for other programs
+       given too: told to the user where only that margin keeps some of them
+       on the disk, never taken */
+    uint64_t spare = 0;
+    if (p.cache_bytes == 0) {
+        uint64_t avail = janas_mem_available(),
+                 fixed = mem_fixed(&e, &p) - (no_npu ? e.npu : 0) +
+                         (table_ram ? e.table : 0);
+        spare = avail > fixed ? avail - fixed : 0;
+    }
     /* compute: every usable core (the tuner picks how many per pass);
        I/O: the efficiency cores, or unpinned */
     int ccpus[256], icpus[256], nc = 0, ni = 0;
@@ -863,11 +873,33 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
     snprintf(llm->name, sizeof(llm->name), "%s", name);
     llm->n_ctx = janas_llm_model_n_ctx(llm->m); /* capped at what it knows */
     p.n_ctx = llm->n_ctx;
-    char warm[64] = "";
-    uint64_t warm_n = janas_llm_model_warm(llm->m, NULL);
-    if (warm_n)
-        snprintf(warm, sizeof(warm), ", %llu experts loading in the background",
-                 (unsigned long long)warm_n);
+    /* where the model is: all in memory once the background filling is
+       over, or how much of it is read from the disk as it is needed */
+    char warm[256] = "";
+    uint64_t warm_n = janas_llm_model_warm(llm->m, NULL), held = 0, all = 0;
+    if (janas_llm_model_in_memory(llm->m, &held, &all)) {
+        snprintf(warm, sizeof(warm), ", the whole model in memory (%.1f GB)%s",
+                 (double)(e.resident + all) / 1e9,
+                 warm_n ? ", loading in the background" : "");
+    } else {
+        int n = snprintf(warm, sizeof(warm),
+                         ", experts %.1f of %.1f GB in memory, the rest read "
+                         "from the disk as needed",
+                         (double)held / 1e9, (double)all / 1e9);
+        if (warm_n && n >= 0 && (size_t)n < sizeof(warm))
+            n += snprintf(warm + n, sizeof(warm) - (size_t)n,
+                          ", %llu experts loading in the background",
+                          (unsigned long long)warm_n);
+        /* with that room the down matrix keeps every bit where it can
+           (model_load.c): its room counted where the spare memory has it */
+        uint64_t room = spare >= e.experts ? e.experts : spare >= all ? all : 0;
+        if (room > cache && n >= 0 && (size_t)n < sizeof(warm))
+            snprintf(warm + n, sizeof(warm) - (size_t)n,
+                     "; it would fit in memory with %.1f GB more: the "
+                     "margin for other programs is kept (--reserve to "
+                     "change it)",
+                     (double)(room - cache) / 1e9);
+    }
     char bits[192] = "";
     int nb = janas_llm_model_expert_bits(llm->m);
     uint32_t most = 0, used = janas_llm_model_experts(llm->m, &most);

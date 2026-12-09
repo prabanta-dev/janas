@@ -362,6 +362,9 @@ const uint32_t *janas_g_spv(const struct janas_gpu *g, const uint32_t *code,
 /* A buffer in the device's own memory (no host mapping), for shaders and
    copies; 0, or -1. */
 int janas_g_make_local(struct janas_gpu *g, struct stage *s, size_t bytes);
+/* What of the card's heap the driver lets this process take now
+   (VK_EXT_memory_budget), SIZE_MAX where it does not say */
+size_t janas_g_heap_free(struct janas_gpu *g, uint32_t heap);
 /* Copies bytes between two buffers and waits: 0, or -1. */
 int janas_g_copy(struct janas_gpu *g, VkBuffer src, VkDeviceSize so,
                  VkBuffer dst, VkDeviceSize dof, VkDeviceSize bytes);

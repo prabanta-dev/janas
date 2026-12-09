@@ -392,7 +392,7 @@ struct janas_gpu_tok {
        the experts read into it through up (a stage of UP_SLOTS slots); per
        block the experts of a layer that the GPU computes (gpu ids, their
        tier slot), those that the CPU does, the misses asked of fetch */
-#define TIER_PIECES 64
+#define TIER_PIECES 512 /* of 1 GiB: the largest cards hold 288 */
     struct stage tier[TIER_PIECES], up; /* the tier in pieces of per slots */
     uint32_t n_slot, n_free, scan, plan_no, per;
     size_t slot_bytes;

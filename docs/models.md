@@ -137,7 +137,9 @@ bin/x86_64-linux/hf2jns_mtp models/qwen3.8-flash-next.jns \
     mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf models/qwen3.8-flash-next-mtp.jns
 ```
 
-From the Q4_K_M file (2.8 GB) that is 1.9 GB, the same bytes on every run. In the chat, on one reply of 64 tokens to a question on bread, 72.5% of its drafts were kept greedy and 80.5% sampled as the chat samples, and the reply was the one written without them.
+From the Q4_K_M file (2.8 GB) that is 1.9 GB, the same bytes on every run.
+
+A GGUF that keeps the block inside the model as its last block (unsloth's Qwen4-35B-A3B: `block_count` 41, `nextn_predict_layers` 1) needs no second step: `gguf2jns` writes the model with its first 40 blocks, as the files that keep the block apart have it, and the block beside it as `<model>-mtp.jns`, the same file `hf2jns_mtp` writes from a GGUF of the block alone. `--no-mtp` leaves the block out. In the chat, on one reply of 64 tokens to a question on bread, 72.5% of its drafts were kept greedy and 80.5% sampled as the chat samples, and the reply was the one written without them.
 
 **Gemma 4** comes from unsloth's GGUF files, converted in one step, and so does its assistant (the `mtp-gemma-4-*.gguf` file beside the model, under 0.5 GB), which serves as the multi-token prediction file:
 
@@ -162,6 +164,6 @@ bin/x86_64-linux/janas-chat models/gemma-4-e4b.jns --stats
 
 The chat finds the multi-token prediction file by itself: of the `.jns` files beside the model, the one whose header fits it (an MTP block of the same architecture and width, or Gemma 4's assistant for a model that wide and with its vocabulary), and says which it took. `--mtp <file>` names one; `--no-mtp` goes without. `janas-server` does the same, and programs can ask for it with `janas_llm_find_mtp()`.
 
-The first start reads the model's resident weights (a couple of GB) and then fills the expert cache in the background, while you read and type. The second reply of a session is the one that shows the machine's real speed.
+The first start reads the model's resident weights (a couple of GB) and then fills the expert cache in the background, while you read and type. Where the whole model fits in memory, the filling reads every expert, and from then on the disk is not read while the model answers. The second reply of a session is the one that shows the machine's real speed.
 
 [INSTALL.md](../INSTALL.md) has the details, including the other distributions and what to do when the GPU is not found.

@@ -19,7 +19,10 @@
  * finds the system message computed, a new chat finds it on the disk at
  * once, and a new system message set after it drops it - with a system
  * message over 1024 tokens and with one under. The disk is a
- * directory of the test's own (XDG_CACHE_HOME), removed at the end.
+ * directory of the test's own (XDG_CACHE_HOME), removed at the end; a
+ * file is written whatever it spares (JANAS_KEEP_DISK_MIN_SECONDS=0: the
+ * test's model reads its prompts again in less than the 10 s that pay a
+ * file, and would write none).
  *
  * Usage: llm_keep <model.jns> [mtp=<file>] [draft=<file>] [cache=MiB]
  * cache= sets the expert cache, below what the machine's free memory would
@@ -387,6 +390,8 @@ int main(int argc, char **argv)
              tmp && *tmp ? tmp : "/tmp", (int)getpid());
     if (!fail) {
         setenv("XDG_CACHE_HOME", dir, 1);
+        unsetenv("JANAS_CACHE_DIR"); /* the one above, not the caller's */
+        setenv("JANAS_KEEP_DISK_MIN_SECONDS", "0", 1);
         fail = run_disk(llm) != 0 || run_prepare(llm, 90, 1024) != 0 ||
                run_prepare(llm, 25, 256) != 0;
     }

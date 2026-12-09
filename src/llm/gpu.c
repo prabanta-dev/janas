@@ -175,6 +175,32 @@ static int has_extension(struct janas_gpu *g, const char *name)
     return found;
 }
 
+size_t janas_g_heap_free(struct janas_gpu *g, uint32_t heap)
+{
+    /* VK_EXT_memory_budget: what the driver lets this process have of the
+       heap now (the other programs' share left out) less what it has */
+    if (!g || heap >= VK_MAX_MEMORY_HEAPS || !g->gipa ||
+        !has_extension(g, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+        return SIZE_MAX;
+    PFN_vkGetPhysicalDeviceMemoryProperties2 props2 =
+        (PFN_vkGetPhysicalDeviceMemoryProperties2)g->gipa(
+            g->inst, "vkGetPhysicalDeviceMemoryProperties2");
+    if (!props2)
+        return SIZE_MAX;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT b = {
+        .sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+        .pNext = &b};
+    props2(g->pd, &mp2);
+    if (b.heapBudget[heap] == 0)
+        return SIZE_MAX; /* not filled in */
+    return b.heapBudget[heap] > b.heapUsage[heap]
+               ? (size_t)(b.heapBudget[heap] - b.heapUsage[heap])
+               : 0;
+}
+
 /* Whether name holds part, ignoring case (ASCII) */
 static int name_has(const char *name, const char *part)
 {
@@ -1660,6 +1686,23 @@ void janas_gpu_card(const struct janas_gpu *g, char *buf, size_t len)
                      g->discrete ? "its own" : "device-local");
     if (n < 0 || (size_t)n >= len)
         return;
+    /* what the driver says is free for this process, where it says */
+    VkDeviceSize big = 0;
+    uint32_t hi = 0;
+    for (uint32_t h = 0; h < g->mp.memoryHeapCount; h++)
+        if ((g->mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            g->mp.memoryHeaps[h].size > big) {
+            big = g->mp.memoryHeaps[h].size;
+            hi = h;
+        }
+    size_t free_now = janas_g_heap_free((struct janas_gpu *)g, hi);
+    if (free_now != SIZE_MAX) {
+        int k = snprintf(buf + n, len - (size_t)n, ", %.1f GiB free",
+                         (double)free_now / (1 << 30));
+        if (k < 0 || (size_t)k >= len - (size_t)n)
+            return;
+        n += k;
+    }
     char link[160] = "not known";
 #ifdef __linux__
     if (has_extension((struct janas_gpu *)g,

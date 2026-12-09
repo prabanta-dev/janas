@@ -17,7 +17,7 @@ A script runs in the cage of `janas-chat`'s code interpreter: Linux namespaces o
 
 - **No network.**
 - **Read-only:** the system's `/usr` and the skill's folder; nothing else of your home is there.
-- **Writable:** one folder of its own, its current folder. When the script writes something, the folder is kept under `~/.cache/janas/skill-runs/` and the answer names it; those of more than a day ago are removed.
+- **Writable:** one folder of its own, its current folder. When the script writes something, the folder is kept under `~/.cache/janas/skill-runs/` (`skill-runs` in the directory `JANAS_CACHE_DIR` names, when it is set) and the answer names it; those of more than a day ago are removed.
 - **Limits:** 120 seconds, 2 GiB of memory, files of 512 MiB at most, 64 KiB of each output kept.
 
 On Linux, scripts in Python (`.py`, the system's `/usr/bin/python3`), shell (`.sh`) and JavaScript (`.js`, `.mjs`, `/usr/bin/node`) are run; Python's packages are those the system has. On Windows, scripts in Python alone, by the Python Brebus installs from python.org (*Settings*, *Run code*), in the AppContainer cage of its code interpreter: no network, the skill's folder read, its own folder written (`%LOCALAPPDATA%\janas\skill-runs`); Windows has no limit on a file's size.

@@ -193,12 +193,18 @@ JANAS_LLM_API int32_t janas_llm_memory(const janas_llm *llm, uint64_t *resident,
 
 /*
  * The model's multi-token prediction file, looked for beside it: a .jns in
- * the same directory that fits the model by its header - Gemma 4's
- * assistant, or an MTP block made by hf2jns_mtp - the one sharing the
- * longest start with the model's name if several do. Writes its path (at
- * most cap bytes, NUL-terminated) for janas_llm_params.mtp_path; the model
- * is not opened. JANAS_LLM_EOPEN when there is none. janas_llm_open never
- * looks by itself: the caller decides.
+ * the same directory named for the model - the file the catalog names for
+ * a model of the catalog, else the model's file name without ".jns" (or
+ * without its quantization too) followed by "-mtp" - that fits the model
+ * by its header and metadata - Gemma 4's assistant, or an MTP block made
+ * by hf2jns_mtp - the one sharing the longest start with the model's name
+ * if several do. None for a model with its own MTP layer inside its file.
+ * Writes its path (at most cap bytes, NUL-terminated) for
+ * janas_llm_params.mtp_path; the model is not opened. JANAS_LLM_EOPEN when
+ * there is none; JANAS_LLM_EMODEL when a file beside the model was not
+ * taken, its name or its header not the model's, or the model having its
+ * own block: janas_llm_last_error() says which file and why, in one line.
+ * janas_llm_open never looks by itself: the caller decides.
  */
 JANAS_LLM_API int32_t janas_llm_find_mtp(const char *model_path, char *out,
                                          int32_t cap);
@@ -779,19 +785,46 @@ JANAS_LLM_API int32_t janas_llm_chat_kept(const janas_llm_chat *c, int32_t *n,
  * outlive the program - a long system message, tools included, is then
  * read once and never again. In ~/.cache/janas, in a directory of the
  * model's own, at most bytes of it (and never more than a quarter of the
- * space left on that disk); the least recently used go first. Only copies
- * of at least 1024 tokens are written, and only then, not at every turn: a
- * disk wears with what is written to it. A file is used only by a model
- * that computes the same numbers: a file written with fewer experts, or
- * fewer of their bits, in use is deleted when found. bytes of 0 (the
- * default) turns it off; the files stay. It works with janas_llm_chat_keep,
- * not without it. janas_llm_chat_kept_disk: how many files, and their
- * bytes.
+ * space left on that disk); the least recently used go first. Only then,
+ * not at every turn, and only where it pays, since a disk wears with what
+ * is written to it: a copy of at least 1024 tokens (64 for a system message
+ * read ahead) is written when reading it back spares at least 10 s and is
+ * three times quicker than reading its tokens again, at the speed this
+ * chat measured for its prompts (or than a file already there that holds
+ * its start, and the rest read again), the file reckoned read at 1 GB/s;
+ * JANAS_KEEP_DISK_MIN_SECONDS sets the 10 s, 0 turns the rule off. A copy
+ * already there, the same tokens, is not written again. A file is used
+ * only by a model that computes the same numbers: a file written with
+ * fewer experts, or fewer of their bits, in use is deleted when found.
+ * bytes of 0 (the default) turns it off; the files stay. It works with
+ * janas_llm_chat_keep, not without it. janas_llm_chat_kept_disk: how many
+ * files, and their bytes.
+ *
+ * janas_llm_chat_keep_disk_day: the bytes all the files may write in a
+ * calendar day, together for every model and program using the same cache
+ * directory (counted in ~/.cache/janas/keep-written.txt); past them
+ * nothing more is written that day. 4 GiB by default, or
+ * JANAS_KEEP_DISK_DAY in GiB; 0 never writes, the files there still read.
+ * janas_llm_chat_keep_disk_flush writes now what the chat's end would
+ * write (the conversation, and those kept), for a caller that wants to say
+ * so before it ends the chat. janas_llm_chat_keep_disk_note: what was done
+ * on the disk since the last call, as lines for the user (empty: nothing),
+ * "kept on the disk for next time: 2 conversations, 1.3 GiB; 3.1 GiB
+ * written today of 4 GiB", "1 conversation taken up from the disk: 4188
+ * tokens, 0.24 GiB in 0.1 s; read again they would take ~37 s" (what the
+ * file holds: a request may use only its start) and "not kept on the disk:
+ * 1 conversation quicker read again than read back".
  */
 JANAS_LLM_API int32_t janas_llm_chat_keep_disk(janas_llm_chat *c,
                                                uint64_t bytes);
 JANAS_LLM_API int32_t janas_llm_chat_kept_disk(const janas_llm_chat *c,
                                                int32_t *n, uint64_t *bytes);
+JANAS_LLM_API int32_t janas_llm_chat_keep_disk_day(janas_llm_chat *c,
+                                                   uint64_t bytes);
+JANAS_LLM_API int32_t janas_llm_chat_keep_disk_flush(janas_llm_chat *c);
+JANAS_LLM_API int32_t janas_llm_chat_keep_disk_note(janas_llm_chat *c,
+                                                    char *buf, int32_t cap,
+                                                    int32_t *len);
 
 /*
  * Tools the model may call: a JSON array as OpenAI's API has it, of

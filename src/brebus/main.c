@@ -475,6 +475,17 @@ int main(int argc, char **argv)
         const char *env = getenv("JANAS_MODELS");
         if (md && !(env && *env))
             brebus_models_dir_set(&b, md, 0);
+        /* the cache's folder chosen in the page, where JANAS_CACHE_DIR
+           says none; the variable set either way, empty for the default,
+           so that a change later only changes its value */
+        const char *cd =
+            d ? janas_json_str(janas_json_get(janas_json_root(d), "_cache_dir"))
+              : NULL;
+        const char *ce = getenv("JANAS_CACHE_DIR");
+        if (!(ce && *ce))
+            setenv("JANAS_CACHE_DIR", "", 1);
+        if (cd && *cd && !(ce && *ce) && brebus_cache_dir_set(&b, cd, 0) != 0)
+            fprintf(stderr, "brebus: the cache's folder %s: not usable\n", cd);
         janas_json_free(d);
         janas_buf_free(&f);
     }

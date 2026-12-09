@@ -222,6 +222,23 @@ $("#dirchg").onclick = async () => {
   if (!r.ok) { say(T("Not a folder there is: {path}", {path: p})); return; }
   catalog = null; await mine();
 };
+/* the cache's folder: the one in use, and Default when one was chosen */
+function cacheShow(j) {
+  $("#cachedir").value = j.cache_dir || "";
+  $("#cachedef").hidden = !j.cache_dir_set;
+}
+async function cacheSet(p) {
+  const r = await fetch("/brebus/cache-dir", {method: "POST", body: JSON.stringify({path: p})});
+  if (!r.ok) { say(T("Not a folder that can be used: {path}", {path: p})); return; }
+  cacheShow(await r.json());
+}
+$("#cachechg").onclick = async () => {
+  let p = ws.window ? await pick(false, T("The cache's folder")) : null;
+  if (p === null) p = await input(T("The cache's folder"), $("#cachedir").value);
+  if (!p) return;
+  await cacheSet(p);
+};
+$("#cachedef").onclick = () => cacheSet("");
 /* the workspace: chosen before the conversations, which live in it */
 let ws = {path: ""};
 /* the system's dialog, in Brebus's window; from a browser, the folders of

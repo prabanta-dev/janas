@@ -199,4 +199,9 @@ double janas_package_joules(void)
     return -1; /* no energy counter read */
 }
 
+double janas_run_wait_seconds(void)
+{
+    return -1; /* not told */
+}
+
 #endif /* __APPLE__ */

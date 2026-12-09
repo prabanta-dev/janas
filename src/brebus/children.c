@@ -319,7 +319,7 @@ int brebus_child_for(struct brebus *b, const char *user, unsigned short *port,
     snprintf(exe, sizeof exe, "%s/brebus%s", b->bin_dir, b->suffix);
     snprintf(ps, sizeof ps, "%u", c->port);
     snprintf(fp, sizeof fp, "%u", b->port);
-    static char e[11][4500];
+    static char e[12][4500];
     snprintf(e[0], sizeof e[0], "XDG_DATA_HOME=%s", data);
     snprintf(e[1], sizeof e[1], "XDG_CONFIG_HOME=%s", cfg);
     snprintf(e[2], sizeof e[2], "XDG_CACHE_HOME=%s", cache);
@@ -334,8 +334,11 @@ int brebus_child_for(struct brebus *b, const char *user, unsigned short *port,
        user (connectors, sign-ins, attached addresses) */
     snprintf(e[9], sizeof e[9], "JANAS_NET_PUBLIC_ONLY=1");
     snprintf(e[10], sizeof e[10], "JANAS_NET_ALLOW=127.0.0.1:%u", b->port);
-    const char *env[] = {e[0], e[1], e[2], e[3], e[4],  e[5],
-                         e[6], e[7], e[8], e[9], e[10], NULL};
+    /* its cache under its own folder (XDG_CACHE_HOME above), not the
+       front's: a cache's folder the front was given is not the user's */
+    snprintf(e[11], sizeof e[11], "JANAS_CACHE_DIR=");
+    const char *env[] = {e[0], e[1], e[2], e[3],  e[4],  e[5], e[6],
+                         e[7], e[8], e[9], e[10], e[11], NULL};
     const char *argv[] = {exe, "--child", "--port", ps, NULL};
     char log[4500], err[300];
     snprintf(log, sizeof log, "%s/brebus.log", base);

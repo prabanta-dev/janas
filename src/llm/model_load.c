@@ -1536,11 +1536,17 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                 goto fail;
             }
         }
+        /* where every expert fits, the filling reads them all, the
+           profile's first: without a profile too */
+        int all = janas_expert_cache_holds_all(m->cache, NULL, NULL);
+        if (m->warm_use && !counts && all)
+            counts = calloc((size_t)m->j.h.n_layer * m->j.h.n_expert,
+                            sizeof(uint32_t));
         if (counts) {
             /* on a thread of its own: the first reply does not wait for it */
             if (janas_expert_cache_warm_background(m->cache, counts) == 0) {
                 size_t slots = janas_expert_cache_slots(m->cache);
-                m->warm_experts = used < slots ? used : slots;
+                m->warm_experts = all || used > slots ? slots : used;
             }
             free(counts);
         }
@@ -1945,6 +1951,19 @@ int janas_llm_model_experts_auto(const struct janas_llm_model *m)
 float janas_llm_model_miss_skip(const struct janas_llm_model *m)
 {
     return m->miss_skip;
+}
+
+int janas_llm_model_in_memory(const struct janas_llm_model *m, uint64_t *held,
+                              uint64_t *all)
+{
+    if (!m->cache) {
+        if (held)
+            *held = 0;
+        if (all)
+            *all = 0;
+        return 1;
+    }
+    return janas_expert_cache_holds_all(m->cache, held, all);
 }
 
 uint64_t janas_llm_model_warm(const struct janas_llm_model *m, double *seconds)

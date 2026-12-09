@@ -236,7 +236,8 @@ declare function janas_llm_memory(byval llm as const janas_llm ptr, _
                                   byval cache as ulongint ptr, _
                                   byval kv as ulongint ptr) as long
 '' The model's multi-token prediction file beside it (see llm.h), its path
-'' in out (cap bytes); JANAS_LLM_EOPEN when there is none.
+'' in out (cap bytes); JANAS_LLM_EOPEN when there is none, JANAS_LLM_EMODEL
+'' when a file beside it was not taken (janas_llm_last_error says why).
 declare function janas_llm_find_mtp(byval model_path as const zstring ptr, _
                                     byval out as zstring ptr, _
                                     byval cap as long) as long
@@ -513,6 +514,16 @@ declare function janas_llm_chat_keep_disk(byval c as janas_llm_chat ptr, _
 declare function janas_llm_chat_kept_disk(byval c as const janas_llm_chat ptr, _
                                           byval n as long ptr, _
                                           byval bytes as ulongint ptr) as long
+'' Written only where reading back pays; at most bytes a day for every model
+'' (4 GiB by default, 0: never); flush: written now; note: what was done on
+'' the disk since the last call, as lines for the user (see llm.h).
+declare function janas_llm_chat_keep_disk_day(byval c as janas_llm_chat ptr, _
+                                              byval bytes as ulongint) as long
+declare function janas_llm_chat_keep_disk_flush(byval c as janas_llm_chat ptr) as long
+declare function janas_llm_chat_keep_disk_note(byval c as janas_llm_chat ptr, _
+                                               byval buf as zstring ptr, _
+                                               byval cap as long, _
+                                               byval length as long ptr) as long
 
 '' The chat template (see llm.h): the one in use or the file's, one in the
 '' model's place for every chat, one for a chat, the keywords it is given.

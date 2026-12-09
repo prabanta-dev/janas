@@ -29,9 +29,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "common/cache_dir.h"
 #include "common/devices.h"
 #include "common/env_names.h"
 #include "common/model_pick.h"
+#include "common/pool.h"
 #include "common/sysinfo.h"
 #include "common/words.h"
 #include "audio_cmd.h"
@@ -331,11 +333,26 @@ static void usage(void)
         "                   levers below (--bits, --head...) win over it\n"
         "  --models <dir>   where the models are (default: JANAS_MODELS,\n"
         "                   or ~/.local/share/janas/models)\n"
+        "  --cache-dir <dir>\n"
+        "                   where Janas keeps what it learns about this\n"
+        "                   machine and its models (default:\n"
+        "                   JANAS_CACHE_DIR, or ~/.cache/janas)\n"
         "  --continue       take up the last conversation, with its model\n"
         "                   when none is given\n"
         "  --resume         choose a saved conversation to take up\n"
         "  --no-save        save no conversation (by default each is saved\n"
         "                   as it goes in ~/.local/share/janas/chats)\n"
+        "  --keep-disk <GiB>\n"
+        "                   disk for computed conversations and system\n"
+        "                   messages (~/.cache/janas), so that the next chat\n"
+        "                   does not read them again (default 2; 0: none).\n"
+        "                   Written when the chat ends, and only those that\n"
+        "                   spare at least 10 s and read back three times\n"
+        "                   quicker; a line says what was written or read\n"
+        "  --keep-disk-day <GiB>\n"
+        "                   at most this written there a day, for every\n"
+        "                   model and program together, to spare the SSD\n"
+        "                   (default 4; 0: never write, still read)\n"
         "  --tune           measure again how this model runs fastest on\n"
         "                   this machine, the engine's saved choices for it\n"
         "                   too (asked once, on its first start)\n"
@@ -825,6 +842,27 @@ static void prep_say(const char *colour, const char *fmt, ...)
         fprintf(stderr, "%s\n", text);
 }
 
+/* What the chat did on the disk (janas_llm_chat_keep_disk_note), a line
+   each, dim, after the reply as the statistics are: a disk wears with what
+   is written to it, and its user should know. */
+static void disk_say(janas_llm_chat *c)
+{
+    char b[1024];
+    int32_t n = 0;
+    if (janas_llm_chat_keep_disk_note(c, b, sizeof(b), &n) != JANAS_LLM_OK ||
+        n <= 0)
+        return;
+    term_gap(&term);
+    for (char *l = b, *e; *l; l = e) {
+        e = strchr(l, '\n');
+        int k = e ? (int)(e - l) : (int)strlen(l);
+        e = e ? e + 1 : l + k;
+        if (k == 0)
+            continue;
+        term_printf(&term, "%s[%.*s]%s\n", T_DIM(&term), k, l, T_RESET(&term));
+    }
+}
+
 static double now_ms(void)
 {
     struct timespec ts;
@@ -863,6 +901,7 @@ static void prep_start(janas_llm_chat *c)
         return;
     }
     if (r == 0) {
+        disk_say(c); /* read back from the disk, and how quickly */
         if (t >= 1024 && now_ms() - t0 < 2000)
             prep_say(T_OK(&term),
                      "System message and tools ready: %d tokens, as read "
@@ -1208,6 +1247,8 @@ struct chat_opts { /* where the words land: main keeps them, this names them */
     /* how long a tool allowed with "a" stays allowed in a conversation
        taken up again, after its last use: seconds; -1 for good, 0 never */
     long long *approvals;
+    /* --keep-disk, --keep-disk-day: GiB, negative for the default */
+    double *keep_disk, *keep_day;
 };
 
 /* every option, for the nearest to one mistyped: the first N_ALONE stand
@@ -1252,12 +1293,15 @@ static const char *const OPTIONS[] = {"--no-spec",
                                       "--head",
                                       "--profile",
                                       "--models",
+                                      "--cache-dir",
                                       "--quality",
                                       "--prompt-on",
                                       "--drafts-on",
                                       "--reply-on",
                                       "--speech-model",
                                       "--approvals",
+                                      "--keep-disk",
+                                      "--keep-disk-day",
                                       "--repeat-penalty",
                                       "--repeat-last-n",
                                       "--presence-penalty",
@@ -1520,6 +1564,12 @@ static int take_options(int n, char **w, struct chat_opts *o, char *why,
             *o->profile = k;
         } else if (strcmp(a, "--models") == 0) {
             setenv("JANAS_MODELS", v, 1); /* read when the model is found */
+        } else if (strcmp(a, "--cache-dir") == 0) {
+            if (janas_cache_dir_set(v) != 0) {
+                snprintf(why, why_len, "%s: %s is not a directory's name", a,
+                         v);
+                return -1;
+            }
         } else if (strcmp(a, "--head") == 0) {
             if ((k = opt_choice(a, v, HEAD, 2, why, why_len)) < 0)
                 return -1;
@@ -1536,7 +1586,12 @@ static int take_options(int n, char **w, struct chat_opts *o, char *why,
             *o->mcp_config = v;
         else if (strcmp(a, "--speech-model") == 0)
             *o->speech_model = v;
-        else if (strcmp(a, "--approvals") == 0) {
+        else if (strcmp(a, "--keep-disk") == 0 ||
+                 strcmp(a, "--keep-disk-day") == 0) {
+            if (opt_real(a, v, 0, 1 << 20, &r, why, why_len) != 0)
+                return -1;
+            *(a[11] ? o->keep_day : o->keep_disk) = r;
+        } else if (strcmp(a, "--approvals") == 0) {
             if (parse_age(v, o->approvals) != 0) {
                 snprintf(why, why_len,
                          "%s: permanent, never, or a time such as 30m, 8h, "
@@ -1943,6 +1998,10 @@ static void conf_write(const char *path, const struct chat_opts *o)
         fprintf(f, "--mcp-auto\n");
     if (*o->mcp_instructions)
         fprintf(f, "--mcp-instructions\n");
+    if (*o->keep_disk >= 0)
+        fprintf(f, "--keep-disk %.2f\n", *o->keep_disk);
+    if (*o->keep_day >= 0)
+        fprintf(f, "--keep-disk-day %.2f\n", *o->keep_day);
     if (*o->approvals != APPROVALS_DEFAULT) {
         char age[32];
         fprintf(f, "--approvals %s\n",
@@ -2375,6 +2434,7 @@ static int show_reply(const janas_llm *llm, janas_llm_chat *c, int markdown,
                     T_DIM(&term), ns - npu_said, T_RESET(&term));
         npu_said = ns;
     }
+    disk_say(c);
     if (stats) {
         term_gap(&term);
         report(c);
@@ -2427,19 +2487,32 @@ int main(int argc, char **argv)
     int mcp = 1, mcp_auto = 0, mcp_instructions = 0, services = 1, no_mtp = 0;
     /* profile: the catalog's faster choices, at --quality low asked */
     int all_tools = 0, profile = 0, tune = 0, npu_int8 = 0, save = 1;
+    double keep_disk = -1, keep_day = -1; /* GiB; negative: the defaults */
     int devices[JANAS_DEVICES_OPTIONS] = {0, 0, 0};
     static char mtp_found[4096];
-    struct chat_opts o = {&mp,           &cp,
-                          &system_arg,   &stats,
-                          &markdown,     &gpu,
-                          &mcp_config,   &mcp,
-                          &mcp_auto,     &mcp_instructions,
-                          &services,     &no_mtp,
-                          mtp_found,     &all_tools,
-                          &profile,      &tune,
-                          devices,       &npu_int8,
-                          &speech_model, &save,
-                          &approvals_age};
+    struct chat_opts o = {.mp = &mp,
+                          .cp = &cp,
+                          .system_arg = &system_arg,
+                          .stats = &stats,
+                          .markdown = &markdown,
+                          .gpu = &gpu,
+                          .mcp_config = &mcp_config,
+                          .mcp = &mcp,
+                          .mcp_auto = &mcp_auto,
+                          .mcp_instructions = &mcp_instructions,
+                          .services = &services,
+                          .no_mtp = &no_mtp,
+                          .mtp_found = mtp_found,
+                          .all_tools = &all_tools,
+                          .profile = &profile,
+                          .tune = &tune,
+                          .devices = devices,
+                          .npu_int8 = &npu_int8,
+                          .speech_model = &speech_model,
+                          .save = &save,
+                          .approvals = &approvals_age,
+                          .keep_disk = &keep_disk,
+                          .keep_day = &keep_day};
     /*
      * The settings in layers, each over the one before: the catalog's
      * profile for the model, the chat's own file, the model's file, the
@@ -2459,6 +2532,17 @@ int main(int argc, char **argv)
         where = chat_words_last(cn, cw, "--models");
     if (where)
         setenv("JANAS_MODELS", where, 1);
+    /* the cache's directory before anything is read from it or written */
+    where = chat_words_last(argc - oi, argv + oi, "--cache-dir");
+    if (!where)
+        where = chat_words_last(cn, cw, "--cache-dir");
+    if (where && janas_cache_dir_set(where) != 0) {
+        fprintf(stderr,
+                "janas-chat: --cache-dir: %s is not a directory's "
+                "name\n",
+                where);
+        return 2;
+    }
     /* a conversation to take up, and its model when none is given */
     static char resume_path[1024], resume_model[1024];
     static const char *const CONTINUE[] = {"--continue", NULL};
@@ -2692,6 +2776,12 @@ int main(int argc, char **argv)
     /* the calibration, when chosen and not made yet (or stopped half way),
        a new one offered on changed hardware */
     chat_calib_engine(llm, calib, tune, interactive);
+    /* JANAS_POOLTRACE=1: the thread pool's sites over the conversation,
+       the calibration left out, on stderr at the end */
+    int pool_trace = getenv("JANAS_POOLTRACE") != NULL;
+    if (pool_trace)
+        janas_pool_trace_reset();
+    double pool_t0 = now_ms();
     if (janas_llm_chat_create(llm, &cp, &c) != JANAS_LLM_OK) {
         fprintf(stderr, "janas-chat: %s\n", janas_llm_last_error());
         return 1;
@@ -2730,7 +2820,12 @@ int main(int argc, char **argv)
        (~/.cache/janas), so that a /reset or the next chat on this model
        does not read it again */
     if (janas_llm_chat_keep(c, 2, 0) != JANAS_LLM_OK ||
-        janas_llm_chat_keep_disk(c, (uint64_t)2 << 30) != JANAS_LLM_OK)
+        janas_llm_chat_keep_disk(c, keep_disk >= 0
+                                        ? (uint64_t)(keep_disk * (1 << 30))
+                                        : (uint64_t)2 << 30) != JANAS_LLM_OK ||
+        (keep_day >= 0 &&
+         janas_llm_chat_keep_disk_day(c, (uint64_t)(keep_day * (1 << 30))) !=
+             JANAS_LLM_OK))
         fprintf(stderr, "janas-chat: %s\n", janas_llm_last_error());
     /* each conversation saved as it goes (issue #69), and the one asked
        for taken up */
@@ -2746,12 +2841,9 @@ int main(int argc, char **argv)
         term_banner(&term, "Janas-Chat", name[0] ? name : cm.path,
                     "/help for the commands, /quit to leave");
         term_printf(&term, "%s%s%s\n\n", T_DIM(&term), desc, T_RESET(&term));
-        char hp[512];
-        const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-        if (xdg && *xdg)
-            snprintf(hp, sizeof(hp), "%s/janas/chat_history", xdg);
-        else if (home)
-            snprintf(hp, sizeof(hp), "%s/.cache/janas/chat_history", home);
+        char hp[1024];
+        if (janas_cache_dir(hp, sizeof(hp), 0) == 0)
+            strcat(hp, "/chat_history");
         else
             hp[0] = 0;
         hist_load(&history, hp);
@@ -3230,6 +3322,13 @@ int main(int argc, char **argv)
     free(system);
     free(mcp_extra);
     mcpc_stop();
+    /* what is worth keeping for the next chat written, and said */
+    janas_llm_chat_keep_disk_flush(c);
+    disk_say(c);
+    /* before the model closes: its pools hold the time between runs */
+    if (pool_trace)
+        janas_pool_trace_report("janas-chat, the conversation",
+                                (now_ms() - pool_t0) / 1e3);
     janas_llm_chat_destroy(c);
     janas_llm_close(llm);
     scroll_free(&conv);

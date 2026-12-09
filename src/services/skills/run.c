@@ -32,6 +32,7 @@
 #include <sys/wait.h>
 #endif
 
+#include "common/cache_dir.h"
 #include "common/catalog.h"
 #include "common/mcp_server.h"
 #include "common/sandbox.h"
@@ -74,21 +75,7 @@ static void remove_tree(const char *dir, int depth)
 /* the folder of the runs, those of more than a day ago removed: 0, or -1 */
 static int runs_dir(char *out, size_t n)
 {
-#ifdef _WIN32
-    const char *la = getenv("LOCALAPPDATA");
-    if (!la || !*la)
-        return -1;
-    snprintf(out, n, "%s\\janas\\skill-runs", la);
-#else
-    const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
-    if (xdg && *xdg)
-        snprintf(out, n, "%s/janas/skill-runs", xdg);
-    else if (home && *home)
-        snprintf(out, n, "%s/.cache/janas/skill-runs", home);
-    else
-        return -1;
-#endif
-    if (janas_mkdirs(out) != 0)
+    if (janas_cache_sub(out, n, "skill-runs", 1) != 0)
         return -1;
     DIR *d = opendir(out);
     struct dirent *e;
