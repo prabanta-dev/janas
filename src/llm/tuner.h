@@ -103,6 +103,7 @@ struct janas_tuner {
         unsigned warm;
         /* the reference's last passes, by position (tuner.c around) */
         uint32_t hpos[JANAS_TUNE_HIST], hn;
+        uint32_t htok[JANAS_TUNE_HIST]; /* their tokens, 0: not known */
         double hs[JANAS_TUNE_HIST];
         int8_t hc[JANAS_TUNE_HIST];
         double ref_s, pend_s, pend_prev;
@@ -139,6 +140,13 @@ void janas_tuner_record(struct janas_tuner *t, int cls, int cand,
    fall (a new prompt). janas_tuner_record: positions unknown. */
 void janas_tuner_record_at(struct janas_tuner *t, int cls, int cand,
                            double sec_per_token, uint32_t pos);
+/* The same with the pass's tokens: a block's try may then be judged against
+   a pass of the reference saved by an earlier session at the same position
+   and length, where this session has none around it yet - a session of one
+   or two blocks (a short chat, a program reading one prompt) would never
+   try the other devices otherwise. */
+void janas_tuner_record_block(struct janas_tuner *t, int cls, int cand,
+                              double sec_per_token, uint32_t pos, uint32_t n);
 
 /* Whether the passes of a class are still measured to make or check a
    choice (forced passes too, while the class has not chosen): only then is

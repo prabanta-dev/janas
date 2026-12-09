@@ -386,6 +386,11 @@ int main(int argc, char **argv)
         janas_model_pick_mtp(&mp, mtp_found, sizeof(mtp_found))) {
         p.mtp_path = mtp_found;
         const char *b = strrchr(mtp_found, '/');
+#ifdef _WIN32
+        const char *k = strrchr(mtp_found, '\\');
+        if (k && (!b || k > b))
+            b = k;
+#endif
         fprintf(stderr,
                 "multi-token prediction from %s, found beside the model "
                 "(--no-mtp: without)\n",

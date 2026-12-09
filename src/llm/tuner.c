@@ -235,6 +235,8 @@ void janas_tuner_allow_gpu_one(struct janas_tuner *t, int allow)
 
 /* How much power a candidate's devices draw, the least first: the NPU,
    the GPU with it, the GPU, the CPU */
+static int next_try(const struct janas_tuner *t, int cls, int ref);
+
 static int thirst(const struct janas_tune_cand *c)
 {
     return c->npu && !c->gpu ? 0 : c->npu ? 1 : c->gpu ? 2 : 3;
@@ -310,15 +312,13 @@ static int pick_between(struct janas_tuner *t, int cls)
         k->ref = class_def(t, cls);
         k->rel[k->ref] = 1.0;
     }
-    if (k->pend >= 0 || !k->ref_seen || k->shift) {
+    /* no reference passed yet in this session: a try all the same where
+       passes of it are kept from an earlier one (kept_pass) */
+    if (k->pend >= 0 || (!k->ref_seen && !k->hn) || k->shift) {
         k->shift = 0;
         return k->ref;
     }
-    int next = -1;
-    for (int i = 0; i < t->n_cand; i++)
-        if (i != k->ref && usable(t, cls, i) && k->tried[i] < TRIES &&
-            (next < 0 || k->tried[i] < k->tried[next]))
-            next = i;
+    int next = next_try(t, cls, k->ref);
     if (next < 0)
         return k->ref; /* only the reference's own tries are missing */
     t->trying = 1;
@@ -332,7 +332,7 @@ static int in_order(uint32_t a, uint32_t b)
 
 /* a pass of the reference (or the choice) c, kept for the tries after */
 static void remember(struct janas_tune_state *k, int c, double sec,
-                     uint32_t pos)
+                     uint32_t pos, uint32_t n)
 {
     k->ref_s = sec;
     k->ref_pos = pos;
@@ -340,8 +340,38 @@ static void remember(struct janas_tune_state *k, int c, double sec,
     k->ref_seen = 1;
     int h = k->hn++ % JANAS_TUNE_HIST;
     k->hpos[h] = pos;
+    k->htok[h] = n;
     k->hs[h] = sec;
     k->hc[h] = (int8_t)c;
+}
+
+/* The reference c's cost per token on a pass at pos of n tokens, from its
+   passes kept - this session's or a saved one's - 0: none. A block's cost
+   per token grows with its depth and shrinks with its length (the weights
+   read once for more tokens): only the same position and length compare. */
+static double kept_pass(const struct janas_tune_state *k, int c, uint32_t pos,
+                        uint32_t n)
+{
+    if (!n || pos == UINT32_MAX)
+        return 0;
+    int m = k->hn < JANAS_TUNE_HIST ? (int)k->hn : JANAS_TUNE_HIST;
+    for (int i = 1; i <= m; i++) {
+        int h = (int)((k->hn - (uint32_t)i) % JANAS_TUNE_HIST);
+        if (k->hc[h] == c && k->hpos[h] == pos && k->htok[h] == n)
+            return k->hs[h];
+    }
+    return 0;
+}
+
+/* The least tried candidate of the class still to try, but ref; -1: none */
+static int next_try(const struct janas_tuner *t, int cls, int ref)
+{
+    int next = -1;
+    for (int i = 0; i < t->n_cand; i++)
+        if (i != ref && usable(t, cls, i) && t->cls[cls].tried[i] < TRIES &&
+            (next < 0 || t->cls[cls].tried[i] < t->cls[cls].tried[next]))
+            next = i;
+    return next;
 }
 
 /*
@@ -409,9 +439,33 @@ static int cold(struct janas_tuner *t, int cls, int cand)
 
 /* A pass of the class while its blocks are tried between references */
 static void record_between(struct janas_tuner *t, int cls, int cand, double sec,
-                           uint32_t pos)
+                           uint32_t pos, uint32_t n)
 {
     struct janas_tune_state *k = &t->cls[cls];
+    double kept;
+    if (cand != k->ref && !k->ref_seen &&
+        (kept = kept_pass(k, k->ref, pos, n)) > 0) {
+        /* judged at once against the reference's kept pass: the session
+           may end before the reference runs again */
+        if (cold(t, cls, cand))
+            return;
+        double r = sec / kept * k->rel[k->ref];
+        k->rel[cand] = (k->rel[cand] * k->nrel[cand] + r) / (k->nrel[cand] + 1);
+        k->nrel[cand]++;
+        k->tried[cand]++;
+        if (k->cost[k->ref] > 0)
+            k->cost[cand] = k->rel[cand] / k->rel[k->ref] * k->cost[k->ref];
+        else
+            k->cost[cand] = sec;
+        if (tracing())
+            fprintf(stderr,
+                    "tune class %d pass %u: try %d threads%s %.3f of the "
+                    "default (%.2f ms against %.2f kept from before)\n",
+                    cls, k->passes, t->cand[cand].threads,
+                    janas_tune_devices(&t->cand[cand]), r, 1e3 * sec,
+                    1e3 * kept);
+        return;
+    }
     if (cand != k->ref) {
         /* a try: its ratio once the reference's next pass is measured */
         k->pend = cand;
@@ -445,7 +499,7 @@ static void record_between(struct janas_tuner *t, int cls, int cand, double sec,
         k->pend = -1;
     }
     k->warm |= dev_bit(&t->cand[cand]);
-    remember(k, cand, sec, pos);
+    remember(k, cand, sec, pos, n);
     if (k->tried[cand] < TRIES)
         k->tried[cand]++;
     rescale(t, cls);
@@ -469,8 +523,21 @@ int janas_tuner_pick(struct janas_tuner *t, int cls)
     if (t->fixed)
         return t->cls[cls].def;
     uint32_t p = t->cls[cls].passes++;
-    if (p < WARM_PASSES)
-        return class_def(t, cls);
+    if (p < WARM_PASSES) {
+        /* blocks still tried, with passes of the reference kept from an
+           earlier session: the pass not measured warms the device to try
+           next, so that a session of two blocks makes a try */
+        if (cls == 2 && t->cls[cls].hn && t->cls[cls].ref < 0) {
+            /* what the saved tries settle (the devices are not saved) */
+            settle_devices(t, cls);
+            settle_threads(t, cls);
+        }
+        int d = class_def(t, cls), nx;
+        if (cls == 2 && t->cls[cls].hn && t->cls[cls].ref < 0 &&
+            (nx = next_try(t, cls, d)) >= 0)
+            return nx;
+        return d;
+    }
     settle_devices(t, cls);
     settle_threads(t, cls);
     /* explore: the least tried candidate until each has TRIES */
@@ -731,6 +798,12 @@ int janas_tuner_busy(struct janas_tuner *t, int cls, int cand)
 void janas_tuner_record_at(struct janas_tuner *t, int cls, int cand,
                            double sec_per_token, uint32_t pos)
 {
+    janas_tuner_record_block(t, cls, cand, sec_per_token, pos, 0);
+}
+
+void janas_tuner_record_block(struct janas_tuner *t, int cls, int cand,
+                              double sec_per_token, uint32_t pos, uint32_t n)
+{
     if (t->fixed && t->forced < 0)
         return;
     if (t->cls[cls].passes <= WARM_PASSES) {
@@ -742,7 +815,7 @@ void janas_tuner_record_at(struct janas_tuner *t, int cls, int cand,
         check_saved(t, cls, cand, sec_per_token))
         return;
     if (between(t, cls)) {
-        record_between(t, cls, cand, sec_per_token, pos);
+        record_between(t, cls, cand, sec_per_token, pos, n);
         return;
     }
     /* the other kinds of pass, while exploring: a device's first pass is
@@ -815,8 +888,27 @@ void janas_tuner_load(struct janas_tuner *t, const char *key)
         if (strncmp(line, key, kl) != 0 || line[kl] != '\t' ||
             sscanf(line + kl + 1, "%d\t%d\t%lf\t%u", &cls, &cand, &threads,
                    &zero) != 4 ||
-            cls < 0 || cls >= JANAS_TUNE_CLASSES || cand > -1 || cand < -2)
+            cls < 0 || cls >= JANAS_TUNE_CLASSES || cand > -1 || cand < -3)
             continue;
+        if (cand == -3) {
+            /* a pass of the blocks' reference kept: its cost per token,
+               position, tokens and candidate */
+            double sec;
+            unsigned pos, n;
+            int c;
+            struct janas_tune_state *k = &t->cls[cls];
+            if (cls == 2 &&
+                sscanf(line + kl + 1, "%*d\t%*d\t%lf\t%u\t%u\t%d", &sec, &pos,
+                       &n, &c) == 4 &&
+                sec > 0 && n > 0 && c >= 0 && c < t->n_cand) {
+                int h = (int)(k->hn++ % JANAS_TUNE_HIST);
+                k->hs[h] = sec;
+                k->hpos[h] = pos;
+                k->htok[h] = n;
+                k->hc[h] = (int8_t)c;
+            }
+            continue;
+        }
         if (cand == -2) {
             if (cls == 2)
                 t->cls[cls].alone = threads != 0;
@@ -856,6 +948,18 @@ void janas_tuner_save(const struct janas_tuner *t, const char *key)
             fprintf(out, "%s\t%d\t-1\t%d\t0\n", key, k, t->cls[k].threads);
     if (t->cls[2].alone >= 0)
         fprintf(out, "%s\t2\t-2\t%d\t0\n", key, t->cls[2].alone);
+    /* blocks still tried: the reference's passes kept, for the next
+       session's tries (kept_pass); older versions skip these lines */
+    const struct janas_tune_state *k = &t->cls[2];
+    if (!janas_tuner_chosen(t, 2)) {
+        int m = k->hn < JANAS_TUNE_HIST ? (int)k->hn : JANAS_TUNE_HIST;
+        for (int i = m; i >= 1; i--) {
+            int h = (int)((k->hn - (uint32_t)i) % JANAS_TUNE_HIST);
+            if (k->htok[h] && k->hpos[h] != UINT32_MAX)
+                fprintf(out, "%s\t2\t-3\t%.9g\t%u\t%u\t%d\n", key, k->hs[h],
+                        k->hpos[h], k->htok[h], k->hc[h]);
+        }
+    }
     if (fclose(out) == 0)
         rename(tmp, path);
     else

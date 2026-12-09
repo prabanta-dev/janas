@@ -223,6 +223,20 @@ static int name_ok(const struct names *nm, const char *file)
            stem_mtp(name, nm->stem, nm->n_short);
 }
 
+/* the last separator of a path: on Windows a backslash too (issue #86:
+   ".\model.jns" kept its ".\" in the name the file beside it must start
+   with, and a full path's folder was taken for the current one) */
+static char *last_sep(char *p)
+{
+    char *s = strrchr(p, '/');
+#ifdef _WIN32
+    char *b = strrchr(p, '\\');
+    if (b && (!s || b > s))
+        s = b;
+#endif
+    return s;
+}
+
 static size_t common_start(const char *a, const char *b)
 {
     size_t n = 0;
@@ -253,10 +267,12 @@ int32_t janas_llm_find_mtp(const char *model_path, char *out, int32_t cap)
     /* the model's directory and its own name */
     char dir[4096];
     snprintf(dir, sizeof(dir), "%s", model_path);
-    char *slash = strrchr(dir, '/');
+    char *slash = last_sep(dir);
     const char *base = slash ? model_path + (slash - dir) + 1 : model_path;
+    /* the root's separator kept: "/", "C:\" */
     if (slash)
-        *(slash == dir ? slash + 1 : slash) = 0;
+        *(slash == dir || (slash == dir + 2 && dir[1] == ':') ? slash + 1
+                                                              : slash) = 0;
     else
         snprintf(dir, sizeof(dir), ".");
     struct names nm;

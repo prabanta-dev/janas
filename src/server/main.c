@@ -325,6 +325,11 @@ static int default_store(char *buf, size_t len)
 static char *model_name(const char *path)
 {
     const char *b = strrchr(path, '/');
+#ifdef _WIN32
+    const char *k = strrchr(path, '\\');
+    if (k && (!b || k > b))
+        b = k;
+#endif
     b = b ? b + 1 : path;
     char *n = strdup(b);
     char *dot = n ? strrchr(n, '.') : NULL;

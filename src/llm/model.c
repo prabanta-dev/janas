@@ -683,7 +683,7 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
                         m->gtok_runs[2] > runs0);
     if (r == 0 && dt > 0 && !janas_llm_model_settling(m) &&
         !(busy && janas_tuner_busy(&m->tuner, cls, cand)))
-        janas_tuner_record_at(&m->tuner, cls, cand, dt / n, pos0);
+        janas_tuner_record_block(&m->tuner, cls, cand, dt / n, pos0, n);
     if (r == 0 && n == 1 && m->pf_mode == 1)
         prefetch_decide(m, &c0, &c1);
     if (r == 0 && n >= PFB_MIN_N && m->pfb_mode == 1)

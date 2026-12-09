@@ -169,6 +169,65 @@ static void busy_machine(void)
 /* a choice saved on a busy machine, every pass ten times dearer: loaded on
    a free one, its first passes find it far off and the class is measured
    again; loaded on as busy a machine, it is kept */
+/* Sessions of two blocks each, as a program reading one prompt twice (or a
+   short chat) gives: before 9 Dec 2026 the blocks' tries waited for a
+   reference passed in the same session, and Qwen4-35B-A3B's prompts never
+   tried the NPU that read them 11% faster. With the reference's passes
+   kept from session to session, every session makes a try. */
+static void short_sessions(const char *home)
+{
+    setenv("XDG_CACHE_HOME", home, 1);
+    struct janas_tune_cand gc[JANAS_TUNE_MAX_CANDS];
+    double base[JANAS_TUNE_MAX_CANDS];
+    int ng = 0, th[3] = {12, 6, 20};
+    for (int dv = 0; dv < 5; dv++)
+        for (int k = 0; k < 3; k++) {
+            gc[ng] = (struct janas_tune_cand){.threads = th[k],
+                                              .gpu = dv == 1 || dv == 3,
+                                              .npu = dv == 2 || dv == 3,
+                                              .alone = dv == 4};
+            double b = (const double[]){1.0, 1.1, 0.9, 1.05, 1.02}[dv];
+            base[ng++] = b * (th[k] == 6 ? 0.98 : th[k] == 20 ? 1.03 : 1.0);
+        }
+    const int gd[JANAS_TUNE_CLASSES] = {0, 0, 0, 0};
+    int s = 0, chosen = 0, lengths = 0;
+    for (; s < 60 && !chosen; s++) {
+        struct janas_tuner g;
+        janas_tuner_init(&g, gc, ng, gd, 0);
+        janas_tuner_allow_gpu(&g, 1);
+        janas_tuner_load(&g, "short|key");
+        unsigned used = 0;
+        for (int i = 0; i < 2; i++) {
+            int c = janas_tuner_pick(&g, 2);
+            double cf = used >> (c / 3) & 1 ? 1.0 : 1.6;
+            used |= 1u << (c / 3);
+            /* every third session a prompt of another length: no kept
+               pass to judge its tries against */
+            uint32_t n = s % 3 == 2 ? 100 : 255;
+            lengths += n != 255;
+            janas_tuner_record_block(
+                &g, 2, c, cf * base[c] * (n == 255 ? 1.0 : 2.2), 0, n);
+        }
+        janas_tuner_save(&g, "short|key");
+        if (janas_tuner_chosen(&g, 2)) {
+            int b = janas_tuner_best(&g, 2);
+            chosen = 1;
+            CHECK(gc[b].npu && !gc[b].gpu,
+                  "short sessions chose %d threads%s, not the NPU",
+                  gc[b].threads, janas_tune_devices(&gc[b]));
+        }
+    }
+    CHECK(chosen && s <= 40,
+          "short sessions: blocks %s after %d sessions of two (want 40)",
+          chosen ? "chosen" : "never chosen", s);
+    char f[1024];
+    snprintf(f, sizeof(f), "%s/janas/tuning.txt", home);
+    unlink(f);
+    snprintf(f, sizeof(f), "%s/janas", home);
+    rmdir(f);
+    rmdir(home);
+}
+
 static void stale_saved(const char *home)
 {
     setenv("XDG_CACHE_HOME", home, 1);
@@ -673,6 +732,7 @@ int main(void)
     lighter_threads();
     busy_machine();
     stale_saved(home_dir);
+    short_sessions(home_dir);
     rmdir(dir);
 
     printf("test_tuner: %s\n", failures ? "FAILED" : "ok");
