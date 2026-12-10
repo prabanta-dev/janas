@@ -24,6 +24,7 @@
 #include "quant.h"
 #include "vmath.h"
 
+#include "lamq.h"
 #include "model_impl.h"
 
 /*
@@ -389,21 +390,42 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
         m->cur = cur;
     }
     double tc = now();
-    if (m->hd.block && !m->hd_off) /* rotated: value heads regrouped */
-        janas_m_hd_quantize(m, m->att, m->d_inner, NULL, 0, m->attq, nbi,
-                            m->d_inner, n, 1, 0);
-    else
+    if (ly->ssm_out->type == JANAS_LAMQ) {
+        /* LookAtMyQuant's ssm_out reads the value heads in the checkpoint's
+           order - key head k's r-th value head at k * ratio + r - where the
+           engine has llama.cpp's, r * n_kh + k: its rotation mixes the
+           columns, which the converter could not reorder (lamq.h) */
+        uint32_t ratio = m->n_vh / m->n_kh, di = m->d_inner;
+        float *pm = malloc((size_t)n * di * sizeof(float));
+        if (!pm)
+            abort();
         for (uint32_t j = 0; j < n; j++)
-            janas_q8k_quantize(m->att + (size_t)j * m->d_inner,
-                               m->attq + j * nbi, m->d_inner);
-    struct janas_matvec_task to = {.type = (int)ly->ssm_out->type,
-                                   .w = data(m, ly->ssm_out),
-                                   .x = m->attq,
-                                   .y = m->xn,
-                                   .rows = dm,
-                                   .cols = m->d_inner,
-                                   .n_vec = n};
-    janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
+            for (uint32_t k = 0; k < m->n_kh; k++)
+                for (uint32_t r = 0; r < ratio; r++)
+                    memcpy(pm + (size_t)j * di +
+                               (size_t)(k * ratio + r) * m->ds,
+                           m->att + (size_t)j * di +
+                               (size_t)(r * m->n_kh + k) * m->ds,
+                           m->ds * sizeof(float));
+        janas_lamq_matvec(data(m, ly->ssm_out), m->compute, pm, m->xn, n);
+        free(pm);
+    } else {
+        if (m->hd.block && !m->hd_off) /* rotated: value heads regrouped */
+            janas_m_hd_quantize(m, m->att, m->d_inner, NULL, 0, m->attq, nbi,
+                                m->d_inner, n, 1, 0);
+        else
+            for (uint32_t j = 0; j < n; j++)
+                janas_q8k_quantize(m->att + (size_t)j * m->d_inner,
+                                   m->attq + j * nbi, m->d_inner);
+        struct janas_matvec_task to = {.type = (int)ly->ssm_out->type,
+                                       .w = data(m, ly->ssm_out),
+                                       .x = m->attq,
+                                       .y = m->xn,
+                                       .rows = dm,
+                                       .cols = m->d_inner,
+                                       .n_vec = n};
+        janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
+    }
     trace_row(m, "ssm_out", m->xn + (size_t)(n - 1) * dm, dm);
     for (uint32_t i = 0; i < n * dm; i++)
         m->x[i] += m->xn[i];

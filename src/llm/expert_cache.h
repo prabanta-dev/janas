@@ -5,11 +5,17 @@
  *
  * A fixed number of slots, each large enough for the largest expert of the
  * model, lives in one 4 KiB-aligned arena (an MTP block whose experts are
- * larger than the model's has slots of its own: see create_split). Replacement
- * is LRU; the cache can be warmed with the experts most used by a prompt (the
- * prefill predicts the decode working set: bozza Fase 0). The misses of a
- * request are read in parallel with O_DIRECT by a pool of I/O threads, and the
- * experts of the request itself are never evicted to make room for each other.
+ * larger than the model's has slots of its own: see create_split). Where the
+ * experts differ in size - LookAtMyQuant's layers, each expert its own
+ * (jns.h janas_jns_expert_bytes) - the slots come in size classes, each
+ * expert always in a slot of its own class, every class a region of the
+ * arena with its own replacement; an ordinary model has one class.
+ * Replacement is LRU; the cache can be warmed with the experts most used by
+ * a prompt (the prefill predicts the decode working set: bozza Fase 0). The
+ * misses of a request are read in parallel with O_DIRECT by a pool of I/O
+ * threads, and the experts of the request itself are never evicted to make
+ * room for each other. A pointer to an expert is the start of its slot, and
+ * a read of it is janas_jns_expert_bytes long.
  */
 #ifndef JANAS_LLM_EXPERT_CACHE_H
 #define JANAS_LLM_EXPERT_CACHE_H
@@ -38,13 +44,16 @@ struct janas_expert_cache;
 
 /*
  * Creates a cache of budget_bytes (rounded down to whole slots) over an open
- * JNS file. io is the pool that performs the reads (its threads should not be
- * the compute threads). level, 1 to 3, is how much of each expert slot is
- * read: with a file whose down matrix is in bit planes, level 1 reads the
- * base plane alone (two bits per weight), 2 adds the second plane (four) and
- * 3 the whole slot (six, the Q6_K weights themselves). A smaller level means
- * smaller slots, so the same budget holds more experts. Returns NULL on
- * failure, with a message in err.
+ * JNS file. Where its experts come in size classes, a budget that holds
+ * every expert gives each class all of its experts (the memory the sum of
+ * their sizes); a smaller one the same share of each class's experts, and
+ * at least n_expert_used slots to each. io is the pool that performs the reads
+ * (its threads should not be the compute threads). level, 1 to 3, is how much
+ * of each expert slot is read: with a file whose down matrix is in bit planes,
+ * level 1 reads the base plane alone (two bits per weight), 2 adds the second
+ * plane (four) and 3 the whole slot (six, the Q6_K weights themselves). A
+ * smaller level means smaller slots, so the same budget holds more experts.
+ * Returns NULL on failure, with a message in err.
  */
 struct janas_expert_cache *janas_expert_cache_create(const struct janas_jns *j,
                                                      uint64_t budget_bytes,
@@ -81,17 +90,38 @@ janas_expert_cache_create_split(const struct janas_jns *j, uint32_t n_layer,
                                 size_t err_len);
 
 /* The bytes of slots create_split takes to hold every expert of those
-   layers at that level: the most a budget for them is worth. */
+   layers at that level: the most a budget for them is worth (with size
+   classes, each expert in a slot of its class's size). */
 uint64_t janas_expert_cache_room(const struct janas_jns *j, uint32_t n_layer,
                                  uint32_t n_main, int level);
 
 /* The bytes of an expert slot this cache holds, at the level it was made
-   (of the model's layers, with an MTP block apart). */
+   (of the model's layers, with an MTP block apart): of its largest class,
+   where its slots come in size classes. The memory of its slots is what
+   janas_expert_cache_holds_all gives. */
 uint64_t janas_expert_cache_slot_bytes(const struct janas_expert_cache *c);
 void janas_expert_cache_destroy(struct janas_expert_cache *c);
 
 /* Its slots (for the model's layers, with an MTP block apart). */
 size_t janas_expert_cache_slots(const struct janas_expert_cache *c);
+
+/* Its size classes (the model's layers'), 1 for an ordinary model; and of
+   class k, smallest first, the bytes of a slot, its slots and its experts
+   (any pointer may be NULL): 0, or -1 for no such class. */
+int janas_expert_cache_classes(const struct janas_expert_cache *c);
+int janas_expert_cache_class(const struct janas_expert_cache *c, int k,
+                             uint64_t *size, size_t *slots, size_t *experts);
+
+/* The most experts of one layer a request may ask for: the slots of the
+   cache, or fewer where a size class has fewer slots than a layer may ask
+   of it (a request's experts never evict each other). */
+size_t janas_expert_cache_request_max(const struct janas_expert_cache *c);
+
+/* The last start of a slot past offset at and at most end in the arena
+   (end if none): where a GPU may cut the arena in regions without cutting
+   a slot. */
+uint64_t janas_expert_cache_cut(const struct janas_expert_cache *c, uint64_t at,
+                                uint64_t end);
 
 /*
  * The arena, when it holds every expert of every layer and nothing is
@@ -156,7 +186,8 @@ int janas_expert_cache_warming(const struct janas_expert_cache *c);
 
 /* Whether the cache has a slot for every expert (those of an MTP block with
    slots apart included); *held the bytes of its slots, *all those every
-   expert would take at its level. Either pointer may be NULL. */
+   expert would take at its level (each in a slot of its class's size).
+   Either pointer may be NULL. */
 int janas_expert_cache_holds_all(const struct janas_expert_cache *c,
                                  uint64_t *held, uint64_t *all);
 
@@ -168,7 +199,7 @@ void janas_expert_cache_warm_progress(const struct janas_expert_cache *c,
 /*
  * Returns in slots[i] the bytes of expert ids[i] of the layer, reading the
  * missing ones. The pointers stay valid until the next call. n must not
- * exceed the number of slots. Returns 0 or -1 on I/O error.
+ * exceed janas_expert_cache_request_max. Returns 0 or -1 on I/O error.
  */
 int janas_expert_cache_fetch(struct janas_expert_cache *c, uint32_t layer,
                              const uint32_t *ids, size_t n,

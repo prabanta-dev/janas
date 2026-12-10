@@ -42,6 +42,7 @@
 #include "vmath.h"
 
 #include "bf16.h"
+#include "lamq.h"
 #include "model_impl.h"
 
 /* ------------------------------------------------------------------ load */
@@ -77,10 +78,69 @@ static const struct janas_jns_tensor *tensor_of(const struct janas_jns *j,
     else if (ok && type == -2)
         ok = t->type == 0 || t->type == 1 || t->type == 30;
     else if (ok)
-        ok = t->type == 30 || janas_qtype_block_size((int)t->type) != 0;
+        ok = t->type == 30 || t->type == JANAS_LAMQ ||
+             janas_qtype_block_size((int)t->type) != 0;
     if (!ok)
         snprintf(err, err_len, "tensor %s missing or unexpected", name);
     return ok ? t : NULL;
+}
+
+/* LookAtMyQuant's n-gram table (lamq.h): its header, signs, buckets of
+   the rows and their prefix counts read into memory, checked; its rows
+   stay on the disk */
+static int pread_all(int fd, void *p, size_t n, uint64_t at)
+{
+    for (size_t done = 0; done < n;) {
+        ssize_t r =
+            pread(fd, (uint8_t *)p + done, n - done, (off_t)(at + done));
+        if (r <= 0)
+            return -1;
+        done += (size_t)r;
+    }
+    return 0;
+}
+
+static int ngl_open(struct janas_llm_model *m, const struct janas_jns_tensor *t)
+{
+    struct janas_lamq_ple *h = malloc(sizeof(*h));
+    if (!h || t->bytes < sizeof(*h) ||
+        pread_all(m->j.fd, h, sizeof(*h), t->offset) != 0 ||
+        h->magic != LAMQ_MAGIC || h->width != m->ng_dim ||
+        h->n_rows != t->dims[1] || h->n_buckets == 0 ||
+        h->n_buckets > LAMQ_PLE_MAX || h->block_rows != 4096 ||
+        h->n_blk != (h->n_rows + 4095) / 4096 || h->total_bytes != t->bytes ||
+        h->data_off > t->bytes) {
+        free(h);
+        return -1;
+    }
+    size_t ns = (size_t)h->n_buckets * h->width / 8,
+           np = (size_t)h->n_blk * h->n_buckets * sizeof(uint32_t);
+    for (uint32_t k = 0; k < h->n_buckets; k++)
+        if (h->byte_off[k] > t->bytes - h->data_off) {
+            free(h);
+            return -1;
+        }
+    m->ngl_sin = malloc(ns);
+    m->ngl_bucket = malloc(h->n_rows);
+    m->ngl_prefix = malloc(np);
+    if (!m->ngl_sin || !m->ngl_bucket || !m->ngl_prefix ||
+        h->s_in_off + ns > t->bytes ||
+        h->bucket_id_off + h->n_rows > t->bytes ||
+        h->prefix_off + np > t->bytes ||
+        pread_all(m->j.fd, m->ngl_sin, ns, t->offset + h->s_in_off) != 0 ||
+        pread_all(m->j.fd, m->ngl_bucket, h->n_rows,
+                  t->offset + h->bucket_id_off) != 0 ||
+        pread_all(m->j.fd, m->ngl_prefix, np, t->offset + h->prefix_off) != 0) {
+        free(h);
+        return -1;
+    }
+    for (uint32_t r = 0; r < h->n_rows; r++)
+        if (m->ngl_bucket[r] >= h->n_buckets) {
+            free(h);
+            return -1;
+        }
+    m->ngl = h;
+    return 0;
 }
 
 /* ... of the main model's file */
@@ -154,6 +214,18 @@ int janas_m_hc_load(struct janas_llm_model *m, char *err, size_t err_len)
     }
     const struct janas_jns_tensor *t =
         janas_jns_tensor(&m->j, "per_layer_token_embd.weight");
+    if (t && t->type == JANAS_LAMQ_PLE) {
+        if (t->dims[0] != m->ng_dim || t->dims[1] < rows ||
+            ngl_open(m, t) != 0) {
+            snprintf(err, err_len,
+                     "tensor per_layer_token_embd.weight: a LookAtMyQuant "
+                     "table not read");
+            return -1;
+        }
+        m->ng_tab = t;
+        m->ple_tok = t; /* its rows read where they are */
+        return 0;
+    }
     if (!t || t->dims[0] != m->ng_dim || t->dims[1] < rows ||
         janas_qtype_row_bytes((int)t->type, m->ng_dim) == 0 ||
         janas_qtype_row_bytes((int)t->type, m->ng_dim) * t->dims[1] !=
@@ -252,7 +324,9 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
     if (m->ng_layer < m->n_layer) {
         size_t dm = m->d_model, hist = (size_t)(m->ng_kernel - 1) * m->ng_len;
         m->ng_cap = (uint32_t)(B + hist + m->ng_len);
-        size_t rb = janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
+        size_t rb =
+            m->ngl ? 2 * m->ng_dim + 64
+                   : janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
         m->ng_tok = malloc((size_t)m->ng_cap * sizeof(int32_t));
         /* whole pages: the GPU may be given it (model_gpu.c) */
         m->ng_hist = janas_aligned_alloc(
@@ -304,6 +378,14 @@ static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
     uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
     if (t->type == 30) {
         janas_m_bf16_product(m, data(m, t), xb, y, rows, cols, n, scale);
+        return;
+    }
+    /* LookAtMyQuant's (lamq.h): on the floats themselves */
+    if (t->type == JANAS_LAMQ) {
+        janas_lamq_matvec(data(m, t), m->compute, x, y, n);
+        if (scale != 1.0f)
+            for (size_t i = 0; i < (size_t)n * rows; i++)
+                y[i] *= scale;
         return;
     }
     /* a bf16 mix rewritten as Q8_0 at load (model_hc_quant.c): its inputs
@@ -622,8 +704,19 @@ static void ng_rows(const struct janas_llm_model *m, uint32_t p, uint32_t *row)
 static int ng_embed(struct janas_llm_model *m, uint32_t p, float *e)
 {
     uint32_t row[JANAS_NG_MAX_HEADS], heads = (m->ng_len - 1) * m->ng_per;
-    size_t rb = janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
     ng_rows(m, p, row);
+    if (m->ngl) { /* LookAtMyQuant's (lamq.h) */
+        for (uint32_t h = 0; h < heads; h++)
+            if (janas_lamq_ple_row(m->ngl, m->ngl_bucket, m->ngl_prefix,
+                                   m->ngl_sin, m->ple_ram ? -1 : m->j.fd,
+                                   m->ple_ram
+                                       ? (uint64_t)(uintptr_t)data(m, m->ng_tab)
+                                       : m->ng_tab->offset,
+                                   row[h], e + (size_t)h * m->ng_dim) != 0)
+                return -1;
+        return 0;
+    }
+    size_t rb = janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
     for (uint32_t h = 0; h < heads; h++) {
         if (m->ple_ram) { /* the table in memory (janas_llm_options) */
             janas_dequantize((int)m->ng_tab->type,

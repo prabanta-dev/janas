@@ -43,6 +43,7 @@ Qwen3.5-0.8B does not take `--head 4`: with it, it answered "3" to "2+3". Gemma 
 | `--tune`, `--no-tune` | calibrate the model again on this machine (the engine's choices and the measure), the saved ones replaced; or neither ask, nor calibrate, nor use the measure |
 | `--mtp <file>` | the model's multi-token prediction file (an MTP block, or Gemma 4's assistant): faster replies, same text; without it, the one beside the model that fits it |
 | `--no-mtp` | no prediction file, not even one found beside the model |
+| `--langfix <file>` | a correction of the words a model writes in another language than the reply's: [qwen4-langfix](https://github.com/yi-sudo/qwen4-langfix)'s `langfix_v4.pt`, for Qwen4-35B-A3B (see [models](models.md)) |
 | `--draft <file>` | a small model of the same family to guess the next tokens: faster replies, same text (see below) |
 | `--ctx <tokens>` | context length (default 16384, never more than the model was trained for) |
 | `--cache <GiB>` | memory for streamed experts (default: what the machine can spare) |

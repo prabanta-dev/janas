@@ -24,6 +24,7 @@
 #include "quant.h"
 #include "vmath.h"
 
+#include "lamq.h"
 #include "model_impl.h"
 
 /*
@@ -351,6 +352,13 @@ struct expert_run {
         }                                                                      \
     } while (0)
 
+/* LookAtMyQuant's gate and up in one matrix (lamq.h): no up of its own */
+static int fused(const struct expert_run *r)
+{
+    return r->mx[JANAS_JNS_GATE].type == JANAS_LAMQ &&
+           r->mx[JANAS_JNS_UP].type == 0;
+}
+
 static void run_experts(struct janas_llm_model *m,
                         const struct expert_run *runs, uint32_t n_runs)
 {
@@ -382,7 +390,9 @@ static void run_experts(struct janas_llm_model *m,
         }
         for (uint32_t g = a; g < runs[r].b; g++) {
             m->glist[ng++] = g;
-            m->hlen[g] = runs[r].mx[JANAS_JNS_UP].rows;
+            /* LookAtMyQuant's gate and up are one matrix (lamq.h) */
+            m->hlen[g] = fused(&runs[r]) ? runs[r].mx[JANAS_JNS_GATE].rows / 2
+                                         : runs[r].mx[JANAS_JNS_UP].rows;
             if (m->nskipq)
                 m->nskipq[g] = runs[r].mx[JANAS_JNS_DOWN].type == JANAS_Q6_K_PN;
             if (m->ana_exp) /* the Ana-Net probe: the pair's expert */
@@ -420,9 +430,18 @@ static void run_experts(struct janas_llm_model *m,
                 .b = runs[r].b};
             continue;
         }
+        /* LookAtMyQuant's: down after its own gate-up blob, on the next 256
+           bytes (each expert of its own size: janas_jns_expert_bytes) */
+        const uint8_t *dw = runs[r].base[JANAS_JNS_DOWN] + d->offset;
+        if (fused(&runs[r])) {
+            const struct janas_lamq_hdr *g =
+                (const void *)(runs[r].base[JANAS_JNS_GATE] +
+                               runs[r].mx[JANAS_JNS_GATE].offset);
+            dw = (const uint8_t *)g + (g->total_bytes + 255) / 256 * 256;
+        }
         t2[n2++] = (struct janas_matvec_task){
             .type = (int)d->type,
-            .w = runs[r].base[JANAS_JNS_DOWN] + d->offset,
+            .w = dw,
             .plane = {runs[r].plane[0], runs[r].plane[1]},
             .x = m->hq + (size_t)a * nbf,
             .y = m->dout + (size_t)a * dm,
@@ -435,6 +454,15 @@ static void run_experts(struct janas_llm_model *m,
     if (janas_m_exp_tracing())
         ex_setup += now() - t_enter;
     EX_T(ex_t1, janas_m_products(m, janas_m_gpu(m, 1), t1, n1));
+    /* LookAtMyQuant's gate and up, one matrix rotated back as a whole:
+       up its second half (lamq.h) */
+    for (uint32_t r = 0; r < n_runs; r++)
+        if (fused(&runs[r])) {
+            uint32_t half = runs[r].mx[JANAS_JNS_GATE].rows / 2;
+            for (uint32_t g = runs[r].a; g < runs[r].b; g++)
+                memcpy(m->up + (size_t)g * ff, m->gate + (size_t)g * ff + half,
+                       half * sizeof(float));
+        }
     /* the Ana-Net probe: each neuron's agreement, from gate's and up's rows,
        and the norms of down's columns, once an expert */
     if (m->ana_low)
@@ -944,10 +972,11 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
     /* experts in chunks: compute those in RAM while the others load; the
        shared expert, resident, goes with the first of them */
     /* a request is at most as many experts as the cache has slots (a
-       small one: fewer than EXPERT_CHUNK) */
+       small one: fewer than EXPERT_CHUNK), or as a size class of it has
+       where a layer may ask more of it (expert_cache.h) */
     uint32_t chunk = EXPERT_CHUNK;
-    if (cache && janas_expert_cache_slots(cache) < chunk)
-        chunk = (uint32_t)janas_expert_cache_slots(cache);
+    if (cache && janas_expert_cache_request_max(cache) < chunk)
+        chunk = (uint32_t)janas_expert_cache_request_max(cache);
     if (!chunk)
         return -1;
     for (uint32_t c0 = 0; c0 < nd || (c0 == 0 && nt > np); c0 += chunk) {

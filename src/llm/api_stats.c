@@ -153,6 +153,13 @@ int32_t janas_llm_monitor(janas_llm *llm, struct janas_llm_monitor *m)
         o.io_seconds = cs.io_seconds;
         o.cache_slots = janas_expert_cache_slots(ec);
         o.slot_bytes = janas_expert_cache_slot_bytes(ec);
+        /* slots of several sizes (LookAtMyQuant's): their mean, so that
+           slots times their size stays the memory they take */
+        if (janas_expert_cache_classes(ec) > 1 && o.cache_slots) {
+            uint64_t held = 0;
+            janas_expert_cache_holds_all(ec, &held, NULL);
+            o.slot_bytes = held / o.cache_slots;
+        }
     }
     o.context_size = llm->n_ctx;
     o.rss_bytes = janas_rss_bytes();

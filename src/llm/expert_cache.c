@@ -7,6 +7,8 @@
 #define _GNU_SOURCE
 #include "expert_cache.h"
 
+#include "expert_cache_impl.h"
+
 #include "common/aligned.h"
 #include "common/reopen.h"
 #include "common/uring.h"
@@ -22,145 +24,70 @@
 #include <time.h>
 #include <unistd.h>
 
-#define NONE (-1)
+#define NONE JANAS_EC_NONE
+#define PF_MAX JANAS_EC_PF_MAX
 /* reads in flight at most: a request asks for 256 experts at most */
 #define URING_QUEUE 256
 /* and at most this many in one batch for the ring to be the better way */
 #define URING_BATCH 4
 /* and again from this many times the threads of the I/O pool on */
 #define URING_DEEP_TIMES 4
-/* reads ahead at most, for one layer (a prefill block's), and never more
-   than an eighth of the cache: kept until their layer asks, they must not
-   leave the layer before too few slots to work with */
-#define PF_MAX 256
 
-struct read_job {
-    uint64_t offset;
-    uint64_t bytes;
-    uint8_t *dst;
-};
-
-struct janas_expert_cache {
-    const struct janas_jns *j;
-    int level;         /* 1 to 3: how much of a slot is read (see the header) */
-    int fd;            /* O_DIRECT, independent of the jns descriptor */
-    int arena_foreign; /* the arena belongs to another (a GPU): not freed */
-    struct janas_pool *io;
-
-    uint64_t slot_bytes;
-    size_t n_slots;
-    uint8_t *arena;
-    /* the layers it serves: keys of layers below n_layer, experts of those
-       from first on (an MTP block's slots apart: the block's first layer) */
-    uint32_t first, n_layer;
-    struct janas_expert_cache *wide; /* the MTP block's slots, or NULL */
-    int asked_wide; /* the outstanding request is the block's (caller only) */
-
-    int32_t *where; /* (layer, expert) -> slot, n_layer * n_expert */
-    int64_t *key;   /* slot -> (layer, expert) or NONE */
-    int32_t *prev, *next;
-    int32_t head, tail; /* most and least recently used */
-    uint64_t *stamp;    /* request that last used the slot */
-    uint64_t request;
-    /*
-     * The slots of each layer in a list of their own, most recently used
-     * first, and the pass the requests make: layer after layer, 0 to the
-     * last. When the last pass asked for more experts than there are slots
-     * (a prefill block large for the cache), plain LRU is the worst policy
-     * there is - the expert thrown out is always the one wanted again
-     * soonest, and every request misses (issue #9: 11% of hits in blocks of
-     * 256 against 83% in blocks of 64). Then the victim is the one wanted
-     * again latest: the current layer's other experts (wanted at the next
-     * pass), then the layer before, and back from there.
-     */
-    int32_t *lprev, *lnext, *lhead, *ltail;
-    uint32_t cur_layer;
-    uint64_t pass_asked, last_pass_asked;
-
-    struct read_job *jobs;
-    size_t n_jobs;
-    atomic_size_t next_job;
-    atomic_int io_error;
-
-    struct janas_expert_cache_stats st;
-
-    /* one request or one batch of the background filling at a time */
-    pthread_mutex_t api_lock;
-    size_t filled;          /* slots that hold an expert */
-    _Atomic uint64_t loads; /* experts ever put in a slot */
-    double last_request;    /* when the caller last asked for experts */
-    /* the background filling of the cache, if it was started */
-    pthread_t warmer;
-    int has_warmer, warm_stop;
-    uint32_t *warm_counts;
-    uint32_t *warm_order; /* keys, most used first */
-    size_t warm_n;
-    _Atomic uint64_t warm_done, warm_total;
-    _Atomic uint64_t warm_last_ns; /* when it last read, 0 never */
-    _Atomic int warm_over;         /* the filling has ended, done or not */
-
-    /* background reads: two ways, chosen per batch by by_ring() - the
-       kernel through the ring, or the coordinator driving the I/O pool */
-    struct janas_uring *ring;
-    size_t ring_batch; /* reads at most, for a batch to go on the ring */
-    size_t ring_deep;  /* or this many at least (0: no such batch) */
-    int via_ring;      /* how the outstanding batch was started */
-    double io_t0;      /* when the reads in flight were handed to the kernel */
-    pthread_t coordinator;
-    int has_coordinator;
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
-    int pending;     /* a batch is queued or being read (under lock) */
-    int outstanding; /* begin called, finish not yet (caller thread only) */
-    int stop;
-    int batch_rc;
-    int lost; /* a request found no slot for an expert: finish() fails it */
-
-    /*
-     * Reads ahead (janas_expert_cache_prefetch), two sets: the engine reads
-     * ahead for layer l + 1 before layer l asks, so the set for l + 1 is
-     * made while the one for l still waits for its request. Each set has a
-     * ring of its own (by the layer's parity), so a request waits only for
-     * the reads ahead of its own layer, never for another layer's. The
-     * slots they fill are flagged (never a victim) until their layer's
-     * request settles them.
-     */
-    struct janas_uring *pf_ring[2];
-    uint8_t *pf_flag; /* per slot */
-    int32_t pf_slot[2][PF_MAX];
-    size_t pf_n[2];
-    uint32_t pf_layer[2];
-    int pf_inflight[2];
-};
-
-static double now(void)
+double janas_ec_now(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
+static double now(void)
+{
+    return janas_ec_now();
+}
+
+static int slot_class(const struct janas_expert_cache *c, int32_t s)
+{
+    return c->slot_cls ? c->slot_cls[s] : 0;
+}
+
+/* Where slot s starts in the arena: its class's region, then its place. */
+static uint8_t *slot_addr(const struct janas_expert_cache *c, int32_t s)
+{
+    const struct janas_ec_slots *k = &c->cls[slot_class(c, s)];
+    return c->arena + k->off + (size_t)(s - k->first) * k->size;
+}
+
+/* The bytes of expert e of the layer a read takes: its own (jns.h). */
+static uint64_t expert_bytes(const struct janas_expert_cache *c, uint32_t layer,
+                             uint32_t e)
+{
+    return janas_jns_expert_bytes(c->j, layer, e, c->level);
+}
+
 static void unlink_slot(struct janas_expert_cache *c, int32_t s)
 {
+    struct janas_ec_slots *k = &c->cls[slot_class(c, s)];
     if (c->prev[s] != NONE)
         c->next[c->prev[s]] = c->next[s];
     else
-        c->head = c->next[s];
+        k->head = c->next[s];
     if (c->next[s] != NONE)
         c->prev[c->next[s]] = c->prev[s];
     else
-        c->tail = c->prev[s];
+        k->tail = c->prev[s];
 }
 
-/* The slot's place in its layer's list (a slot that holds an expert). */
-static uint32_t slot_layer(const struct janas_expert_cache *c, int32_t s)
+/* The slot's place in its layer's list of its class (a slot that holds an
+   expert). */
+static size_t slot_list(const struct janas_expert_cache *c, int32_t s)
 {
-    return (uint32_t)(c->key[s] / c->j->h.n_expert);
+    return (size_t)slot_class(c, s) * (c->n_layer + 1) +
+           (size_t)(c->key[s] / c->j->h.n_expert);
 }
 
 static void layer_unlink(struct janas_expert_cache *c, int32_t s)
 {
-    uint32_t l = slot_layer(c, s);
+    size_t l = slot_list(c, s);
     if (c->lprev[s] != NONE)
         c->lnext[c->lprev[s]] = c->lnext[s];
     else
@@ -173,7 +100,7 @@ static void layer_unlink(struct janas_expert_cache *c, int32_t s)
 
 static void layer_push_front(struct janas_expert_cache *c, int32_t s)
 {
-    uint32_t l = slot_layer(c, s);
+    size_t l = slot_list(c, s);
     c->lprev[s] = NONE;
     c->lnext[s] = c->lhead[l];
     if (c->lhead[l] != NONE)
@@ -185,30 +112,32 @@ static void layer_push_front(struct janas_expert_cache *c, int32_t s)
 
 static void push_front(struct janas_expert_cache *c, int32_t s)
 {
+    struct janas_ec_slots *k = &c->cls[slot_class(c, s)];
     c->prev[s] = NONE;
-    c->next[s] = c->head;
-    if (c->head != NONE)
-        c->prev[c->head] = s;
-    c->head = s;
-    if (c->tail == NONE)
-        c->tail = s;
+    c->next[s] = k->head;
+    if (k->head != NONE)
+        c->prev[k->head] = s;
+    k->head = s;
+    if (k->tail == NONE)
+        k->tail = s;
 }
 
 /* Last in line: the next to go (a read ahead not yet asked for). */
 static void push_back(struct janas_expert_cache *c, int32_t s)
 {
+    struct janas_ec_slots *k = &c->cls[slot_class(c, s)];
     c->next[s] = NONE;
-    c->prev[s] = c->tail;
-    if (c->tail != NONE)
-        c->next[c->tail] = s;
-    c->tail = s;
-    if (c->head == NONE)
-        c->head = s;
+    c->prev[s] = k->tail;
+    if (k->tail != NONE)
+        c->next[k->tail] = s;
+    k->tail = s;
+    if (k->head == NONE)
+        k->head = s;
 }
 
 static void layer_push_back(struct janas_expert_cache *c, int32_t s)
 {
-    uint32_t l = slot_layer(c, s);
+    size_t l = slot_list(c, s);
     c->lnext[s] = NONE;
     c->lprev[s] = c->ltail[l];
     if (c->ltail[l] != NONE)
@@ -220,11 +149,11 @@ static void layer_push_back(struct janas_expert_cache *c, int32_t s)
 
 static void touch(struct janas_expert_cache *c, int32_t s)
 {
-    if (c->head != s) {
+    if (c->cls[slot_class(c, s)].head != s) {
         unlink_slot(c, s);
         push_front(c, s);
     }
-    if (c->key[s] != NONE && c->lhead[slot_layer(c, s)] != s) {
+    if (c->key[s] != NONE && c->lhead[slot_list(c, s)] != s) {
         layer_unlink(c, s);
         layer_push_front(c, s);
     }
@@ -232,25 +161,54 @@ static void touch(struct janas_expert_cache *c, int32_t s)
 }
 
 /*
- * The slot to reuse, never one of the current request: the least recently
- * used, or - the cache full and the last pass larger than it - the one
- * wanted again latest (see lhead).
+ * The slot of class k to reuse, never one of the current request: the
+ * least recently used, or - the class full and the last pass asking for
+ * more of its experts than it has slots - the one wanted again latest
+ * (see lhead). A key goes to its class alone: a class never takes another
+ * class's slot.
  */
-static int32_t victim(struct janas_expert_cache *c)
+static int32_t victim(struct janas_expert_cache *c, int k)
 {
-    if (c->filled == c->n_slots && c->last_pass_asked > c->n_slots) {
+    const struct janas_ec_slots *cl = &c->cls[k];
+    if (cl->filled == (size_t)cl->n && cl->last_pass_asked > (uint64_t)cl->n) {
         uint32_t nl = c->n_layer;
+        const int32_t *lt = c->ltail + (size_t)k * (nl + 1);
         for (uint32_t d = 0; d < nl; d++) {
             uint32_t l = (c->cur_layer + nl - d) % nl;
-            for (int32_t s = c->ltail[l]; s != NONE; s = c->lprev[s])
+            for (int32_t s = lt[l]; s != NONE; s = c->lprev[s])
                 if (c->stamp[s] != c->request && !c->pf_flag[s])
                     return s;
         }
     }
-    for (int32_t s = c->tail; s != NONE; s = c->prev[s])
+    for (int32_t s = cl->tail; s != NONE; s = c->prev[s])
         if (c->stamp[s] != c->request && !c->pf_flag[s])
             return s;
     return NONE;
+}
+
+/* Slot s given to key k: the expert it held, if any, is no longer there. */
+static void take_slot(struct janas_expert_cache *c, int32_t s, int64_t k)
+{
+    if (c->key[s] != NONE) {
+        c->where[c->key[s]] = NONE;
+        layer_unlink(c, s);
+    } else {
+        c->filled++;
+        c->cls[slot_class(c, s)].filled++;
+    }
+    atomic_fetch_add(&c->loads, 1);
+    c->key[s] = k;
+    c->where[k] = s;
+}
+
+/* Slot s emptied (its read failed, or never started). */
+static void drop_slot(struct janas_expert_cache *c, int32_t s)
+{
+    c->where[c->key[s]] = NONE;
+    layer_unlink(c, s);
+    c->key[s] = NONE;
+    c->filled--;
+    c->cls[slot_class(c, s)].filled--;
 }
 
 static void io_worker(void *arg, int tid, int n_threads)
@@ -262,7 +220,7 @@ static void io_worker(void *arg, int tid, int n_threads)
         size_t i = atomic_fetch_add(&c->next_job, 1);
         if (i >= c->n_jobs)
             return;
-        const struct read_job *r = &c->jobs[i];
+        const struct janas_ec_read *r = &c->jobs[i];
         uint64_t done = 0;
         while (done < r->bytes) {
             ssize_t n = pread(c->fd, r->dst + done, r->bytes - done,
@@ -384,8 +342,7 @@ static int wait_jobs(struct janas_expert_cache *c)
     return rc;
 }
 
-/* Reads the queued jobs to the end, on the calling thread. */
-static int read_jobs(struct janas_expert_cache *c)
+int janas_ec_read_jobs(struct janas_expert_cache *c)
 {
     if (c->n_jobs == 0)
         return 0;
@@ -417,45 +374,29 @@ static void *coordinator_main(void *arg)
 }
 
 /* Synchronous reads, from the caller: warm-up and janas_expert_cache_fetch. */
-static int run_jobs(struct janas_expert_cache *c)
+int janas_ec_run_jobs(struct janas_expert_cache *c)
 {
     double t0 = now();
-    int rc = read_jobs(c);
+    int rc = janas_ec_read_jobs(c);
     c->st.wait_seconds += now() - t0;
     return rc;
 }
 
-/* Assigns a slot to (layer, expert) and queues its read. */
-static int32_t load(struct janas_expert_cache *c, uint32_t layer, uint32_t e)
+int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e)
 {
-    int32_t s = victim(c);
+    int64_t k = (int64_t)layer * c->j->h.n_expert + e;
+    int32_t s = victim(c, janas_ec_key_class(c, k));
     if (s == NONE)
         return NONE;
-    if (c->key[s] != NONE) {
-        c->where[c->key[s]] = NONE;
-        layer_unlink(c, s);
-    } else {
-        c->filled++;
-    }
-    atomic_fetch_add(&c->loads, 1);
-    int64_t k = (int64_t)layer * c->j->h.n_expert + e;
-    c->key[s] = k;
-    c->where[k] = s;
+    take_slot(c, s, k);
     layer_push_front(c, s);
     touch(c, s);
-    c->jobs[c->n_jobs++] = (struct read_job){
+    c->jobs[c->n_jobs++] = (struct janas_ec_read){
         .offset = janas_jns_expert_offset(c->j, layer, e),
-        .bytes = c->j->layers[layer].level_bytes[c->level - 1],
-        .dst = c->arena + (size_t)s * c->slot_bytes};
+        .bytes = expert_bytes(c, layer, e),
+        .dst = slot_addr(c, s)};
     return s;
 }
-
-/* How a budget is cut in slots: n_slots of slot bytes, and n_wide of
-   wide_slot for an MTP block whose experts are larger (0: none apart). */
-struct layout {
-    uint64_t slot, wide_slot;
-    size_t n_slots, n_wide;
-};
 
 static void clamp_layers(const struct janas_jns *j, uint32_t *n_layer,
                          uint32_t *n_main)
@@ -466,61 +407,33 @@ static void clamp_layers(const struct janas_jns *j, uint32_t *n_layer,
         *n_main = *n_layer;
 }
 
-static void layout(const struct janas_jns *j, uint32_t n_layer, uint32_t n_main,
-                   int level, uint64_t budget, struct layout *o)
-{
-    size_t ne = j->h.n_expert, keys = (size_t)n_layer * ne,
-           mkeys = (size_t)n_main * ne, wkeys = keys - mkeys;
-    uint64_t main = 0, wide = 0;
-    for (uint32_t l = 0; l < n_layer; l++) {
-        uint64_t b = j->layers[l].level_bytes[level - 1], *m = &main;
-        if (l >= n_main)
-            m = &wide;
-        if (b > *m)
-            *m = b;
-    }
-    /* one size for all, the largest (a file whose every slot is empty:
-       none to hold) */
-    uint64_t one = main > wide ? main : wide;
-    size_t n = one ? (size_t)(budget / one) : 0;
-    if (!one)
-        one = 1;
-    *o = (struct layout){.slot = one, .n_slots = n < keys ? n : keys};
-    if (wide <= main || main == 0)
-        return;
-    /* or the block apart: room for one request, or for all its experts
-       where the budget holds every expert of both */
-    uint64_t ws = (wide + main - 1) / main * main;
-    size_t wn = wkeys < JANAS_EXPERT_CHUNK ? wkeys : JANAS_EXPERT_CHUNK;
-    if (budget >= (uint64_t)mkeys * main + (uint64_t)wkeys * ws)
-        wn = wkeys;
-    if (budget < (uint64_t)wn * ws)
-        return;
-    size_t mn = (size_t)((budget - (uint64_t)wn * ws) / main);
-    if (mn > mkeys)
-        mn = mkeys;
-    /* only where it holds more experts (all of them: in less memory) */
-    if (mn < j->h.n_expert_used || mn + wn < o->n_slots)
-        return;
-    *o = (struct layout){
-        .slot = main, .wide_slot = ws, .n_slots = mn, .n_wide = wn};
-}
-
 uint64_t janas_expert_cache_room(const struct janas_jns *j, uint32_t n_layer,
                                  uint32_t n_main, int level)
 {
-    struct layout o;
+    struct janas_ec_layout o;
+    char err[64];
     clamp_layers(j, &n_layer, &n_main);
-    layout(j, n_layer, n_main, level, UINT64_MAX, &o);
-    return (uint64_t)o.n_slots * o.slot + (uint64_t)o.n_wide * o.wide_slot;
+    if (janas_ec_layout(j, n_layer, n_main, level, UINT64_MAX, &o, err,
+                        sizeof(err)) != 0)
+        return 0;
+    uint64_t b = janas_ec_part_bytes(&o.main) + janas_ec_part_bytes(&o.wide);
+    janas_ec_layout_free(&o);
+    return b;
+}
+
+/* The bytes of a part's slots. */
+static uint64_t part_bytes(const struct janas_expert_cache *c)
+{
+    const struct janas_ec_slots *k = &c->cls[c->n_cls - 1];
+    return k->off + (uint64_t)k->n * k->size;
 }
 
 /* The bytes of every slot, the MTP block's after the model's. */
 static uint64_t arena_used(const struct janas_expert_cache *c)
 {
-    uint64_t b = (uint64_t)c->n_slots * c->slot_bytes;
+    uint64_t b = part_bytes(c);
     if (c->wide)
-        b += (uint64_t)c->wide->n_slots * c->wide->slot_bytes;
+        b += part_bytes(c->wide);
     return b;
 }
 
@@ -529,24 +442,48 @@ static uint64_t arena_used(const struct janas_expert_cache *c)
  * in arena (someone else's, not freed here), or in an arena of its own of
  * used bytes and the guard.
  */
-static struct janas_expert_cache *
-part_create(const struct janas_jns *j, uint32_t first, uint32_t n_layer,
-            uint64_t slot_bytes, size_t n_slots, int level,
-            struct janas_pool *io, uint8_t *arena, uint64_t used, char *err,
-            size_t err_len)
+static struct janas_expert_cache *part_create(const struct janas_jns *j,
+                                              struct janas_ec_part *pl,
+                                              int level, struct janas_pool *io,
+                                              uint8_t *arena, uint64_t used,
+                                              char *err, size_t err_len)
 {
+    uint32_t n_layer = pl->n_layer;
     size_t n_keys = (size_t)n_layer * j->h.n_expert;
+    size_t n_slots = janas_ec_part_slots(pl);
     struct janas_expert_cache *c = calloc(1, sizeof(*c));
     if (!c)
         return NULL;
     c->j = j;
     c->level = level;
-    c->first = first;
+    c->first = pl->first;
     c->n_layer = n_layer;
     c->io = io;
-    c->slot_bytes = slot_bytes;
     c->n_slots = n_slots;
-    c->head = c->tail = NONE;
+    /* the classes one after the other, the smallest first: so a slot and
+       the largest class's bytes from it are always inside the arena (a
+       card's tier copies that many from any slot, gpu_token_moe.c) */
+    c->n_cls = pl->n_cls;
+    uint64_t off = 0;
+    int32_t at = 0;
+    for (int k = 0; k < pl->n_cls; k++) {
+        const struct janas_ec_class *q = &pl->cls[k];
+        c->cls[k] = (struct janas_ec_slots){.size = q->size,
+                                            .off = off,
+                                            .first = at,
+                                            .n = (int32_t)q->n,
+                                            .head = NONE,
+                                            .tail = NONE,
+                                            .keys = q->keys,
+                                            .layer_max = q->layer_max};
+        off += (uint64_t)q->n * q->size;
+        at += (int32_t)q->n;
+    }
+    c->slot_bytes = c->cls[c->n_cls - 1].size;
+    if (!c->slot_bytes)
+        c->slot_bytes = 1;    /* a file whose every slot is empty */
+    c->key_cls = pl->key_cls; /* the cache's from now on */
+    pl->key_cls = NULL;
 
     /* O_DIRECT; JANAS_EXPERT_IO=buffered reads through the page cache
    instead (issue #73's suggestion: the system's free memory a second
@@ -570,23 +507,28 @@ part_create(const struct janas_jns *j, uint32_t first, uint32_t n_layer,
     c->prev = malloc(n_slots * sizeof(int32_t));
     c->next = malloc(n_slots * sizeof(int32_t));
     c->stamp = calloc(n_slots, sizeof(uint64_t));
-    c->jobs = malloc(n_slots * sizeof(struct read_job));
+    c->jobs = malloc(n_slots * sizeof(struct janas_ec_read));
     /* the MTP file's block may come as a layer after the model's: one list
        more than there are layers costs nothing */
     c->lprev = malloc(n_slots * sizeof(int32_t));
     c->lnext = malloc(n_slots * sizeof(int32_t));
-    c->lhead = malloc(((size_t)n_layer + 1) * sizeof(int32_t));
-    c->ltail = malloc(((size_t)n_layer + 1) * sizeof(int32_t));
+    size_t n_lists = (size_t)c->n_cls * ((size_t)n_layer + 1);
+    c->lhead = malloc(n_lists * sizeof(int32_t));
+    c->ltail = malloc(n_lists * sizeof(int32_t));
     c->pf_flag = calloc(n_slots, 1);
+    if (c->n_cls > 1 && (c->slot_cls = malloc(n_slots ? n_slots : 1)))
+        for (int k = 0; k < c->n_cls; k++)
+            memset(c->slot_cls + c->cls[k].first, k, (size_t)c->cls[k].n);
     /* before any way out: janas_expert_cache_destroy destroys them */
     pthread_mutex_init(&c->api_lock, NULL);
     pthread_mutex_init(&c->lock, NULL);
     pthread_cond_init(&c->cond, NULL);
     if (c->fd < 0 || !c->arena || !c->where || !c->key || !c->prev ||
         !c->next || !c->stamp || !c->jobs || !c->lprev || !c->lnext ||
-        !c->lhead || !c->ltail || !c->pf_flag) {
+        !c->lhead || !c->ltail || !c->pf_flag ||
+        (c->n_cls > 1 && !c->slot_cls)) {
         snprintf(err, err_len, "cannot allocate %zu slots of %llu bytes",
-                 n_slots, (unsigned long long)slot_bytes);
+                 n_slots, (unsigned long long)c->slot_bytes);
         janas_expert_cache_destroy(c);
         return NULL;
     }
@@ -644,7 +586,7 @@ part_create(const struct janas_jns *j, uint32_t first, uint32_t n_layer,
     c->has_coordinator = 1;
     for (size_t k = 0; k < n_keys; k++)
         c->where[k] = NONE;
-    for (uint32_t l = 0; l <= n_layer; l++)
+    for (size_t l = 0; l < n_lists; l++)
         c->lhead[l] = c->ltail[l] = NONE;
     for (size_t s = 0; s < n_slots; s++) {
         c->key[s] = NONE;
@@ -664,30 +606,38 @@ janas_expert_cache_create_split(const struct janas_jns *j, uint32_t n_layer,
         snprintf(err, err_len, "expert level %d out of range", level);
         return NULL;
     }
-    struct layout o;
+    struct janas_ec_layout o;
     clamp_layers(j, &n_layer, &n_main);
-    layout(j, n_layer, n_main, level, budget_bytes, &o);
-    if (o.n_slots < j->h.n_expert_used) {
-        snprintf(err, err_len, "budget below one layer of experts");
+    if (janas_ec_layout(j, n_layer, n_main, level, budget_bytes, &o, err,
+                        err_len) != 0)
         return NULL;
+    uint64_t at = janas_ec_part_bytes(&o.main);
+    struct janas_expert_cache *c = NULL;
+    if (!o.wide.n_cls) {
+        c = part_create(j, &o.main, level, io, NULL, at, err, err_len);
+    } else {
+        /* the block's slots right after the model's, in the same arena:
+           each a whole number of the model's largest */
+        c = part_create(j, &o.main, level, io, NULL,
+                        at + janas_ec_part_bytes(&o.wide), err, err_len);
+        if (c) {
+            c->wide = part_create(j, &o.wide, level, io, c->arena + at, 0, err,
+                                  err_len);
+            if (!c->wide) {
+                janas_expert_cache_destroy(c);
+                c = NULL;
+            }
+        }
     }
-    uint64_t at = (uint64_t)o.n_slots * o.slot;
-    if (!o.n_wide)
-        return part_create(j, 0, n_layer, o.slot, o.n_slots, level, io, NULL,
-                           at, err, err_len);
-    /* the block's slots right after the model's, in the same arena: each a
-       whole number of the model's, they start where one of those would */
-    struct janas_expert_cache *c =
-        part_create(j, 0, n_main, o.slot, o.n_slots, level, io, NULL,
-                    at + (uint64_t)o.n_wide * o.wide_slot, err, err_len);
-    if (!c)
-        return NULL;
-    c->wide = part_create(j, n_main, n_layer, o.wide_slot, o.n_wide, level, io,
-                          c->arena + at, 0, err, err_len);
-    if (!c->wide) {
-        janas_expert_cache_destroy(c);
-        return NULL;
-    }
+    janas_ec_layout_free(&o);
+    if (c && c->n_cls > 1 && getenv("JANAS_CACHE_VERBOSE"))
+        for (int k = 0; k < c->n_cls; k++)
+            fprintf(stderr,
+                    "expert cache: class %d, %zu of %zu experts in slots of "
+                    "%llu bytes (%.2f GB)\n",
+                    k, (size_t)c->cls[k].n, c->cls[k].keys,
+                    (unsigned long long)c->cls[k].size,
+                    (double)c->cls[k].n * (double)c->cls[k].size / 1e9);
     return c;
 }
 
@@ -748,6 +698,8 @@ void janas_expert_cache_destroy(struct janas_expert_cache *c)
     free(c->next);
     free(c->stamp);
     free(c->jobs);
+    free(c->key_cls);
+    free(c->slot_cls);
     free(c);
 }
 
@@ -761,141 +713,77 @@ size_t janas_expert_cache_slots(const struct janas_expert_cache *c)
     return c->n_slots;
 }
 
-static int by_key(const void *a, const void *b)
+int janas_expert_cache_classes(const struct janas_expert_cache *c)
 {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
+    return c->n_cls;
 }
 
-/* order's n keys by ascending counts[key] (the most frequent loaded last),
-   ties by key; with nothing shared between callers, as two caches may sort
-   at once. Left as it is without memory for the sort. */
-static void sort_by_count(uint32_t *order, size_t n, const uint32_t *counts)
+int janas_expert_cache_class(const struct janas_expert_cache *c, int k,
+                             uint64_t *size, size_t *slots, size_t *experts)
 {
-    uint64_t *k = n ? malloc(n * sizeof(*k)) : NULL;
-    if (!k)
-        return;
-    for (size_t i = 0; i < n; i++)
-        k[i] = (uint64_t)counts[order[i]] << 32 | order[i];
-    qsort(k, n, sizeof(*k), by_key);
-    for (size_t i = 0; i < n; i++)
-        order[i] = (uint32_t)k[i];
-    free(k);
-}
-
-/*
- * Fills the cache in batches while the caller works: it takes the lock for
- * one batch at a time, so a request waits at most the time of one batch (a
- * few tens of milliseconds), and stops as soon as the cache is full, so it
- * never takes a slot away from anything.
- */
-/*
- * One expert at a time, so a request waits a millisecond at most, and only
- * while the caller is idle: filling the cache during a reply takes the disk
- * and the memory bandwidth away from it, which costs more than it gives
- * (measured on 20 Sep 2026: 18.4 token/s against 24.5 with the cache filled
- * before the first reply). A chat is idle most of the time - while its user
- * reads and types - and that is when the rest of the cache is filled.
- */
-#define WARM_BATCH 1
-#define WARM_IDLE 0.05   /* seconds since the last request */
-#define WARM_RECENT 0.25 /* it counts as filling for this long after a read */
-
-static void *warmer_main(void *arg)
-{
-    struct janas_expert_cache *c = arg;
-    for (size_t i = 0; i < c->warm_n; i += WARM_BATCH) {
-        pthread_mutex_lock(&c->api_lock);
-        if (c->warm_stop || c->filled >= c->n_slots) {
-            pthread_mutex_unlock(&c->api_lock);
-            break;
-        }
-        double quiet = now() - c->last_request;
-        if (quiet < WARM_IDLE) { /* the caller is working: wait */
-            pthread_mutex_unlock(&c->api_lock);
-            struct timespec ts = {0, (long)((WARM_IDLE - quiet) * 1e9)};
-            nanosleep(&ts, NULL);
-            i -= WARM_BATCH; /* this one is still to do */
-            continue;
-        }
-        size_t end = i + WARM_BATCH < c->warm_n ? i + WARM_BATCH : c->warm_n;
-        uint64_t loaded = 0;
-        for (size_t k = i; k < end && c->filled < c->n_slots; k++) {
-            uint32_t key = c->warm_order[k];
-            if (c->where[key] != NONE)
-                continue;
-            c->request++; /* every insertion is its own request */
-            load(c, key / c->j->h.n_expert, key % c->j->h.n_expert);
-            loaded++;
-        }
-        uint64_t before = c->st.bytes_read;
-        int rc = read_jobs(c);
-        /* the bytes of the filling are not the bytes a reply had to wait
-           for: they are counted apart, so the report stays honest */
-        c->st.warm_bytes += c->st.bytes_read - before;
-        c->st.bytes_read = before;
-        atomic_fetch_add(&c->warm_done, loaded);
-        if (loaded)
-            atomic_store(&c->warm_last_ns, (uint64_t)(now() * 1e9));
-        pthread_mutex_unlock(&c->api_lock);
-        if (rc != 0)
-            break;
-        sched_yield();
-    }
-    atomic_store(&c->warm_over, 1);
-    return NULL;
-}
-
-int janas_expert_cache_warm_background(struct janas_expert_cache *c,
-                                       const uint32_t *counts)
-{
-    size_t n_keys = (size_t)c->n_layer * c->j->h.n_expert;
-    if (c->has_warmer)
+    if (k < 0 || k >= c->n_cls)
         return -1;
-    c->warm_counts = malloc(n_keys * sizeof(uint32_t));
-    c->warm_order = malloc(n_keys * sizeof(uint32_t));
-    if (!c->warm_counts || !c->warm_order) {
-        free(c->warm_counts);
-        free(c->warm_order);
-        c->warm_counts = c->warm_order = NULL;
-        return -1;
-    }
-    if (counts)
-        memcpy(c->warm_counts, counts, n_keys * sizeof(uint32_t));
-    else
-        memset(c->warm_counts, 0, n_keys * sizeof(uint32_t));
-    size_t n = 0;
-    for (size_t k = 0; k < n_keys; k++)
-        if (c->warm_counts[k])
-            c->warm_order[n++] = (uint32_t)k;
-    sort_by_count(c->warm_order, n, c->warm_counts);
-    /* the least used come first: read the most used first here */
-    for (size_t i = 0; i < n / 2; i++) {
-        uint32_t t = c->warm_order[i];
-        c->warm_order[i] = c->warm_order[n - 1 - i];
-        c->warm_order[n - 1 - i] = t;
-    }
-    /* a cache with a slot for every expert takes the rest too, after the
-       profile's, in the file's order: once it is full nothing is read from
-       the disk while the model answers. Until 9 Dec 2026 an expert the
-       profile did not list was read during the reply that first asked for
-       it (Qwen3-4B, a fresh profile: 1.63 GB read during the first prompt
-       with a cache of 4 GiB for 2.5 GB) */
-    if (c->n_slots >= n_keys)
-        for (size_t k = 0; k < n_keys; k++)
-            if (!c->warm_counts[k])
-                c->warm_order[n++] = (uint32_t)k;
-    c->warm_n = n < c->n_slots ? n : c->n_slots;
-    atomic_store(&c->warm_done, 0);
-    atomic_store(&c->warm_total, c->warm_n);
-    atomic_store(&c->warm_last_ns, (uint64_t)(now() * 1e9));
-    if (pthread_create(&c->warmer, NULL, warmer_main, c) != 0) {
-        atomic_store(&c->warm_total, 0);
-        return -1;
-    } /* warm_total stays what it meant to load: done may end below it when
-         the cache fills up with what the caller asked for instead */
-    c->has_warmer = 1;
+    if (size)
+        *size = c->cls[k].size;
+    if (slots)
+        *slots = (size_t)c->cls[k].n;
+    if (experts)
+        *experts = c->cls[k].keys;
     return 0;
+}
+
+/* The most one request may ask of a part: the slots of a class that has
+   fewer than the experts of it one layer may ask (SIZE_MAX: none such). */
+static size_t part_request_max(const struct janas_expert_cache *c)
+{
+    size_t m = SIZE_MAX;
+    for (int k = 0; k < c->n_cls; k++)
+        if ((size_t)c->cls[k].n < c->cls[k].layer_max &&
+            (size_t)c->cls[k].n < m)
+            m = (size_t)c->cls[k].n;
+    return m;
+}
+
+size_t janas_expert_cache_request_max(const struct janas_expert_cache *c)
+{
+    size_t m = part_request_max(c);
+    if (c->wide && part_request_max(c->wide) < m)
+        m = part_request_max(c->wide);
+    return m < c->n_slots ? m : c->n_slots;
+}
+
+/* The last start of a slot of the part past at and at most end (the part's
+   own offsets), or 0 if none. */
+static uint64_t part_cut(const struct janas_expert_cache *c, uint64_t at,
+                         uint64_t end)
+{
+    uint64_t best = 0;
+    for (int k = 0; k < c->n_cls; k++) {
+        const struct janas_ec_slots *q = &c->cls[k];
+        uint64_t top = q->off + (uint64_t)q->n * q->size;
+        if (!q->n || end < q->off || at >= top)
+            continue;
+        /* this class's last slot start at most end, or its end */
+        uint64_t s =
+            end >= top ? top : q->off + (end - q->off) / q->size * q->size;
+        if (s > at && s > best)
+            best = s;
+    }
+    return best;
+}
+
+uint64_t janas_expert_cache_cut(const struct janas_expert_cache *c, uint64_t at,
+                                uint64_t end)
+{
+    uint64_t main = part_bytes(c), best = part_cut(c, at, end);
+    if (c->wide && end > main) {
+        uint64_t w = part_cut(c->wide, at > main ? at - main : 0, end - main);
+        if (w && main + w > at)
+            best = main + w;
+    }
+    if (main > at && main <= end && main > best)
+        best = main;
+    return best ? best : end;
 }
 
 /* Something is being read into the part, or about to be (under
@@ -917,7 +805,7 @@ static int part_complete(struct janas_expert_cache *c, uint64_t *loads)
     /* between begin and finish the caller holds api_lock: asked there, the
        answer is no rather than waiting on itself (outstanding is the
        caller's own) */
-    if (c->n_slots < total || c->outstanding)
+    if (!janas_ec_holds_all(c) || c->outstanding)
         return 0;
     pthread_mutex_lock(&c->api_lock);
     int busy = part_busy(c);
@@ -976,7 +864,7 @@ int janas_expert_cache_rebase(struct janas_expert_cache *c, uint8_t *arena)
     if (w) {
         close(w->fd);
         w->fd = wfd;
-        w->arena = arena + (size_t)c->n_slots * c->slot_bytes;
+        w->arena = arena + part_bytes(c);
         pthread_mutex_unlock(&w->api_lock);
     }
     pthread_mutex_unlock(&c->api_lock);
@@ -992,10 +880,13 @@ uint64_t janas_expert_cache_loads(const struct janas_expert_cache *c)
 int janas_expert_cache_holds_all(const struct janas_expert_cache *c,
                                  uint64_t *held, uint64_t *all)
 {
-    size_t keys = (size_t)(c->n_layer - c->first) * c->j->h.n_expert;
-    uint64_t h = (uint64_t)c->n_slots * c->slot_bytes,
-             a = (uint64_t)keys * c->slot_bytes;
-    int yes = c->n_slots >= keys;
+    /* the slots it has, and those of every expert, of each class */
+    uint64_t h = 0, a = 0;
+    for (int k = 0; k < c->n_cls; k++) {
+        h += (uint64_t)c->cls[k].n * c->cls[k].size;
+        a += (uint64_t)c->cls[k].keys * c->cls[k].size;
+    }
+    int yes = janas_ec_holds_all(c);
     if (c->wide) {
         uint64_t wh, wa;
         yes &= janas_expert_cache_holds_all(c->wide, &wh, &wa);
@@ -1007,58 +898,6 @@ int janas_expert_cache_holds_all(const struct janas_expert_cache *c,
     if (all)
         *all = a;
     return yes;
-}
-
-int janas_expert_cache_warming(const struct janas_expert_cache *c)
-{
-    if (!c->has_warmer)
-        return 0;
-    uint64_t t = atomic_load(&((struct janas_expert_cache *)c)->warm_last_ns);
-    return t != 0 && now() - (double)t * 1e-9 < WARM_RECENT;
-}
-
-void janas_expert_cache_warm_progress(const struct janas_expert_cache *c,
-                                      uint64_t *done, uint64_t *total)
-{
-    /* over, the total is what it did: it stops short when the caller's
-       own requests fill the cache first, since the experts they brought in
-       are not its to count, and a front end showing done of total would
-       show a filling that never ends */
-    uint64_t d = atomic_load(&c->warm_done);
-    if (done)
-        *done = d;
-    if (total)
-        *total = atomic_load(&c->warm_over) ? d : atomic_load(&c->warm_total);
-}
-
-int janas_expert_cache_warm(struct janas_expert_cache *c,
-                            const uint32_t *counts)
-{
-    size_t n_keys = (size_t)c->n_layer * c->j->h.n_expert;
-    uint32_t *order = malloc(n_keys * sizeof(uint32_t));
-    if (!order)
-        return -1;
-    size_t n = 0;
-    for (size_t k = 0; k < n_keys; k++)
-        if (counts[k])
-            order[n++] = (uint32_t)k;
-    sort_by_count(order, n, counts);
-    size_t first = n > c->n_slots ? n - c->n_slots : 0;
-    int rc = 0;
-    for (size_t i = first; i < n && rc == 0; i++) {
-        uint32_t layer = order[i] / c->j->h.n_expert;
-        uint32_t e = order[i] % c->j->h.n_expert;
-        c->request++; /* every insertion is its own request */
-        if (c->where[order[i]] == NONE)
-            load(c, layer, e);
-        if (c->n_jobs == c->n_slots || c->n_jobs >= 64)
-            rc = run_jobs(c);
-    }
-    if (rc == 0)
-        rc = run_jobs(c);
-    free(order);
-    janas_expert_cache_reset_stats(c);
-    return rc;
 }
 
 /* A set of reads ahead complete (under api_lock); on an I/O error their
@@ -1074,13 +913,8 @@ static void pf_collect(struct janas_expert_cache *c, int p)
     c->pf_inflight[p] = 0;
     if (rc == 0)
         return;
-    for (size_t i = 0; i < c->pf_n[p]; i++) {
-        int32_t s = c->pf_slot[p][i];
-        c->where[c->key[s]] = NONE;
-        layer_unlink(c, s);
-        c->key[s] = NONE;
-        c->filled--;
-    }
+    for (size_t i = 0; i < c->pf_n[p]; i++)
+        drop_slot(c, c->pf_slot[p][i]);
 }
 
 /* A set settled: complete, and no longer kept (under api_lock). */
@@ -1104,47 +938,45 @@ int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
     pthread_mutex_lock(&c->api_lock);
     pf_settle(c, p); /* a set left over (its layer never asked) */
     size_t base = (size_t)layer * c->j->h.n_expert, count = 0;
-    uint64_t bytes = c->j->layers[layer].level_bytes[c->level - 1];
+    uint64_t bytes = 0;
     if (max > c->n_slots / 8)
         max = c->n_slots / 8;
+    /* and of each class an eighth of its slots at most */
+    size_t room[JANAS_EC_MAX_CLASSES];
+    for (int k = 0; k < c->n_cls; k++)
+        room[k] = (size_t)c->cls[k].n / 8;
     for (size_t i = 0; i < n && count < max && count < PF_MAX; i++) {
         if (ids[i] >= c->j->h.n_expert || c->where[base + ids[i]] != NONE)
             continue;
-        int32_t s = victim(c);
-        if (s == NONE)
-            break;
-        if (c->key[s] != NONE) {
-            c->where[c->key[s]] = NONE;
-            layer_unlink(c, s);
-        } else {
-            c->filled++;
-        }
-        atomic_fetch_add(&c->loads, 1);
         int64_t k = (int64_t)base + ids[i];
-        c->key[s] = k;
-        c->where[k] = s;
+        int kc = janas_ec_key_class(c, k);
+        if (!room[kc])
+            continue;
+        int32_t s = victim(c, kc);
+        if (s == NONE)
+            continue; /* its class has none to give; another may */
+        take_slot(c, s, k);
         layer_push_back(c, s);
         unlink_slot(c, s);
         push_back(c, s);
-        if (janas_uring_read(c->pf_ring[p], c->fd,
-                             c->arena + (size_t)s * c->slot_bytes, bytes,
+        uint64_t b = expert_bytes(c, layer, ids[i]);
+        if (janas_uring_read(c->pf_ring[p], c->fd, slot_addr(c, s), b,
                              janas_jns_expert_offset(c->j, layer, ids[i])) !=
             0) { /* the ring is full: this one stays unread */
-            c->where[k] = NONE;
-            layer_unlink(c, s);
-            c->key[s] = NONE;
-            c->filled--;
+            drop_slot(c, s);
             break;
         }
         c->pf_flag[s] = 1;
         c->pf_slot[p][c->pf_n[p]++] = s;
+        room[kc]--;
+        bytes += b;
         count++;
     }
     if (count) {
         c->pf_layer[p] = layer;
         c->pf_inflight[p] = 1;
         c->st.prefetch_reads += count;
-        c->st.prefetch_bytes += count * bytes;
+        c->st.prefetch_bytes += bytes;
         if (janas_uring_submit(c->pf_ring[p]) != 0)
             pf_settle(c, p); /* waits and empties what did not start */
     }
@@ -1172,12 +1004,21 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
     if (!same)
         c->request++;
     /* a layer before the last one asked: a new pass */
-    if (layer < c->cur_layer) {
-        c->last_pass_asked = c->pass_asked;
-        c->pass_asked = 0;
-    }
+    if (layer < c->cur_layer)
+        for (int k = 0; k < c->n_cls; k++) {
+            c->cls[k].last_pass_asked = c->cls[k].pass_asked;
+            c->cls[k].pass_asked = 0;
+        }
     c->cur_layer = layer;
-    c->pass_asked += n;
+    /* what the pass asked of each class */
+    size_t base = (size_t)layer * c->j->h.n_expert;
+    if (c->n_cls == 1)
+        c->cls[0].pass_asked += n;
+    else
+        for (size_t i = 0; i < n; i++)
+            if (ids[i] < c->j->h.n_expert)
+                c->cls[janas_ec_key_class(c, (int64_t)(base + ids[i]))]
+                    .pass_asked++;
     /* reads ahead for this layer (or for one it went past): wait for them;
        counted as used where a request asks for them. This layer's set is
        kept until the layer is done: a prefill block asks for its experts
@@ -1192,7 +1033,6 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
             pf_collect(c, p);
     }
     int32_t s[256];
-    size_t base = (size_t)layer * c->j->h.n_expert;
     /* hits first, so that they are stamped before any victim is chosen */
     for (size_t i = 0; i < n; i++) {
         if (ids[i] >= c->j->h.n_expert) {
@@ -1226,13 +1066,13 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
                 s[i] = w;
                 continue;
             }
-            s[i] = load(c, layer, ids[i]);
+            s[i] = janas_ec_load(c, layer, ids[i]);
             if (s[i] == NONE) {
-                /* every free slot held by reads ahead: settled, and
-                   free to go */
+                /* every free slot of its class held by reads ahead:
+                   settled, and free to go */
                 for (int p = 0; p < 2; p++)
                     pf_settle(c, p);
-                s[i] = load(c, layer, ids[i]);
+                s[i] = janas_ec_load(c, layer, ids[i]);
             }
             c->st.misses++;
             queued++;
@@ -1242,8 +1082,7 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
     for (size_t i = 0; i < n; i++)
         lost |= s[i] == NONE;
     for (size_t i = 0; i < n; i++)
-        slots[i] =
-            s[i] != NONE ? c->arena + (size_t)s[i] * c->slot_bytes : NULL;
+        slots[i] = s[i] != NONE ? slot_addr(c, s[i]) : NULL;
     c->outstanding = 1;
     c->lost = lost; /* a slot not found is NULL, never to be read */
     if (start_jobs(c) != 0)
@@ -1283,11 +1122,11 @@ void janas_expert_cache_demote(struct janas_expert_cache *c, uint32_t layer,
         int32_t s = c->where[base + ids[i]];
         if (s == NONE || c->pf_flag[s])
             continue;
-        if (c->tail != s) {
+        if (c->cls[slot_class(c, s)].tail != s) {
             unlink_slot(c, s);
             push_back(c, s);
         }
-        if (c->ltail[layer] != s) {
+        if (c->ltail[slot_list(c, s)] != s) {
             layer_unlink(c, s);
             layer_push_back(c, s);
         }

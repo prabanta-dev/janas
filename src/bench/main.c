@@ -237,6 +237,7 @@ int main(int argc, char **argv)
         fprintf(stderr,
                 "usage: janas-bench [<model>] [--models <dir>] "
                 "[--cache-dir <dir>] [--mtp <file> | --no-mtp] "
+                "[--langfix <file>] "
                 "[--prompt <tokens>] [--gen <tokens>] [--ctx <tokens>] "
                 "[--cache <GiB>] [--reserve <GiB>] [--rounds <n>] "
                 "[--settle <seconds>] [--no-npu] [--prompt-on <devices>] "
@@ -266,11 +267,11 @@ int main(int argc, char **argv)
     const char *model = NULL, *models = NULL;
     int no_mtp = 0, share = 0;
     static const char *const options[] = {
-        "--mtp",       "--no-mtp",   "--models",   "--prompt",
-        "--gen",       "--ctx",      "--rounds",   "--cache",
-        "--reserve",   "--settle",   "--no-npu",   "--prompt-on",
-        "--drafts-on", "--reply-on", "--npu-int8", "--gpu-profile",
-        "--retune",    "--share",    "--cache-dir"};
+        "--mtp",       "--no-mtp",   "--models",    "--prompt",
+        "--gen",       "--ctx",      "--rounds",    "--cache",
+        "--reserve",   "--settle",   "--no-npu",    "--prompt-on",
+        "--drafts-on", "--reply-on", "--npu-int8",  "--gpu-profile",
+        "--retune",    "--share",    "--cache-dir", "--langfix"};
     for (int i = 1; i < argc; i += 2) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         char why[200] = "";
@@ -320,6 +321,8 @@ int main(int argc, char **argv)
             continue;
         if (strcmp(a, "--mtp") == 0 && v)
             p.mtp_path = v;
+        else if (strcmp(a, "--langfix") == 0 && v)
+            setenv("JANAS_LANGFIX", v, 1); /* read when the model opens */
         else if (strcmp(a, "--models") == 0 && v)
             models = v;
         else if (strcmp(a, "--cache-dir") == 0 && v) {

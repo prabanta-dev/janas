@@ -35,6 +35,7 @@
 #include "common/npu_ir.h"
 #include "expert_cache.h"
 #include "gpu.h"
+#include "lamq.h"
 #include "model_impl.h"
 #include "quant.h"
 #include "vmath.h"
@@ -388,7 +389,8 @@ int janas_llm_npu_type(int type)
 
 static int npu_type(int type)
 {
-    return dequant_type(type) || type == JANAS_Q6_K_P;
+    /* LookAtMyQuant's blobs: decoded with their rotations undone */
+    return dequant_type(type) || type == JANAS_Q6_K_P || type == JANAS_LAMQ;
 }
 
 static float *xbuf(struct janas_m_npu *n, size_t cols)
@@ -546,7 +548,15 @@ static struct npu_entry *entry(struct janas_llm_model *m, struct janas_m_npu *n,
             /* rows apart from a multiple of 256 columns, each its own
                bytes: on the pool */
             size_t rb = janas_qtype_row_bytes(t->type, t->cols);
-            if (t->type != JANAS_Q6_K_P && t->cols % JANAS_QK == 0 && rb) {
+            if (t->type == JANAS_LAMQ) {
+                /* LookAtMyQuant's (lamq.h): the matrix in the input's own
+                   basis, so the NPU takes the input as it is */
+                if (janas_lamq_dense(t->w, wf) == 0)
+                    janas_npu_quant_rows(wf, t->rows, t->cols, q, s);
+                else
+                    e->y = NULL;
+            } else if (t->type != JANAS_Q6_K_P && t->cols % JANAS_QK == 0 &&
+                       rb) {
                 struct prep_job p = {.type = t->type,
                                      .w = t->w,
                                      .row_bytes = rb,

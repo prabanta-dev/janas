@@ -93,7 +93,7 @@ int main(int argc, char **argv)
         double bytes = 0, t0 = now();
         for (uint32_t l = 0; l < h->n_layer; l++)
             for (uint32_t e = 0; e < h->n_expert; e++) {
-                uint64_t n = j.layers[l].slot_bytes;
+                uint64_t n = janas_jns_expert_bytes(&j, l, e, 3);
                 if (janas_jns_expert_offset(&j, l, e) == 0)
                     continue; /* absent (a layer with fewer experts) */
                 if (pread(fd, buf, n,
@@ -103,8 +103,11 @@ int main(int argc, char **argv)
                     return 1;
                 }
                 bytes += (double)n;
-                if (janas_crc32(0, buf, n) !=
-                    j.expert_sum[(size_t)l * h->n_expert + e])
+                /* a LookAtMyQuant expert's size in the sum's high bits */
+                uint64_t sum = j.expert_sum[(size_t)l * h->n_expert + e];
+                if (j.layers[l].m[JANAS_JNS_GATE].type == JANAS_JNS_LAMQ)
+                    sum &= 0xffffffffu;
+                if (janas_crc32(0, buf, n) != sum)
                     bad++;
             }
         double dt = now() - t0;

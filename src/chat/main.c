@@ -361,6 +361,9 @@ static void usage(void)
         "                   Gemma 4's assistant (faster replies); without\n"
         "                   it, the one beside the model that fits it\n"
         "  --no-mtp         none, not even one found beside the model\n"
+        "  --langfix <file> a correction of the words written in another\n"
+        "                   language (qwen4-langfix's langfix_v4.pt, for\n"
+        "                   Qwen4-35B-A3B)\n"
         "  --draft <file>   a small model of the same family to guess the\n"
         "                   next tokens; worth it on a dense model, where\n"
         "                   several can be checked in one pass for little\n"
@@ -1273,6 +1276,7 @@ static const char *const OPTIONS[] = {"--no-spec",
                                       "--continue",
                                       "--resume",
                                       "--mtp",
+                                      "--langfix",
                                       "--draft",
                                       "--think",
                                       "--mode",
@@ -1514,6 +1518,8 @@ static int take_options(int n, char **w, struct chat_opts *o, char *why,
             o->devices[k - 1] = janas_devices_mask(v, why, why_len);
         } else if (strcmp(a, "--mtp") == 0)
             o->mp->mtp_path = v;
+        else if (strcmp(a, "--langfix") == 0)
+            setenv("JANAS_LANGFIX", v, 1); /* read when the model opens */
         else if (strcmp(a, "--draft") == 0)
             o->mp->draft_path = v;
         else if (strcmp(a, "--think") == 0) {

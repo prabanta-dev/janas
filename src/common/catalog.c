@@ -267,6 +267,44 @@ const struct janas_model_entry janas_catalog[] = {
      .extra_sha =
          "45eb35bbe3db136c40c9394421711f5ebcc8f975909b971668c0650ff637cf74",
      .ram_gb = 32},
+    /* Apache 2.0 (Qwen's weights), MIT (LookAtMyQuant's quantization):
+       LookAtMyQuant's packs, every weight in its own format (lamq.h),
+       converted by lamq2jns from revisions db52dc24 and d81e9145 on 10
+       December 2026; not GGUF, so published converted only */
+    {.name = "qwen4-35b-a3b-lamq-14.7",
+     .what = "Qwen4-35B-A3B, LookAtMyQuant's 14.7 GB quantization",
+     .repo = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.7GB",
+     .out = "qwen4-35b-a3b-lamq-14.7.jns",
+     .jns_repo = "prabanta-dev/Qwen4-35B-A3B-LookAtMyQuant-JNS",
+     .jns_gb = 22.67,
+     .flat_sha =
+         "1bc63923a14e4c12e236c8627009b9855aa07bc96538882e1d08bb8d35fa901b",
+     .extra = JANAS_EXTRA_BLOCK,
+     .extra_src = "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+     .extra_repo = "ggml-org/Qwen4-35B-A3B-GGUF",
+     .extra_src_sha =
+         "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
+     .extra_out = "qwen4-35b-a3b-lamq-mtp-q8.jns",
+     .extra_sha =
+         "03a192fc68b4f222f50a3fe57b1835b94953f7fe51978946a4d3dcb16b55bf11",
+     .ram_gb = 16},
+    {.name = "qwen4-35b-a3b-lamq-19.1",
+     .what = "Qwen4-35B-A3B, LookAtMyQuant's 19.1 GB quantization",
+     .repo = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-19.1GB",
+     .out = "qwen4-35b-a3b-lamq-19.1.jns",
+     .jns_repo = "prabanta-dev/Qwen4-35B-A3B-LookAtMyQuant-JNS",
+     .jns_gb = 27.11,
+     .flat_sha =
+         "0c3a6711529b34478751dab409e8cf41ebb913fe7dbd2082bfd60aaa547ab09a",
+     .extra = JANAS_EXTRA_BLOCK,
+     .extra_src = "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+     .extra_repo = "ggml-org/Qwen4-35B-A3B-GGUF",
+     .extra_src_sha =
+         "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2",
+     .extra_out = "qwen4-35b-a3b-lamq-mtp-q8.jns",
+     .extra_sha =
+         "03a192fc68b4f222f50a3fe57b1835b94953f7fe51978946a4d3dcb16b55bf11",
+     .ram_gb = 24},
     {.name = "qwen3-30b-a3b",
      .what = "Qwen3-30B-A3B, mixture of experts",
      .repo = "Qwen/Qwen3-30B-A3B-GGUF",

@@ -49,6 +49,8 @@
 #define JANAS_JNS_MAGIC "JANASLLM"
 #define JANAS_JNS_VERSION 3
 #define JANAS_JNS_ALIGN 4096
+/* LookAtMyQuant's blobs (lamq.h): JANAS_LAMQ, _TABLE (+1), _PLE (+2) */
+#define JANAS_JNS_LAMQ 220
 #define JANAS_JNS_MAX_LAYERS 1024
 #define JANAS_JNS_MAX_EXPERTS 4096
 #define JANAS_JNS_MAX_TENSORS 65536
@@ -196,6 +198,27 @@ static inline uint64_t janas_jns_expert_offset(const struct janas_jns *j,
                                                uint32_t l, uint32_t e)
 {
     return j->expert_offset[(size_t)l * j->h.n_expert + e];
+}
+
+/*
+ * The bytes of expert e of layer l that a level reads and a cache holds:
+ * the layer's level_bytes, or, in a layer of LookAtMyQuant's (its gate a
+ * JANAS_JNS_LAMQ blob, lamq.h), the expert's own - its experts differ in
+ * format, so in size, and lie back to back, each a whole number of pages:
+ * its checksum's high 32 bits are its pages of JANAS_JNS_ALIGN (0: the
+ * slot), its low 32 bits the CRC-32 of those bytes. Its down blob starts
+ * after its gate's, on the next 256-byte boundary.
+ */
+static inline uint64_t janas_jns_expert_bytes(const struct janas_jns *j,
+                                              uint32_t l, uint32_t e, int level)
+{
+    const struct janas_jns_layer *ly = &j->layers[l];
+    if (ly->m[JANAS_JNS_GATE].type == JANAS_JNS_LAMQ) {
+        uint64_t pages = j->expert_sum[(size_t)l * j->h.n_expert + e] >> 32;
+        if (pages)
+            return pages * JANAS_JNS_ALIGN;
+    }
+    return ly->level_bytes[level - 1];
 }
 
 #endif

@@ -449,9 +449,11 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
         table = ple->bytes;
     }
     /* what the cache would need to hold every slot at once. Not the size of
-       the expert region: the cache's slots are all as big as the largest, so
-       where the layers differ (a down matrix in Q6_K in one and Q4_K in the
-       next) the region is smaller than the room the same slots take in it.
+       the expert region: the cache's slots are all as big as the largest
+       (but in LookAtMyQuant's layers, where each expert has a slot of its
+       own size class), so where the layers differ (a down matrix in Q6_K in
+       one and Q4_K in the next) the region is smaller than the room the
+       same slots take in it.
        A dense model is the case that cannot survive the difference - its one
        expert a layer is wanted at every token, in order, so a cache one slot
        short of the layers is a cache that never hits. An MTP block in the

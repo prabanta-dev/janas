@@ -1050,6 +1050,9 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .read_ahead = moe ? gtok_read_ahead : NULL,
         .ahead_k = m->pf_rank,
         .tier_bytes = tier_bytes(m),
+        /* the largest class's (expert_cache.h): the tier's slots take
+           any expert, and a copy of that many bytes from any of the
+           cache's slots stays in its arena (its largest class last) */
         .slot_bytes = janas_expert_cache_slot_bytes(m->cache),
         .cpu_rows = gtok_cpu_rows,
         .watched = moe ? gtok_watched : NULL,
@@ -1141,6 +1144,10 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
         return quiet_no("it failed or was refused before");
     if (m->a->ds4 || m->a->ink)
         return -1;
+    /* LookAtMyQuant's weights: their products on the GPU (gpu_lamq.c),
+       the token's shaders do not read them */
+    if (m->lamq)
+        return quiet_no("LookAtMyQuant's weights: their products only");
     /* a picture whose tokens attend both ways: the CPU's attention */
     if (m->cur->n_media && janas_m_media_both(m, pos, n))
         return -1;

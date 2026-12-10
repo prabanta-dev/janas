@@ -60,6 +60,9 @@ static void usage(FILE *f)
         "                    (without it, the one beside the model that\n"
         "                    fits it: an MTP block or Gemma 4's assistant)\n"
         "  --no-mtp          none, not even one found beside the model\n"
+        "  --langfix FILE    a correction of the words written in another\n"
+        "                    language (qwen4-langfix's langfix_v4.pt, for\n"
+        "                    Qwen4-35B-A3B)\n"
         "  --draft FILE      a small model of the same family, for speed\n"
         "  --mode M          max (auto, the default, is the same) or eco\n"
         "  --quality Q       the lowest quality the engine may choose to be\n"
@@ -218,6 +221,7 @@ static const char *const OPTIONS[] = {"--help",
                                       "--reserve",
                                       "--cache",
                                       "--mtp",
+                                      "--langfix",
                                       "--draft",
                                       "--nucleus",
                                       "--specialist",
@@ -421,6 +425,8 @@ int main(int argc, char **argv)
                 (uint64_t)(real(argc, argv, &i, 0, 1 << 20) * (1 << 30));
         } else if (!strcmp(a, "--mtp")) {
             c->llm.mtp_path = arg(argc, argv, &i);
+        } else if (!strcmp(a, "--langfix")) {
+            setenv("JANAS_LANGFIX", arg(argc, argv, &i), 1);
         } else if (!strcmp(a, "--draft")) {
             c->llm.draft_path = arg(argc, argv, &i);
         } else if (!strcmp(a, "--nucleus")) {

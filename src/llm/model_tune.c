@@ -270,7 +270,10 @@ void janas_m_init_tuner(struct janas_llm_model *m)
     /* a GPU that takes single tokens (a discrete one, or one the user
        asked for replies) is tried for replies too, and kept only if it
        measures faster */
-    int one = m->gpu && !m->gpu_off && janas_gpu_min_n(m->gpu) <= 1;
+    /* and LookAtMyQuant's, whose single tokens' rows the GPU takes
+       (gpu_lamq.c): the CPU's lookups are slow */
+    int one = m->gpu && !m->gpu_off &&
+              (janas_gpu_min_n(m->gpu) <= 1 || m->lamq);
     janas_tuner_allow_gpu_one(&m->tuner, one);
     /* the user's devices: prompts' blocks and short turns (no NPU there),
        drafts, replies */
@@ -348,7 +351,8 @@ void janas_m_apply_candidate(struct janas_llm_model *m, int cand, uint32_t nv)
     if (m->gpu) {
         janas_gpu_keep_awake(m->gpu,
                              m->gpu_use && (nv >= janas_gpu_min_n(m->gpu) ||
-                                            janas_m_gpu_token_asked()));
+                                            janas_m_gpu_token_asked() ||
+                                            m->lamq));
         janas_gpu_set_only_fast(m->gpu, !m->gpu_use);
         janas_gpu_set_pass(m->gpu, nv);
     }

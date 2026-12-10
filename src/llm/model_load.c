@@ -31,6 +31,8 @@
 #include "quant.h"
 #include "vmath.h"
 
+#include "lamq.h"
+#include "langfix.h"
 #include "model_impl.h"
 
 static int meta_u32(struct janas_llm_model *m, const char *suffix, uint32_t *v)
@@ -45,6 +47,20 @@ static int meta_f32(struct janas_llm_model *m, const char *suffix, float *v)
     char key[128];
     snprintf(key, sizeof(key), "%.32s.%s", m->j.h.arch, suffix);
     return janas_jns_meta_f32(&m->j, key, v);
+}
+
+/* A LookAtMyQuant matrix decoded into Q8_0 (lamq_fast.c) reads its rows no
+   more: their whole pages given back to the system (the header and the
+   signs stay, the products use them). The bytes given back. */
+static uint64_t lamq_release_rows(const struct janas_lamq_hdr *b)
+{
+    uintptr_t lo = (uintptr_t)b + b->rows_off,
+              hi = (uintptr_t)b + b->total_bytes, pg = 4096;
+    lo = (lo + pg - 1) / pg * pg;
+    hi = hi / pg * pg;
+    if (hi <= lo || madvise((void *)lo, hi - lo, MADV_DONTNEED) != 0)
+        return 0;
+    return hi - lo;
 }
 
 enum { T_QUANT, T_F32, T_F16 };
@@ -67,8 +83,9 @@ static const struct janas_jns_tensor *need(const struct janas_jns *j,
         ok = ok && t->type == 1;
     else /* the bit planes are the experts' alone: a resident tensor in
             them could be neither unpacked (janas_dequantize) nor read */
-        ok = ok && janas_qtype_block_size((int)t->type) != 0 &&
-             t->type != JANAS_Q6_K_P && t->type != JANAS_Q6_K_PN;
+        ok = ok && ((janas_qtype_block_size((int)t->type) != 0 &&
+                     t->type != JANAS_Q6_K_P && t->type != JANAS_Q6_K_PN) ||
+                    t->type == JANAS_LAMQ || t->type == JANAS_LAMQ_TABLE);
     if (!ok) {
         snprintf(err, err_len, "tensor %s: unexpected type or shape", name);
         return NULL;
@@ -728,6 +745,12 @@ static int load_mtp_internal(struct janas_llm_model *m, char *err,
 /* The draft head with the base lowest ids, room for 8192 more tokens. */
 static int init_draft_head(struct janas_llm_model *m, uint32_t base)
 {
+    /* LookAtMyQuant's head in buckets: its rows decoded, turned back to the
+       input's basis and put in Q8_0 (janas_m_head_row, panels 2) */
+    if (m->output->type == JANAS_LAMQ_TABLE)
+        return janas_m_init_draft_head(
+            m, data(m, m->output),
+            m->d_model / 32 * sizeof(struct janas_block_q8_0), base, 2);
     return janas_m_init_draft_head(
         m, data(m, m->output),
         m->d_model / JANAS_QK * janas_qtype_block_size((int)m->output->type),
@@ -737,7 +760,14 @@ static int init_draft_head(struct janas_llm_model *m, uint32_t base)
 void janas_m_head_row(const uint8_t *src, size_t row_bytes, int panels,
                       size_t cols, uint32_t t, uint8_t *dst)
 {
-    if (panels)
+    if (panels == 2) { /* LookAtMyQuant's table (lamq.h): into Q8_0 */
+        float *row = malloc(cols * sizeof(float));
+        if (!row)
+            abort();
+        janas_lamq_table_row((const struct janas_lamq_table *)src, t, row);
+        janas_q8_0_quantize(row, (struct janas_block_q8_0 *)dst, cols);
+        free(row);
+    } else if (panels)
         janas_ptq1_p_row(src, cols, t, dst);
     else
         memcpy(dst, src + (size_t)t * row_bytes, row_bytes);
@@ -760,7 +790,7 @@ int janas_m_init_draft_head(struct janas_llm_model *m, const uint8_t *src,
     m->dh_panels = panels;
     if (panels)
         for (uint32_t i = 0; i < base; i++)
-            janas_ptq1_p_row(src, m->d_model, i,
+            janas_m_head_row(src, row_bytes, panels, m->d_model, i,
                              m->dh_w + (size_t)i * row_bytes);
     else
         memcpy(m->dh_w, src, (size_t)base * m->dh_row);
@@ -827,6 +857,10 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->n_expert = m->j.h.n_expert;
     m->k = m->j.h.n_expert_used;
     m->d_ff = m->j.layers[0].m[JANAS_JNS_GATE].rows;
+    /* LookAtMyQuant's gate and up in one matrix (lamq.h) */
+    m->lamq = m->j.layers[0].m[JANAS_JNS_GATE].type == JANAS_LAMQ;
+    if (m->lamq)
+        m->d_ff /= 2;
     uint32_t interval = 4;
     const uint8_t *swa_pat = NULL;
     if (m->a->nh ? janas_m_nh_params(m) != 0
@@ -887,6 +921,21 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     for (uint32_t l = 0; l < m->n_layer && !m->a->nh; l++) {
         uint32_t r = m->j.layers[l].m[JANAS_JNS_GATE].rows;
         const struct janas_jns_matrix *gt = &m->j.layers[l].m[JANAS_JNS_GATE];
+        /* LookAtMyQuant's: gate and up one matrix of twice the rows, down
+           its own; their blobs checked where they are read (lamq.h) */
+        if (m->lamq) {
+            const struct janas_jns_matrix *d2 =
+                &m->j.layers[l].m[JANAS_JNS_DOWN];
+            if (gt->type != JANAS_LAMQ || gt->rows != 2 * m->d_ff ||
+                gt->cols != m->d_model ||
+                m->j.layers[l].m[JANAS_JNS_UP].type != 0 ||
+                d2->type != JANAS_LAMQ || d2->rows != m->d_model ||
+                d2->cols != m->d_ff) {
+                snprintf(err, err_len, "layer %u: expert shapes differ", l);
+                goto fail;
+            }
+            continue;
+        }
         const struct janas_jns_matrix *up = &m->j.layers[l].m[JANAS_JNS_UP];
         const struct janas_jns_matrix *dn = &m->j.layers[l].m[JANAS_JNS_DOWN];
         /* by neuron (tools/jns_neurons.c), its rows are the gate's */
@@ -946,6 +995,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     const char *ge = getenv("JANAS_GPU");
     snprintf(m->gpu_why, sizeof(m->gpu_why), "%s",
              ge ? "turned off by JANAS_GPU=0" : "turned off (eco mode)");
+    /* LookAtMyQuant's weights too: their products on the GPU
+       (gpu_lamq.c), never the whole token */
     if (ge ? atoi(ge) > 0 : o->use_gpu) {
         /* the reason is kept: a tester with a GPU the engine does not take
            has to be able to tell a build without GPU support from a driver
@@ -1202,8 +1253,9 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->cur->vscale = janas_aligned_alloc(4096, ksb ? ksb : 4096);
     m->kv_bytes = kvb;
     m->ks_bytes = ksb;
-    /* a pair's rows: the experts', or a wider shared feed-forward's */
-    m->ff_buf = m->d_ff;
+    /* a pair's rows: the experts', or a wider shared feed-forward's;
+       LookAtMyQuant's gate and up written together (model_ffn.c) */
+    m->ff_buf = m->lamq ? 2 * m->d_ff : m->d_ff;
     for (uint32_t l = 0; l < m->n_layer; l++)
         if (m->layers[l].sh_w[0] && m->layers[l].sh_mx[0].rows > m->ff_buf)
             m->ff_buf = m->layers[l].sh_mx[0].rows;
@@ -1625,6 +1677,54 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             }
         }
     }
+    /* LookAtMyQuant's blobs checked (before the GPU imports the resident
+       region: the codes given back must not stay pinned by it), and its dense
+       matrices and head decoded into Q8_0 for their products (lamq_fast.c;
+       JANAS_LAMQ_FAST=0 keeps the formats' own) */
+    if (m->lamq) {
+        const char *fe = getenv("JANAS_LAMQ_FAST");
+        int fast = !(fe && atoi(fe) <= 0), made = 0;
+        uint64_t freed = 0;
+        double t0 = now();
+        for (uint64_t i = 0; i < m->j.h.n_tensor; i++) {
+            const struct janas_jns_tensor *t = &m->j.tensors[i];
+            if (t->type == JANAS_LAMQ) {
+                const struct janas_lamq_hdr *b =
+                    janas_lamq_check(data(m, t), t->bytes);
+                if (!b) {
+                    snprintf(err, err_len, "tensor %s: a broken blob", t->name);
+                    goto fail;
+                }
+                if (fast && janas_lamq_fast_add(b, m->compute) > 0) {
+                    made++;
+                    /* the NPU compiles its graphs from the copy then
+                       (janas_lamq_dense) */
+                    freed += lamq_release_rows(b);
+                }
+            } else if (t->type == JANAS_LAMQ_TABLE) {
+                const struct janas_lamq_table *tb =
+                    janas_lamq_table_check(data(m, t), t->bytes);
+                if (!tb) {
+                    snprintf(err, err_len, "tensor %s: a broken table",
+                             t->name);
+                    goto fail;
+                }
+                for (uint32_t k = 0;
+                     fast && t == m->output && k < tb->n_buckets; k++) {
+                    const struct janas_lamq_hdr *bk =
+                        (const void *)((const uint8_t *)tb + tb->bucket_off[k]);
+                    /* its codes kept: the draft head's rows come from them
+                       (janas_m_head_row) */
+                    made += janas_lamq_fast_add(bk, m->compute) > 0;
+                }
+            }
+        }
+        if (made)
+            fprintf(stderr,
+                    "janas: %d of LookAtMyQuant's dense matrices decoded into "
+                    "Q8_0 in %.1f s, %.2f GB of their codes given back\n",
+                    made, now() - t0, freed / 1e9);
+    }
     if (m->gpu) {
         /* optional: without it (or if the weights cannot be shared with
            it) everything runs on the CPU, with the same results. Memory
@@ -1663,6 +1763,19 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                  "would take (--prompt-on npu asks for it)");
     else
         janas_m_npu_open(m);
+    /* the logits' language correction, when a file is given (issue #88) */
+    const char *lf = getenv("JANAS_LANGFIX");
+    if (lf && lf[0]) {
+        char lw[256] = "";
+        m->lfx = janas_langfix_load(lf, m->d_model, lw, sizeof lw);
+        if (m->lfx)
+            fprintf(stderr,
+                    "janas: language correction from %s: %u languages (%s)%s\n",
+                    lf, m->lfx->k, m->lfx->langs,
+                    m->lfx->gate ? ", with its gate" : "");
+        else
+            fprintf(stderr, "janas: language correction not used: %s\n", lw);
+    }
     janas_m_init_tuner(m);
     return m;
 
@@ -1710,6 +1823,16 @@ void janas_llm_model_free(struct janas_llm_model *m)
         m->use_count = NULL;
     }
     janas_m_npu_close(m);
+    janas_langfix_free(m->lfx);
+    m->lfx = NULL;
+    if (m->lamq && m->resident)
+        janas_lamq_fast_drop(m->resident, (const uint8_t *)m->resident +
+                                              m->j.h.resident_bytes);
+    free(m->ngl);
+    free(m->ngl_sin);
+    free(m->ngl_bucket);
+    free(m->ngl_prefix);
+    m->ngl = NULL;
     janas_gpu_tok_destroy(m->gpu, m->gtok);
     free(m->gtok_layers);
     free(m->gblk_layers);
@@ -2068,6 +2191,12 @@ int janas_m_gpu_import(struct janas_llm_model *m, const uint8_t *p,
     uint64_t ha = bytes, hb = bytes;
     if (p == m->resident && m->res_hole[1] > m->res_hole[0])
         ha = m->res_hole[0], hb = m->res_hole[1];
+    /* the experts' arena in slots of several sizes (expert_cache.h): cut
+       where a slot starts, not at a whole number of the largest */
+    uint64_t ab = 0;
+    int classes = m->cache && unit &&
+                  p == janas_expert_cache_arena(m->cache, &ab) &&
+                  janas_expert_cache_classes(m->cache) > 1;
     for (uint64_t at = 0; at < bytes;) {
         if (at == ha) {
             at = hb;
@@ -2077,6 +2206,9 @@ int janas_m_gpu_import(struct janas_llm_model *m, const uint8_t *p,
         uint64_t from, end = janas_m_import_next(at, lim, unit, huge, &from);
         if (!unit && end < lim)
             end = resident_cut(m, at, end - at);
+        else if (classes && end < lim)
+            end = janas_expert_cache_cut(
+                m->cache, at, at + (JANAS_M_REGION_MAX - (at - from)));
         /* whole pages, the last one's length rounded up (the allocations
            are) */
         uint64_t len = (end - from + 4095) & ~(uint64_t)4095;

@@ -212,6 +212,9 @@ void janas_gpu_set_min_n(struct janas_gpu *g, size_t n);
    beyond which a product goes to the slower shaders of many vectors: 8,
    or 0 without them. */
 size_t janas_gpu_few_max(const struct janas_gpu *g);
+/* For diagnosis (gpu_lamq_check): the rows of LookAtMyQuant's products
+   (lamq.h, gpu_lamq.c) the GPU has computed so far. */
+uint64_t janas_gpu_lamq_rows(const struct janas_gpu *g);
 /* Whether the GPU reads and writes the host's memory in place (an
    integrated GPU with the host-memory import, not JANAS_GPU_COPY): what the
    whole token needs, and what makes the engine's buffers worth importing.

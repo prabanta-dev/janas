@@ -1167,7 +1167,8 @@ struct janas_llm_monitor {
     /* the expert cache since the model was opened: experts asked for,
        found in memory, read from the file (missed, or read ahead and then
        used), bytes read for them and in the background, seconds the
-       replies waited for them; its slots and their size (all 0 without
+       replies waited for them; its slots and their size (their mean where
+       they differ: a model whose experts differ in size; all 0 without
        one: a dense model) */
     uint64_t experts_used, experts_hit, experts_read, bytes_read, warm_bytes;
     double io_wait_seconds;

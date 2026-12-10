@@ -190,7 +190,7 @@ static void short_sessions(const char *home)
             base[ng++] = b * (th[k] == 6 ? 0.98 : th[k] == 20 ? 1.03 : 1.0);
         }
     const int gd[JANAS_TUNE_CLASSES] = {0, 0, 0, 0};
-    int s = 0, chosen = 0, lengths = 0;
+    int s = 0, chosen = 0;
     for (; s < 60 && !chosen; s++) {
         struct janas_tuner g;
         janas_tuner_init(&g, gc, ng, gd, 0);
@@ -204,7 +204,6 @@ static void short_sessions(const char *home)
             /* every third session a prompt of another length: no kept
                pass to judge its tries against */
             uint32_t n = s % 3 == 2 ? 100 : 255;
-            lengths += n != 255;
             janas_tuner_record_block(
                 &g, 2, c, cf * base[c] * (n == 255 ? 1.0 : 2.2), 0, n);
         }

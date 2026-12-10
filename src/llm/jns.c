@@ -573,9 +573,25 @@ int janas_jns_parse(const uint8_t *image, size_t bytes, uint64_t file_bytes,
             const struct janas_jns_matrix *mx = &ly->m[m];
             uint64_t blck, size, row_bytes, total;
             static const struct janas_jns_matrix no_matrix;
-            /* no gate (nemotron_h_moe's experts: relu^2 on up alone) */
-            if (m == JANAS_JNS_GATE && memcmp(mx, &no_matrix, sizeof(*mx)) == 0)
+            /* no gate (nemotron_h_moe's experts: relu^2 on up alone); no up
+               where gate and up are one LookAtMyQuant matrix (lamq.h) */
+            if ((m == JANAS_JNS_GATE ||
+                 (m == JANAS_JNS_UP &&
+                  ly->m[JANAS_JNS_GATE].type == JANAS_JNS_LAMQ)) &&
+                memcmp(mx, &no_matrix, sizeof(*mx)) == 0)
                 continue;
+            /* a LookAtMyQuant blob: its own sizes, checked where it is read
+               (janas_lamq_check) */
+            if (mx->type == JANAS_JNS_LAMQ) {
+                if (mx->rows == 0 || mx->cols == 0 || mx->bytes < 64 ||
+                    mx->offset % 256 ||
+                    !inside(mx->offset, mx->bytes, 0, ly->slot_bytes)) {
+                    janas_jns_close(out);
+                    return fail(err, err_len, "layer %u matrix %d: bad blob", l,
+                                m);
+                }
+                continue;
+            }
             if (!type_geometry(mx->type, &blck, &size) || mx->rows == 0 ||
                 mx->cols == 0 || mx->cols % blck ||
                 __builtin_mul_overflow(mx->cols / blck, size, &row_bytes) ||
@@ -641,8 +657,9 @@ int janas_jns_parse(const uint8_t *image, size_t bytes, uint64_t file_bytes,
             if (off == 0 && out->expert_sum[at] == 0 &&
                 (e + 1 == h->n_expert || out->expert_offset[at + 1] == 0))
                 continue;
-            if (off % JANAS_JNS_ALIGN ||
-                !inside(off, ly->slot_bytes, h->experts_offset, experts_end)) {
+            uint64_t own = janas_jns_expert_bytes(out, l, e, 3);
+            if (off % JANAS_JNS_ALIGN || own > ly->slot_bytes ||
+                !inside(off, own, h->experts_offset, experts_end)) {
                 janas_jns_close(out);
                 return fail(err, err_len, "layer %u expert %u: bad offset", l,
                             e);
@@ -661,6 +678,14 @@ int janas_jns_parse(const uint8_t *image, size_t bytes, uint64_t file_bytes,
            of a vector reads no rows it does not have */
         for (uint32_t d = tn->n_dims; dims_ok && d < 4; d++)
             dims_ok = tn->dims[d] <= 1;
+        /* LookAtMyQuant's blobs (lamq.h) carry their own sizes, checked
+           where they are read */
+        if (tn->type >= JANAS_JNS_LAMQ && tn->type <= JANAS_JNS_LAMQ + 2 &&
+            memchr(tn->name, 0, sizeof(tn->name)) != NULL && dims_ok &&
+            tn->dims[0] > 0 && tn->bytes >= 64 &&
+            inside(tn->offset, tn->bytes, h->resident_offset,
+                   h->resident_offset + h->resident_bytes))
+            continue;
         if (memchr(tn->name, 0, sizeof(tn->name)) == NULL || !dims_ok ||
             !type_geometry(tn->type, &blck, &size) || tn->dims[0] == 0 ||
             tn->dims[0] % blck ||

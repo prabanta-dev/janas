@@ -1,0 +1,160 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// The rows of a LookAtMyQuant matrix (lamq.h) times NV rotated float
+// vectors at a time, as the CPU computes them with AVX2 (lamq_avx2.c
+// rows_t): a row an invocation, its eight chains of fused multiply-adds -
+// chain c the columns 8k + c in order, one set a vector - then added as
+// the CPU's hsum does, ((a0 + a4) + (a2 + a6)) + ((a1 + a5) + (a3 + a7)),
+// then times the row's scale: the same float operations, so the same bits
+// (gpu_lamq.c). The format is KIND (enum janas_lamq_fmt), its value table
+// in shared memory, loaded once a workgroup for its RPG rows: the
+// trellis's 4096 states, a Lloyd-Max table, E2M1 then E4M3 for nvfp4r.
+// A step takes S columns (32, bf16 16): the row's bits for them read as
+// whole words (rows start on any even byte: shifted into place), each
+// column's field then at a bit known when the shader is made - lm's at
+// K u, the trellis's 12-bit state at (S - 1 - u) K from the step's lowest
+// bit (column j's state is at (n - 1 - j) K, the bits past the stream 0),
+// nvfp4r's nibble at 4 u and its block's E4M3 byte after the nibbles,
+// bf16's at 16 u. Every invocation of a workgroup reads the same
+// activations at the same time. precise keeps the compiler from fusing a
+// multiply and an add. The shared table and the local arrays have sizes
+// fixed for every format, not taken from the constants: Metal's arrays
+// (SPIRV-Cross, vk_metal.m) are sized by the constants given directly
+// only.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NV = 1;
+layout(constant_id = 1) const uint SG = 8; /* the subgroup's lanes */
+layout(constant_id = 2) const uint KIND = 4;
+
+const bool RTR = KIND == 18u || KIND == 19u || KIND == 20u; /* 0x12-0x14 */
+const bool NVF = KIND == 32u;                               /* 0x20 */
+const bool BF = KIND == 48u;                                /* 0x30 */
+/* the table's floats, a code's bits, its field's, the columns of a step
+   and the words of their bits (the trellis's last state reaching 12 bits
+   past them): at most 8 */
+const uint TN = RTR ? 4096u : NVF ? 272u : KIND == 8u ? 256u : KIND == 6u ? 64u : KIND == 5u ? 32u : 16u;
+const uint K = RTR ? KIND - 16u : NVF ? 4u : BF ? 16u : KIND;
+const uint WIDTH = RTR ? 12u : K;
+const uint S = BF ? 16u : 32u;
+const uint NW = RTR ? K + 1u : S * K / 32u;
+/* a step's activations a lane loads, the subgroup's lanes sharing them:
+   at most 4 (subgroups of 8 lanes and more) */
+const uint XM = (S + SG - 1u) / SG;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F1 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO { float v[]; };
+
+// w: the matrix's first row (rb bytes a row); x: vector v from float v *
+// xs; y: row r of vector v at y[v * ys + r]; t: the format's table; rpg
+// rows a workgroup (a multiple of 64), outer nvfp4r's scale
+layout(push_constant) uniform P { uvec2 w, x, y, t; uint rows, cols, nv, xs, ys, rb, rpg; float outer; } p;
+
+shared float T[4096];
+
+/* bits o .. o + WIDTH - 1 of the step's words s[] (o a constant once
+   unrolled) */
+#define FIELD(o)                                                               \
+    ((((o) & 31u) + WIDTH <= 32u                                               \
+          ? s[(o) >> 5u] >> ((o) & 31u)                                        \
+          : (s[(o) >> 5u] >> ((o) & 31u)) | (s[((o) >> 5u) + 1u] << (32u - ((o) & 31u)))) & \
+     ((1u << WIDTH) - 1u))
+
+void main()
+{
+    U1 W = U1(p.w);
+    F1 X = F1(p.x);
+    FO Y = FO(p.y);
+    if (!BF) {
+        F1 TB = F1(p.t);
+        for (uint i = gl_LocalInvocationIndex; i < TN; i += gl_WorkGroupSize.x)
+            T[i] = TB.v[i];
+        barrier();
+    }
+    uint v0 = gl_WorkGroupID.y * NV;
+    uint xo[NV];
+    [[unroll]] for (uint v = 0; v < NV; v++)
+        xo[v] = min(v0 + v, p.nv - 1u) * p.xs;
+    uint nkw = p.cols * K / 32u; /* the stream's words (lm, rtr) */
+    for (uint k = 0; k < p.rpg; k += gl_WorkGroupSize.x) {
+        uint grow = gl_WorkGroupID.x * p.rpg + k + gl_LocalInvocationIndex;
+        uint row = min(grow, p.rows - 1u);
+        uint rbyte = row * p.rb;
+        uint wb = rbyte >> 2u, a8 = (rbyte & 3u) * 8u;
+        precise float acc[NV][8];
+        [[unroll]] for (uint v = 0; v < NV; v++)
+            [[unroll]] for (uint c = 0; c < 8u; c++)
+                acc[v][c] = 0.0;
+        for (uint j0 = 0; j0 < p.cols; j0 += S) {
+            /* the step's first stream word: its lowest column's (lm), its
+               highest column's state (the trellis) */
+            uint sw = RTR ? (p.cols - j0 - S) / 32u * K : j0 * K / 32u;
+            uint raw[9], s[9];
+            [[unroll]] for (uint i = 0; i <= NW; i++)
+                raw[i] = !RTR || sw + i <= nkw ? W.v[wb + sw + i] : 0u;
+            [[unroll]] for (uint i = 0; i < NW; i++) {
+                /* shifted into place (a8 0 or 16: the second word in two
+                   steps), the trellis's words past its stream 0 */
+                s[i] = (raw[i] >> a8) | ((raw[i + 1u] << 1u) << (31u - a8));
+                if (RTR && sw + i >= nkw)
+                    s[i] = 0u;
+            }
+            uint e2 = 0u;
+            if (NVF) {
+                /* the E4M3 bytes of the step's two blocks */
+                uint ba = a8 + 8u * (p.cols / 2u + j0 / 16u);
+                uint q = wb + (ba >> 5u), b = ba & 31u;
+                e2 = (W.v[q] >> b) | ((W.v[q + 1u] << 1u) << (31u - b));
+            }
+            /* the step's activations: the subgroup loads them once,
+               lane l the columns l + SG m, and hands each to every lane;
+               read by each lane where the subgroup is not of SG lanes */
+            bool share = gl_SubgroupSize == SG && XM <= 4u;
+            float xs[NV][4];
+            [[unroll]] for (uint v = 0; v < NV; v++)
+                [[unroll]] for (uint m = 0; m < 4u; m++)
+                    xs[v][m] = share && m < XM
+                                   ? X.v[xo[v] + min(j0 + gl_SubgroupInvocationID + SG * m, p.cols - 1u)]
+                                   : 0.0;
+            [[unroll]] for (uint u = 0; u < S; u++) {
+                precise float w;
+                if (RTR) {
+                    w = T[FIELD((S - 1u - u) * K)];
+                } else if (NVF) {
+                    w = T[FIELD(4u * u)] * T[16u + ((u < 16u ? e2 : e2 >> 8u) & 255u)];
+                } else if (BF) {
+                    w = uintBitsToFloat(FIELD(16u * u) << 16u);
+                } else {
+                    w = T[FIELD(K * u)];
+                }
+                [[unroll]] for (uint v = 0; v < NV; v++) {
+                    float xv = share ? subgroupBroadcast(xs[v][u / SG], u % SG) : X.v[xo[v] + j0 + u];
+                    acc[v][u & 7u] = fma(w, xv, acc[v][u & 7u]);
+                }
+            }
+        }
+        float sc = 1.0;
+        if (NVF) {
+            sc = p.outer;
+        } else if (!BF) {
+            uint ha = a8 + 8u * (p.rb - 2u);
+            uint q = wb + (ha >> 5u), b = ha & 31u;
+            sc = unpackHalf2x16(((W.v[q] >> b) | ((W.v[q + 1u] << 1u) << (31u - b))) & 0xffffu).x;
+        }
+        if (grow < p.rows && k + gl_LocalInvocationIndex < p.rpg)
+            [[unroll]] for (uint v = 0; v < NV; v++)
+                if (v0 + v < p.nv) {
+                    precise float h = ((acc[v][0] + acc[v][4]) + (acc[v][2] + acc[v][6])) +
+                                      ((acc[v][1] + acc[v][5]) + (acc[v][3] + acc[v][7]));
+                    precise float r = sc * h;
+                    Y.v[(v0 + v) * p.ys + grow] = r;
+                }
+    }
+}

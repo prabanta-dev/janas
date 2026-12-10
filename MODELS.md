@@ -169,6 +169,15 @@ c12b76778dbb75e7f09d3ad5ad7da3aea0d916cf495934b4afb67d12fcfe5bd1  qwen4-35b-a3b-
 45eb35bbe3db136c40c9394421711f5ebcc8f975909b971668c0650ff637cf74  qwen4-35b-a3b-q4km-mtp-q8.jns   (hf2jns_mtp)
 ```
 
+**Qwen4-35B-A3B from LookAtMyQuant** (`qwen4-35b-a3b-lamq-14.7`, `qwen4-35b-a3b-lamq-19.1`), quantizations of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache 2.0, on its page) made with [LookAtMyQuant](https://github.com/ShinMegamiBoson/lookatmyquant) (MIT): [`shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.7GB`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-14.7GB) at revision `db52dc24` and [`shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-19.1GB`](https://huggingface.co/shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-19.1GB) at revision `d81e9145`, both of 5 December 2026. Their files are not GGUF: `lamq2jns` converts a pack's directory into a JNS that keeps every weight in its own format (the trellis and Lloyd-Max codes, NVFP4 with its rotation, the 16-bit tensors), with the metadata of a Qwen4-35B-A3B JNS (hyperparameters and tokenizer, the pack has none). Converted on 10 December 2026 and published converted, in [`prabanta-dev/Qwen4-35B-A3B-LookAtMyQuant-JNS`](https://huggingface.co/prabanta-dev/Qwen4-35B-A3B-LookAtMyQuant-JNS). Their multi-token prediction block is Qwen's, ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf` as `hf2jns_mtp` writes it for `qwen4-35b-a3b`, under a name of its own beside them.
+
+```
+1bc63923a14e4c12e236c8627009b9855aa07bc96538882e1d08bb8d35fa901b  qwen4-35b-a3b-lamq-14.7.jns   (lamq2jns)
+0c3a6711529b34478751dab409e8cf41ebb913fe7dbd2082bfd60aaa547ab09a  qwen4-35b-a3b-lamq-19.1.jns   (lamq2jns)
+26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2  mtp-Qwen4-35B-A3B-Q8_0.gguf
+03a192fc68b4f222f50a3fe57b1835b94953f7fe51978946a4d3dcb16b55bf11  qwen4-35b-a3b-lamq-mtp-q8.jns   (hf2jns_mtp, the same bytes as qwen4-35b-a3b-gq4km-mtp-q8.jns)
+```
+
 **Qwen3-30B-A3B**, from [`Qwen/Qwen3-30B-A3B-GGUF`](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF):
 
 ```

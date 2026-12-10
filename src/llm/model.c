@@ -51,6 +51,8 @@
 #include "quant.h"
 #include "vmath.h"
 
+#include "lamq.h"
+#include "langfix.h"
 #include "model_impl.h"
 
 struct janas_pool *janas_llm_model_compute(struct janas_llm_model *m)
@@ -78,6 +80,11 @@ void janas_llm_model_phase_times(const struct janas_llm_model *m,
 static void embed(struct janas_llm_model *m, int32_t token, float *x)
 {
     uint32_t dm = m->d_model;
+    /* LookAtMyQuant's table: the row decoded and turned back (lamq.h) */
+    if (m->tok_embd->type == JANAS_LAMQ_TABLE) {
+        janas_lamq_table_row(data(m, m->tok_embd), (uint32_t)token, x);
+        return;
+    }
     size_t row_bytes =
         dm / JANAS_QK * janas_qtype_block_size((int)m->tok_embd->type);
     const uint8_t *row =
@@ -747,7 +754,9 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
     /* not where the NPU takes this pass's products: then the block goes
        product by product, the NPU's to it, the others as before */
     m->gtok_tokens = tokens; /* qwen4exp's n-gram embeddings */
-    int gpu = logits && janas_m_on_cur(m) && !janas_m_npu_takes(m, n)
+    /* not with the language correction (langfix.h), which needs the
+       output norm's rows the GPU's whole pass keeps to itself */
+    int gpu = logits && janas_m_on_cur(m) && !janas_m_npu_takes(m, n) && !m->lfx
                   ? janas_m_gpu_token(m, pos0, n, all_logits, logits)
                   : -1;
     if (gpu == -2)
@@ -910,7 +919,22 @@ output:
                     nbd * sizeof(*m->xq));
         n_out = m->n_parts;
     }
-    if (logits && m->vs_n) { /* a vocabulary of its own: its rows alone */
+    if (logits && m->output->type == JANAS_LAMQ_TABLE) {
+        /* LookAtMyQuant's head: its buckets' products, on the floats */
+        const float *h = m->xn + (size_t)first * dm;
+        float *hg = NULL;
+        if (gather) {
+            if (!(hg = malloc((size_t)n_out * dm * sizeof(float))))
+                return -1;
+            for (uint32_t i = 0; i < m->n_parts; i++)
+                memcpy(hg + (size_t)i * dm,
+                       m->xn + (size_t)(m->part_row0[i + 1] - 1) * dm,
+                       dm * sizeof(float));
+            h = hg;
+        }
+        janas_lamq_table_head(data(m, m->output), m->compute, h, logits, n_out);
+        free(hg);
+    } else if (logits && m->vs_n) { /* a vocabulary of its own: its rows */
         if (head_of_vocab(m, m->xq + first * nbd, logits, n_out) != 0)
             return -1;
     } else if (logits) { /* without: the hidden states alone, an embedding */
@@ -926,6 +950,23 @@ output:
     if (logits && m->softcap > 0.0f && !m->vs_n) {
         struct tok_job sc = {.m = m, .n = n_out, .out = logits};
         janas_pool_run(m->compute, softcap_worker, &sc);
+    }
+    /* the language correction (issue #88), from the rows the head read:
+       the output norm's, in xn (the last of each piece, gathered) */
+    if (logits && m->lfx && !m->vs_n) {
+        const float *h = m->xn + (size_t)first * dm;
+        float *hg = NULL;
+        if (gather && (hg = malloc((size_t)n_out * dm * sizeof(float)))) {
+            for (uint32_t i = 0; i < m->n_parts; i++)
+                memcpy(hg + (size_t)i * dm,
+                       m->xn + (size_t)(m->part_row0[i + 1] - 1) * dm,
+                       dm * sizeof(float));
+            h = hg;
+        }
+        if (!gather || hg)
+            janas_langfix_apply(m->lfx, m->compute, h, logits, n_out,
+                                m->n_vocab);
+        free(hg);
     }
     m->phase[JANAS_PH_OUTPUT] += now() - td;
     if (m->a->rec)
@@ -1192,8 +1233,9 @@ int janas_llm_mtp_draft(struct janas_llm_model *m, const int32_t *tokens,
                             1); /* one-row head */
     double td = now();
     size_t nbd = m->d_model / JANAS_QK;
-    struct janas_matvec_task t = {.type = m->dh_panels ? JANAS_PTQ1_0
-                                                       : (int)m->output->type,
+    struct janas_matvec_task t = {.type = m->dh_panels == 2 ? JANAS_Q8_0
+                                          : m->dh_panels    ? JANAS_PTQ1_0
+                                                         : (int)m->output->type,
                                   .w = m->dh_w,
                                   .x = m->xq + (n - 1) * nbd,
                                   .y = m->dh_logits,
@@ -1255,6 +1297,13 @@ int janas_llm_mtp_forward(struct janas_llm_model *m, const int32_t *tokens,
         if (!logits)
             return 0;
         double tl = now();
+        if (m->output->type == JANAS_LAMQ_TABLE) { /* lamq.h, on the floats */
+            janas_lamq_table_head(data(m, m->output), m->compute,
+                                  m->xn + (size_t)first * dm, logits,
+                                  n - first);
+            m->phase[JANAS_PH_OUTPUT] += now() - tl;
+            return 0;
+        }
         struct janas_matvec_task to = {.type = (int)m->output->type,
                                        .w = data(m, m->output),
                                        .x = m->xq + first * nbd,

@@ -59,6 +59,7 @@
 #define SHARE_SLOTS 64
 #define MAX_GROUP 64
 #define MAX_MADE 384 /* pipelines a device gets (some 200) */
+#define LQ_FMTS 9    /* LookAtMyQuant's formats (gpu_lamq.c) */
 
 /* instance-level functions, then device-level ones */
 #define VK_INSTANCE_FUNCS(X)                                                   \
@@ -334,6 +335,18 @@ struct janas_gpu {
     /* gpu_fma.c: shaders with float64 (shaderFloat64), and the _xfma
        variants taken because this driver splits fma() */
     int has_f64, xfma;
+    /* LookAtMyQuant's rows (gpu_lamq.c): lamq_matvec.comp for each format
+       and 1, 2, 4 or 8 vectors a workgroup, made when first asked for
+       (lq_tried: asked, made or not); the formats' tables, in a card's own
+       memory where it has some (lq_tabl); the rotated inputs and the rows'
+       outputs, grown as needed */
+    VkShaderModule lq_sm[LQ_FMTS][4];
+    VkPipeline lq_pipe[LQ_FMTS][4];
+    unsigned char lq_tried[LQ_FMTS][4];
+    struct stage lq_tab, lq_tabl, lq_x, lq_y;
+    int lq_tab_state;               /* 0 not made, 1 made, -1 failed */
+    uint64_t lq_rows_gpu;           /* janas_gpu_lamq_rows */
+    uint64_t lq_calls, lq_rows_all; /* verbose */
 };
 
 /* The products checked against the CPU's when the GPU opens, and the
@@ -381,6 +394,18 @@ int janas_g_record_copies(struct janas_gpu *g, const struct janas_g_cp *c,
                           uint32_t n, int barrier);
 /* Forgets the last region imported, at host (the check's own weights). */
 void janas_g_drop_region(struct janas_gpu *g, const void *host);
+
+/* LookAtMyQuant's products (gpu_lamq.c): whether the GPU takes this
+   JANAS_LAMQ task; a group with such tasks, its rows split between the GPU
+   and the pool (the others on the CPU, or janas_gpu_matvec_group's for
+   the other types); what it made, freed. */
+int janas_g_lamq_can(const struct janas_gpu *g,
+                     const struct janas_matvec_task *t);
+void janas_g_lamq_group(struct janas_gpu *g, struct janas_pool *pool,
+                        const struct janas_matvec_task *t, size_t n);
+void janas_g_lamq_free(struct janas_gpu *g);
+/* The GPU's share of a product shape's rows (gpu.c). */
+struct share *janas_g_find_share(struct janas_gpu *g, uint64_t key);
 
 /* Helpers shared by gpu.c and gpu_token.c (defined in gpu.c). */
 int janas_g_mem_type(const struct janas_gpu *g, uint32_t bits,

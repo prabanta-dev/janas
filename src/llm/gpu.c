@@ -69,6 +69,7 @@
 #include "q6k_mvd.h"       /* janas_spv_q6k_mvd */
 #include "q5k_mvd.h"       /* janas_spv_q5k_mvd */
 #include "iq4xs_mvd.h"     /* janas_spv_iq4xs_mvd */
+#include "lamq.h"          /* JANAS_LAMQ: gpu_lamq.c's */
 
 static double now(void)
 {
@@ -1430,6 +1431,7 @@ void janas_gpu_destroy(struct janas_gpu *g)
             if (g->sm_idb[i])
                 g->vkDestroyShaderModule(g->dev, g->sm_idb[i], NULL);
         }
+        janas_g_lamq_free(g);
         if (g->pipe_b16)
             g->vkDestroyPipeline(g->dev, g->pipe_b16, NULL);
         if (g->sm_b16)
@@ -2301,6 +2303,8 @@ int janas_gpu_can(const struct janas_gpu *g, const struct janas_matvec_task *t)
 {
     if (g && g->cuda)
         return janas_cuda_can(g->cuda, t);
+    if (t->type == JANAS_LAMQ) /* LookAtMyQuant's (gpu_lamq.c) */
+        return janas_g_lamq_can(g, t);
     /* the activations of a row ending inside a group: its last group
        whole, past the row's end zero (model_ffn.c) */
     size_t nb = (t->cols + JANAS_QK - 1) / JANAS_QK,
@@ -3026,7 +3030,7 @@ int janas_gpu_finish(struct janas_gpu *g, int *waited)
     return 0;
 }
 
-static struct share *find_share(struct janas_gpu *g, uint64_t key)
+struct share *janas_g_find_share(struct janas_gpu *g, uint64_t key)
 {
     size_t i = (size_t)(key * 0x9e3779b97f4a7c15ull >> 58) % SHARE_SLOTS;
     for (size_t k = 0; k < SHARE_SLOTS; k++, i = (i + 1) % SHARE_SLOTS) {
@@ -3529,6 +3533,12 @@ int janas_gpu_bf16_mv(struct janas_gpu *g, const uint16_t *w, const float *x,
 void janas_gpu_matvec_group(struct janas_gpu *g, struct janas_pool *pool,
                             const struct janas_matvec_task *tasks, size_t n)
 {
+    /* LookAtMyQuant's products, on their own shader (gpu_lamq.c) */
+    for (size_t i = 0; g && !g->cuda && i < n; i++)
+        if (tasks[i].type == JANAS_LAMQ) {
+            janas_g_lamq_group(g, pool, tasks, n);
+            return;
+        }
     if (g && experts_id(g, pool, tasks, n) == 0)
         return;
     size_t nv = tasks[0].n_vec ? tasks[0].n_vec : 1;
@@ -3538,7 +3548,7 @@ void janas_gpu_matvec_group(struct janas_gpu *g, struct janas_pool *pool,
     }
     uint64_t key = (uint64_t)n << 48 ^ (uint64_t)tasks[0].rows << 24 ^
                    (uint64_t)tasks[0].cols << 8 ^ nv;
-    struct share *sh = find_share(g, key);
+    struct share *sh = janas_g_find_share(g, key);
     /* JANAS_GPU_VERBOSE=2: each shape once for every set of weight types
        it comes with (up to four; layers of the same shape can differ, as
        the down matrices of a Q4_K_M model), with whether the GPU takes
@@ -3845,6 +3855,12 @@ void janas_gpu_set_min_n(struct janas_gpu *g, size_t n)
 }
 
 size_t janas_gpu_few_max(const struct janas_gpu *g)
+{
+    (void)g;
+    return 0;
+}
+
+uint64_t janas_gpu_lamq_rows(const struct janas_gpu *g)
 {
     (void)g;
     return 0;

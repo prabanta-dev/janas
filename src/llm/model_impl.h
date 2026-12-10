@@ -203,10 +203,21 @@ struct janas_llm_model {
     int gpu_use;       /* the current pass may use the GPU */
     struct janas_gpu *gpu;   /* optional, for products over blocks */
     struct janas_m_npu *npu; /* optional (JANAS_NPU=1), model_npu.c */
-    int npu_use;             /* the current pass may use the NPU */
-    char npu_why[160];       /* no NPU: why (janas_llm_model_npu_why) */
-    int resident_gpu;        /* the resident region belongs to the GPU */
-    int gpu_off;             /* weights not shared with it: CPU only */
+    /* the logits' language correction (JANAS_LANGFIX, langfix.h): NULL
+       without a file */
+    struct janas_langfix *lfx;
+    /* LookAtMyQuant's weights (lamq.h): its blobs in place of the usual
+       types, gate and up one matrix, no GPU or NPU yet */
+    int lamq;
+    /* LookAtMyQuant's n-gram table (JANAS_LAMQ_PLE): its header, signs,
+       rows' buckets and prefix counts in memory, its rows on the disk */
+    struct janas_lamq_ple *ngl;
+    uint8_t *ngl_sin, *ngl_bucket;
+    uint32_t *ngl_prefix;
+    int npu_use;       /* the current pass may use the NPU */
+    char npu_why[160]; /* no NPU: why (janas_llm_model_npu_why) */
+    int resident_gpu;  /* the resident region belongs to the GPU */
+    int gpu_off;       /* weights not shared with it: CPU only */
     /* the user keeps prompts off the GPU (--prompt-on cpu, npu): its fast
        prompt, which reads them whatever the tuner chose, does not */
     int prompts_off_gpu;
