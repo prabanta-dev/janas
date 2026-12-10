@@ -14,9 +14,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 #include "llm/jns.h"
 
@@ -188,6 +193,34 @@ struct st_tensor {
     uint64_t bytes;
 };
 
+/* a whole file mapped to be read, or NULL: mmap, or Windows's views */
+static void *map_ro(int fd, uint64_t size)
+{
+#ifdef _WIN32
+    (void)size;
+    HANDLE m = CreateFileMappingA((HANDLE)_get_osfhandle(fd), NULL,
+                                  PAGE_READONLY, 0, 0, NULL);
+    if (!m)
+        return NULL;
+    void *p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(m);
+    return p;
+#else
+    void *p = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+    return p == MAP_FAILED ? NULL : p;
+#endif
+}
+
+static void unmap_ro(void *p, uint64_t size)
+{
+#ifdef _WIN32
+    (void)size;
+    UnmapViewOfFile(p);
+#else
+    munmap(p, size);
+#endif
+}
+
 static void st_open(struct st_file *s, const char *path)
 {
     snprintf(s->path, sizeof(s->path), "%s", path);
@@ -196,9 +229,9 @@ static void st_open(struct st_file *s, const char *path)
     if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 8)
         die("cannot read %s", path);
     s->size = (uint64_t)st.st_size;
-    s->map = mmap(NULL, s->size, PROT_READ, MAP_SHARED, fd, 0);
+    s->map = map_ro(fd, s->size);
     close(fd);
-    if (s->map == MAP_FAILED)
+    if (!s->map)
         die("cannot map %s", path);
     uint64_t n;
     memcpy(&n, s->map, 8);
@@ -215,7 +248,7 @@ static void st_open(struct st_file *s, const char *path)
 static void st_close(struct st_file *s)
 {
     if (s->map) {
-        munmap(s->map, s->size);
+        unmap_ro(s->map, s->size);
         free(s->json);
     }
     memset(s, 0, sizeof(*s));

@@ -1036,9 +1036,9 @@ static void emit_ple(void)
             if (fd < 0 || fstat(fd, &s) != 0)
                 die("cannot read %s", path);
             ixs = (size_t)s.st_size;
-            ix = mmap(NULL, ixs, PROT_READ, MAP_SHARED, fd, 0);
+            ix = map_ro(fd, ixs);
             close(fd);
-            if (ix == MAP_FAILED)
+            if (!ix)
                 die("cannot map %s", path);
         }
         uint32_t cnt[LAMQ_PLE_MAX] = {0};
@@ -1066,7 +1066,7 @@ static void emit_ple(void)
         pwrite_all(ix, p.n_rows, off + p.bucket_id_off);
         pwrite_all(ix + p.n_rows, 4ull * p.n_blk * p.n_buckets,
                    off + p.prefix_off);
-        munmap(ix, ixs);
+        unmap_ro(ix, ixs);
         /* the rows, as they are */
         snprintf(path, sizeof(path), "%s/ple_ngram.bin", pack);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1085,7 +1085,9 @@ static void emit_ple(void)
             fflush(stdout);
         }
         printf("\n");
+#ifdef POSIX_FADV_DONTNEED
         posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
         close(fd);
         free(buf);
     }
@@ -1223,7 +1225,11 @@ int main(int argc, char **argv)
             die("%s: cannot see its file system", dir);
         uint64_t avail = (uint64_t)vfs.f_bavail * vfs.f_frsize;
         if (stat(out, &old) == 0)
+#ifdef _WIN32
+            avail += (uint64_t)old.st_size;
+#else
             avail += (uint64_t)old.st_blocks * 512;
+#endif
         uint64_t need = file_bytes;
         if (ple_limit != UINT64_MAX)
             need = file_bytes - (outs[n_out - 1].d.bytes > DEV_PLE_BYTES
