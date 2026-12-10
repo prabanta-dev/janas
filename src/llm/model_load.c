@@ -5,6 +5,7 @@
  * block, the buffers, and closing it (see model.h).
  */
 #define _GNU_SOURCE
+#include "common/io_chunk.h"
 #include "model.h"
 
 #include "janas/llm.h" /* JANAS_LLM_QUALITY_* */
@@ -656,9 +657,9 @@ static int load_mtp(struct janas_llm_model *m, const char *path, char *err,
         return -1;
     }
     for (uint64_t done = 0; done < h->resident_bytes;) {
-        ssize_t r =
-            pread(m->mtp_j.fd, m->mtp_res + done, h->resident_bytes - done,
-                  (off_t)(h->resident_offset + done));
+        ssize_t r = pread(m->mtp_j.fd, m->mtp_res + done,
+                          janas_io_len(h->resident_bytes - done),
+                          (off_t)(h->resident_offset + done));
         if (r <= 0) {
             snprintf(err, err_len, "cannot read the MTP block");
             return -1;
@@ -1045,7 +1046,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
         uint64_t end =
             done < skip_a && !m->ple_ram ? skip_a : m->j.h.resident_bytes;
-        ssize_t r = pread(m->j.fd, m->resident + done, end - done,
+        ssize_t r = pread(m->j.fd, m->resident + done, janas_io_len(end - done),
                           (off_t)(m->j.h.resident_offset + done));
         if (r <= 0) {
             snprintf(err, err_len, "cannot read the resident region");

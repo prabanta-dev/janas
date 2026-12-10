@@ -129,6 +129,20 @@ static void bf16_worker(void *arg, int tid, int n_threads)
     }
 }
 
+/* the rows from r0 on, on the pool, while the NPU computes those before */
+struct bf16_rest {
+    struct janas_llm_model *m;
+    struct bf16_job *b;
+};
+
+static void bf16_rest(void *ctx, uint32_t r0)
+{
+    struct bf16_rest *r = ctx;
+    atomic_store(&r->b->next, r0);
+    janas_pool_run(r->m->compute, bf16_worker, r->b);
+    atomic_store(&r->b->next, 0); /* all of it, if the NPU fails */
+}
+
 void janas_m_bf16_product(struct janas_llm_model *m, const uint16_t *w,
                           const float *x, float *y, uint32_t rows,
                           uint32_t cols, uint32_t n, float scale)
@@ -150,7 +164,8 @@ void janas_m_bf16_product(struct janas_llm_model *m, const uint16_t *w,
     struct janas_gpu *g = janas_m_gpu(m, 0);
     if ((size_t)rows * cols * n < 65536)
         bf16_worker(&b, 0, 1);
-    else if (janas_m_npu_dense(m, w, x, y, rows, cols, n, scale) != 0 &&
+    else if (janas_m_npu_dense(m, w, x, y, rows, cols, n, scale, bf16_rest,
+                               &(struct bf16_rest){.m = m, .b = &b}) != 0 &&
              janas_gpu_dense_mm(g, 1, w, x, y, rows, cols, n, scale) != 0 &&
              (!g || !janas_bf16_lanes() || janas_gpu_min_n(g) > 1 ||
               janas_gpu_bf16_mv(g, w, x, y, rows, cols, n, scale) != 0))

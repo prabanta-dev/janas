@@ -635,6 +635,54 @@ static void test_quantize_q4k(void)
    under the scales the block keeps (so its bits sit where Q6_K reads them),
    and less error than the plain way: each group of 16 at its largest
    magnitude over 31, those scales then to the block's eight bits. */
+/* janas_q8_0_quantize (SSE2 on x86-64) against the definition: the block's
+   largest magnitude over 127 as the scale, each value times its inverse
+   rounded half away from zero by roundf - halves made on purpose, blocks
+   of zeros, of a single value, of tiny and large ones */
+static void test_quantize_q8_0(void)
+{
+    enum { NB = 4096, N = NB * 32 };
+    float *x = malloc(N * sizeof(float));
+    struct janas_block_q8_0 *q = malloc(NB * sizeof(*q));
+    for (int b = 0; b < NB; b++) {
+        float s = ldexpf(1.0f, b % 40 - 20);
+        for (int j = 0; j < 32; j++) {
+            float *v = &x[b * 32 + j];
+            switch (b % 5) {
+            case 0:
+                *v = rndf(-1, 1) * s;
+                break;
+            case 1: /* k + 1/2 times the step: the halves */
+                *v = ((float)(rand() % 255 - 127) + 0.5f) / 127.0f * s;
+                break;
+            case 2:
+                *v = j == 7 ? -s : 0.0f;
+                break;
+            case 3:
+                *v = 0.0f;
+                break;
+            default:
+                *v = (j & 1 ? 1 : -1) * (float)j / 31.0f * s;
+            }
+        }
+    }
+    janas_q8_0_quantize(x, q, N);
+    int bad = 0;
+    for (int b = 0; b < NB; b++) {
+        const float *v = &x[b * 32];
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++)
+            amax = fmaxf(amax, fabsf(v[j]));
+        float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        bad += q[b].d != janas_fp32_to_fp16(d);
+        for (int j = 0; j < 32; j++)
+            bad += q[b].qs[j] != (int8_t)roundf(v[j] * id);
+    }
+    CHECK(bad == 0, "q8_0 quantize: %d values differ from roundf's", bad);
+    free(x);
+    free(q);
+}
+
 static void test_quantize_q6k(void)
 {
     enum { N = 256 * 64 };
@@ -2605,6 +2653,7 @@ int main(void)
     test_dot_q2k();
     test_quantize_q4k();
     test_quantize_q6k();
+    test_quantize_q8_0();
     test_quantize_q8k();
     test_dequantize();
     test_q8w();

@@ -25,6 +25,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "common/io_chunk.h"
 #include "common/aligned.h"
 #include "jmath.h"
 #include "matvec.h"
@@ -214,8 +215,9 @@ int janas_m_assist_load(struct janas_llm_model *m, const char *path,
     }
     for (uint32_t i = 0; i <= a->n_layer; i++)
         for (uint64_t done = 0; done < rd[i].len;) {
-            ssize_t r = pread(a->j.fd, rd[i].dst + done, rd[i].len - done,
-                              (off_t)(rd[i].off + done));
+            ssize_t r =
+                pread(a->j.fd, rd[i].dst + done, janas_io_len(rd[i].len - done),
+                      (off_t)(rd[i].off + done));
             if (r <= 0)
                 return fail(err, err_len, path, "cannot read it");
             done += (uint64_t)r;

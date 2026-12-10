@@ -748,18 +748,75 @@ float janas_q5k_dot_ref(const struct janas_block_q5k *w,
     return acc - accm;
 }
 
+/* roundf's result - halves away from zero - for |v| < 2^23, without the
+   call: x86-64's baseline has no rounding instruction, and roundf and
+   fmaxf, called a value at a time, took 60% of the time GSQ-RCO's
+   Qwen4-35B-A3B spent opening (its BF16 head made Q8_0). v - i is exact
+   there, so the halves are told exactly: the same as roundf for every
+   float up to 2^22 (all checked, 10 Dec 2026). */
+static inline int32_t round_away(float v)
+{
+    int32_t i = (int32_t)v;
+    float f = v - (float)i;
+    return i + (f >= 0.5f) - (f <= -0.5f);
+}
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+
+/* the same, four at a time with SSE2, which every x86-64 has: 10.6 times
+   the scalar code with libm's calls on 64 M weights, the same bytes (a NaN
+   apart, -128 here, garbage either way) */
+void janas_q8_0_quantize(const float *x, struct janas_block_q8_0 *y, size_t n)
+{
+    const __m128 sign = _mm_set1_ps(-0.0f), half = _mm_set1_ps(0.5f),
+                 mhalf = _mm_set1_ps(-0.5f);
+    for (size_t b = 0; b < n / 32; b++, x += 32) {
+        /* maxps keeps its second operand where the first is a NaN, as
+           fmaxf skips it */
+        __m128 m = _mm_setzero_ps();
+        for (int j = 0; j < 32; j += 4)
+            m = _mm_max_ps(_mm_andnot_ps(sign, _mm_loadu_ps(x + j)), m);
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+        float amax = _mm_cvtss_f32(m);
+        float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        y[b].d = janas_fp32_to_fp16(d);
+        __m128 vid = _mm_set1_ps(id);
+        __m128i q[8];
+        for (int j = 0; j < 8; j++) {
+            __m128 v = _mm_mul_ps(_mm_loadu_ps(x + 4 * j), vid);
+            __m128i i = _mm_cvttps_epi32(v);
+            __m128 f = _mm_sub_ps(v, _mm_cvtepi32_ps(i));
+            i = _mm_sub_epi32(i, _mm_castps_si128(_mm_cmpge_ps(f, half)));
+            q[j] = _mm_add_epi32(i, _mm_castps_si128(_mm_cmple_ps(f, mhalf)));
+        }
+        __m128i lo = _mm_packs_epi16(_mm_packs_epi32(q[0], q[1]),
+                                     _mm_packs_epi32(q[2], q[3]));
+        __m128i hi = _mm_packs_epi16(_mm_packs_epi32(q[4], q[5]),
+                                     _mm_packs_epi32(q[6], q[7]));
+        _mm_storeu_si128((__m128i *)y[b].qs, lo);
+        _mm_storeu_si128((__m128i *)(y[b].qs + 16), hi);
+    }
+}
+#else
 void janas_q8_0_quantize(const float *x, struct janas_block_q8_0 *y, size_t n)
 {
     for (size_t b = 0; b < n / 32; b++, x += 32) {
+        /* fmaxf(amax, fabsf(x)) but for a NaN, which fmaxf skips and so
+           does this */
         float amax = 0.0f;
-        for (int j = 0; j < 32; j++)
-            amax = fmaxf(amax, fabsf(x[j]));
+        for (int j = 0; j < 32; j++) {
+            float a = fabsf(x[j]);
+            amax = a > amax ? a : amax;
+        }
         float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
         y[b].d = janas_fp32_to_fp16(d);
         for (int j = 0; j < 32; j++)
-            y[b].qs[j] = (int8_t)roundf(x[j] * id);
+            y[b].qs[j] = (int8_t)round_away(x[j] * id);
     }
 }
+#endif
 
 void janas_q8_0_dequantize(const struct janas_block_q8_0 *x, float *y, size_t n)
 {

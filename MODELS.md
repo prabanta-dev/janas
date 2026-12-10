@@ -178,6 +178,15 @@ c12b76778dbb75e7f09d3ad5ad7da3aea0d916cf495934b4afb67d12fcfe5bd1  qwen4-35b-a3b-
 03a192fc68b4f222f50a3fe57b1835b94953f7fe51978946a4d3dcb16b55bf11  qwen4-35b-a3b-lamq-mtp-q8.jns   (hf2jns_mtp, the same bytes as qwen4-35b-a3b-gq4km-mtp-q8.jns)
 ```
 
+**Qwen4-35B-A3B from GSQ-RCO** (`qwen4-35b-a3b-gsq`), a quantization of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache 2.0, on its page) made by ISTA-DASLab with [GSQ](https://github.com/IST-DASLab/GSQ) and [RCO](https://github.com/IST-DASLab/RCO) (Apache 2.0): [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) at revision `5ad37d06`, its IQ3_XXS build (a type chosen for each tensor, 3.25 bits per weight) with the Q8_0 n-gram table of the same repository as its second part. Converted by `gguf2jns` on 10 December 2026, the sparse attention's k and v, BF16 in the GGUF, written as Q8_0; the build's own multi-token prediction block (Q4_K, blk.40) written beside it. The n-gram table sits in the repository's `ngram/` folder under a name of its own, so the model is published converted, in [`prabanta-dev/Qwen4-35B-A3B-GSQ-RCO-JNS`](https://huggingface.co/prabanta-dev/Qwen4-35B-A3B-GSQ-RCO-JNS).
+
+```
+6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033  Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e  ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf   (as -00002-of-00002)
+efddf6ea77fe58d413a164954d78eaff8227ce0467bf5a750980a6d9ee5d1be2  qwen4-35b-a3b-gsq-iq3xxs.jns   (gguf2jns)
+26482635847c0c904568fd7c5a4db78d719562116be3a676a5015f1428bca11c  qwen4-35b-a3b-gsq-iq3xxs-mtp.jns   (gguf2jns)
+```
+
 **Qwen3-30B-A3B**, from [`Qwen/Qwen3-30B-A3B-GGUF`](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF):
 
 ```

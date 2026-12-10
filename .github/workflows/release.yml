@@ -11,8 +11,9 @@
 # (janas-macos-arm64.tar.gz, built on a Mac of GitHub's). Every package is
 # made by dist/pack.sh. A tag v* publishes it as that tag's release (the name never
 # changes, so releases/latest/download/janas-linux-x86_64.tar.gz is always
-# the newest); run by hand, it only builds the package and keeps it as an
-# artifact of the run. The shaders' compiler and the Vulkan headers are
+# the newest). A tag with a dash, v2026.12.10-test1, is a test build of
+# develop: a pre-release, never the latest, the wiki left as it is. Run by
+# hand, it only builds the package and keeps it as an artifact of the run. The shaders' compiler and the Vulkan headers are
 # Khronos's own, at fixed versions: Ubuntu 22.04's are from 2022 (the
 # compiler built from its sources on ARM, where Khronos builds none).
 name: release
@@ -134,13 +135,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
+          # a test build of develop (a tag with a dash): a pre-release, never
+          # the latest, so releases/latest still gives the last release
+          PRE=() WHAT=""
+          case "$GITHUB_REF_NAME" in
+          *-*) PRE=(--prerelease --latest=false)
+               WHAT="A test build of develop, for trying a correction before the next release: not a release. " ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" "${PRE[@]}" \
             janas-linux-x86_64.tar.gz janas-linux-x86_64.tar.gz.sha256 \
             janas-diag-linux-x86_64.tar.gz janas-diag-linux-x86_64.tar.gz.sha256 \
             janas-linux-aarch64.tar.gz janas-linux-aarch64.tar.gz.sha256 \
             janas-diag-linux-aarch64.tar.gz janas-diag-linux-aarch64.tar.gz.sha256 \
             --title "Janas $GITHUB_REF_NAME" \
-            --notes "Janas for Linux x86-64 (Ubuntu 22.04, Debian 12 and later): janas-linux-x86_64.tar.gz; for Linux on 64-bit ARM (the same systems, Raspberry Pi OS 64-bit): janas-linux-aarch64.tar.gz; for Windows 10 and 11 x86-64: janas-windows-x86_64.zip, on 64-bit ARM: janas-windows-aarch64.zip; for macOS 14 and later on Apple Silicon, the CPU and Apple's GPU through Metal: janas-macos-arm64.tar.gz (added once GitHub's Mac has built it; not signed: its README says how to open it). Only the GPU checks (vkcheck, gpu_check), to tell whether a GPU computes what the CPU does: janas-diag-linux-x86_64.tar.gz, janas-diag-linux-aarch64.tar.gz, janas-diag-windows-x86_64.zip. Unpack it and start: janas-get list, then janas-chat <model>. What changed: ChangeLog.md. The SHA-256 of every file: SHA256SUMS in the package. The app, a chat with the models of this computer and a server for other programs in a window of its own: Brebus, for Linux, Windows and macOS, https://github.com/prabanta-dev/brebus/releases/latest. It carries Janas itself (Janas-LLM, janas-server, janas-get, the converters, the services): nothing else needs installing."
+            --notes "${WHAT}Janas for Linux x86-64 (Ubuntu 22.04, Debian 12 and later): janas-linux-x86_64.tar.gz; for Linux on 64-bit ARM (the same systems, Raspberry Pi OS 64-bit): janas-linux-aarch64.tar.gz; for Windows 10 and 11 x86-64: janas-windows-x86_64.zip, on 64-bit ARM: janas-windows-aarch64.zip; for macOS 14 and later on Apple Silicon, the CPU and Apple's GPU through Metal: janas-macos-arm64.tar.gz (added once GitHub's Mac has built it; not signed: its README says how to open it). Only the GPU checks (vkcheck, gpu_check), to tell whether a GPU computes what the CPU does: janas-diag-linux-x86_64.tar.gz, janas-diag-linux-aarch64.tar.gz, janas-diag-windows-x86_64.zip. Unpack it and start: janas-get list, then janas-chat <model>. What changed: ChangeLog.md. The SHA-256 of every file: SHA256SUMS in the package. The app, a chat with the models of this computer and a server for other programs in a window of its own: Brebus, for Linux, Windows and macOS, https://github.com/prabanta-dev/brebus/releases/latest. It carries Janas itself (Janas-LLM, janas-server, janas-get, the converters, the services): nothing else needs installing."
 
   # Windows x86-64: the same sources built with MinGW-w64 on Linux (a
   # newer Ubuntu: the C library does not matter for Windows, the MinGW
@@ -368,7 +376,7 @@ jobs:
   # sources point to the tag's files on GitHub.
   wiki:
     needs: linux-release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7

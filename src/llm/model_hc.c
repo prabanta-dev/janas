@@ -37,6 +37,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "common/io_chunk.h"
 #include "common/aligned.h"
 #include "matvec.h"
 #include "vmath.h"
@@ -91,8 +92,8 @@ static const struct janas_jns_tensor *tensor_of(const struct janas_jns *j,
 static int pread_all(int fd, void *p, size_t n, uint64_t at)
 {
     for (size_t done = 0; done < n;) {
-        ssize_t r =
-            pread(fd, (uint8_t *)p + done, n - done, (off_t)(at + done));
+        ssize_t r = pread(fd, (uint8_t *)p + done, janas_io_len(n - done),
+                          (off_t)(at + done));
         if (r <= 0)
             return -1;
         done += (size_t)r;

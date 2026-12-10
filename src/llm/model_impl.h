@@ -867,11 +867,14 @@ int janas_m_npu_ffn_begin(struct janas_llm_model *m, const uint8_t *const w[3],
  * y (nv rows of rows) = scale w x (nv rows of cols floats) for bf16 weights
  * in the resident region, on the NPU (its candidate has it, nv reaches
  * JANAS_NPU_MIN_N): the weights in FP16, the result close to the CPU's.
+ * With rest, a share of the rows (JANAS_NPU_ROWS) on the NPU and
+ * rest(ctx, r0) called meanwhile to write rows r0.. on the CPU.
  * 0, or -1 with nothing written (the caller computes it).
  */
 int janas_m_npu_dense(struct janas_llm_model *m, const uint16_t *w,
                       const float *x, float *y, uint32_t rows, uint32_t cols,
-                      uint32_t nv, float scale);
+                      uint32_t nv, float scale,
+                      void (*rest)(void *ctx, uint32_t r0), void *ctx);
 int janas_m_npu_ffn_finish(struct janas_llm_model *m,
                            struct janas_m_npu_ffn *job);
 /*

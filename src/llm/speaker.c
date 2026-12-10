@@ -13,6 +13,7 @@
  * projection to 256 less the embeddings' mean. The convolutions as tiled
  * products of patches (im2col) on the vision encoders' kernels.
  */
+#include "common/io_chunk.h"
 #include "speaker.h"
 
 #include <math.h>
@@ -83,7 +84,8 @@ struct janas_speaker *janas_speaker_open(const char *path, int n_threads,
     s->data = malloc(s->j.h.resident_bytes ? s->j.h.resident_bytes : 1);
     size_t got = 0;
     while (s->data && got < s->j.h.resident_bytes) {
-        ssize_t k = pread(s->j.fd, s->data + got, s->j.h.resident_bytes - got,
+        ssize_t k = pread(s->j.fd, s->data + got,
+                          janas_io_len(s->j.h.resident_bytes - got),
                           (off_t)(s->j.h.resident_offset + got));
         if (k <= 0)
             break;

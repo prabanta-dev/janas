@@ -6,6 +6,7 @@
  * converter laid them out, the tables of the spectrogram, the state.
  */
 #define _GNU_SOURCE
+#include "common/io_chunk.h"
 #include "whisper.h"
 
 #include <math.h>
@@ -48,8 +49,9 @@ static const char *read_data(struct janas_whisper *w)
         return "out of memory";
     size_t got = 0;
     while (got < j->h.resident_bytes) {
-        ssize_t k = pread(j->fd, w->data + got, j->h.resident_bytes - got,
-                          (off_t)(j->h.resident_offset + got));
+        ssize_t k =
+            pread(j->fd, w->data + got, janas_io_len(j->h.resident_bytes - got),
+                  (off_t)(j->h.resident_offset + got));
         if (k <= 0)
             break;
         got += (size_t)k;

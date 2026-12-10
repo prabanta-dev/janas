@@ -83,6 +83,7 @@
 #define COPY_CHUNK ((size_t)16 << 20)
 #define MAX_PARTS 256
 #define GGUF_MXFP4 39 /* ggml's type number */
+#define GGUF_BF16 30
 #define MXFP4_BLOCK JANAS_MXFP4_BLOCK
 #define Q8_0_BLOCK sizeof(struct janas_block_q8_0)
 
@@ -465,6 +466,50 @@ static void copy_mxfp4(const struct tensor *t, uint64_t src, uint64_t n,
             die("write failed: %s", strerror(errno));
         copied += k;
     }
+}
+
+/* n bytes of BF16 at src of t, to dst as Q8_0: an attention's matrix the
+   engine reads quantized (GSQ-RCO's Qwen4-35B-A3B keeps its sparse
+   attention's k and v in BF16) */
+static void copy_bf16(const struct tensor *t, uint64_t src, uint64_t n,
+                      uint64_t dst)
+{
+    int fd = parts[t->part].fd;
+    uint64_t per = COPY_CHUNK / 64 * 64; /* whole blocks of 32 values */
+    float *f = malloc(per / 2 * sizeof(float));
+    if (!f)
+        die("%s", "out of memory");
+    for (uint64_t at = 0; at < n; at += per) {
+        uint64_t k = n - at < per ? n - at : per, nv = k / 2;
+        if (pread(fd, buf, k, (off_t)(t->base + src + at)) != (ssize_t)k)
+            die("%s", "unexpected end of the GGUF file");
+        const uint16_t *h = (const uint16_t *)buf;
+        for (uint64_t i = 0; i < nv; i++) {
+            uint32_t u = (uint32_t)h[i] << 16;
+            memcpy(&f[i], &u, 4);
+        }
+        janas_q8_0_quantize(f, (struct janas_block_q8_0 *)obuf, nv);
+        if (pwrite(out_fd, obuf, nv / 32 * Q8_0_BLOCK,
+                   (off_t)(dst + at / 64 * Q8_0_BLOCK)) !=
+            (ssize_t)(nv / 32 * Q8_0_BLOCK))
+            die("write failed: %s", strerror(errno));
+        copied += k;
+    }
+    free(f);
+}
+
+/* the attention's matrices, which the engine reads quantized */
+static int attn_matrix(const char *name)
+{
+    static const char *const end[] = {".attn_q.weight", ".attn_k.weight",
+                                      ".attn_v.weight", ".attn_output.weight"};
+    size_t n = strlen(name);
+    for (size_t i = 0; i < sizeof end / sizeof *end; i++) {
+        size_t e = strlen(end[i]);
+        if (n > e && strcmp(name + n - e, end[i]) == 0)
+            return 1;
+    }
+    return 0;
 }
 
 /* A width rounded up to a multiple of 256 (the engine's activations). */
@@ -877,6 +922,13 @@ int main(int argc, char **argv)
             free(name);
             continue;
         }
+        if (t->t->type == GGUF_BF16 && t->t->n_dims == 2 &&
+            t->t->dims[0] % 32 == 0 && attn_matrix(name)) {
+            t->new_type = JANAS_Q8_0;
+            t->new_bytes = t->t->bytes / 64 * Q8_0_BLOCK;
+            free(name);
+            continue;
+        }
         free(name);
         if (t->t->n_dims != 2 || !(gu || dn))
             continue;
@@ -975,6 +1027,8 @@ int main(int argc, char **argv)
             copy_panels(t, t->t->offset, t->t->dims[1],
                         t->t->bytes / t->t->dims[1], t->t->dims[0],
                         t->new_offset, 0, 0);
+        else if (t->new_type != t->t->type && t->t->type == GGUF_BF16)
+            copy_bf16(t, t->t->offset, t->t->bytes, t->new_offset);
         else if (t->new_type != t->t->type)
             copy_mxfp4(t, t->t->offset, t->t->bytes, t->new_offset);
         else if (t->new_bytes != t->t->bytes)

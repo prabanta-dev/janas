@@ -54,6 +54,7 @@ struct npu_entry {
     struct janas_npu_mm *mm;
     float *y;
     size_t elems; /* rows x cols, against the budget */
+    size_t rows;  /* the rows it was compiled for (a share of them) */
     int bad;      /* could not be compiled: CPU */
     int in_arena; /* from the experts' arena: stale when it changes */
 };
@@ -521,11 +522,11 @@ static struct npu_entry *entry(struct janas_llm_model *m, struct janas_m_npu *n,
     size_t h = ((uintptr_t)t->w >> 6) % NPU_SLOTS;
     for (size_t i = 0; i < NPU_SLOTS; i++, h = (h + 1) % NPU_SLOTS) {
         struct npu_entry *e = &n->e[h];
-        if (e->w == t->w && e->mm &&
+        if (e->w == t->w && e->mm && e->rows == t->rows &&
             (t->type != JANAS_Q6_K_P ||
              (e->plane[0] == t->plane[0] && e->plane[1] == t->plane[1])))
             return e;
-        if (e->w == t->w && e->bad)
+        if (e->w == t->w && e->bad && e->rows == t->rows)
             return NULL;
         if (e->w && e->w != t->w)
             continue;
@@ -534,7 +535,7 @@ static struct npu_entry *entry(struct janas_llm_model *m, struct janas_m_npu *n,
         double t_setup = now();
         e->w = t->w, e->bad = 1, e->in_arena = arena;
         e->plane[0] = t->plane[0], e->plane[1] = t->plane[1];
-        e->elems = t->rows * t->cols;
+        e->elems = t->rows * t->cols, e->rows = t->rows;
         if (n->used + t->rows * t->cols > n->budget)
             return NULL; /* stays on the CPU for good */
         prep_begin(n, 0);
@@ -659,7 +660,10 @@ static int eligible(const struct janas_llm_model *m, struct janas_m_npu *n,
        would add an error no chat has */
     if (m->output && t->w == data(m, m->output))
         return n->no_type++, 0;
-    if (!t->w || (int)t->n_vec < n->min_n || (int)t->n_vec > n->block) {
+    /* nor the narrow ones, as janas_m_npu_dense: a mix's inject (4 rows
+       of Q8_0) waited 2.3 ms a run for the NPU, the CPU's few hundredths */
+    if (!t->w || (int)t->n_vec < n->min_n || (int)t->n_vec > n->block ||
+        t->rows < 64) {
         return refused(n, t, 0), n->no_n++, 0;
     }
     if (!npu_type(t->type) ||
@@ -794,6 +798,62 @@ static void npu_loud(struct janas_llm_model *m, int spin)
     janas_pool_set_spin(m->compute, spin);
 }
 
+/* JANAS_NPU_ROWS=f: the share of a product's rows the NPU takes, the
+   CPU the rest at the same time (1: all of them, the CPU waiting). Half,
+   the default: Qwen4-35B-A3B's 510-token prompt on a Core Ultra 9 185H
+   at 98.3 tokens/s with the Q4_K_M, against 93.1 with every row on the
+   NPU and 89.2 on the CPU alone; 0.35 at 97.2 (10 Dec 2026) */
+static double npu_rows_share(void)
+{
+    static double f = -1;
+    if (f < 0) {
+        const char *e = getenv("JANAS_NPU_ROWS");
+        f = e ? atof(e) : 0.5;
+        if (!(f > 0) || f > 1)
+            f = 1.0;
+    }
+    return f;
+}
+
+/* JANAS_NPU_ROWS16=f: the same for the bf16 products (janas_m_npu_dense),
+   the CPU making the rows the NPU does not meanwhile. All of them on the
+   NPU by default: Qwen4-35B-A3B's Q4_K_M on a Core Ultra 9 185H, a
+   510-token prompt, 99.9 tokens/s, 99.5 at two thirds, 97.7 at 0.8 and
+   97.2 at half (10 Dec 2026) - its FP16 products against the CPU's eight
+   lanes leave nothing to share there; on another machine they may */
+static double npu_rows16_share(void)
+{
+    static double f = -1;
+    if (f < 0) {
+        const char *e = getenv("JANAS_NPU_ROWS16");
+        f = e ? atof(e) : 1.0;
+        if (!(f > 0) || f > 1)
+            f = 1.0;
+    }
+    return f;
+}
+
+/* t split in its first rows for the NPU (*a) and the rest for the CPU
+   (*b), each row on one device; 0 if it stays whole */
+static int split_rows(const struct janas_matvec_task *t, double share,
+                      struct janas_matvec_task *a, struct janas_matvec_task *b)
+{
+    size_t rb = janas_qtype_row_bytes(t->type, t->cols);
+    if (share >= 1 || !rb || t->cols % JANAS_QK || t->type == JANAS_Q6_K_P ||
+        t->type == JANAS_LAMQ)
+        return 0;
+    size_t r1 = (size_t)(t->rows * share) / 64 * 64;
+    if (r1 < 64 || t->rows - r1 < 64)
+        return 0;
+    size_t ys = t->y_stride ? t->y_stride : t->rows;
+    *a = *t, *b = *t;
+    a->rows = r1, a->y_stride = ys;
+    b->w = (const uint8_t *)t->w + r1 * rb;
+    b->y = t->y + r1;
+    b->rows = t->rows - r1, b->y_stride = ys;
+    return 1;
+}
+
 void janas_m_products(struct janas_llm_model *m, struct janas_gpu *g,
                       const struct janas_matvec_task *t, size_t nt)
 {
@@ -806,7 +866,7 @@ void janas_m_products(struct janas_llm_model *m, struct janas_gpu *g,
         return;
     }
     enum { MAXT = 64 };
-    struct janas_matvec_task cpu[MAXT];
+    struct janas_matvec_task cpu[2 * MAXT], part[MAXT];
     struct npu_entry *on[MAXT];
     const struct janas_matvec_task *ont[MAXT];
     size_t nc = 0, nn = 0;
@@ -817,12 +877,19 @@ void janas_m_products(struct janas_llm_model *m, struct janas_gpu *g,
     double t_call = now();
     for (int i = 0; i < n->nx; i++)
         n->xb[i].src = NULL; /* the engine rewrites its inputs between calls */
+    double share = npu_rows_share();
     for (size_t i = 0; i < nt; i++) {
         double tl = now();
         int st = eligible(m, n, &t[i]), ord = 0;
+        /* a share of its rows on the NPU, the others on the CPU meanwhile */
+        const struct janas_matvec_task *ti = &t[i];
+        struct janas_matvec_task rest;
+        int split = st && split_rows(&t[i], share, &part[i], &rest);
+        if (split)
+            ti = &part[i];
         for (size_t j = 0; st && j < nn; j++)
-            ord += ont[j]->rows == t[i].rows;
-        struct npu_entry *e = st ? entry(m, n, &t[i], st == 2, ord) : NULL;
+            ord += ont[j]->rows == ti->rows;
+        struct npu_entry *e = st ? entry(m, n, ti, st == 2, ord) : NULL;
         n->t_entry += now() - tl;
         for (size_t j = 0; e && j < nn; j++)
             if (on[j]->y == e->y) { /* another order than when compiled */
@@ -830,14 +897,16 @@ void janas_m_products(struct janas_llm_model *m, struct janas_gpu *g,
                 e = NULL;
             }
         double te = now();
-        int ok = e && expand(m, n, &t[i]) == 0;
+        int ok = e && expand(m, n, ti) == 0;
         n->t_expand += now() - te;
         if (ok) {
             double tb = now();
             int begun = janas_npu_mm_begin(e->mm) == 0;
             n->t_begin += now() - tb;
             if (begun) {
-                on[nn] = e, ont[nn++] = &t[i];
+                on[nn] = e, ont[nn++] = ti;
+                if (split)
+                    cpu[nc++] = rest;
                 continue;
             }
             n->cpu_fallbacks++;
@@ -899,14 +968,14 @@ static struct npu_entry *entry16(struct janas_llm_model *m,
     size_t h = ((uintptr_t)w >> 6) % NPU_SLOTS;
     for (size_t i = 0; i < NPU_SLOTS; i++, h = (h + 1) % NPU_SLOTS) {
         struct npu_entry *e = &n->e[h];
-        if (e->w == w && e->mm)
+        if (e->w == w && e->mm && e->rows == rows)
             return e;
-        if (e->w == w && e->bad)
+        if (e->w == w && e->bad && e->rows == rows)
             return NULL;
         if (e->w && e->w != w)
             continue;
         double t_setup = now();
-        e->w = w, e->bad = 1, e->in_arena = 0;
+        e->w = w, e->bad = 1, e->in_arena = 0, e->rows = rows;
         e->plane[0] = e->plane[1] = NULL;
         e->elems = 2 * rows * cols; /* two bytes a weight, against the
                                        budget of INT8 copies */
@@ -943,7 +1012,8 @@ static struct npu_entry *entry16(struct janas_llm_model *m,
 
 int janas_m_npu_dense(struct janas_llm_model *m, const uint16_t *w,
                       const float *x, float *y, uint32_t rows, uint32_t cols,
-                      uint32_t nv, float scale)
+                      uint32_t nv, float scale,
+                      void (*rest)(void *ctx, uint32_t r0), void *ctx)
 {
     struct janas_m_npu *n =
         m->npu_use && m->npu && m->npu->lmode != 1 ? m->npu : NULL;
@@ -952,7 +1022,16 @@ int janas_m_npu_dense(struct janas_llm_model *m, const uint16_t *w,
     if (!n || (int)nv < n->min_n || (int)nv > n->block || rows < 64 ||
         stable(m, n, w) != 1)
         return -1;
-    struct npu_entry *e = entry16(m, n, w, rows, cols);
+    /* the first rows on the NPU, the rest on the CPU meanwhile, as the
+       quantized products (split_rows) */
+    uint32_t r1 = rows;
+    double share = npu_rows16_share();
+    if (rest && share < 1) {
+        uint32_t h = (uint32_t)(rows * share) / 64 * 64;
+        if (h >= 64 && rows - h >= 64)
+            r1 = h;
+    }
+    struct npu_entry *e = entry16(m, n, w, r1, cols);
     if (!e)
         return -1;
     int i = 0;
@@ -968,21 +1047,32 @@ int janas_m_npu_dense(struct janas_llm_model *m, const uint16_t *w,
     move(m, &in);
     n->xb[i].src = NULL; /* floats, not a Q8_K input expanded */
     n->t_expand += now() - te;
+    double tb = now();
+    if (janas_npu_mm_begin(e->mm) != 0) {
+        n->cpu_fallbacks++;
+        return -1;
+    }
+    n->t_begin += now() - tb;
+    if (r1 < rows) {
+        double t0 = now();
+        rest(ctx, r1);
+        n->t_cpu += now() - t0;
+    }
     int spin = npu_quiet(m);
     double tw = now();
-    int r = janas_npu_mm_run(e->mm);
+    int r = janas_npu_mm_finish(e->mm);
     double tc = now();
     n->t_wait += tc - tw;
     npu_loud(m, spin);
     if (r != 0) {
         n->cpu_fallbacks++;
-        return -1;
+        return -1; /* the caller computes all of it, the rest again */
     }
     struct mover out = {.src = e->y,
                         .dst = y,
-                        .sstride = rows,
+                        .sstride = r1,
                         .dstride = rows,
-                        .len = rows,
+                        .len = r1,
                         .n_vec = nv,
                         .scale = scale,
                         .scaled = 1};

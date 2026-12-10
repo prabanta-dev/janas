@@ -18,6 +18,7 @@
  *     layer, exact GELU, a linear layer to the language model's width.
  * Weights are bfloat16 as the checkpoint has them, everything else float.
  */
+#include "common/io_chunk.h"
 #include "vision_impl.h"
 
 #include <math.h>
@@ -77,8 +78,9 @@ static const char *read_data(struct janas_vision *v)
         return "out of memory";
     size_t got = 0;
     while (got < j->h.resident_bytes) {
-        ssize_t k = pread(j->fd, v->data + got, j->h.resident_bytes - got,
-                          (off_t)(j->h.resident_offset + got));
+        ssize_t k =
+            pread(j->fd, v->data + got, janas_io_len(j->h.resident_bytes - got),
+                  (off_t)(j->h.resident_offset + got));
         if (k <= 0)
             break;
         got += (size_t)k;

@@ -305,6 +305,30 @@ const struct janas_model_entry janas_catalog[] = {
      .extra_sha =
          "03a192fc68b4f222f50a3fe57b1835b94953f7fe51978946a4d3dcb16b55bf11",
      .ram_gb = 24},
+    /* Apache 2.0 (Qwen's weights, the quantization the same): ISTA-DASLab's
+       GSQ-RCO IQ3_XXS of revision 5ad37d06, a type chosen for each tensor
+       (IQ1_M to IQ3_S experts, IQ4_XS to Q8_0 dense), its n-gram table the
+       Q8_0 one beside it as the second part, converted by gguf2jns on 10
+       December 2026 (the sparse attention's BF16 k and v as Q8_0); its own
+       MTP block (Q4_K) in the GGUF, written beside it. Its GGUF's second part
+       is named apart (ngram/), so published converted only */
+    {.name = "qwen4-35b-a3b-gsq",
+     .what = "Qwen4-35B-A3B, ISTA-DASLab's GSQ-RCO IQ3_XXS, with its MTP block",
+     .repo = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+     .out = "qwen4-35b-a3b-gsq-iq3xxs.jns",
+     .jns_repo = "prabanta-dev/Qwen4-35B-A3B-GSQ-RCO-JNS",
+     .jns_gb = 37.29,
+     .flat_sha =
+         "efddf6ea77fe58d413a164954d78eaff8227ce0467bf5a750980a6d9ee5d1be2",
+     .extra = JANAS_EXTRA_BLOCK,
+     .extra_src = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+     .extra_repo = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+     .extra_src_sha =
+         "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033",
+     .extra_out = "qwen4-35b-a3b-gsq-iq3xxs-mtp.jns",
+     .extra_sha =
+         "26482635847c0c904568fd7c5a4db78d719562116be3a676a5015f1428bca11c",
+     .ram_gb = 16},
     {.name = "qwen3-30b-a3b",
      .what = "Qwen3-30B-A3B, mixture of experts",
      .repo = "Qwen/Qwen3-30B-A3B-GGUF",

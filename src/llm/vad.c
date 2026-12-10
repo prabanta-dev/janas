@@ -12,6 +12,7 @@
  * below, the shortest speech and silence, padding split between close
  * stretches).
  */
+#include "common/io_chunk.h"
 #include "vad.h"
 
 #include <math.h>
@@ -69,7 +70,8 @@ struct janas_vad *janas_vad_open(const char *path, char *err, size_t err_len)
     v->data = malloc(v->j.h.resident_bytes ? v->j.h.resident_bytes : 1);
     size_t got = 0;
     while (v->data && got < v->j.h.resident_bytes) {
-        ssize_t k = pread(v->j.fd, v->data + got, v->j.h.resident_bytes - got,
+        ssize_t k = pread(v->j.fd, v->data + got,
+                          janas_io_len(v->j.h.resident_bytes - got),
                           (off_t)(v->j.h.resident_offset + got));
         if (k <= 0)
             break;
@@ -212,8 +214,7 @@ long janas_vad_probs_read(struct janas_vad *v, size_t n, float gain,
                           const float *(*get)(void *user, size_t from,
                                               size_t count, char *err,
                                               size_t err_len),
-                          void *user, float **probs, char *err,
-                          size_t err_len)
+                          void *user, float **probs, char *err, size_t err_len)
 {
     enum { PIECE = 256 * WIN };
     size_t nw = (n + WIN - 1) / WIN;

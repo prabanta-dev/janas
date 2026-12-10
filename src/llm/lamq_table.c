@@ -10,6 +10,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "common/io_chunk.h"
 #include "lamq_impl.h"
 
 /* a part of the table: inside total, after the header */
@@ -125,7 +126,7 @@ static int read_all(int fd, void *buf, size_t n, uint64_t off)
 {
     uint8_t *p = buf;
     while (n) {
-        ssize_t got = pread(fd, p, n, (off_t)off);
+        ssize_t got = pread(fd, p, janas_io_len(n), (off_t)off);
         if (got <= 0)
             return -1;
         p += got;
