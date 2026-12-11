@@ -34,7 +34,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -95,11 +94,6 @@ struct vkm_fence {
     pthread_mutex_t m;
     pthread_cond_t c;
     int signaled, lost;
-    /* the device's shared event and the value its last submission signals
-       there (0: none since a reset): read without the completion handler,
-       whose thread wakes the waiter late (fence_done) */
-    void *ev;
-    uint64_t target;
 };
 
 enum { C_DISPATCH, C_INDIRECT, C_BARRIER, C_COPY };
@@ -141,8 +135,6 @@ struct vkm_device {
     __unsafe_unretained id<MTLResource> *res;
     size_t cap_res;
     int res_dirty;
-    void *ev;      /* id<MTLSharedEvent>: each submission with a fence */
-    uint64_t ev_n; /* signals the next value */
 };
 
 /* one physical device: the system's default GPU */
@@ -386,7 +378,6 @@ static VkResult vkm_CreateDevice(VkPhysicalDevice p,
         id<MTLDevice> dev = OBJ(pd.dev);
         id<MTLCommandQueue> q = [dev newCommandQueue];
         id<MTLFence> fe = [dev newFence];
-        id<MTLSharedEvent> ev = [dev newSharedEvent];
         if (!q || !fe) {
             free(d);
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -394,7 +385,6 @@ static VkResult vkm_CreateDevice(VkPhysicalDevice p,
         d->dev = KEEP(dev);
         d->queue = KEEP(q);
         d->order = KEEP(fe);
-        d->ev = ev ? KEEP(ev) : NULL;
     }
     pthread_mutex_init(&d->lock, NULL);
     d->q.d = d;
@@ -409,7 +399,6 @@ static void vkm_DestroyDevice(VkDevice dv, const VkAllocationCallbacks *a)
     if (!d)
         return;
     @autoreleasepool {
-        DROP(d->ev);
         DROP(d->order);
         DROP(d->queue);
         DROP(d->dev);
@@ -997,22 +986,9 @@ static VkResult vkm_ResetFences(VkDevice dv, uint32_t n, const VkFence *fs)
         struct vkm_fence *f = (struct vkm_fence *)fs[i];
         pthread_mutex_lock(&f->m);
         f->signaled = 0;
-        __atomic_store_n(&f->target, 0, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&f->m);
     }
     return VK_SUCCESS;
-}
-
-/* Whether the GPU has signalled the fence's value on the shared event: its
-   work done (the signal follows it in the command buffer), seen as soon as
-   it is, where the completion handler's thread runs some time after. */
-static int fence_done(struct vkm_fence *f)
-{
-    uint64_t t = __atomic_load_n(&f->target, __ATOMIC_ACQUIRE);
-    if (!t || !f->ev)
-        return 0;
-    id<MTLSharedEvent> ev = OBJ(f->ev);
-    return ev.signaledValue >= t;
 }
 
 static VkResult vkm_GetFenceStatus(VkDevice dv, VkFence ff)
@@ -1020,9 +996,9 @@ static VkResult vkm_GetFenceStatus(VkDevice dv, VkFence ff)
     (void)dv;
     struct vkm_fence *f = (struct vkm_fence *)ff;
     pthread_mutex_lock(&f->m);
-    VkResult r = f->lost                        ? VK_ERROR_DEVICE_LOST
-                 : f->signaled || fence_done(f) ? VK_SUCCESS
-                                                : VK_NOT_READY;
+    VkResult r = f->lost       ? VK_ERROR_DEVICE_LOST
+                 : f->signaled ? VK_SUCCESS
+                               : VK_NOT_READY;
     pthread_mutex_unlock(&f->m);
     return r;
 }
@@ -1037,19 +1013,13 @@ static VkResult vkm_WaitForFences(VkDevice dv, uint32_t n, const VkFence *fs,
     until.tv_sec += (time_t)(timeout / 1000000000ull + ns / 1000000000ull);
     until.tv_nsec = (long)(ns % 1000000000ull);
     int forever = timeout > (uint64_t)365 * 24 * 3600 * 1000000000ull;
-    /* the first SPIN_NS polled on the shared event, the thread yielding:
-       a token's work on the GPU takes milliseconds, and the completion
-       handler's wake-up came on top of each wait */
-    enum { SPIN_NS = 20000000 };
-    struct timespec t0;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) {
         uint32_t done = 0;
         int lost = 0;
         for (uint32_t i = 0; i < n; i++) {
             struct vkm_fence *f = (struct vkm_fence *)fs[i];
             pthread_mutex_lock(&f->m);
-            done += f->signaled || fence_done(f);
+            done += f->signaled != 0;
             lost |= f->lost;
             pthread_mutex_unlock(&f->m);
         }
@@ -1059,14 +1029,6 @@ static VkResult vkm_WaitForFences(VkDevice dv, uint32_t n, const VkFence *fs,
             return VK_SUCCESS;
         if (!timeout)
             return VK_TIMEOUT;
-        struct timespec t1;
-        clock_gettime(CLOCK_MONOTONIC, &t1);
-        uint64_t spent = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull +
-                         (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
-        if (spent < SPIN_NS && spent < timeout) {
-            sched_yield();
-            continue;
-        }
         /* wait on the first fence not yet set */
         struct vkm_fence *f = NULL;
         for (uint32_t i = 0; i < n && !f; i++) {
@@ -1215,15 +1177,6 @@ static VkResult vkm_QueueSubmit(VkQueue qq, uint32_t n, const VkSubmitInfo *si,
         if (ce) {
             [ce updateFence:order];
             [ce endEncoding];
-        }
-        if (f && d->ev) {
-            uint64_t t = ++d->ev_n; /* submissions are in order (Vulkan's
-                                       queue: the caller's lock) */
-            [mcb encodeSignalEvent:(id<MTLSharedEvent>)OBJ(d->ev) value:t];
-            pthread_mutex_lock(&f->m);
-            f->ev = d->ev;
-            __atomic_store_n(&f->target, t, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&f->m);
         }
         if (f) {
             [mcb addCompletedHandler:^(id<MTLCommandBuffer> done) {

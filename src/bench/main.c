@@ -384,6 +384,8 @@ int main(int argc, char **argv)
     struct janas_model_pick mp;
     if (janas_model_pick("janas-bench", model, &mp) != 0)
         return 1;
+    /* the block inside the model's file too, as janas-chat's --no-mtp */
+    p.no_mtp = no_mtp;
     static char mtp_found[4400];
     if (!p.mtp_path && !no_mtp &&
         janas_model_pick_mtp(&mp, mtp_found, sizeof(mtp_found))) {
