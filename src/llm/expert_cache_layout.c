@@ -120,6 +120,9 @@ int janas_ec_classes(const struct janas_jns *j, uint32_t first,
         if (j->layers[l].level_bytes[level - 1] > other)
             other = j->layers[l].level_bytes[level - 1];
     }
+    /* the model's layers' experts made over larger than they are read */
+    if (first == 0 && j->slot_grow > other)
+        other = j->slot_grow;
     p->n_cls = 1;
     p->cls[0] = (struct janas_ec_class){
         .size = other, .keys = nk, .layer_max = nk ? ne : 0};

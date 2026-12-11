@@ -71,6 +71,8 @@ static void *warmer_main(void *arg)
         }
         size_t end = i + WARM_BATCH < c->warm_n ? i + WARM_BATCH : c->warm_n;
         uint64_t loaded = 0;
+        int32_t got[WARM_BATCH] = {0};
+        uint32_t got_layer[WARM_BATCH] = {0};
         for (size_t k = i; k < end && c->filled < c->n_slots; k++) {
             uint32_t key = c->warm_order[k];
             const struct janas_ec_slots *cl =
@@ -78,11 +80,21 @@ static void *warmer_main(void *arg)
             if (c->where[key] != NONE || cl->filled >= (size_t)cl->n)
                 continue;
             c->request++; /* every insertion is its own request */
-            janas_ec_load(c, key / c->j->h.n_expert, key % c->j->h.n_expert);
+            got_layer[loaded] = key / c->j->h.n_expert;
+            got[loaded] =
+                janas_ec_load(c, got_layer[loaded], key % c->j->h.n_expert);
             loaded++;
         }
         uint64_t before = c->st.bytes_read;
         int rc = janas_ec_read_jobs(c);
+        /* made over here, still under the lock: no request sees the slot
+           before (an expert of GSQ-RCO's IQ3_S about 0.7 ms) */
+        for (uint64_t k = 0; rc == 0 && c->on_warm && k < loaded; k++)
+            if (got[k] != NONE && !c->made[got[k]]) {
+                c->made[got[k]] = 1;
+                c->on_warm(c->on_warm_ctx, got_layer[k],
+                           janas_ec_slot_addr(c, got[k]));
+            }
         /* the bytes of the filling are not the bytes a reply had to wait
            for: they are counted apart, so the report stays honest */
         c->st.warm_bytes += c->st.bytes_read - before;
@@ -167,6 +179,13 @@ int janas_expert_cache_warm_background(struct janas_expert_cache *c,
          the cache fills up with what the caller asked for instead */
     c->has_warmer = 1;
     return 0;
+}
+
+void janas_expert_cache_on_warm(struct janas_expert_cache *c,
+                                janas_expert_cache_warm_fn fn, void *ctx)
+{
+    c->on_warm = fn;
+    c->on_warm_ctx = ctx;
 }
 
 int janas_expert_cache_warming(const struct janas_expert_cache *c)

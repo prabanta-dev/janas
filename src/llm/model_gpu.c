@@ -98,6 +98,8 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
     }
     if (!m->cache)
         return "no feed-forward weights";
+    if (m->iqt)
+        return "experts made over for the CPU (JANAS_IQ_FAST=0: not)";
     if (m->n_expert > 1) {
         /* by itself where the cache holds half the experts or more - the
            memory the machine has: measured against the experts shared with
@@ -1199,7 +1201,20 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
     int whole = janas_m_gpu_whole() && m->gpu &&
                 !janas_gpu_shares_host(m->gpu) && !m->lp_cpu &&
                 !(n > 1 && m->prompts_off_gpu);
-    if (!prompt && !short_pass && !whole && !(tok && (n == 1 || blocks > 0)))
+    /* Apple's chips: a reply's token on the GPU where the tuner gave it
+       the GPU (gpu_use, single tokens measured there: model_tune.c), whole
+       in one submission. By the products beside the CPU it took some 100
+       round trips a token through Metal: Qwen3.5-2B replied at 34-41
+       tokens/s on an M5 Max's GPU against 60 on its CPU (10 Dec 2026),
+       with a memory some 7 times the development laptop's */
+#if defined(__APPLE__)
+    int apple_tok = n == 1 && m->gpu_use && m->gpu &&
+                    janas_gpu_shares_host(m->gpu) && !m->lp_cpu;
+#else
+    int apple_tok = 0;
+#endif
+    if (!prompt && !short_pass && !whole && !apple_tok &&
+        !(tok && (n == 1 || blocks > 0)))
         return quiet_no("not asked for (JANAS_GPU_TOKEN=1 asks for tokens)");
     /* a recurrent model: the GPU replays first what forward() asks (the
        m->cur->replay tokens of the last call that were kept, at most

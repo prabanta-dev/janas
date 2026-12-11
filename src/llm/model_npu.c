@@ -377,6 +377,7 @@ static int dequant_type(int type)
     case JANAS_IQ2_S:
     case JANAS_IQ1_M:
     case JANAS_IQ1_S:
+    case JANAS_IQ1_T:
         return 1;
     default:
         return 0;

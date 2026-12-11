@@ -374,16 +374,19 @@ static int32_t find_format(janas_llm *llm, const struct janas_jns *j)
  * janas_llm_estimate's, the one same reckoning.
  */
 struct mem_need {
-    uint64_t resident;   /* the resident weights the engine reads in */
-    uint64_t experts;    /* a cache holding every expert slot */
-    uint64_t kv_token;   /* keys and values a token of context */
-    uint64_t ring_bytes; /* sliding-window layers' rings, all positions */
-    uint32_t ring;       /* their positions */
-    uint64_t attn_part;  /* attention's partial results beside the cache */
-    uint64_t scratch;    /* a pass's scratch */
-    uint64_t npu;        /* the NPU's copies of its matrices (model_npu.c) */
-    uint64_t table;      /* the per-layer table, read a row at a time unless the
-                            memory holds it (janas_llm_options ple_ram) */
+    uint64_t resident;     /* the resident weights the engine reads in */
+    uint64_t experts;      /* a cache holding every expert slot */
+    uint64_t experts_t[4]; /* the same with the experts made over at level 1
+                              (IQ1_M), 2 (IQ2 too) and 3 (IQ3_XXS too),
+                              model_iqt.c; 0 where nothing changes */
+    uint64_t kv_token;     /* keys and values a token of context */
+    uint64_t ring_bytes;   /* sliding-window layers' rings, all positions */
+    uint32_t ring;         /* their positions */
+    uint64_t attn_part;    /* attention's partial results beside the cache */
+    uint64_t scratch;      /* a pass's scratch */
+    uint64_t npu;          /* the NPU's copies of its matrices (model_npu.c) */
+    uint64_t table; /* the per-layer table, read a row at a time unless the
+                       memory holds it (janas_llm_options ple_ram) */
 };
 
 /*
@@ -465,6 +468,20 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
         janas_expert_cache_room(j, mtp_file ? n_main : j->h.n_layer, n_main, 3);
     if (experts < j->h.experts_bytes)
         experts = j->h.experts_bytes;
+    /* the experts made over at each level (model_iqt.c): slots of the
+       model's layers that large */
+    uint64_t experts_t[4] = {0, 0, 0, 0};
+    for (int lv = 1; lv <= 3; lv++) {
+        uint64_t grow = janas_iqt_slot_grow(j, n_main, lv);
+        if (!grow)
+            continue;
+        struct janas_jns *jw = (struct janas_jns *)j;
+        uint64_t was = jw->slot_grow;
+        jw->slot_grow = grow;
+        experts_t[lv] = janas_expert_cache_room(
+            j, mtp_file ? n_main : j->h.n_layer, n_main, 3);
+        jw->slot_grow = was;
+    }
     /* what a token of context costs: keys and values of the layers that
        have them, one byte a number with a scale per position and KV head */
     uint32_t n_layer = j->h.n_layer, kv_heads = 0, kv_len = 0, train = 0;
@@ -622,15 +639,17 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
     snprintf(key, sizeof(key), "%.32s.hyper_connection.count", arch);
     if (janas_jns_meta_u32(j, key, &hc) == 0 && hc)
         scratch += blk * (8ull * hc * embd + 4ull * embd) * sizeof(float);
-    *e = (struct mem_need){.resident = resident,
-                           .experts = experts,
-                           .kv_token = kv_token,
-                           .ring_bytes = ring_bytes,
-                           .ring = ring,
-                           .attn_part = attn_part,
-                           .scratch = scratch,
-                           .npu = npu_need(j),
-                           .table = table};
+    *e = (struct mem_need){
+        .resident = resident,
+        .experts = experts,
+        .experts_t = {0, experts_t[1], experts_t[2], experts_t[3]},
+        .kv_token = kv_token,
+        .ring_bytes = ring_bytes,
+        .ring = ring,
+        .attn_part = attn_part,
+        .scratch = scratch,
+        .npu = npu_need(j),
+        .table = table};
 }
 
 /* What a model needs whatever its expert cache: the resident weights, the
@@ -787,6 +806,35 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
             cache = avail > need + ((uint64_t)1 << 30) ? avail - need
                                                        : (uint64_t)1 << 30;
     }
+    /*
+     * The experts in the types with a grid made over for the CPU where they
+     * are used (model_iqt.c): the same products, 1.5 to 2.9 times as fast,
+     * in larger slots (IQ1_M's 36% larger, IQ2's 31-64%, IQ3_XXS's 39%). By
+     * itself at the highest level (1 IQ1_M, 2 the IQ2 types too, 3 IQ3_XXS
+     * too) at which the memory holds
+     * every expert so, beside the rest and the margin for other programs:
+     * each is made over once. Where none fits they stay as they are (a slot
+     * made over at every read would cost the reading). JANAS_IQ_FAST=0 to 3
+     * sets the level.
+     */
+    int iq_fast = 0;
+    if (e.experts_t[1] || e.experts_t[2] || e.experts_t[3]) {
+        const char *f = getenv("JANAS_IQ_FAST");
+        if (f) {
+            iq_fast = atoi(f) < 0 ? 0 : atoi(f) > 3 ? 3 : atoi(f);
+        } else if (p.cache_bytes == 0 && cache >= e.experts) {
+            uint64_t avail = janas_mem_available(),
+                     need = mem_fixed(&e, &p) - (no_npu ? e.npu : 0) +
+                            (table_ram ? e.table : 0) + reserve;
+            for (int lv = 3; lv >= 1 && !iq_fast; lv--)
+                if (e.experts_t[lv] && avail > need + e.experts_t[lv])
+                    iq_fast = lv;
+        }
+        if (iq_fast && p.cache_bytes == 0 && cache >= e.experts) {
+            if (e.experts_t[iq_fast] > cache)
+                cache = e.experts_t[iq_fast];
+        }
+    }
     /* the room the experts could have with the margin for other programs
        given too: told to the user where only that margin keeps some of them
        on the disk, never taken */
@@ -827,7 +875,8 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         .no_npu = no_npu,
         .ple_ram = table_ram,
         .min_block = pic_block,
-        .no_mtp = p.no_mtp};
+        .no_mtp = p.no_mtp,
+        .iq_fast = iq_fast};
     llm->path = strdup(path);
     llm->m = janas_llm_model_load(path, &mo, err, sizeof(err));
     if (!llm->m) {
@@ -843,6 +892,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         struct janas_llm_options dmo = mo;
         dmo.mtp_path = NULL;
         dmo.cache_bytes = 2ull << 30;
+        dmo.iq_fast = 0;
         dmo.warm = 0;
         dmo.use_gpu = 0;
         dmo.shared_compute = janas_llm_model_compute(llm->m);
@@ -880,8 +930,12 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
     char warm[256] = "";
     uint64_t warm_n = janas_llm_model_warm(llm->m, NULL), held = 0, all = 0;
     if (janas_llm_model_in_memory(llm->m, &held, &all)) {
-        snprintf(warm, sizeof(warm), ", the whole model in memory (%.1f GB)%s",
+        snprintf(warm, sizeof(warm),
+                 ", the whole model in memory (%.1f GB)%s%s",
                  (double)(e.resident + all) / 1e9,
+                 janas_llm_model_iqt(llm->m)
+                     ? ", its IQ experts made over for the CPU"
+                     : "",
                  warm_n ? ", loading in the background" : "");
     } else {
         int n = snprintf(warm, sizeof(warm),

@@ -209,6 +209,14 @@ struct janas_llm_model {
     /* LookAtMyQuant's weights (lamq.h): its blobs in place of the usual
        types, gate and up one matrix, no GPU or NPU yet */
     int lamq;
+    /* experts in the types with a grid made over where they are used
+       (model_iqt.c): the level (1 IQ1_M, 2 the IQ2 types too, 3 IQ3_XXS
+       too, 0 none), the
+       layers made over, and each one's three matrices as read and as made
+       over */
+    int iqt;
+    uint8_t *iqt_layer;
+    struct janas_jns_matrix *iqt_src, *iqt_dst;
     /* LookAtMyQuant's n-gram table (JANAS_LAMQ_PLE): its header, signs,
        rows' buckets and prefix counts in memory, its rows on the disk */
     struct janas_lamq_ple *ngl;
@@ -896,6 +904,18 @@ int janas_m_npu_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
 void janas_m_npu_calib(struct janas_llm_model *m, int site, uint32_t l,
                        const float *x, uint32_t rows, uint32_t width,
                        size_t stride);
+/* model_iqt.c: whether the model's experts can be made over at a level
+   (the slots' room set in m->j, before the cache is made: the level, or 0),
+   their layers then given the new layout (after), the slots a request uses
+   made over the first time, and the memory let go */
+int janas_m_iqt_plan(struct janas_llm_model *m, int level);
+void janas_m_iqt_apply(struct janas_llm_model *m);
+/* the background filling makes over the experts it reads */
+void janas_m_iqt_on_warm(struct janas_llm_model *m);
+void janas_m_iqt_make(struct janas_llm_model *m,
+                      struct janas_expert_cache *cache, uint32_t l,
+                      const uint8_t *const *slots, size_t n);
+void janas_m_iqt_free(struct janas_llm_model *m);
 void janas_m_products(struct janas_llm_model *m, struct janas_gpu *g,
                       const struct janas_matvec_task *t, size_t n);
 uint32_t *janas_m_profile_read(const struct janas_llm_model *m, size_t *used);

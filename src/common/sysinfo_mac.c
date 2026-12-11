@@ -6,7 +6,8 @@
  *
  * macOS gives no thread a CPU of its own: there is no affinity to set. The
  * CPUs are numbered as their counts: the performance cores first
- * (hw.perflevel0), then the efficiency ones (hw.perflevel1). Pinning a
+ * (hw.perflevel0, and hw.perflevel1 too where it is not efficiency cores,
+ * as on the M5 Pro and Max), then the efficiency ones. Pinning a
  * thread to one of them asks the scheduler for that kind of core instead,
  * through the thread's quality of service: the interactive class for a
  * performance core, the utility class for an efficiency one.
@@ -43,12 +44,41 @@ static long long sysctl_ll(const char *name)
     return v;
 }
 
+/* Whether a level of cores (hw.perflevelN) is the efficiency cores: by its
+   name, "Efficiency" on Apple's processors that have them. The M5 Pro and
+   Max have none: their two levels are "super" and performance cores, both
+   for the work that counts. A level whose name cannot be read is taken as
+   on the processors before: the first one performance, the others
+   efficiency. */
+static int level_is_efficiency(int lv)
+{
+    char key[48], name[64] = {0};
+    size_t n = sizeof name - 1;
+    snprintf(key, sizeof key, "hw.perflevel%d.name", lv);
+    if (sysctlbyname(key, name, &n, NULL, 0) != 0 || name[0] == 0)
+        return lv > 0;
+    return strstr(name, "fficien") != NULL;
+}
+
 /* The performance and efficiency cores' logical CPUs; on a processor of
    one kind, all of them performance. */
 static void counts(int *np, int *ne)
 {
-    long long p = sysctl_ll("hw.perflevel0.logicalcpu");
-    long long e = sysctl_ll("hw.perflevel1.logicalcpu");
+    long long p = 0, e = 0;
+    long long levels = sysctl_ll("hw.nperflevels");
+    if (levels <= 0)
+        levels = 2;
+    for (int lv = 0; lv < levels && lv < 8; lv++) {
+        char key[48];
+        snprintf(key, sizeof key, "hw.perflevel%d.logicalcpu", lv);
+        long long c = sysctl_ll(key);
+        if (c <= 0)
+            continue;
+        if (level_is_efficiency(lv))
+            e += c;
+        else
+            p += c;
+    }
     long long all = sysctl_ll("hw.logicalcpu");
     if (all <= 0)
         all = 1;

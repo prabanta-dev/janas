@@ -131,7 +131,10 @@ struct janas_expert_cache {
     uint8_t *key_cls, *slot_cls;
 
     int32_t *where; /* (layer, expert) -> slot, n_layer * n_expert */
-    int64_t *key;   /* slot -> (layer, expert) or NONE */
+    /* slot -> made over (janas_expert_cache_claim), 0 as each read leaves
+       it */
+    uint8_t *made;
+    int64_t *key; /* slot -> (layer, expert) or NONE */
     int32_t *prev, *next;
     uint64_t *stamp; /* request that last used the slot */
     uint64_t request;
@@ -171,6 +174,10 @@ struct janas_expert_cache {
     _Atomic uint64_t warm_done, warm_total;
     _Atomic uint64_t warm_last_ns; /* when it last read, 0 never */
     _Atomic int warm_over;         /* the filling has ended, done or not */
+    /* called on each expert the filling has read, the slot then claimed
+       (janas_expert_cache_on_warm) */
+    janas_expert_cache_warm_fn on_warm;
+    void *on_warm_ctx;
 
     /* background reads: two ways, chosen per batch by by_ring() - the
        kernel through the ring, or the coordinator driving the I/O pool */
@@ -226,6 +233,8 @@ double janas_ec_now(void);
 /* Assigns a slot to (layer, expert) and queues its read: NONE if its class
    has none to give. */
 int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e);
+/* Where slot s starts in the arena. */
+uint8_t *janas_ec_slot_addr(const struct janas_expert_cache *c, int32_t s);
 /* Reads the queued jobs to the end, on the calling thread. */
 int janas_ec_read_jobs(struct janas_expert_cache *c);
 /* Synchronous reads, from the caller, the time counted as waited. */

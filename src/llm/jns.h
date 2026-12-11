@@ -138,6 +138,11 @@ struct janas_jns {
     /* layers whose levels were written as zero (hf2jns_mtp before issue #6)
        and are read as the whole slot: for jns_check to say */
     uint32_t zero_levels;
+    /* in memory only: the bytes an expert slot of the model's layers holds
+       once its experts are made over where they are used (model_iqt.c: IQ1_M
+       as IQ1_T, IQ2's as IQ2_T), where that is more than a read brings;
+       0 as read */
+    uint64_t slot_grow;
 };
 
 uint64_t janas_fnv1a(const void *data, size_t n, uint64_t h);

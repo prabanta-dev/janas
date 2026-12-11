@@ -561,3 +561,293 @@ KATTR static void K(nvfp4_dotn)(const struct janas_block_nvfp4 *w,
             ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]));
     }
 }
+
+/*
+ * The IQ types made over for the CPU (quant_iq1t.c, quant_iq2t.c,
+ * quant_iq3t.c): a weight's code through a table into its signed value
+ * (TBL, as the x86 kernels' shuffle), the sums by eights, each scaled by
+ * its 2 s + 1, then the reference's float operations in its order: the
+ * same bits. IQ3_T and IQ3_TS: a group of 32 weights is 16 bytes of
+ * nibbles, the low ones its first 16; lut its signed values, mul the
+ * reference's factor of d (0.25 for IQ3_XXS's, 1 for IQ3_S's).
+ */
+KATTR static float K(iq3t_any_dot)(const struct janas_block_iq3t *w,
+                                   const struct janas_block_q8k *x, size_t nb,
+                                   int8x16_t lut, float mul)
+{
+    const uint8x16_t m4 = vdupq_n_u8(15);
+    float acc = 0.0f;
+    for (size_t b = 0; b < nb; b++) {
+        int32x4_t s4 = vdupq_n_s32(0);
+        for (int g = 0; g < 8; g++) {
+            uint8x16_t q = vld1q_u8(w[b].qs + 16 * g);
+            int8x16_t a0 = vqtbl1q_s8(lut, vandq_u8(q, m4));
+            int8x16_t a1 = vqtbl1q_s8(lut, vshrq_n_u8(q, 4));
+            int32x4_t s = KSUM4X8(a0, a1, vld1q_s8(x[b].qs + 32 * g),
+                                  vld1q_s8(x[b].qs + 32 * g + 16));
+            int sc = 2 * (w[b].sc[g / 2] >> (g % 2 ? 4 : 0) & 15) + 1;
+            s4 = vmlaq_n_s32(s4, s, sc);
+        }
+        acc = fmaf(janas_fp16_to_fp32(w[b].d) * mul * x[b].d,
+                   (float)vaddvq_s32(s4), acc);
+    }
+    return acc;
+}
+
+KATTR static float K(iq3t_dot)(const struct janas_block_iq3t *w,
+                               const struct janas_block_q8k *x, size_t nb)
+{
+    static const int8_t v[16] = {4,  12,  20,  28,  36,  44,  52,  62,
+                                 -4, -12, -20, -28, -36, -44, -52, -62};
+    return K(iq3t_any_dot)(w, x, nb, vld1q_s8(v), 0.25f);
+}
+
+KATTR static float K(iq3ts_dot)(const struct janas_block_iq3t *w,
+                                const struct janas_block_q8k *x, size_t nb)
+{
+    static const int8_t v[16] = {1,  3,  5,  7,  9,  11,  13,  15,
+                                 -1, -3, -5, -7, -9, -11, -13, -15};
+    return K(iq3t_any_dot)(w, x, nb, vld1q_s8(v), 1.0f);
+}
+
+/* IQ2_T: weight 128 h + 32 j + l is bits 2 j of byte 32 h + l, a code of
+   8, 25 or 43; its sign bit i % 8 of sg[i / 8]; a scale for each 16 */
+KATTR static float K(iq2t_dot)(const struct janas_block_iq2t *w,
+                               const struct janas_block_q8k *x, size_t nb)
+{
+    static const int8_t mag[16] = {8, 25, 43};
+    const int8x16_t lut = vld1q_s8(mag);
+    const uint8x16_t m3 = vdupq_n_u8(3), bits = vld1q_u8(iqt_bits);
+    float acc = 0.0f;
+    for (size_t b = 0; b < nb; b++) {
+        int32x4_t s4 = vdupq_n_s32(0);
+        for (int h = 0; h < 2; h++) {
+            uint8x16_t q0 = vld1q_u8(w[b].qs + 32 * h),
+                       q1 = vld1q_u8(w[b].qs + 32 * h + 16);
+            for (int j = 0; j < 4; j++) {
+                int i0 = 128 * h + 32 * j;
+                const int8x16_t sh = vdupq_n_s8((int8_t)(-2 * j));
+                int8x16_t a0 = vqtbl1q_s8(lut, vandq_u8(vshlq_u8(q0, sh), m3));
+                int8x16_t a1 = vqtbl1q_s8(lut, vandq_u8(vshlq_u8(q1, sh), m3));
+                const uint8_t *sg = w[b].sg + i0 / 8;
+                int8x16_t n0 = vreinterpretq_s8_u8(vtstq_u8(
+                    vcombine_u8(vdup_n_u8(sg[0]), vdup_n_u8(sg[1])), bits));
+                int8x16_t n1 = vreinterpretq_s8_u8(vtstq_u8(
+                    vcombine_u8(vdup_n_u8(sg[2]), vdup_n_u8(sg[3])), bits));
+                a0 = vsubq_s8(veorq_s8(a0, n0), n0);
+                a1 = vsubq_s8(veorq_s8(a1, n1), n1);
+                int32x4_t s = KSUM4X8(a0, a1, vld1q_s8(x[b].qs + i0),
+                                      vld1q_s8(x[b].qs + i0 + 16));
+                uint8_t c = w[b].sc[i0 / 32];
+                int lo = 2 * (c & 15) + 1, hi = 2 * (c >> 4) + 1;
+                const int32_t scv[4] = {lo, lo, hi, hi};
+                s4 = vmlaq_s32(s4, s, vld1q_s32(scv));
+            }
+        }
+        acc = fmaf(janas_fp16_to_fp32(w[b].d) * 0.125f * x[b].d,
+                   (float)vaddvq_s32(s4), acc);
+    }
+    return acc;
+}
+
+/* IQ1_T: the codes as IQ2_T's, the value 8 (code - 1) plus its group of
+   eight's sign of IQ1_M's delta (bit l of neg): each eight's sum is that
+   of 8 (code - 1) plus the sign times the sum of the activations */
+KATTR static float K(iq1t_dot)(const struct janas_block_iq1t *w,
+                               const struct janas_block_q8k *x, size_t nb)
+{
+    static const int8_t val[16] = {-8, 0, 8};
+    static const uint32_t b4[4] = {1, 2, 4, 8};
+    const int8x16_t lut = vld1q_s8(val), one = vdupq_n_s8(1);
+    const uint8x16_t m3 = vdupq_n_u8(3);
+    const uint32x4_t bit4 = vld1q_u32(b4);
+    float acc = 0.0f;
+    for (size_t b = 0; b < nb; b++) {
+        int32x4_t s4 = vdupq_n_s32(0);
+        uint16_t sc16[4];
+        memcpy(sc16, w[b].scales, 8);
+        for (int h = 0; h < 2; h++) {
+            uint8x16_t q0 = vld1q_u8(w[b].qs + 32 * h),
+                       q1 = vld1q_u8(w[b].qs + 32 * h + 16);
+            for (int j = 0; j < 4; j++) {
+                int i0 = 128 * h + 32 * j, l0 = i0 / 8, g = l0 / 4;
+                const int8x16_t sh = vdupq_n_s8((int8_t)(-2 * j));
+                int8x16_t a0 = vqtbl1q_s8(lut, vandq_u8(vshlq_u8(q0, sh), m3));
+                int8x16_t a1 = vqtbl1q_s8(lut, vandq_u8(vshlq_u8(q1, sh), m3));
+                int8x16_t x0 = vld1q_s8(x[b].qs + i0),
+                          x1 = vld1q_s8(x[b].qs + i0 + 16);
+                int32x4_t s = KSUM4X8(a0, a1, x0, x1);
+                int32x4_t t = KSUM4X8(one, one, x0, x1);
+                /* the sign: -1 where the bit is set, 1 elsewhere */
+                int32x4_t neg = vreinterpretq_s32_u32(
+                    vtstq_u32(vdupq_n_u32(w[b].neg >> l0 & 15), bit4));
+                s = vmlaq_s32(s, vaddq_s32(vdupq_n_s32(1), vshlq_n_s32(neg, 1)),
+                              t);
+                unsigned sw = sc16[g / 2], at = 6 * (g % 2);
+                int lo = 2 * (int)(sw >> at & 7) + 1,
+                    hi = 2 * (int)(sw >> (at + 3) & 7) + 1;
+                const int32_t scv[4] = {lo, lo, hi, hi};
+                s4 = vmlaq_s32(s4, s, vld1q_s32(scv));
+            }
+        }
+        acc = fmaf(janas_fp16_to_fp32(iq1t_d16(w[b].scales)) * 0.125f * x[b].d,
+                   (float)vaddvq_s32(s4), acc);
+    }
+    return acc;
+}
+
+/*
+ * The IQ types with grids as they are in the file (quant.c's references):
+ * each group of eight weights' grid entry and sign byte as the reference
+ * reads them, sixteen weights to a vector, the sums by eights scaled as
+ * the reference's, then its float operations in its order: the same bits.
+ */
+
+/* eight magnitudes and their eight signs into signed bytes, two groups */
+KATTR static inline int8x16_t K(iq_signed)(uint64_t g0, uint64_t g1,
+                                           uint32_t s0, uint32_t s1)
+{
+    int8x16_t v =
+        vreinterpretq_s8_u8(vcombine_u8(vcreate_u8(g0), vcreate_u8(g1)));
+    int8x16_t m = vreinterpretq_s8_u8(
+        vtstq_u8(vcombine_u8(vdup_n_u8((uint8_t)s0), vdup_n_u8((uint8_t)s1)),
+                 vld1q_u8(iqt_bits)));
+    return vsubq_s8(veorq_s8(v, m), m);
+}
+
+KATTR static float K(iq2_dot)(int type, const void *w,
+                              const struct janas_block_q8k *x, size_t nb)
+{
+    const uint8_t *b8 = w;
+    float acc = 0.0f;
+    for (size_t b = 0; b < nb; b++, b8 += iq2_size(type)) {
+        int32x4_t s4 = vdupq_n_s32(0);
+        for (int l = 0; l < 32; l += 4) {
+            uint64_t gr[4];
+            uint32_t sg[4];
+            int32_t sc[4];
+            for (int k = 0; k < 4; k++) {
+                int c;
+                iq2_sub(type, b8, l + k, &gr[k], &sg[k], &c);
+                sc[k] = c;
+            }
+            int32x4_t s = KSUM4X8(K(iq_signed)(gr[0], gr[1], sg[0], sg[1]),
+                                  K(iq_signed)(gr[2], gr[3], sg[2], sg[3]),
+                                  vld1q_s8(x[b].qs + 8 * l),
+                                  vld1q_s8(x[b].qs + 8 * l + 16));
+            s4 = vmlaq_s32(s4, s, vld1q_s32(sc));
+        }
+        uint16_t h;
+        memcpy(&h, b8, 2);
+        acc = fmaf(janas_fp16_to_fp32(h) * 0.125f * x[b].d,
+                   (float)vaddvq_s32(s4), acc);
+    }
+    return acc;
+}
+
+/* IQ1_S and IQ1_M: 8 times the grid's -1, 0 or 1, plus the group of
+   eight's shift times the activations' sum */
+#define IQ1_BODY(SUB, D)                                                       \
+    float acc = 0.0f;                                                          \
+    const int8x16_t one = vdupq_n_s8(1);                                       \
+    for (size_t b = 0; b < nb; b++) {                                          \
+        int32x4_t s4 = vdupq_n_s32(0);                                         \
+        for (int l = 0; l < 32; l += 4) {                                      \
+            uint64_t gr[4];                                                    \
+            int32_t sc[4], sh[4];                                              \
+            for (int k = 0; k < 4; k++) {                                      \
+                int neg, c;                                                    \
+                SUB(&w[b], l + k, &gr[k], &neg, &c);                           \
+                sc[k] = c;                                                     \
+                sh[k] = neg ? -1 : 1;                                          \
+            }                                                                  \
+            int8x16_t a0 =                                                     \
+                vshlq_n_s8(vreinterpretq_s8_u8(vcombine_u8(                    \
+                               vcreate_u8(gr[0]), vcreate_u8(gr[1]))),         \
+                           3);                                                 \
+            int8x16_t a1 =                                                     \
+                vshlq_n_s8(vreinterpretq_s8_u8(vcombine_u8(                    \
+                               vcreate_u8(gr[2]), vcreate_u8(gr[3]))),         \
+                           3);                                                 \
+            int8x16_t x0 = vld1q_s8(x[b].qs + 8 * l),                          \
+                      x1 = vld1q_s8(x[b].qs + 8 * l + 16);                     \
+            int32x4_t s = vmlaq_s32(KSUM4X8(a0, a1, x0, x1), vld1q_s32(sh),    \
+                                    KSUM4X8(one, one, x0, x1));                \
+            s4 = vmlaq_s32(s4, s, vld1q_s32(sc));                              \
+        }                                                                      \
+        acc = fmaf((D) * 0.125f * x[b].d, (float)vaddvq_s32(s4), acc);         \
+    }                                                                          \
+    return acc
+
+KATTR static float K(iq1m_dot)(const struct janas_block_iq1m *w,
+                               const struct janas_block_q8k *x, size_t nb)
+{
+    IQ1_BODY(iq1m_sub, iq1m_d(&w[b]));
+}
+
+KATTR static float K(iq1s_dot)(const struct janas_block_iq1s *w,
+                               const struct janas_block_q8k *x, size_t nb)
+{
+    IQ1_BODY(iq1s_sub, janas_fp16_to_fp32(w[b].d));
+}
+#undef IQ1_BODY
+
+/* IQ3_XXS and IQ3_S: a group of 32 weights is eight grid entries of four
+   magnitudes, its four sign bytes, one scale */
+KATTR static inline int32_t K(iq3_group)(const uint32_t e[8], uint32_t sw,
+                                         const int8_t *xq)
+{
+    const uint8x16_t bits = vld1q_u8(iqt_bits);
+    int8x16_t a[2];
+    for (int p = 0; p < 2; p++) {
+        int8x16_t v =
+            vreinterpretq_s8_u8(vld1q_u8((const uint8_t *)(e + 4 * p)));
+        int8x16_t m = vreinterpretq_s8_u8(
+            vtstq_u8(vcombine_u8(vdup_n_u8((uint8_t)(sw >> 16 * p)),
+                                 vdup_n_u8((uint8_t)(sw >> (16 * p + 8)))),
+                     bits));
+        a[p] = vsubq_s8(veorq_s8(v, m), m);
+    }
+    return vaddvq_s32(KSUM4X8(a[0], a[1], vld1q_s8(xq), vld1q_s8(xq + 16)));
+}
+
+KATTR static float K(iq3xxs_dot)(const struct janas_block_iq3xxs *w,
+                                 const struct janas_block_q8k *x, size_t nb)
+{
+    float acc = 0.0f;
+    for (size_t b = 0; b < nb; b++) {
+        int32_t sumi = 0;
+        for (int g = 0; g < 8; g++) {
+            uint32_t e[8], aux = iq3xxs_aux(&w[b], g), sw = 0;
+            for (int i = 0; i < 8; i++)
+                e[i] = iq3xxs_grid[w[b].qs[8 * g + i]];
+            for (int k = 0; k < 4; k++)
+                sw |= iq_signs(aux >> 7 * k & 127) << (8 * k);
+            sumi += (1 + 2 * (int32_t)(aux >> 28)) *
+                    K(iq3_group)(e, sw, x[b].qs + 32 * g);
+        }
+        acc =
+            fmaf(janas_fp16_to_fp32(w[b].d) * 0.25f * x[b].d, (float)sumi, acc);
+    }
+    return acc;
+}
+
+KATTR static float K(iq3s_dot)(const struct janas_block_iq3s *w,
+                               const struct janas_block_q8k *x, size_t nb)
+{
+    float acc = 0.0f;
+    for (size_t b = 0; b < nb; b++) {
+        int32_t sumi = 0;
+        for (int g = 0; g < 8; g++) {
+            uint32_t e[8], sw;
+            for (int k = 0; k < 8; k++)
+                e[k] =
+                    iq3s_grid[w[b].qs[8 * g + k] | (w[b].qh[g] >> k & 1) << 8];
+            memcpy(&sw, w[b].signs + 4 * g, 4);
+            sumi +=
+                iq3s_scale(&w[b], g) * K(iq3_group)(e, sw, x[b].qs + 32 * g);
+        }
+        acc = fmaf(janas_fp16_to_fp32(w[b].d) * x[b].d, (float)sumi, acc);
+    }
+    return acc;
+}

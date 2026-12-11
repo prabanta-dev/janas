@@ -1211,7 +1211,14 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
     janas_g_making_mark(g, 0);
     pthread_mutex_init(&g->qlock, NULL);
     const char *ka = getenv("JANAS_GPU_KEEPALIVE_US");
+#if defined(__APPLE__)
+    /* Apple's GPU keeps its clock without it, and through vk_metal.m its
+       submissions wait in line with the real work (the device's one
+       MTLFence) */
+    g->keep_us = ka ? (unsigned)atoi(ka) : 0;
+#else
     g->keep_us = ka ? (unsigned)atoi(ka) : 500;
+#endif
     atomic_init(&g->ka_wanted, ka != NULL); /* as before when forced */
     if (g->keep_us > 0 && record_keep_alive(g) == 0 &&
         pthread_create(&g->ka, NULL, keep_alive, g) == 0)

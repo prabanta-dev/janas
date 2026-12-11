@@ -222,6 +222,52 @@ struct janas_block_iq1m {
     uint8_t qh[JANAS_QK / 16];
     uint8_t scales[JANAS_QK / 32];
 };
+/*
+ * IQ1_T: Janas' own, IQ1_M without its grid (quant_iq1t.c), 76 bytes for
+ * 256 weights: every weight's level + 1 (0, 1 or 2) in two bits, laid out as
+ * Q2_K's (in each half of the block, bits 2j of byte l are weight 32 j + l
+ * of that half); bit l of neg the sign of sub-group l's shift; IQ1_M's
+ * scales (and d's nibbles) as they are. The weights, the sums and so the
+ * products are IQ1_M's, bit for bit: the CPU unpacks two bits with a shift
+ * and a mask where IQ1_M looks each group of eight up in a table.
+ */
+struct janas_block_iq1t {
+    uint8_t qs[JANAS_QK / 4];
+    uint32_t neg;
+    uint8_t scales[JANAS_QK / 32];
+};
+/*
+ * IQ2_T: Janas' own, IQ2_XXS, IQ2_XS and IQ2_S without their grids
+ * (quant_iq2t.c), 108 bytes for 256 weights. Their grids' magnitudes are 8,
+ * 25 and 43 only: each weight's as a code 0-2 in two bits, laid out as
+ * Q2_K's; its sign in bit j % 8 of sg[j / 8]; the 4-bit s of each group of
+ * 16 weights (IQ2_XXS's, one for 32, twice) in sc, group 2 i in the low
+ * nibble of sc[i]; d as in the block it was. The weights, the sums and so
+ * the products are the IQ2 type's, bit for bit.
+ */
+/*
+ * IQ3_T: Janas' own, IQ3_XXS without its grid (quant_iq3t.c), 136 bytes for
+ * 256 weights: its grid's magnitudes are 4, 12, ..., 52 and 62, eight of
+ * them, so a weight is a nibble - the magnitude's index, and 8 where it is
+ * negative - group g of 32 in qs[16 g ...], weight l in the low nibble of
+ * byte l and 16 + l in its high one; the 4-bit s of group g in nibble g % 2
+ * of sc[g / 2]; d as in the block it was. The same weights, sums and bits.
+ * IQ3_TS is IQ3_S in the same block: its grid's levels are 1, 3, ..., 15,
+ * eight of them too, the nibble their index and the sign; 136 bytes for 110.
+ */
+struct janas_block_iq3t {
+    uint8_t qs[JANAS_QK / 2];
+    uint8_t sc[JANAS_QK / 64];
+    uint16_t d; /* fp16 */
+    uint16_t pad;
+};
+struct janas_block_iq2t {
+    uint8_t qs[JANAS_QK / 4];
+    uint8_t sg[JANAS_QK / 8];
+    uint8_t sc[JANAS_QK / 32];
+    uint16_t d; /* fp16 */
+    uint16_t pad;
+};
 
 /*
  * Q2_K: 256 weights in sixteen groups of 16, 84 bytes. scales[g]: group g's
@@ -334,6 +380,9 @@ _Static_assert(sizeof(struct janas_block_iq2xxs) == 66, "iq2_xxs block size");
 _Static_assert(sizeof(struct janas_block_iq2xs) == 74, "iq2_xs block size");
 _Static_assert(sizeof(struct janas_block_iq2s) == 82, "iq2_s block size");
 _Static_assert(sizeof(struct janas_block_iq1m) == 56, "iq1_m block size");
+_Static_assert(sizeof(struct janas_block_iq1t) == 76, "iq1_t block size");
+_Static_assert(sizeof(struct janas_block_iq2t) == 108, "iq2_t block size");
+_Static_assert(sizeof(struct janas_block_iq3t) == 136, "iq3_t block size");
 _Static_assert(sizeof(struct janas_block_iq1s) == 50, "iq1_s block size");
 _Static_assert(sizeof(struct janas_block_q2k) == 84, "q2_k block size");
 _Static_assert(sizeof(struct janas_block_q3k) == 110, "q3k block size");
@@ -384,7 +433,19 @@ enum janas_qtype {
        their d - the bytes of the eight rows' PTQ1_0 blocks, moved. Rows of
        a matrix a multiple of 8, taken eight at a time (janas_dot_rows and
        janas_dot_multi_rows only); the same bits as PTQ1_0. */
-    JANAS_PTQ1_P = 216
+    JANAS_PTQ1_P = 216,
+    /* Janas' own: IQ1_M's experts made over when the model opens
+       (struct janas_block_iq1t, JANAS_IQ1_FAST), never in a file */
+    JANAS_IQ1_T = 217,
+    /* Janas' own: IQ2_XXS's, IQ2_XS's and IQ2_S's experts made over the same
+       way (struct janas_block_iq2t) */
+    JANAS_IQ2_T = 218,
+    /* Janas' own: IQ3_XXS's experts made over the same way (struct
+       janas_block_iq3t) */
+    JANAS_IQ3_T = 219,
+    /* Janas' own: IQ3_S's experts made over the same way, in IQ3_T's block
+       (struct janas_block_iq3t): its magnitudes 1, 3, ..., 15, d itself */
+    JANAS_IQ3_TS = 230 /* 220-222 are LAMQ's (lamq.h), 240-241 the GPU's */
 };
 
 /* rows (a multiple of 8) of PTQ1_0, cols weights each, into PTQ1_P at dst
@@ -723,6 +784,47 @@ float janas_iq1s_dot(const struct janas_block_iq1s *w,
                      const struct janas_block_q8k *x, size_t nb);
 float janas_iq1s_dot_ref(const struct janas_block_iq1s *w,
                          const struct janas_block_q8k *x, size_t nb);
+/* IQ1_T (quant_iq1t.c): n blocks of IQ1_M made over, dst not src; the
+   same weights back as floats; the portable product, and the one the CPU's
+   kernels give (the same bits) */
+void janas_iq1m_to_iq1t(const struct janas_block_iq1m *src,
+                        struct janas_block_iq1t *dst, size_t n);
+void janas_iq1t_dequantize(const struct janas_block_iq1t *x, float *y,
+                           size_t n);
+float janas_iq1t_dot_ref(const struct janas_block_iq1t *w,
+                         const struct janas_block_q8k *x, size_t nb);
+float janas_iq1t_dot(const struct janas_block_iq1t *w,
+                     const struct janas_block_q8k *x, size_t nb);
+/* IQ2_T (quant_iq2t.c): n blocks of an IQ2 type (IQ2_XXS, IQ2_XS, IQ2_S)
+   made over, dst not src; the floats; the portable product and the CPU's */
+void janas_iq2_to_iq2t(int type, const void *src, struct janas_block_iq2t *dst,
+                       size_t n);
+void janas_iq2t_dequantize(const struct janas_block_iq2t *x, float *y,
+                           size_t n);
+float janas_iq2t_dot_ref(const struct janas_block_iq2t *w,
+                         const struct janas_block_q8k *x, size_t nb);
+float janas_iq2t_dot(const struct janas_block_iq2t *w,
+                     const struct janas_block_q8k *x, size_t nb);
+/* IQ3_T (quant_iq3t.c): n blocks of IQ3_XXS made over, dst not src; the
+   floats; the portable product and the CPU's */
+void janas_iq3xxs_to_iq3t(const struct janas_block_iq3xxs *src,
+                          struct janas_block_iq3t *dst, size_t n);
+void janas_iq3t_dequantize(const struct janas_block_iq3t *x, float *y,
+                           size_t n);
+float janas_iq3t_dot_ref(const struct janas_block_iq3t *w,
+                         const struct janas_block_q8k *x, size_t nb);
+float janas_iq3t_dot(const struct janas_block_iq3t *w,
+                     const struct janas_block_q8k *x, size_t nb);
+/* IQ3_TS (quant_iq3t.c): n blocks of IQ3_S made over into IQ3_T's block;
+   the floats; the portable product and the CPU's */
+void janas_iq3s_to_iq3ts(const struct janas_block_iq3s *src,
+                         struct janas_block_iq3t *dst, size_t n);
+void janas_iq3ts_dequantize(const struct janas_block_iq3t *x, float *y,
+                            size_t n);
+float janas_iq3ts_dot_ref(const struct janas_block_iq3t *w,
+                          const struct janas_block_q8k *x, size_t nb);
+float janas_iq3ts_dot(const struct janas_block_iq3t *w,
+                      const struct janas_block_q8k *x, size_t nb);
 float janas_iq1m_dot(const struct janas_block_iq1m *w,
                      const struct janas_block_q8k *x, size_t nb);
 float janas_iq1m_dot_ref(const struct janas_block_iq1m *w,

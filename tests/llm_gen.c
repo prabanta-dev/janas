@@ -179,13 +179,15 @@ int main(int argc, char **argv)
             n_compute = lay.n;
         compute = lay.cpus;
     }
-    struct janas_llm_options mo = {.cache_bytes = cache_mib << 20,
-                                   .n_ctx = (uint32_t)n_ctx,
-                                   .compute_cpus = compute,
-                                   .n_compute = n_compute,
-                                   .io_cpus = icpus,
-                                   .n_io = 8,
-                                   .mtp_path = mtp_path};
+    struct janas_llm_options mo = {
+        .cache_bytes = cache_mib << 20,
+        .n_ctx = (uint32_t)n_ctx,
+        .compute_cpus = compute,
+        .n_compute = n_compute,
+        .io_cpus = icpus,
+        .n_io = 8,
+        .mtp_path = mtp_path,
+        .iq_fast = getenv("JANAS_IQ_FAST") ? atoi(getenv("JANAS_IQ_FAST")) : 0};
     char err[256];
     struct janas_llm_model *m =
         janas_llm_model_load(argv[1], &mo, err, sizeof(err));

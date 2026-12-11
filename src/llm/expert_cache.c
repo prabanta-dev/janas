@@ -57,6 +57,11 @@ static uint8_t *slot_addr(const struct janas_expert_cache *c, int32_t s)
     return c->arena + k->off + (size_t)(s - k->first) * k->size;
 }
 
+uint8_t *janas_ec_slot_addr(const struct janas_expert_cache *c, int32_t s)
+{
+    return slot_addr(c, s);
+}
+
 /* The bytes of expert e of the layer a read takes: its own (jns.h). */
 static uint64_t expert_bytes(const struct janas_expert_cache *c, uint32_t layer,
                              uint32_t e)
@@ -199,6 +204,7 @@ static void take_slot(struct janas_expert_cache *c, int32_t s, int64_t k)
     atomic_fetch_add(&c->loads, 1);
     c->key[s] = k;
     c->where[k] = s;
+    c->made[s] = 0; /* as read: not made over yet */
 }
 
 /* Slot s emptied (its read failed, or never started). */
@@ -516,6 +522,7 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
     c->lhead = malloc(n_lists * sizeof(int32_t));
     c->ltail = malloc(n_lists * sizeof(int32_t));
     c->pf_flag = calloc(n_slots, 1);
+    c->made = calloc(n_slots ? n_slots : 1, 1);
     if (c->n_cls > 1 && (c->slot_cls = malloc(n_slots ? n_slots : 1)))
         for (int k = 0; k < c->n_cls; k++)
             memset(c->slot_cls + c->cls[k].first, k, (size_t)c->cls[k].n);
@@ -525,7 +532,7 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
     pthread_cond_init(&c->cond, NULL);
     if (c->fd < 0 || !c->arena || !c->where || !c->key || !c->prev ||
         !c->next || !c->stamp || !c->jobs || !c->lprev || !c->lnext ||
-        !c->lhead || !c->ltail || !c->pf_flag ||
+        !c->lhead || !c->ltail || !c->pf_flag || !c->made ||
         (c->n_cls > 1 && !c->slot_cls)) {
         snprintf(err, err_len, "cannot allocate %zu slots of %llu bytes",
                  n_slots, (unsigned long long)c->slot_bytes);
@@ -671,6 +678,7 @@ void janas_expert_cache_destroy(struct janas_expert_cache *c)
         janas_uring_destroy(c->pf_ring[p]);
     }
     free(c->pf_flag);
+    free(c->made);
     if (c->has_coordinator) {
         pthread_mutex_lock(&c->lock);
         while (c->pending)
@@ -1149,6 +1157,22 @@ void janas_expert_cache_present(struct janas_expert_cache *c, uint32_t layer,
         in[i] = layer < c->n_layer && ids[i] < ne &&
                 c->where[base + ids[i]] != NONE;
     pthread_mutex_unlock(&c->api_lock);
+}
+
+int janas_expert_cache_claim(struct janas_expert_cache *c, const uint8_t *slot)
+{
+    for (int k = 0; k < c->n_cls; k++) {
+        const struct janas_ec_slots *q = &c->cls[k];
+        const uint8_t *at = c->arena + q->off;
+        if (slot < at || slot >= at + (size_t)q->n * q->size)
+            continue;
+        int32_t s = q->first + (int32_t)((size_t)(slot - at) / q->size);
+        if (c->made[s])
+            return 0;
+        c->made[s] = 1;
+        return 1;
+    }
+    return 0; /* not one of its slots (an MTP block's apart) */
 }
 
 int janas_expert_cache_finish(struct janas_expert_cache *c)

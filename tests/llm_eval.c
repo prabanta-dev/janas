@@ -95,7 +95,9 @@ int main(int argc, char **argv)
         .compute_cpus = ccpus,
         .n_compute = nc,
         .io_cpus = icpus,
-        .n_io = ni};
+        .n_io = ni,
+        /* JANAS_IQ_FAST=1 to 3: experts made over (model_iqt.c) */
+        .iq_fast = getenv("JANAS_IQ_FAST") ? atoi(getenv("JANAS_IQ_FAST")) : 0};
     char err[256];
     struct janas_llm_model *m =
         janas_llm_model_load(argv[1], &o, err, sizeof(err));

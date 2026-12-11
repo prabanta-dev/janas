@@ -187,6 +187,15 @@ efddf6ea77fe58d413a164954d78eaff8227ce0467bf5a750980a6d9ee5d1be2  qwen4-35b-a3b-
 26482635847c0c904568fd7c5a4db78d719562116be3a676a5015f1428bca11c  qwen4-35b-a3b-gsq-iq3xxs-mtp.jns   (gguf2jns)
 ```
 
+**Qwen4-35B-A3B in UD-IQ1_M** (`qwen4-35b-a3b-iq1m`), a quantization of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache 2.0, on its page) made by unsloth: [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), its dynamic UD-IQ1_M in two parts (the experts' gate and up IQ1_M, their down IQ2_XXS), the first part as updated on 7 December 2026 with Qwen's updated multi-token prediction block inside (blk.40). Converted by `gguf2jns` on 11 December 2026, the block written beside it; also in [`prabanta-dev/Qwen4-35B-A3B-UD-IQ1_M-JNS`](https://huggingface.co/prabanta-dev/Qwen4-35B-A3B-UD-IQ1_M-JNS).
+
+```
+0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe  UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf
+419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4  UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf
+b619e18bb335b476e30e23ce4d56ff981a38917c018a2c72505883c9a8d01ca3  qwen4-35b-a3b-unsloth-iq1m.jns   (gguf2jns)
+b4f4b5e833d09b40cd89666e808cdabd474534b0f3dc20af8a52241b481374df  qwen4-35b-a3b-unsloth-iq1m-mtp.jns   (gguf2jns)
+```
+
 **Qwen3-30B-A3B**, from [`Qwen/Qwen3-30B-A3B-GGUF`](https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF):
 
 ```

@@ -73,27 +73,65 @@ SDOT static inline int32_t sdot_sum16(int8x16_t a, int8x16_t b)
     return vaddvq_s32(vdotq_s32(vdupq_n_s32(0), a, b));
 }
 
+/* the sums of a[0..31] * b[0..31] by eights, in order: the IQ types made
+   over for the CPU (quant_iq*t.c), whose scales go by 8, 16 or 32 weights;
+   each product within 16 bits */
+static inline int32x4_t s8_sum4x8(int8x16_t a0, int8x16_t a1, int8x16_t b0,
+                                  int8x16_t b1)
+{
+    int32x4_t p0 = vpaddlq_s16(vmull_s8(vget_low_s8(a0), vget_low_s8(b0)));
+    int32x4_t p1 = vpaddlq_s16(vmull_s8(vget_high_s8(a0), vget_high_s8(b0)));
+    int32x4_t p2 = vpaddlq_s16(vmull_s8(vget_low_s8(a1), vget_low_s8(b1)));
+    int32x4_t p3 = vpaddlq_s16(vmull_s8(vget_high_s8(a1), vget_high_s8(b1)));
+    return vpaddq_s32(vpaddq_s32(p0, p1), vpaddq_s32(p2, p3));
+}
+
+SDOT static inline int32x4_t sdot_sum4x8(int8x16_t a0, int8x16_t a1,
+                                         int8x16_t b0, int8x16_t b1)
+{
+    return vpaddq_s32(vdotq_s32(vdupq_n_s32(0), a0, b0),
+                      vdotq_s32(vdupq_n_s32(0), a1, b1));
+}
+
+/* bit k % 8 of each byte k: a byte's eight bits as eight masks */
+static const uint8_t iqt_bits[16] = {1, 2, 4, 8, 16, 32, 64, 128,
+                                     1, 2, 4, 8, 16, 32, 64, 128};
+
+/* IQ1_T's d as fp16, from the top nibbles of its scale words (as
+   quant_iq1t.c's) */
+static inline uint16_t iq1t_d16(const uint8_t *scales)
+{
+    uint16_t sc[4];
+    memcpy(sc, scales, 8);
+    return (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
+                      ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+}
+
 #define K(name) name##_neon
 #define KATTR
 #define KSUM32 s8_sum32
 #define KSUM32W s8_sum32w
 #define KSUM16 s8_sum16
+#define KSUM4X8 s8_sum4x8
 #include "quant_neon_tmpl.h"
 #undef K
 #undef KATTR
 #undef KSUM32
 #undef KSUM32W
 #undef KSUM16
+#undef KSUM4X8
 
 #define K(name) name##_sdot
 #define KATTR SDOT
 #define KSUM32 sdot_sum32
 #define KSUM32W sdot_sum32
 #define KSUM16 sdot_sum16
+#define KSUM4X8 sdot_sum4x8
 #include "quant_neon_tmpl.h"
 #undef K
 #undef KATTR
 #undef KSUM32
 #undef KSUM32W
 #undef KSUM16
+#undef KSUM4X8
 #undef SDOT

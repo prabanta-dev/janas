@@ -66,9 +66,23 @@ struct janas_llm_options {
     uint32_t min_block; /* the prefill block at least this (a picture whose
                            tokens attend both ways goes in one pass) */
     int no_mtp;         /* 1: no MTP block, not even the one inside the file */
+    int iq_fast;        /* experts in the types with a grid made over for
+                           the CPU where they are used (model_iqt.c): 1 IQ1_M,
+                           2 the IQ2 types too, 3 IQ3_XXS too, 0 none; with x86-64's
+                           AVX2        and no card of its own (janas_llm_open asks for        the
+                           highest level at which the memory holds them        all) */
 };
 
 struct janas_llm_model;
+
+/* The bytes an expert slot of the first n_layer layers holds with its
+   experts made over at a level (model_iqt.c), 0 where none of them change:
+   what janas_llm_open weighs against the memory. */
+struct janas_jns;
+uint64_t janas_iqt_slot_grow(const struct janas_jns *j, uint32_t n_layer,
+                             int level);
+/* the level at which this model's experts are made over, 0 none */
+int janas_llm_model_iqt(const struct janas_llm_model *m);
 
 struct janas_llm_model *janas_llm_model_load(const char *path,
                                              const struct janas_llm_options *o,

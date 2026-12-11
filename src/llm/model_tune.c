@@ -272,6 +272,14 @@ void janas_m_init_tuner(struct janas_llm_model *m)
        measures faster */
     /* and LookAtMyQuant's, whose single tokens' rows the GPU takes
        (gpu_lamq.c): the CPU's lookups are slow */
+#if defined(__APPLE__)
+    /* Apple's chips: the GPU measured on a reply's tokens too, each whole
+       in one submission there (model_gpu.c), its memory as fast as the
+       CPU's or faster; the tuner keeps whichever is faster */
+    if (m->gpu && janas_gpu_shares_host(m->gpu) &&
+        !getenv("JANAS_GPU_MIN_N") && janas_gpu_min_n(m->gpu) > 1)
+        janas_gpu_set_min_n(m->gpu, 1);
+#endif
     int one = m->gpu && !m->gpu_off &&
               (janas_gpu_min_n(m->gpu) <= 1 || m->lamq);
     janas_tuner_allow_gpu_one(&m->tuner, one);

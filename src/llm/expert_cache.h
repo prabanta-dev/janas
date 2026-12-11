@@ -174,6 +174,18 @@ int janas_expert_cache_warm_background(struct janas_expert_cache *c,
                                        const uint32_t *counts);
 
 /*
+ * A function the background filling calls on each expert it has read, with
+ * the expert's layer and slot, before any request can see it: the slot is
+ * then claimed (janas_expert_cache_claim says 0 for it), and the function
+ * makes it over in place (model_iqt.c), on the filling's thread, so that a
+ * reply finds it ready. Set before janas_expert_cache_warm_background.
+ */
+typedef void (*janas_expert_cache_warm_fn)(void *ctx, uint32_t layer,
+                                           uint8_t *slot);
+void janas_expert_cache_on_warm(struct janas_expert_cache *c,
+                                janas_expert_cache_warm_fn fn, void *ctx);
+
+/*
  * Whether the background filling is taking the disk and the memory right
  * now. It is not while it waits for the caller to fall idle - which is most
  * of the time, since it only fills when nobody is asking - and a pass
@@ -224,6 +236,16 @@ int janas_expert_cache_begin(struct janas_expert_cache *c, uint32_t layer,
                              const uint32_t *ids, size_t n,
                              const uint8_t **slots, uint8_t *ready);
 int janas_expert_cache_finish(struct janas_expert_cache *c);
+
+/*
+ * Whether the expert in this slot (a pointer begin gave, of the model's
+ * layers) has come in since the slot was last claimed: 1 the first time,
+ * then 0 until another expert is read into it. The caller makes it over
+ * in place (model_iqt.c), where the slot has the room (jns.h slot_grow).
+ * Called by the one thread that asks for experts, on slots of its own
+ * request: the background filling never takes those.
+ */
+int janas_expert_cache_claim(struct janas_expert_cache *c, const uint8_t *slot);
 
 /*
  * Reads ahead up to max of the experts ids of the layer that are not in the

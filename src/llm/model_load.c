@@ -1538,11 +1538,18 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     /* an MTP block in the file has its experts in this cache, in slots of
        their own where they are larger (issue #34); one in a file of its own
        has a cache of its own, and the file's block is never asked for */
+    /* experts with a grid made over where they are used (model_iqt.c):
+       asked for where the memory holds them all, never with a card of its
+       own, whose shaders read them as they are */
+    if (o->iq_fast > 0 && m->exp_level == 3 &&
+        !(m->gpu && !janas_gpu_shares_host(m->gpu)))
+        janas_m_iqt_plan(m, o->iq_fast);
     m->cache = janas_expert_cache_create_split(
         &m->j, m->mtp_own_cache ? m->n_layer : m->j.h.n_layer, m->n_layer,
         o->cache_bytes, m->exp_level, m->io, err, err_len);
     if (!m->cache)
         goto fail;
+    janas_m_iqt_apply(m);
     /* reads ahead (model_ffn.c janas_m_prefetch): where they pay, of the
        next layer's first 10 experts at most 2 (measured on 30 Sep 2026);
        JANAS_PREFETCH=0 never, =r,b always with those */
@@ -1596,7 +1603,9 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             counts = calloc((size_t)m->j.h.n_layer * m->j.h.n_expert,
                             sizeof(uint32_t));
         if (counts) {
-            /* on a thread of its own: the first reply does not wait for it */
+            /* on a thread of its own: the first reply does not wait for
+               it, the experts made over as they come in */
+            janas_m_iqt_on_warm(m);
             if (janas_expert_cache_warm_background(m->cache, counts) == 0) {
                 size_t slots = janas_expert_cache_slots(m->cache);
                 m->warm_experts = all || used > slots ? slots : used;
@@ -1843,6 +1852,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     janas_aligned_free(m->gtok_att_in);
     free(m->gtok_ix_rope);
     janas_expert_cache_destroy(m->cache);
+    janas_m_iqt_free(m);
     if (m->mtp_own_cache)
         janas_expert_cache_destroy(m->mtp_cache);
     janas_attn_destroy(m->attn);

@@ -1028,6 +1028,15 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
                                             m->count[e + 1],
                                             (int)e};
                 }
+            if (nr && m->iqt) {
+                /* experts made over the first time (model_iqt.c) */
+                const uint8_t *made[MAX_RUNS];
+                size_t nm = 0;
+                for (uint32_t r = 0; r < nr; r++)
+                    if (runs[r].expert >= 0)
+                        made[nm++] = runs[r].base[0];
+                janas_m_iqt_make(m, cache, l, made, nm);
+            }
             if (nr)
                 run_experts(m, runs, nr);
         }

@@ -1849,6 +1849,16 @@ static dotx1s_fn dotx1s_impl = janas_iq1s_dot_ref;
 typedef float (*dotx1_fn)(const struct janas_block_iq1m *,
                           const struct janas_block_q8k *, size_t);
 static dotx1_fn dotx1_impl = janas_iq1m_dot_ref;
+typedef float (*dotx1t_fn)(const struct janas_block_iq1t *,
+                           const struct janas_block_q8k *, size_t);
+static dotx1t_fn dotx1t_impl = janas_iq1t_dot_ref;
+typedef float (*dotx2t_fn)(const struct janas_block_iq2t *,
+                           const struct janas_block_q8k *, size_t);
+static dotx2t_fn dotx2t_impl = janas_iq2t_dot_ref;
+typedef float (*dotx3t_fn)(const struct janas_block_iq3t *,
+                           const struct janas_block_q8k *, size_t);
+static dotx3t_fn dotx3t_impl = janas_iq3t_dot_ref;
+static dotx3t_fn dotx3ts_impl = janas_iq3ts_dot_ref;
 typedef float (*dotx2_fn)(int, const void *, const struct janas_block_q8k *,
                           size_t);
 static dotx2_fn dotx2_impl = janas_iq2_dot_ref;
@@ -1944,6 +1954,10 @@ __attribute__((constructor)) static void dot_kernels_init(void)
         dotx3_impl = iq3xxs_dot_avx2;
         dotx2_impl = iq2_dot_avx2;
         dotx1_impl = iq1m_dot_avx2;
+        dotx1t_impl = iq1t_dot_avx2;
+        dotx2t_impl = iq2t_dot_avx2;
+        dotx3t_impl = iq3t_dot_avx2;
+        dotx3ts_impl = iq3ts_dot_avx2;
         dotx1s_impl = iq1s_dot_avx2;
         dot2k_impl = q2k_dot_avx2;
         dot20_impl = q2_0_dot_avx2;
@@ -1978,6 +1992,10 @@ __attribute__((constructor)) static void dot_kernels_init(void)
             dotx3_impl = iq3xxs_dot_vnni;
             dotx2_impl = iq2_dot_vnni;
             dotx1_impl = iq1m_dot_vnni;
+            dotx1t_impl = iq1t_dot_vnni;
+            dotx2t_impl = iq2t_dot_vnni;
+            dotx3t_impl = iq3t_dot_vnni;
+            dotx3ts_impl = iq3ts_dot_vnni;
             dotx1s_impl = iq1s_dot_vnni;
             dot2k_impl = q2k_dot_vnni;
             dot20_impl = q2_0_dot_vnni;
@@ -2003,6 +2021,10 @@ __attribute__((constructor)) static void dot_kernels_init(void)
             dotx3_impl = iq3xxs_dot_evnni;
             dotx2_impl = iq2_dot_evnni;
             dotx1_impl = iq1m_dot_evnni;
+            dotx1t_impl = iq1t_dot_evnni;
+            dotx2t_impl = iq2t_dot_evnni;
+            dotx3t_impl = iq3t_dot_evnni;
+            dotx3ts_impl = iq3ts_dot_evnni;
             dotx1s_impl = iq1s_dot_evnni;
             dot2k_impl = q2k_dot_evnni;
             dot20_impl = q2_0_dot_evnni;
@@ -2037,6 +2059,15 @@ __attribute__((constructor)) static void dot_kernels_init(void)
     dot51_impl = sdot ? q5_1_dot_sdot : q5_1_dot_neon;
     dot2k_impl = sdot ? q2k_dot_sdot : q2k_dot_neon;
     dot3_impl = sdot ? q3k_dot_sdot : q3k_dot_neon;
+    dotx2_impl = sdot ? iq2_dot_sdot : iq2_dot_neon;
+    dotx1_impl = sdot ? iq1m_dot_sdot : iq1m_dot_neon;
+    dotx1s_impl = sdot ? iq1s_dot_sdot : iq1s_dot_neon;
+    dotx3_impl = sdot ? iq3xxs_dot_sdot : iq3xxs_dot_neon;
+    dotis_impl = sdot ? iq3s_dot_sdot : iq3s_dot_neon;
+    dotx1t_impl = sdot ? iq1t_dot_sdot : iq1t_dot_neon;
+    dotx2t_impl = sdot ? iq2t_dot_sdot : iq2t_dot_neon;
+    dotx3t_impl = sdot ? iq3t_dot_sdot : iq3t_dot_neon;
+    dotx3ts_impl = sdot ? iq3ts_dot_sdot : iq3ts_dot_neon;
     use_sdot = sdot;
     dot_name = sdot ? "neon-sdot" : "neon";
 #endif
@@ -2345,6 +2376,30 @@ float janas_iq1m_dot(const struct janas_block_iq1m *w,
     return dotx1_impl(w, x, nb);
 }
 
+float janas_iq1t_dot(const struct janas_block_iq1t *w,
+                     const struct janas_block_q8k *x, size_t nb)
+{
+    return dotx1t_impl(w, x, nb);
+}
+
+float janas_iq2t_dot(const struct janas_block_iq2t *w,
+                     const struct janas_block_q8k *x, size_t nb)
+{
+    return dotx2t_impl(w, x, nb);
+}
+
+float janas_iq3t_dot(const struct janas_block_iq3t *w,
+                     const struct janas_block_q8k *x, size_t nb)
+{
+    return dotx3t_impl(w, x, nb);
+}
+
+float janas_iq3ts_dot(const struct janas_block_iq3t *w,
+                      const struct janas_block_q8k *x, size_t nb)
+{
+    return dotx3ts_impl(w, x, nb);
+}
+
 float janas_q2_0_dot(const struct janas_block_q2_0 *w,
                      const struct janas_block_q8k *x, size_t nb)
 {
@@ -2497,6 +2552,13 @@ size_t janas_qtype_block_size(int type)
         return iq2_size(type);
     case JANAS_IQ1_M:
         return sizeof(struct janas_block_iq1m);
+    case JANAS_IQ1_T:
+        return sizeof(struct janas_block_iq1t);
+    case JANAS_IQ2_T:
+        return sizeof(struct janas_block_iq2t);
+    case JANAS_IQ3_T:
+    case JANAS_IQ3_TS:
+        return sizeof(struct janas_block_iq3t);
     case JANAS_IQ1_S:
         return sizeof(struct janas_block_iq1s);
     case JANAS_IQ4_XS:
@@ -2570,6 +2632,18 @@ void janas_dequantize(int type, const void *w, float *y, size_t n)
         return;
     case JANAS_IQ1_M:
         janas_iq1m_dequantize(w, y, n);
+        return;
+    case JANAS_IQ1_T:
+        janas_iq1t_dequantize(w, y, n);
+        return;
+    case JANAS_IQ2_T:
+        janas_iq2t_dequantize(w, y, n);
+        return;
+    case JANAS_IQ3_T:
+        janas_iq3t_dequantize(w, y, n);
+        return;
+    case JANAS_IQ3_TS:
+        janas_iq3ts_dequantize(w, y, n);
         return;
     case JANAS_IQ1_S:
         janas_iq1s_dequantize(w, y, n);
@@ -2645,6 +2719,14 @@ float janas_dot(int type, const void *w, const struct janas_block_q8k *x,
         return janas_iq2_dot(type, w, x, nb);
     case JANAS_IQ1_M:
         return janas_iq1m_dot(w, x, nb);
+    case JANAS_IQ1_T:
+        return janas_iq1t_dot(w, x, nb);
+    case JANAS_IQ2_T:
+        return janas_iq2t_dot(w, x, nb);
+    case JANAS_IQ3_T:
+        return janas_iq3t_dot(w, x, nb);
+    case JANAS_IQ3_TS:
+        return janas_iq3ts_dot(w, x, nb);
     case JANAS_IQ1_S:
         return janas_iq1s_dot(w, x, nb);
     case JANAS_Q6_K_P: /* the base plane alone: two bits per weight */
@@ -2827,6 +2909,18 @@ void janas_dot_rows(int type, const void *w, size_t row_bytes,
             break;
         case JANAS_IQ1_M:
             f = KPICK(iq1m_rows);
+            break;
+        case JANAS_IQ1_T:
+            f = KPICK(iq1t_rows);
+            break;
+        case JANAS_IQ2_T:
+            f = KPICK(iq2t_rows);
+            break;
+        case JANAS_IQ3_T:
+            f = KPICK(iq3t_rows);
+            break;
+        case JANAS_IQ3_TS:
+            f = KPICK(iq3ts_rows);
             break;
         case JANAS_IQ1_S:
             f = KPICK(iq1s_rows);
@@ -3041,7 +3135,8 @@ void janas_dot_multi(int type, const void *w, const struct janas_block_q8k *x,
          type == JANAS_Q5_0 || type == JANAS_Q2_0 || type == JANAS_PTQ1_0 ||
          type == JANAS_IQ3_XXS || type == JANAS_IQ2_XXS ||
          type == JANAS_IQ2_XS || type == JANAS_IQ2_S || type == JANAS_IQ1_M ||
-         type == JANAS_IQ1_S || type == JANAS_Q2_K)) {
+         type == JANAS_IQ1_S || type == JANAS_IQ1_T || type == JANAS_IQ2_T ||
+         type == JANAS_IQ3_T || type == JANAS_IQ3_TS || type == JANAS_Q2_K)) {
         float r[8];
         int g = 1;
         for (; v < nv; v += (size_t)g) {
@@ -3107,6 +3202,18 @@ void janas_dot_multi(int type, const void *w, const struct janas_block_q8k *x,
                 break;
             case JANAS_IQ1_S:
                 (KPICK(iq1s_dotn))(w, xv, x_stride, g, nb, r);
+                break;
+            case JANAS_IQ1_T:
+                (KPICK(iq1t_dotn))(w, xv, x_stride, g, nb, r);
+                break;
+            case JANAS_IQ2_T:
+                (KPICK(iq2t_dotn))(w, xv, x_stride, g, nb, r);
+                break;
+            case JANAS_IQ3_T:
+                (KPICK(iq3t_dotn))(w, xv, x_stride, g, nb, r);
+                break;
+            case JANAS_IQ3_TS:
+                (KPICK(iq3ts_dotn))(w, xv, x_stride, g, nb, r);
                 break;
             default:
                 (KPICK(q8_0_dotn))(w, xv, x_stride, g, nb, r);

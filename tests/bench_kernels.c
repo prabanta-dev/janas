@@ -79,7 +79,9 @@ static const struct {
              {"IQ2_XXS", JANAS_IQ2_XXS}, {"IQ2_XS", JANAS_IQ2_XS},
              {"IQ2_S", JANAS_IQ2_S},     {"IQ1_S", JANAS_IQ1_S},
              {"IQ1_M", JANAS_IQ1_M},     {"PTQ1_0", JANAS_PTQ1_0},
-             {"PTQ1_P", JANAS_PTQ1_P}};
+             {"PTQ1_P", JANAS_PTQ1_P},   {"IQ1_T", JANAS_IQ1_T},
+             {"IQ2_T", JANAS_IQ2_T},     {"IQ3_T", JANAS_IQ3_T},
+             {"IQ3_TS", JANAS_IQ3_TS}};
 
 /* BENCH_TYPES=Q4_K,Q2_0 measures those types alone (all when unset). */
 static int wanted(const char *name)
@@ -230,12 +232,18 @@ int main(int argc, char **argv)
            down the slow path (IQ1_M read 0.3 GB/s on random bytes) */
         int t = TYPES[k].type;
         if (t == JANAS_IQ2_XXS || t == JANAS_IQ2_XS || t == JANAS_IQ2_S ||
-            t == JANAS_IQ3_XXS || t == JANAS_IQ1_S)
+            t == JANAS_IQ3_XXS || t == JANAS_IQ1_S || t == JANAS_IQ3_S)
             for (size_t i = 0; i < bytes; i += bs) {
                 uint16_t d = (uint16_t)(0x2000 + rand() % 0x1000);
                 memcpy(w + i, &d, 2);
             }
-        if (t == JANAS_IQ1_M)
+        if (t == JANAS_IQ2_T || t == JANAS_IQ3_T ||
+            t == JANAS_IQ3_TS) /* d after the rest */
+            for (size_t i = 0; i < bytes; i += bs) {
+                uint16_t d = (uint16_t)(0x2000 + rand() % 0x1000);
+                memcpy(w + i + bs - 4, &d, 2);
+            }
+        if (t == JANAS_IQ1_M || t == JANAS_IQ1_T)
             for (size_t i = 0; i < bytes; i += bs)
                 w[i + bs - 1] = (unsigned char)(0x20 | (w[i + bs - 1] & 0x0f));
 #if defined(__linux__)

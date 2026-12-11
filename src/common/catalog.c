@@ -329,6 +329,31 @@ const struct janas_model_entry janas_catalog[] = {
      .extra_sha =
          "26482635847c0c904568fd7c5a4db78d719562116be3a676a5015f1428bca11c",
      .ram_gb = 16},
+    /* Apache 2.0: unsloth's UD-IQ1_M (experts' gate and up IQ1_M, down
+       IQ2_XXS), two parts, its built-in MTP block Qwen's updated one (part
+       1 of 7 December 2026), converted by gguf2jns on 11 December 2026 */
+    {.name = "qwen4-35b-a3b-iq1m",
+     .what = "Qwen4-35B-A3B, unsloth's UD-IQ1_M, with its MTP block",
+     .repo = "unsloth/Qwen4-35B-A3B-GGUF",
+     .parts = {"UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf",
+               "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf"},
+     .part_sha =
+         {"0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe",
+          "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"},
+     .gguf_gb = 22.35,
+     .out = "qwen4-35b-a3b-unsloth-iq1m.jns",
+     .jns_repo = "prabanta-dev/Qwen4-35B-A3B-UD-IQ1_M-JNS",
+     .jns_gb = 22.36,
+     .flat_sha =
+         "b619e18bb335b476e30e23ce4d56ff981a38917c018a2c72505883c9a8d01ca3",
+     .extra = JANAS_EXTRA_BLOCK,
+     .extra_src = "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf",
+     .extra_src_sha =
+         "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe",
+     .extra_out = "qwen4-35b-a3b-unsloth-iq1m-mtp.jns",
+     .extra_sha =
+         "b4f4b5e833d09b40cd89666e808cdabd474534b0f3dc20af8a52241b481374df",
+     .ram_gb = 16},
     {.name = "qwen3-30b-a3b",
      .what = "Qwen3-30B-A3B, mixture of experts",
      .repo = "Qwen/Qwen3-30B-A3B-GGUF",

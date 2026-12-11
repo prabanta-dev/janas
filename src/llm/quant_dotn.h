@@ -2005,6 +2005,114 @@ DOTN(q6k_gemm)(const void *w, size_t row_bytes, const uint8_t *p1,
  * with its factor (1/4, 1/8) as their products take it. The integer sums
  * are exact, one fma a block (two for Q2_K): the same bits.
  */
+#ifndef IQ1T_OFF_DEFINED
+#define IQ1T_OFF_DEFINED
+#define IQ1T_G(n, k) ((n) >> (k) & 1 ? -9 : -7)
+#define IQ1T_R8(x) x, x, x, x, x, x, x, x
+#define IQ1T_ROW(n)                                                            \
+    {IQ1T_R8(IQ1T_G(n, 0)), IQ1T_R8(IQ1T_G(n, 1)), IQ1T_R8(IQ1T_G(n, 2)),      \
+     IQ1T_R8(IQ1T_G(n, 3))}
+/* -8 + the shift (+1 or -1 where its bit is set) of four sub-groups of
+   eight, for each nibble of neg */
+static const int8_t iq1t_off[16][32] __attribute__((aligned(32))) = {
+    IQ1T_ROW(0),  IQ1T_ROW(1),  IQ1T_ROW(2),  IQ1T_ROW(3),
+    IQ1T_ROW(4),  IQ1T_ROW(5),  IQ1T_ROW(6),  IQ1T_ROW(7),
+    IQ1T_ROW(8),  IQ1T_ROW(9),  IQ1T_ROW(10), IQ1T_ROW(11),
+    IQ1T_ROW(12), IQ1T_ROW(13), IQ1T_ROW(14), IQ1T_ROW(15)};
+#undef IQ1T_ROW
+#undef IQ1T_G
+/* the same plus 9 (2, or 0 where the shift is negative): the weights plus 9,
+   unsigned, for maddubs */
+#define IQ1T_G(n, k) ((n) >> (k) & 1 ? 0 : 2)
+#define IQ1T_ROW(n)                                                            \
+    {IQ1T_R8(IQ1T_G(n, 0)), IQ1T_R8(IQ1T_G(n, 1)), IQ1T_R8(IQ1T_G(n, 2)),      \
+     IQ1T_R8(IQ1T_G(n, 3))}
+static const uint8_t iq1t_offu[16][32] __attribute__((aligned(32))) = {
+    IQ1T_ROW(0),  IQ1T_ROW(1),  IQ1T_ROW(2),  IQ1T_ROW(3),
+    IQ1T_ROW(4),  IQ1T_ROW(5),  IQ1T_ROW(6),  IQ1T_ROW(7),
+    IQ1T_ROW(8),  IQ1T_ROW(9),  IQ1T_ROW(10), IQ1T_ROW(11),
+    IQ1T_ROW(12), IQ1T_ROW(13), IQ1T_ROW(14), IQ1T_ROW(15)};
+#undef IQ1T_ROW
+#undef IQ1T_R8
+#undef IQ1T_G
+/* the block's d as fp16 (IQ1_M's: the top nibbles of its scale words) */
+static inline uint16_t iq1t_d16(const struct janas_block_iq1t *w)
+{
+    uint16_t sc[4];
+    memcpy(sc, w->scales, 8);
+    return (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
+                      ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+}
+#endif
+
+/* IQ3_T: group g's 32 weights, signed, from their nibbles by one shuffle */
+static inline DOTN_TARGET __attribute__((always_inline)) __m256i
+DOTN(iq3t_group)(const struct janas_block_iq3t *w, int g)
+{
+    __m128i v = _mm_loadu_si128((const __m128i *)(w->qs + 16 * g));
+    __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(v, 4), v),
+                                   _mm256_set1_epi8(15));
+    return _mm256_shuffle_epi8(
+        _mm256_setr_epi8(4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36,
+                         -44, -52, -62, 4, 12, 20, 28, 36, 44, 52, 62, -4, -12,
+                         -20, -28, -36, -44, -52, -62),
+        nib);
+}
+
+/* IQ3_TS: the same with IQ3_S's levels 1, 3, ..., 15 */
+static inline DOTN_TARGET __attribute__((always_inline)) __m256i
+DOTN(iq3ts_group)(const struct janas_block_iq3t *w, int g)
+{
+    __m128i v = _mm_loadu_si128((const __m128i *)(w->qs + 16 * g));
+    __m256i nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(v, 4), v),
+                                   _mm256_set1_epi8(15));
+    return _mm256_shuffle_epi8(_mm256_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1,
+                                                -3, -5, -7, -9, -11, -13, -15,
+                                                1, 3, 5, 7, 9, 11, 13, 15, -1,
+                                                -3, -5, -7, -9, -11, -13, -15),
+                               nib);
+}
+
+/* IQ2_T: a block's sixteen 2 s + 1, group k of 16 weights in 16-bit lane
+   k */
+static inline DOTN_TARGET __attribute__((always_inline)) __m256i
+DOTN(iq2t_scales)(const struct janas_block_iq2t *w)
+{
+    __m128i v = _mm_loadl_epi64((const __m128i *)w->sc);
+    __m128i n = _mm_unpacklo_epi8(
+        _mm_and_si128(v, _mm_set1_epi8(15)),
+        _mm_and_si128(_mm_srli_epi16(v, 4), _mm_set1_epi8(15)));
+    __m256i s = _mm256_cvtepu8_epi16(n);
+    return _mm256_or_si256(_mm256_slli_epi16(s, 1), _mm256_set1_epi16(1));
+}
+
+/* IQ2_T: weights 32 g to 32 g + 31's magnitudes (unsigned bytes) from the
+   half's codes q, and their signs as bytes of -1 (negative) or 1 */
+static inline DOTN_TARGET __attribute__((always_inline)) __m256i
+DOTN(iq2t_mag)(__m256i q, int g)
+{
+    __m256i c = _mm256_and_si256(_mm256_srli_epi16(q, 2 * (g % 4)),
+                                 _mm256_set1_epi8(3));
+    return _mm256_shuffle_epi8(
+        _mm256_setr_epi8(8, 25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8,
+                         25, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        c);
+}
+
+static inline DOTN_TARGET __attribute__((always_inline)) __m256i
+DOTN(iq2t_sign)(const struct janas_block_iq2t *w, int g)
+{
+    uint32_t sb;
+    memcpy(&sb, w->sg + 4 * g, 4);
+    const __m256i bit = _mm256_set1_epi64x((long long)0x8040201008040201ull);
+    __m256i m = _mm256_shuffle_epi8(
+        _mm256_set1_epi32((int)sb),
+        _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2,
+                         2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
+    m = _mm256_cmpeq_epi8(_mm256_and_si256(m, bit), bit);
+    return _mm256_or_si256(m, _mm256_set1_epi8(1));
+}
+
 static inline DOTN_TARGET __attribute__((always_inline)) size_t
 DOTN(iqkg_size)(const int TY)
 {
@@ -2012,6 +2120,10 @@ DOTN(iqkg_size)(const int TY)
            : TY == JANAS_IQ3_XXS ? sizeof(struct janas_block_iq3xxs)
            : TY == JANAS_IQ1_S   ? sizeof(struct janas_block_iq1s)
            : TY == JANAS_IQ1_M   ? sizeof(struct janas_block_iq1m)
+           : TY == JANAS_IQ1_T   ? sizeof(struct janas_block_iq1t)
+           : TY == JANAS_IQ2_T   ? sizeof(struct janas_block_iq2t)
+           : TY == JANAS_IQ3_T   ? sizeof(struct janas_block_iq3t)
+           : TY == JANAS_IQ3_TS  ? sizeof(struct janas_block_iq3t)
            : TY == JANAS_Q2_K    ? sizeof(struct janas_block_q2k)
                                  : iq2_size(TY);
 }
@@ -2057,6 +2169,36 @@ DOTN(iqkg_group)(const int TY, const uint8_t *blk, int g, int8_t *s)
                                    (long long)iq_sign64[aux >> 7 & 127],
                                    (long long)iq_sign64[aux >> 14 & 127],
                                    (long long)iq_sign64[aux >> 21 & 127]));
+    }
+    if (TY == JANAS_IQ3_T || TY == JANAS_IQ3_TS) {
+        const struct janas_block_iq3t *w = (const void *)blk;
+        s[2 * g] = s[2 * g + 1] =
+            (int8_t)(2 * (w->sc[g / 2] >> (g % 2 ? 4 : 0) & 15) + 1);
+        return TY == JANAS_IQ3_T ? DOTN(iq3t_group)(w, g)
+                                 : DOTN(iq3ts_group)(w, g);
+    }
+    if (TY == JANAS_IQ2_T) {
+        const struct janas_block_iq2t *w = (const void *)blk;
+        __m256i q = _mm256_loadu_si256((const __m256i *)(w->qs + 32 * (g / 4)));
+        int k = 2 * g;
+        s[k] = (int8_t)(2 * (w->sc[k / 2] & 15) + 1);
+        s[k + 1] = (int8_t)(2 * (w->sc[k / 2] >> 4) + 1);
+        return _mm256_sign_epi8(DOTN(iq2t_mag)(q, g), DOTN(iq2t_sign)(w, g));
+    }
+    if (TY == JANAS_IQ1_T) {
+        const struct janas_block_iq1t *w = (const void *)blk;
+        __m256i q = _mm256_loadu_si256((const __m256i *)(w->qs + 32 * (g / 4)));
+        __m256i c = _mm256_and_si256(_mm256_srli_epi16(q, 2 * (g % 4)),
+                                     _mm256_set1_epi8(3));
+        uint16_t sc;
+        memcpy(&sc, w->scales + 2 * (g / 2), 2);
+        int b = sc >> (6 * (g % 2));
+        s[2 * g] = (int8_t)(2 * (b & 7) + 1);
+        s[2 * g + 1] = (int8_t)(2 * (b >> 3 & 7) + 1);
+        return _mm256_add_epi8(
+            _mm256_slli_epi16(c, 3),
+            _mm256_load_si256(
+                (const __m256i *)iq1t_off[w->neg >> (4 * g) & 15]));
     }
     uint64_t gr[4], sm[4];
     int sl[4];
@@ -2107,10 +2249,18 @@ DOTN(iqkg_d)(const int TY, const uint8_t *blk)
     uint16_t h;
     if (TY == JANAS_IQ1_M)
         h = iq1m_d16((const void *)blk);
+    else if (TY == JANAS_IQ1_T)
+        h = iq1t_d16((const void *)blk);
+    else if (TY == JANAS_IQ2_T)
+        memcpy(&h, blk + offsetof(struct janas_block_iq2t, d), 2);
+    else if (TY == JANAS_IQ3_T || TY == JANAS_IQ3_TS)
+        memcpy(&h, blk + offsetof(struct janas_block_iq3t, d), 2);
     else
         memcpy(&h, blk, 2);
     float d = _cvtsh_ss(h);
-    return TY == JANAS_IQ3_S ? d : TY == JANAS_IQ3_XXS ? d * 0.25f : d * 0.125f;
+    return TY == JANAS_IQ3_S || TY == JANAS_IQ3_TS    ? d
+           : TY == JANAS_IQ3_XXS || TY == JANAS_IQ3_T ? d * 0.25f
+                                                      : d * 0.125f;
 }
 
 /* blocks [b0, b0 + n) of rows w[0..7] of an IQ type or Q2_K into bk */
@@ -2225,6 +2375,10 @@ static DOTN_TARGET int DOTN(iqk_gemm)(int type, const void *w, size_t row_bytes,
         IQKG(JANAS_IQ2_S)
         IQKG(JANAS_IQ1_S)
         IQKG(JANAS_IQ1_M)
+        IQKG(JANAS_IQ1_T)
+        IQKG(JANAS_IQ2_T)
+        IQKG(JANAS_IQ3_T)
+        IQKG(JANAS_IQ3_TS)
 #undef IQKG
     }
     return 0;
@@ -5748,6 +5902,318 @@ static DOTN_TARGET float DOTN(iq1s_dot)(const struct janas_block_iq1s *w,
     return r;
 }
 
+/* IQ1_T (quant_iq1t.c): IQ1_M's weights without the grid. Weights 32 g to
+   32 g + 31 as signed bytes: their two-bit codes (level + 1) unpacked as
+   Q2_K's, times 8, plus -7 or -9 by each sub-group's shift (8 level +
+   shift, IQ1_M's own), the half's 2 s + 1 into s0 and s1 */
+
+/* An IQ1_T block's sixteen 2 s + 1, scale k of weights 16 k to 16 k + 15
+   in 16-bit lane k: each scale word's four 3-bit fields brought to the top
+   of a lane by a multiply, then down */
+static inline DOTN_TARGET __attribute__((always_inline)) __m256i
+DOTN(iq1t_scales)(const struct janas_block_iq1t *w)
+{
+    uint64_t s64;
+    memcpy(&s64, w->scales, 8);
+    __m256i q = _mm256_shuffle_epi8(
+        _mm256_set1_epi64x((long long)s64),
+        _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 4, 5,
+                         4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7));
+    q = _mm256_srli_epi16(
+        _mm256_mullo_epi16(q, _mm256_setr_epi16(8192, 1024, 128, 16, 8192, 1024,
+                                                128, 16, 8192, 1024, 128, 16,
+                                                8192, 1024, 128, 16)),
+        13);
+    return _mm256_or_si256(_mm256_slli_epi16(q, 1), _mm256_set1_epi16(1));
+}
+
+/*
+ * IQ1_T against nv vectors: each weight 8 c + 1 or 8 c - 1 with c its code
+ * less one, so 8 c + 2 or 8 c, c its code, plus 9 is unsigned (0-18): one
+ * maddubs against the activations, the scales' madd, and per block the
+ * nine times the scales against the activations' sums of 16 (bsums) taken
+ * off - the same integer sum as IQ1_M's, so the same bits.
+ */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(iq1t_dotn_body)(const struct janas_block_iq1t *w,
+                     const struct janas_block_q8k *x, size_t xs, size_t nb,
+                     float *out, const int nv)
+{
+    float acc[8] = {0};
+    const __m256i three = _mm256_set1_epi8(3);
+    for (size_t b = 0; b < nb; b++) {
+        if (nv <= 2)
+            DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
+        const __m256i q0 = _mm256_loadu_si256((const __m256i *)w[b].qs),
+                      q1 = _mm256_loadu_si256((const __m256i *)(w[b].qs + 32));
+        const __m256i s16 = DOTN(iq1t_scales)(&w[b]);
+        /* scales 2 g and 2 g + 1 in the low and high lanes, as int16 */
+        const __m256i slo = _mm256_permute2x128_si256(s16, s16, 0x00),
+                      shi = _mm256_permute2x128_si256(s16, s16, 0x11);
+        const uint32_t neg = w[b].neg;
+        __m256i sum[8];
+        _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++)
+        {
+            /* 9 sum of each scale times its activations, taken off */
+            const struct janas_block_q8k *xb = x + (size_t)v * xs + b;
+            __m256i bs = _mm256_madd_epi16(
+                s16, _mm256_loadu_si256((const __m256i *)xb->bsums));
+            sum[v] = _mm256_sub_epi32(
+                _mm256_setzero_si256(),
+                _mm256_add_epi32(_mm256_slli_epi32(bs, 3), bs));
+        }
+        _Pragma("GCC unroll 8") for (int g = 0; g < 8; g++)
+        {
+            __m256i c = _mm256_and_si256(
+                _mm256_srli_epi16(g < 4 ? q0 : q1, 2 * (g % 4)), three);
+            __m256i u = _mm256_add_epi8(
+                _mm256_slli_epi16(c, 3),
+                _mm256_load_si256(
+                    (const __m256i *)iq1t_offu[neg >> (4 * g) & 15]));
+            const int k = 2 * (g % 4);
+            __m256i sc = _mm256_shuffle_epi8(
+                g < 4 ? slo : shi,
+                _mm256_setr_epi8(
+                    2 * k, 2 * k + 1, 2 * k, 2 * k + 1, 2 * k, 2 * k + 1, 2 * k,
+                    2 * k + 1, 2 * k, 2 * k + 1, 2 * k, 2 * k + 1, 2 * k,
+                    2 * k + 1, 2 * k, 2 * k + 1, 2 * k + 2, 2 * k + 3,
+                    2 * k + 2, 2 * k + 3, 2 * k + 2, 2 * k + 3, 2 * k + 2,
+                    2 * k + 3, 2 * k + 2, 2 * k + 3, 2 * k + 2, 2 * k + 3,
+                    2 * k + 2, 2 * k + 3, 2 * k + 2, 2 * k + 3));
+            _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++)
+            {
+                __m256i a = _mm256_loadu_si256(
+                    (const __m256i *)(x[(size_t)v * xs + b].qs + 32 * g));
+                sum[v] = DOTN_ACC(sum[v], _mm256_maddubs_epi16(u, a), sc);
+            }
+        }
+        float d = _cvtsh_ss(iq1t_d16(&w[b])) * 0.125f;
+        _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) acc[v] =
+            fmaf(d * x[(size_t)v * xs + b].d, (float)DOTN(hsum_epi32)(sum[v]),
+                 acc[v]);
+    }
+    _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) out[v] = acc[v];
+}
+
+static DOTN_TARGET void DOTN(iq1t_dotn)(const struct janas_block_iq1t *w,
+                                        const struct janas_block_q8k *x,
+                                        size_t xs, int nv, size_t nb,
+                                        float *out)
+{
+    switch (nv) {
+    case 8:
+        DOTN(iq1t_dotn_body)(w, x, xs, nb, out, 8);
+        break;
+    case 7:
+        DOTN(iq1t_dotn_body)(w, x, xs, nb, out, 7);
+        break;
+    case 6:
+        DOTN(iq1t_dotn_body)(w, x, xs, nb, out, 6);
+        break;
+    case 5:
+        DOTN(iq1t_dotn_body)(w, x, xs, nb, out, 5);
+        break;
+    case 4:
+        DOTN(iq1t_dotn_body)(w, x, xs, nb, out, 4);
+        break;
+    case 3:
+        DOTN(iq1t_dotn_body)(w, x, xs, nb, out, 3);
+        break;
+    case 2:
+        DOTN(iq1t_dotn_body)(w, x, xs, nb, out, 2);
+        break;
+    default:
+        DOTN(iq1t_dotn_body)(w, x, xs, nb, out, 1);
+    }
+}
+
+/*
+ * IQ2_T against nv vectors: each group of 32 weights' magnitudes from
+ * their codes by one shuffle, the activations signed by the weights' signs,
+ * one maddubs and the scales' madd - the IQ2 type's integer sum, so the same
+ * bits.
+ */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(iq2t_dotn_body)(const struct janas_block_iq2t *w,
+                     const struct janas_block_q8k *x, size_t xs, size_t nb,
+                     float *out, const int nv)
+{
+    float acc[8] = {0};
+    for (size_t b = 0; b < nb; b++) {
+        if (nv <= 2)
+            DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
+        const __m256i q0 = _mm256_loadu_si256((const __m256i *)w[b].qs),
+                      q1 = _mm256_loadu_si256((const __m256i *)(w[b].qs + 32));
+        const __m256i s16 = DOTN(iq2t_scales)(&w[b]);
+        const __m256i slo = _mm256_permute2x128_si256(s16, s16, 0x00),
+                      shi = _mm256_permute2x128_si256(s16, s16, 0x11);
+        __m256i sum[8];
+        _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) sum[v] =
+            _mm256_setzero_si256();
+        _Pragma("GCC unroll 8") for (int g = 0; g < 8; g++)
+        {
+            __m256i mag = DOTN(iq2t_mag)(g < 4 ? q0 : q1, g);
+            __m256i sg = DOTN(iq2t_sign)(&w[b], g);
+            const int k = 2 * (g % 4);
+            __m256i sc = _mm256_shuffle_epi8(
+                g < 4 ? slo : shi,
+                _mm256_setr_epi8(
+                    2 * k, 2 * k + 1, 2 * k, 2 * k + 1, 2 * k, 2 * k + 1, 2 * k,
+                    2 * k + 1, 2 * k, 2 * k + 1, 2 * k, 2 * k + 1, 2 * k,
+                    2 * k + 1, 2 * k, 2 * k + 1, 2 * k + 2, 2 * k + 3,
+                    2 * k + 2, 2 * k + 3, 2 * k + 2, 2 * k + 3, 2 * k + 2,
+                    2 * k + 3, 2 * k + 2, 2 * k + 3, 2 * k + 2, 2 * k + 3,
+                    2 * k + 2, 2 * k + 3, 2 * k + 2, 2 * k + 3));
+            _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++)
+            {
+                __m256i a = _mm256_loadu_si256(
+                    (const __m256i *)(x[(size_t)v * xs + b].qs + 32 * g));
+                sum[v] = DOTN_ACC(
+                    sum[v], _mm256_maddubs_epi16(mag, _mm256_sign_epi8(a, sg)),
+                    sc);
+            }
+        }
+        float d = _cvtsh_ss(w[b].d) * 0.125f;
+        _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) acc[v] =
+            fmaf(d * x[(size_t)v * xs + b].d, (float)DOTN(hsum_epi32)(sum[v]),
+                 acc[v]);
+    }
+    _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) out[v] = acc[v];
+}
+
+static DOTN_TARGET void DOTN(iq2t_dotn)(const struct janas_block_iq2t *w,
+                                        const struct janas_block_q8k *x,
+                                        size_t xs, int nv, size_t nb,
+                                        float *out)
+{
+    switch (nv) {
+    case 8:
+        DOTN(iq2t_dotn_body)(w, x, xs, nb, out, 8);
+        break;
+    case 7:
+        DOTN(iq2t_dotn_body)(w, x, xs, nb, out, 7);
+        break;
+    case 6:
+        DOTN(iq2t_dotn_body)(w, x, xs, nb, out, 6);
+        break;
+    case 5:
+        DOTN(iq2t_dotn_body)(w, x, xs, nb, out, 5);
+        break;
+    case 4:
+        DOTN(iq2t_dotn_body)(w, x, xs, nb, out, 4);
+        break;
+    case 3:
+        DOTN(iq2t_dotn_body)(w, x, xs, nb, out, 3);
+        break;
+    case 2:
+        DOTN(iq2t_dotn_body)(w, x, xs, nb, out, 2);
+        break;
+    default:
+        DOTN(iq2t_dotn_body)(w, x, xs, nb, out, 1);
+    }
+}
+
+static DOTN_TARGET float DOTN(iq2t_dot)(const struct janas_block_iq2t *w,
+                                        const struct janas_block_q8k *x,
+                                        size_t nb)
+{
+    float r;
+    DOTN(iq2t_dotn_body)(w, x, 0, nb, &r, 1);
+    return r;
+}
+
+/* IQ3_T against nv vectors: a group's 32 signed weights by one shuffle,
+   their magnitudes against the activations signed as they are, one maddubs
+   and the group's scale - IQ3_XXS's integer sum, so the same bits */
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(iq3t_dotn_body)(const struct janas_block_iq3t *w,
+                     const struct janas_block_q8k *x, size_t xs, size_t nb,
+                     float *out, const int nv, const int S)
+{
+    float acc[8] = {0};
+    for (size_t b = 0; b < nb; b++) {
+        if (nv <= 2)
+            DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
+        __m256i sum[8];
+        _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) sum[v] =
+            _mm256_setzero_si256();
+        _Pragma("GCC unroll 8") for (int g = 0; g < 8; g++)
+        {
+            __m256i wv =
+                S ? DOTN(iq3ts_group)(&w[b], g) : DOTN(iq3t_group)(&w[b], g);
+            __m256i al = _mm256_abs_epi8(wv);
+            __m256i sc = _mm256_set1_epi16(
+                (short)(2 * (w[b].sc[g / 2] >> (g % 2 ? 4 : 0) & 15) + 1));
+            _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++)
+            {
+                __m256i a = _mm256_loadu_si256(
+                    (const __m256i *)(x[(size_t)v * xs + b].qs + 32 * g));
+                sum[v] = DOTN_ACC(
+                    sum[v], _mm256_maddubs_epi16(al, _mm256_sign_epi8(a, wv)),
+                    sc);
+            }
+        }
+        float d = S ? _cvtsh_ss(w[b].d) : _cvtsh_ss(w[b].d) * 0.25f;
+        _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) acc[v] =
+            fmaf(d * x[(size_t)v * xs + b].d, (float)DOTN(hsum_epi32)(sum[v]),
+                 acc[v]);
+    }
+    _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) out[v] = acc[v];
+}
+
+#define IQ3T_DOTN(name, S)                                                     \
+    static DOTN_TARGET void DOTN(name##_dotn)(                                 \
+        const struct janas_block_iq3t *w, const struct janas_block_q8k *x,     \
+        size_t xs, int nv, size_t nb, float *out)                              \
+    {                                                                          \
+        switch (nv) {                                                          \
+        case 8:                                                                \
+            DOTN(iq3t_dotn_body)(w, x, xs, nb, out, 8, S);                     \
+            break;                                                             \
+        case 7:                                                                \
+            DOTN(iq3t_dotn_body)(w, x, xs, nb, out, 7, S);                     \
+            break;                                                             \
+        case 6:                                                                \
+            DOTN(iq3t_dotn_body)(w, x, xs, nb, out, 6, S);                     \
+            break;                                                             \
+        case 5:                                                                \
+            DOTN(iq3t_dotn_body)(w, x, xs, nb, out, 5, S);                     \
+            break;                                                             \
+        case 4:                                                                \
+            DOTN(iq3t_dotn_body)(w, x, xs, nb, out, 4, S);                     \
+            break;                                                             \
+        case 3:                                                                \
+            DOTN(iq3t_dotn_body)(w, x, xs, nb, out, 3, S);                     \
+            break;                                                             \
+        case 2:                                                                \
+            DOTN(iq3t_dotn_body)(w, x, xs, nb, out, 2, S);                     \
+            break;                                                             \
+        default:                                                               \
+            DOTN(iq3t_dotn_body)(w, x, xs, nb, out, 1, S);                     \
+        }                                                                      \
+    }                                                                          \
+    static DOTN_TARGET float DOTN(name##_dot)(                                 \
+        const struct janas_block_iq3t *w, const struct janas_block_q8k *x,     \
+        size_t nb)                                                             \
+    {                                                                          \
+        float r;                                                               \
+        DOTN(iq3t_dotn_body)(w, x, 0, nb, &r, 1, S);                           \
+        return r;                                                              \
+    }
+/* IQ3_T (IQ3_XXS's magnitudes, d / 4) and IQ3_TS (IQ3_S's, d) */
+IQ3T_DOTN(iq3t, 0)
+IQ3T_DOTN(iq3ts, 1)
+#undef IQ3T_DOTN
+
+static DOTN_TARGET float DOTN(iq1t_dot)(const struct janas_block_iq1t *w,
+                                        const struct janas_block_q8k *x,
+                                        size_t nb)
+{
+    float r;
+    DOTN(iq1t_dotn_body)(w, x, 0, nb, &r, 1);
+    return r;
+}
+
 /* Q2_K: each half of the block's 32 bytes shifted by 0, 2, 4, 6 gives its
    weights in order, 32 at a time; the sixteen scales against the exact
    sums of each group of 16, the mins against the activations' sums, then
@@ -6013,6 +6479,10 @@ DOTN_ROWS(q5_0, struct janas_block_q5_0)
 DOTN_ROWS(iq3xxs, struct janas_block_iq3xxs)
 DOTN_ROWS(iq1m, struct janas_block_iq1m)
 DOTN_ROWS(iq1s, struct janas_block_iq1s)
+DOTN_ROWS(iq1t, struct janas_block_iq1t)
+DOTN_ROWS(iq2t, struct janas_block_iq2t)
+DOTN_ROWS(iq3t, struct janas_block_iq3t)
+DOTN_ROWS(iq3ts, struct janas_block_iq3t)
 DOTN_ROWS(q2k, struct janas_block_q2k)
 DOTN_ROWS(q3k, struct janas_block_q3k)
 DOTN_ROWS(iq3s, struct janas_block_iq3s)

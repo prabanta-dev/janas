@@ -2519,6 +2519,260 @@ static void test_dot_iq1m(void)
     free(w2);
 }
 
+/*
+ * IQ1_T: IQ1_M made over (quant_iq1t.c) gives the same floats and, through
+ * every path - one row, rows, 1 to 300 vectors (the prompt's tiles among
+ * them) - the same products as IQ1_M, to the bit.
+ */
+static void test_dot_iq1t(void)
+{
+    enum { ROWS = 27, NB = 8, N = NB * JANAS_QK, NV = 300 };
+    size_t rbm = NB * sizeof(struct janas_block_iq1m),
+           rbt = NB * sizeof(struct janas_block_iq1t);
+    struct janas_block_iq1m *wm = malloc(ROWS * rbm);
+    struct janas_block_iq1t *wt = malloc(ROWS * rbt);
+    struct janas_block_q8k *x = malloc(NV * NB * sizeof(*x));
+    float *xf = malloc(N * sizeof(float)), *f1 = malloc(N * sizeof(float)),
+          *f2 = malloc(N * sizeof(float));
+    float *o1 = malloc(ROWS * NV * sizeof(float)),
+          *o2 = malloc(ROWS * NV * sizeof(float));
+    unsigned char *p = (unsigned char *)wm;
+    for (size_t i = 0; i < ROWS * rbm; i++)
+        p[i] = (unsigned char)rnd();
+    for (int b = 0; b < ROWS * NB; b++) {
+        uint16_t d = janas_fp32_to_fp16(rndf(-0.01f, 0.01f)), sc[4];
+        memcpy(sc, wm[b].scales, 8);
+        for (int k = 0; k < 4; k++)
+            sc[k] = (uint16_t)((sc[k] & 0x0fff) | ((d >> 4 * k & 15) << 12));
+        memcpy(wm[b].scales, sc, 8);
+    }
+    janas_iq1m_to_iq1t(wm, wt, ROWS * NB);
+    for (int r = 0; r < ROWS; r++) {
+        janas_dequantize(JANAS_IQ1_M, wm + r * NB, f1, N);
+        janas_dequantize(JANAS_IQ1_T, wt + r * NB, f2, N);
+        CHECK(memcmp(f1, f2, N * sizeof(float)) == 0, "iq1t row %d floats", r);
+    }
+    for (int v = 0; v < NV; v++) {
+        for (int i = 0; i < N; i++)
+            xf[i] = rndf(-1.0f, 1.0f);
+        janas_q8k_quantize(xf, x + v * NB, N);
+    }
+    for (int r = 0; r < ROWS; r++) {
+        float m = janas_dot(JANAS_IQ1_M, wm + r * NB, x, NB);
+        CHECK(janas_iq1t_dot_ref(wt + r * NB, x, NB) == m, "iq1t ref row %d",
+              r);
+        CHECK(janas_dot(JANAS_IQ1_T, wt + r * NB, x, NB) == m,
+              "iq1t fast row %d", r);
+    }
+    janas_dot_rows(JANAS_IQ1_M, wm, rbm, x, NB, ROWS, o1);
+    janas_dot_rows(JANAS_IQ1_T, wt, rbt, x, NB, ROWS, o2);
+    CHECK(memcmp(o1, o2, ROWS * sizeof(float)) == 0, "iq1t rows");
+    for (int nv = 1; nv <= NV; nv = nv < 9     ? nv + 1
+                                    : nv < 65  ? nv + 8
+                                    : nv == 65 ? NV
+                                               : NV + 1) {
+        janas_dot_multi_rows(JANAS_IQ1_M, wm, rbm, x, NB, (size_t)nv, NB, ROWS,
+                             o1, ROWS);
+        janas_dot_multi_rows(JANAS_IQ1_T, wt, rbt, x, NB, (size_t)nv, NB, ROWS,
+                             o2, ROWS);
+        CHECK(memcmp(o1, o2, (size_t)nv * ROWS * sizeof(float)) == 0,
+              "iq1t multi rows nv %d", nv);
+    }
+    free(wm);
+    free(wt);
+    free(x);
+    free(xf);
+    free(f1);
+    free(f2);
+    free(o1);
+    free(o2);
+}
+
+/*
+ * IQ2_T: IQ2_XXS, IQ2_XS and IQ2_S made over (quant_iq2t.c) give the same
+ * floats and, through every path, the same products as the type they came
+ * from, to the bit.
+ */
+static void test_dot_iq2t(void)
+{
+    enum { ROWS = 27, NB = 8, N = NB * JANAS_QK, NV = 300 };
+    static const int types[] = {JANAS_IQ2_XXS, JANAS_IQ2_XS, JANAS_IQ2_S};
+    size_t rbt = NB * sizeof(struct janas_block_iq2t);
+    struct janas_block_iq2t *wt = malloc(ROWS * rbt);
+    struct janas_block_q8k *x = malloc(NV * NB * sizeof(*x));
+    float *xf = malloc(N * sizeof(float)), *f1 = malloc(N * sizeof(float)),
+          *f2 = malloc(N * sizeof(float));
+    float *o1 = malloc(ROWS * NV * sizeof(float)),
+          *o2 = malloc(ROWS * NV * sizeof(float));
+    for (int v = 0; v < NV; v++) {
+        for (int i = 0; i < N; i++)
+            xf[i] = rndf(-1.0f, 1.0f);
+        janas_q8k_quantize(xf, x + v * NB, N);
+    }
+    for (unsigned ti = 0; ti < sizeof(types) / sizeof(*types); ti++) {
+        int t = types[ti];
+        size_t bs = janas_qtype_block_size(t), rbm = NB * bs;
+        unsigned char *wm = malloc(ROWS * rbm);
+        for (size_t i = 0; i < ROWS * rbm; i++)
+            wm[i] = (unsigned char)rnd();
+        for (int b = 0; b < ROWS * NB; b++) {
+            uint16_t d = janas_fp32_to_fp16(rndf(-0.01f, 0.01f));
+            memcpy(wm + (size_t)b * bs, &d, 2);
+        }
+        janas_iq2_to_iq2t(t, wm, wt, ROWS * NB);
+        for (int r = 0; r < ROWS; r++) {
+            janas_dequantize(t, wm + r * rbm, f1, N);
+            janas_dequantize(JANAS_IQ2_T, wt + r * NB, f2, N);
+            CHECK(memcmp(f1, f2, N * sizeof(float)) == 0,
+                  "iq2t from %d row %d floats", t, r);
+            float m = janas_dot(t, wm + r * rbm, x, NB);
+            CHECK(janas_iq2t_dot_ref(wt + r * NB, x, NB) == m,
+                  "iq2t from %d ref row %d", t, r);
+            CHECK(janas_dot(JANAS_IQ2_T, wt + r * NB, x, NB) == m,
+                  "iq2t from %d fast row %d", t, r);
+        }
+        janas_dot_rows(t, wm, rbm, x, NB, ROWS, o1);
+        janas_dot_rows(JANAS_IQ2_T, wt, rbt, x, NB, ROWS, o2);
+        CHECK(memcmp(o1, o2, ROWS * sizeof(float)) == 0, "iq2t from %d rows",
+              t);
+        for (int nv = 1; nv <= NV; nv = nv < 9     ? nv + 1
+                                        : nv < 65  ? nv + 8
+                                        : nv == 65 ? NV
+                                                   : NV + 1) {
+            janas_dot_multi_rows(t, wm, rbm, x, NB, (size_t)nv, NB, ROWS, o1,
+                                 ROWS);
+            janas_dot_multi_rows(JANAS_IQ2_T, wt, rbt, x, NB, (size_t)nv, NB,
+                                 ROWS, o2, ROWS);
+            CHECK(memcmp(o1, o2, (size_t)nv * ROWS * sizeof(float)) == 0,
+                  "iq2t from %d multi rows nv %d", t, nv);
+        }
+        free(wm);
+    }
+    free(wt);
+    free(x);
+    free(xf);
+    free(f1);
+    free(f2);
+    free(o1);
+    free(o2);
+}
+
+/* IQ3_T: IQ3_XXS made over (quant_iq3t.c), the same floats and products */
+static void test_dot_iq3t(void)
+{
+    enum { ROWS = 27, NB = 8, N = NB * JANAS_QK, NV = 300 };
+    size_t rbm = NB * sizeof(struct janas_block_iq3xxs),
+           rbt = NB * sizeof(struct janas_block_iq3t);
+    struct janas_block_iq3xxs *wm = malloc(ROWS * rbm);
+    struct janas_block_iq3t *wt = malloc(ROWS * rbt);
+    struct janas_block_q8k *x = malloc(NV * NB * sizeof(*x));
+    float *xf = malloc(N * sizeof(float)), *f1 = malloc(N * sizeof(float)),
+          *f2 = malloc(N * sizeof(float));
+    float *o1 = malloc(ROWS * NV * sizeof(float)),
+          *o2 = malloc(ROWS * NV * sizeof(float));
+    unsigned char *p = (unsigned char *)wm;
+    for (size_t i = 0; i < ROWS * rbm; i++)
+        p[i] = (unsigned char)rnd();
+    for (int b = 0; b < ROWS * NB; b++)
+        wm[b].d = janas_fp32_to_fp16(rndf(-0.01f, 0.01f));
+    janas_iq3xxs_to_iq3t(wm, wt, ROWS * NB);
+    for (int v = 0; v < NV; v++) {
+        for (int i = 0; i < N; i++)
+            xf[i] = rndf(-1.0f, 1.0f);
+        janas_q8k_quantize(xf, x + v * NB, N);
+    }
+    for (int r = 0; r < ROWS; r++) {
+        janas_dequantize(JANAS_IQ3_XXS, wm + r * NB, f1, N);
+        janas_dequantize(JANAS_IQ3_T, wt + r * NB, f2, N);
+        CHECK(memcmp(f1, f2, N * sizeof(float)) == 0, "iq3t row %d floats", r);
+        float m = janas_dot(JANAS_IQ3_XXS, wm + r * NB, x, NB);
+        CHECK(janas_iq3t_dot_ref(wt + r * NB, x, NB) == m, "iq3t ref row %d",
+              r);
+        CHECK(janas_dot(JANAS_IQ3_T, wt + r * NB, x, NB) == m,
+              "iq3t fast row %d", r);
+    }
+    janas_dot_rows(JANAS_IQ3_XXS, wm, rbm, x, NB, ROWS, o1);
+    janas_dot_rows(JANAS_IQ3_T, wt, rbt, x, NB, ROWS, o2);
+    CHECK(memcmp(o1, o2, ROWS * sizeof(float)) == 0, "iq3t rows");
+    for (int nv = 1; nv <= NV; nv = nv < 9     ? nv + 1
+                                    : nv < 65  ? nv + 8
+                                    : nv == 65 ? NV
+                                               : NV + 1) {
+        janas_dot_multi_rows(JANAS_IQ3_XXS, wm, rbm, x, NB, (size_t)nv, NB,
+                             ROWS, o1, ROWS);
+        janas_dot_multi_rows(JANAS_IQ3_T, wt, rbt, x, NB, (size_t)nv, NB, ROWS,
+                             o2, ROWS);
+        CHECK(memcmp(o1, o2, (size_t)nv * ROWS * sizeof(float)) == 0,
+              "iq3t multi rows nv %d", nv);
+    }
+    free(wm);
+    free(wt);
+    free(x);
+    free(xf);
+    free(f1);
+    free(f2);
+    free(o1);
+    free(o2);
+}
+
+/* IQ3_TS: IQ3_S made over (quant_iq3t.c), the same floats and products */
+static void test_dot_iq3ts(void)
+{
+    enum { ROWS = 27, NB = 8, N = NB * JANAS_QK, NV = 300 };
+    size_t rbm = NB * sizeof(struct janas_block_iq3s),
+           rbt = NB * sizeof(struct janas_block_iq3t);
+    struct janas_block_iq3s *wm = malloc(ROWS * rbm);
+    struct janas_block_iq3t *wt = malloc(ROWS * rbt);
+    struct janas_block_q8k *x = malloc(NV * NB * sizeof(*x));
+    float *xf = malloc(N * sizeof(float)), *f1 = malloc(N * sizeof(float)),
+          *f2 = malloc(N * sizeof(float));
+    float *o1 = malloc(ROWS * NV * sizeof(float)),
+          *o2 = malloc(ROWS * NV * sizeof(float));
+    unsigned char *p = (unsigned char *)wm;
+    for (size_t i = 0; i < ROWS * rbm; i++)
+        p[i] = (unsigned char)rnd();
+    for (int b = 0; b < ROWS * NB; b++)
+        wm[b].d = janas_fp32_to_fp16(rndf(-0.01f, 0.01f));
+    janas_iq3s_to_iq3ts(wm, wt, ROWS * NB);
+    for (int v = 0; v < NV; v++) {
+        for (int i = 0; i < N; i++)
+            xf[i] = rndf(-1.0f, 1.0f);
+        janas_q8k_quantize(xf, x + v * NB, N);
+    }
+    for (int r = 0; r < ROWS; r++) {
+        janas_dequantize(JANAS_IQ3_S, wm + r * NB, f1, N);
+        janas_dequantize(JANAS_IQ3_TS, wt + r * NB, f2, N);
+        CHECK(memcmp(f1, f2, N * sizeof(float)) == 0, "iq3ts row %d floats", r);
+        float m = janas_dot(JANAS_IQ3_S, wm + r * NB, x, NB);
+        CHECK(janas_iq3ts_dot_ref(wt + r * NB, x, NB) == m, "iq3ts ref row %d",
+              r);
+        CHECK(janas_dot(JANAS_IQ3_TS, wt + r * NB, x, NB) == m,
+              "iq3ts fast row %d", r);
+    }
+    janas_dot_rows(JANAS_IQ3_S, wm, rbm, x, NB, ROWS, o1);
+    janas_dot_rows(JANAS_IQ3_TS, wt, rbt, x, NB, ROWS, o2);
+    CHECK(memcmp(o1, o2, ROWS * sizeof(float)) == 0, "iq3ts rows");
+    for (int nv = 1; nv <= NV; nv = nv < 9     ? nv + 1
+                                    : nv < 65  ? nv + 8
+                                    : nv == 65 ? NV
+                                               : NV + 1) {
+        janas_dot_multi_rows(JANAS_IQ3_S, wm, rbm, x, NB, (size_t)nv, NB, ROWS,
+                             o1, ROWS);
+        janas_dot_multi_rows(JANAS_IQ3_TS, wt, rbt, x, NB, (size_t)nv, NB, ROWS,
+                             o2, ROWS);
+        CHECK(memcmp(o1, o2, (size_t)nv * ROWS * sizeof(float)) == 0,
+              "iq3ts multi rows nv %d", nv);
+    }
+    free(wm);
+    free(wt);
+    free(x);
+    free(xf);
+    free(f1);
+    free(f2);
+    free(o1);
+    free(o2);
+}
+
 static void test_dot_iq1s(void)
 {
     enum { NB = 8, N = NB * JANAS_QK, NV = 17 };
@@ -2649,6 +2903,10 @@ int main(void)
     test_dot_iq3xxs();
     test_dot_iq2();
     test_dot_iq1m();
+    test_dot_iq1t();
+    test_dot_iq2t();
+    test_dot_iq3t();
+    test_dot_iq3ts();
     test_dot_iq1s();
     test_dot_q2k();
     test_quantize_q4k();
