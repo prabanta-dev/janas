@@ -69,8 +69,9 @@ struct janas_llm_options {
     int iq_fast;        /* experts in the types with a grid made over for
                            the CPU where they are used (model_iqt.c): 1 IQ1_M,
                            2 the IQ2 types too, 3 IQ3_XXS too, 0 none; with x86-64's
-                           AVX2        and no card of its own (janas_llm_open asks for        the
-                           highest level at which the memory holds them        all) */
+                           AVX2        and no card of its own (janas_llm_open asks for
+                           the        highest level at which the memory holds them        all)
+                         */
 };
 
 struct janas_llm_model;
@@ -253,6 +254,21 @@ uint32_t janas_llm_main_layers(const struct janas_jns *j);
  * recurrent state: the next call starts where it ended.
  */
 uint32_t janas_llm_model_max_block(const struct janas_llm_model *m);
+/*
+ * A prompt of several blocks layer by layer (JANAS_PREFILL_GROUP=G): the
+ * most tokens one call takes (0: none here - the experts all fit, or the
+ * model's layers are not of the kinds it knows). The call: n tokens from
+ * pos0 (more than a block), every layer over all their blocks before the
+ * next, then block by block its end - the last token's logits into logits
+ * for the last one, the hidden states janas_llm_model_hidden gives for
+ * each - and cb(ctx, its first row, its rows) after each (0, or the call
+ * fails). 0, -1 failed (the state written: no way back), 1 not taken -
+ * the pass would be a device's - nothing done: block by block instead.
+ */
+uint32_t janas_llm_model_group_max(const struct janas_llm_model *m);
+int janas_llm_model_forward_group(
+    struct janas_llm_model *m, const int32_t *tokens, uint32_t n, uint32_t pos0,
+    float *logits, int (*cb)(void *ctx, uint32_t row0, uint32_t nb), void *ctx);
 
 /*
  * Runs n tokens (1 <= n <= janas_llm_model_max_block) at positions pos0 .. pos0

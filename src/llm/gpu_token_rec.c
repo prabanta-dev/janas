@@ -423,9 +423,20 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_push_addr(pa.ks, janas_gt_addr_of(g, ly->ks, scales));
     janas_g_push_addr(pa.vs, janas_gt_addr_of(g, ly->vs, scales));
     janas_g_push_addr(pa.part, B + t->o_part);
-    janas_gt_bind(g, bound, k2 ? t->p_at2 : t->p_at);
-    janas_gt_push(g, &pa, sizeof(pa));
-    g->vkCmdDispatch(g->cb, nkv * pa.hg * t->rec_nch, n, 1);
+    /* a long block in tiles of att_t tokens (attn_tile.comp), where this
+       layer is of the kind it was made for */
+    if (t->p_att && n >= ATT_TILE_MIN && !k2 && ga == t->at_g[0] && ga == gt &&
+        hd == t->at_hd[0] && !q16 && !md->kv16 && !md->ix_heads) {
+        pa.nt = n;
+        janas_gt_bind(g, bound, t->p_att);
+        janas_gt_push(g, &pa, sizeof(pa));
+        g->vkCmdDispatch(g->cb, nkv * t->rec_nch, (n + t->att_t - 1) / t->att_t,
+                         1);
+    } else {
+        janas_gt_bind(g, bound, k2 ? t->p_at2 : t->p_at);
+        janas_gt_push(g, &pa, sizeof(pa));
+        g->vkCmdDispatch(g->cb, nkv * pa.hg * t->rec_nch, n, 1);
+    }
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_ATTN);
     /* the runs joined and the output quantized for wo, a workgroup a

@@ -16,6 +16,7 @@
 #define JANAS_LLM_GPU_CUDA_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "matvec.h"
 
@@ -56,5 +57,13 @@ int janas_cuda_begin(struct janas_cuda *c,
 int janas_cuda_finish(struct janas_cuda *c, int *waited);
 /* The kernel of the last product, as "q4k_matvec (CUDA)", "" if none. */
 const char *janas_cuda_last(const struct janas_cuda *c);
+/* As janas_gpu_bf16_mv (gpu.h): bf16 weights the card was given (imported)
+   times n float vectors, bit for bit as the CPU's eight lanes; x and y
+   through the stages, waited for. 0, or -1 with nothing written (the
+   caller computes it): none of these kernels (Metal's), the weights not on
+   the card, a stage too small, the card busy or failed. */
+int janas_cuda_bf16_mv(struct janas_cuda *c, const uint16_t *w, const float *x,
+                       float *y, size_t rows, size_t cols, size_t n,
+                       float scale);
 
 #endif

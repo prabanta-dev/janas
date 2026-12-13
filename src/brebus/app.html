@@ -42,7 +42,7 @@
   </div>
   <div class="sects">
     <button data-s="chat" hidden></button>
-    <button data-s="discover" title="Discover: the models to get"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg><span class="lbl">Discover</span></button>
+    <button data-s="discover" title="Find models: Janas's catalog and Hugging Face, to download a model"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg><span class="lbl">Find models</span></button>
     <button data-s="models" title="My models: those on this computer"><svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg><span class="lbl">My models</span></button>
     <button data-s="server" title="Server: the model for other programs"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M8 7.5h.01M8 16.5h.01"/></svg><span class="lbl">Server</span></button>
     <button data-s="ext" title="Extensions: services, MCP servers and skills the model can use"><svg viewBox="0 0 24 24"><path d="M9 4h4v3a2 2 0 1 0 4 0V4h3v6h-3a2 2 0 1 0 0 4h3v6h-6v-3a2 2 0 1 0-4 0v3H4v-6h3a2 2 0 1 0 0-4H4V4z"/></svg><span class="lbl">Extensions</span></button>
@@ -96,18 +96,34 @@
     </aside>
   </section>
   <section id="discover">
-    <h2>Discover</h2>
-    <p class="lead">The models Janas knows, converted and checked: Get downloads one. "fits" means this computer has the memory it is meant for; one that "needs more" still runs, slower, reading its parts from the disk. <span id="mem"></span></p>
+    <h2>Find models</h2>
+    <p class="lead">Two places to find a model: Janas's own catalog, converted and checked, and Hugging Face. <span id="mem"></span></p>
     <div class="card" id="dl" hidden></div>
-    <form class="hfget" id="hfsearch" onsubmit="return false">
-      <input name="q" spellcheck="false" placeholder="Search or get: qwen3 4b, gemma 4… or a file's address on Hugging Face">
-      <button class="act" type="submit" id="hfgo" title="Words: search Hugging Face. An address: download that file"><span>Search</span><span hidden>Get</span></button>
-    </form>
-    <p class="note">Words search Hugging Face; an address (https://… or hf:owner/repo/file.gguf) gets that file. A GGUF is converted here, and not checked against MODELS.md as the catalog's models are.</p>
-    <div id="hfres"></div>
-    <table><thead><tr><th>Model</th><th></th><th class="num">Download</th>
-      <th class="num">Memory it is meant for</th><th class="tag">Here</th><th class="tag"></th></tr></thead>
-      <tbody id="cat"><tr><td colspan="6" class="empty">Reading…</td></tr></tbody></table>
+    <div class="seg findtabs" role="tablist"><button type="button" role="tab" data-t="cat" class="on">Janas catalog</button><button type="button" role="tab" data-t="hf">Search Hugging Face</button></div>
+    <div class="findtab" data-t="cat">
+      <p class="note">The models Janas knows, converted and checked: Get downloads one. "fits" means this computer has the memory it is meant for; one that "needs more" still runs, slower, reading its parts from the disk.</p>
+      <div class="catbar">
+        <input id="catq" type="search" spellcheck="false" placeholder="Filter: qwen, gemma, 4b, code…" aria-label="Filter the catalog">
+        <select id="catfam" aria-label="Family"><option value="">Every family</option></select>
+        <label class="tog"><input type="checkbox" id="catfit"> Suited to this computer</label>
+        <label class="tog"><input type="checkbox" id="catmine"> Installed here</label>
+        <span class="note" id="catcount"></span>
+      </div>
+      <table id="cattab"><thead><tr><th class="sort" data-k="name"><span>Model</span></th><th>Description</th><th class="num sort" data-k="size"><span>Size</span></th>
+        <th class="num sort" data-k="mem"><span>Recommended RAM</span></th><th class="tag"></th><th class="tag"></th></tr></thead>
+        <tbody id="cat"><tr><td colspan="6" class="empty">Reading…</td></tr></tbody></table>
+    </div>
+    <div class="findtab" data-t="hf" hidden>
+      <p class="note">Any model with GGUF files on Hugging Face: words search it; an address (https://… or hf:owner/repo/file.gguf) gets that file. Its files are not checked against MODELS.md as the catalog's models are.</p>
+      <form class="hfget" id="hfsearch" onsubmit="return false">
+        <input name="q" type="search" spellcheck="false" placeholder="Search Hugging Face: qwen3 4b, gemma 4… or a file's address" aria-label="Search Hugging Face">
+        <span class="note" id="hfcount"></span>
+      </form>
+      <table id="hftab" hidden><thead><tr><th class="sort" data-k="name"><span>Model</span></th><th class="sort" data-k="owner"><span>Author</span></th>
+        <th class="num sort" data-k="downloads"><span>Downloads</span></th><th class="num sort" data-k="likes"><span>Likes</span></th>
+        <th class="num sort" data-k="created"><span>Published</span></th></tr></thead>
+        <tbody id="hfres"></tbody></table>
+    </div>
   </section>
   <section id="models">
     <h2>My models</h2>

@@ -33,6 +33,7 @@ struct brebus_get {
     char said[512]; /* its last other line */
     double done_gb, total_gb, pct, mbs;
     double need_gb; /* what it will write, as known before it starts */
+    char form[8];   /* "gguf" or "jns" as the page chose, or "" */
 };
 
 /* downloads going on at once */
@@ -265,6 +266,11 @@ void brebus_server_cancel_all(struct brebus *b);
 int brebus_get_start(struct brebus *b, const char *body, size_t n,
                      struct janas_buf *out);
 void brebus_get_stop(struct brebus *b, const char *model);
+/* A download stopped or failed: its partial files deleted (the model's
+   files' .part, never a whole file), not while it goes on. 0, or -1 with
+   the reason in out. */
+int brebus_get_clean(struct brebus *b, const char *model,
+                     struct janas_buf *out);
 void brebus_get_status(struct brebus *b, struct janas_buf *out);
 
 /* store.c: the conversations (a JSON object each, by an id of letters,
@@ -560,7 +566,8 @@ void brebus_python_stop(void);
 /* hf.c: Hugging Face's models with GGUF files whose names hold q, the
    most downloaded first; the GGUF and JNS files of one (owner/name), their
    sizes: JSON into out, 0, or -1 with the reason */
-int brebus_hf_search(struct brebus *b, const char *q, struct janas_buf *out);
+int brebus_hf_search(struct brebus *b, const char *q, const char *sort,
+                     struct janas_buf *out);
 int brebus_hf_files(struct brebus *b, const char *repo, struct janas_buf *out);
 /* a GGUF of Hugging Face looked at before its download: {"state":
    "likely" (an architecture this engine runs), "unsupported", "unknown"

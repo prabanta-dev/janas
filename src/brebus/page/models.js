@@ -114,19 +114,18 @@ function hfSpec(t) {
   if (m) return `hf:${m[1]}/${m[2]}/${decodeURIComponent(m[3])}`;
   return t.startsWith("hf:") ? t : "";
 }
-/* one field: an address gets that file, words search */
-/* the search's results gone, the catalog in view again */
+/* one field, Enter to go: an address gets that file, words search; its
+   × (a search field's own, as every field's, no button beside them)
+   clears it, and the results with it */
 function clearHf() {
   $("#hfres").innerHTML = "";
-  $("#hfsearch").q.value = "";
-  const [sb, gb] = $("#hfgo").children; sb.hidden = false; gb.hidden = true;
+  $("#hftab").hidden = true;
+  put($("#hfcount"), "textContent", "");
+  hfData = [];
 }
 const isAddress = (v) => /^(https?:\/\/|hf:)/i.test(v.trim());
 $("#hfsearch").q.addEventListener("input", () => {
-  if (!$("#hfsearch").q.value.trim()) $("#hfres").innerHTML = "";
-  const get = isAddress($("#hfsearch").q.value);
-  const [s, g] = $("#hfgo").children;
-  s.hidden = get; g.hidden = !get;
+  if (!$("#hfsearch").q.value.trim()) clearHf();
 });
 function hfGet(v) {
   const spec = hfSpec(v);
@@ -137,49 +136,112 @@ function hfGet(v) {
   getModel(spec);
 }
 
-/* Hugging Face searched by words, through Brebus */
+/* Hugging Face searched by words, through Brebus: its most downloaded
+   100, a table sorted by a click on a column (by name at first) */
 /* a count of the Hub, short: 1.2M, 35k (not i18n.js's num) */
 const hfCount = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : String(n);
+let hfData = [], hfSort = {k: "name", dir: 1};
+function drawHf() {
+  const key = {name: (m) => m.name.toLowerCase(), owner: (m) => m.owner.toLowerCase(),
+    downloads: (m) => m.downloads, likes: (m) => m.likes, created: (m) => m.created || ""}[hfSort.k];
+  const rows = [...hfData].sort((a, b) => {
+    const u = key(a), v = key(b);
+    const c = typeof u === "string" ? u.localeCompare(v, undefined, {numeric: true}) : u - v;
+    return (c || a.id.localeCompare(b.id)) * hfSort.dir;
+  });
+  for (const th of document.querySelectorAll("#hftab th.sort")) {
+    th.dataset.dir = th.dataset.k === hfSort.k ? (hfSort.dir > 0 ? "up" : "down") : "";
+    th.classList.toggle("on", th.dataset.k === hfSort.k);
+    th.title = T("Sort by this column; again for the other way");
+  }
+  const when = (m) => m.created ? new Date(m.created).toLocaleDateString(LOCALE, {year: "numeric", month: "short", day: "numeric"}) : "";
+  $("#hfres").innerHTML = rows.map((m) =>
+    `<tr class="hfm" data-r="${esc(m.id)}" tabindex="0" title="${T("Show its files: their sizes, whether they run here, Get")}">
+       <td><span class="hfcell"><span class="hfarrow">›</span><b>${esc(m.name)}</b></span></td><td>${esc(m.owner)}</td>
+       <td class="num">${hfCount(m.downloads)}</td><td class="num">${hfCount(m.likes)}</td><td class="num">${esc(when(m))}</td></tr>
+     <tr class="hfx" data-r="${esc(m.id)}" hidden><td colspan="5"><div class="hffiles"></div></td></tr>`).join("");
+  for (const r of document.querySelectorAll("#hfres tr.hfm")) {
+    r.onclick = () => hfFiles(r.dataset.r);
+    r.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); hfFiles(r.dataset.r); } };
+  }
+}
+for (const th of document.querySelectorAll("#hftab th.sort"))
+  th.onclick = () => {
+    if (hfSort.k !== th.dataset.k) { hfSort.k = th.dataset.k; hfSort.dir = 1; }
+    else hfSort.dir = -hfSort.dir;
+    drawHf();
+  };
 $("#hfsearch").onsubmit = async () => {
   const q = $("#hfsearch").q.value.trim();
   if (!q) return false;
   if (isAddress(q)) { hfGet(q); return false; }
-  $("#hfres").innerHTML = `<div class="note">${T("Searching…")}</div>`;
+  put($("#hfcount"), "textContent", T("Searching…"));
   const j = await ask("hf/search?q=" + encodeURIComponent(q));
-  if (j.error) { $("#hfres").innerHTML = `<div class="note">${esc(j.error)}</div>`; return false; }
-  $("#hfres").innerHTML = `<div class="hfhead"><b>${T("On Hugging Face")}</b> <span class="note">${Tn(j.models.length, "{n} model found", "{n} models found")}</span>
-    <button class="act quiet" id="hfclear" title="${T("Clear these results: back to Janas's own models")}">${T("Clear")}</button></div>` + j.models.map((m) =>
-    `<button class="hfm" data-r="${esc(m.id)}" title="${T("Show its files: their sizes, whether they run here, Get")}"><span>${esc(m.id)}</span><small>${T("{d} downloads · {l} likes", {d: hfCount(m.downloads), l: hfCount(m.likes)})}</small></button>
-     <div class="hffiles" data-r="${esc(m.id)}" hidden></div>`).join("") || `<div class="note">${T("Nothing found with GGUF files.")}</div>`;
-  for (const b of document.querySelectorAll("#hfres .hfm")) b.onclick = () => hfFiles(b.dataset.r);
-  $("#hfclear").onclick = clearHf;
+  if (j.error) { put($("#hfcount"), "textContent", j.error); return false; }
+  hfData = j.models.map((m) => {
+    const [owner, name] = m.id.includes("/") ? m.id.split("/") : ["", m.id];
+    return {...m, owner, name};
+  });
+  put($("#hfcount"), "textContent", hfData.length ? Tn(hfData.length, "{n} model found", "{n} models found") : T("Nothing found with GGUF files."));
+  $("#hftab").hidden = !hfData.length;
+  drawHf();
   return false;
 };
+$("#hfsearch").q.addEventListener("search", () => { if (!$("#hfsearch").q.value.trim()) clearHf(); });
+/* the files' columns as wide as their longest words in this language:
+   the state, the widest of its seven; Check and Get, the wider of the
+   two - measured once, off the screen, in the rows' own styles */
+let hfWidths = null;
+function fitHfCols(box) {
+  if (!hfWidths) {
+    const m = document.createElement("div");
+    m.className = "hff";
+    m.style.cssText = "position:absolute;visibility:hidden;left:-9999px;top:0;display:block";
+    const states = [["Found", ""], ["Converted here", "fits"], ["Loaded here", "fits"], ["Likely to run", "fits"],
+                    ["Not supported yet", "big"], ["Not available", "big"], ["Not known", ""]];
+    m.innerHTML = states.map(([l, c]) => `<span class="hfst" style="display:inline-flex;width:max-content"><span class="badge ${c}">${esc(T(l))}</span></span>`).join("")
+      + `<span class="hfact" style="display:block"><button class="act quiet" style="width:auto">${T("Check")}</button><button class="act quiet" style="width:auto">${T("Get")}</button></span>`;
+    box.appendChild(m);
+    const st = Math.max(...[...m.querySelectorAll(".hfst")].map((e) => e.getBoundingClientRect().width));
+    const bt = Math.max(...[...m.querySelectorAll("button")].map((e) => e.getBoundingClientRect().width));
+    m.remove();
+    hfWidths = {st: Math.ceil(st) + 2, bt: Math.ceil(bt) + 2};
+  }
+  box.style.setProperty("--hfs", hfWidths.st + "px");
+  box.style.setProperty("--hfb", Math.max(hfWidths.bt, 80) + "px");
+}
 async function hfFiles(repo) {
-  const box = document.querySelector(`.hffiles[data-r="${CSS.escape(repo)}"]`);
-  if (!box.hidden) { box.hidden = true; return; }
-  box.hidden = false;
+  const row = document.querySelector(`#hfres tr.hfm[data-r="${CSS.escape(repo)}"]`);
+  const x = document.querySelector(`#hfres tr.hfx[data-r="${CSS.escape(repo)}"]`);
+  const box = x.querySelector(".hffiles");
+  if (!x.hidden) { x.hidden = true; row.classList.remove("open"); return; }
+  x.hidden = false;
+  row.classList.add("open");
   box.innerHTML = `<div class="note hff">${T("Reading…")}</div>`;
   const j = await ask("hf/files?repo=" + encodeURIComponent(repo));
   if (j.error) { box.innerHTML = `<div class="note hff">${esc(j.error)}</div>`; return; }
-  const mem = modelInfo.__mem || 0;
   box.innerHTML = j.files.map((f) => {
     const why = f.split ? T("split in parts: not taken yet") : f.mmproj ? T("a vision encoder, not a model") : "";
     const st = fileState(f.file);
     const gguf = /\.gguf$/i.test(f.file);
     return `<div class="hff" data-f="${esc(f.file)}"><span class="fname" title="${esc(f.file)}">${esc(f.file)}</span>
-      <small class="fsize" title="${gguf ? T("Converting it here takes about twice its size free on the disk") : ""}">${gib(f.bytes)}${gguf ? ` · ${T("{size} to convert", {size: gib(f.bytes * 2)})}` : ""}</small>
-      <span class="hfst" title="${esc(st.tip)}"><span class="badge ${st.cls}">${esc(st.label)}</span>
-      ${!why && gguf && !st.final ? `<button class="act quiet chk" title="${T("Read the file's first megabyte from Hugging Face: does this engine run its kind of model?")}">${T("Check")}</button>` : ""}</span>
-      ${why ? `<small class="fwhy">${why}</small>` : (st.final ? `<button class="act quiet get" disabled title="${T("It is in My models already")}">${T("Get")}</button>`
-                : `<button class="act quiet get" data-s="hf:${esc(repo)}/${esc(f.file)}" data-b="${f.bytes || 0}" title="${T("Download it, convert it for Janas and check it")}">${T("Get")}</button>`)}</div>`;
+      <span class="fsize" title="${gguf ? T("Converting it here takes about twice its size free on the disk") : ""}">${gib(f.bytes)}${gguf ? ` · ${T("{size} to convert", {size: gib(f.bytes * 2)})}` : ""}</span>
+      <span class="hfst" title="${esc(st.tip)}"><span class="badge ${st.cls}">${esc(st.label)}</span></span>
+      <span class="hfact">${why ? `<span class="fwhy">${why}</span>` : `${!st.final && gguf ? `<button class="act quiet chk" title="${T("Read the file's first megabyte from Hugging Face: does this engine run its kind of model?")}">${T("Check")}</button>` : ""}${
+        st.final ? `<button class="act quiet get" disabled title="${T("It is in My models already")}">${T("Get")}</button>`
+                 : `<button class="act quiet get" data-s="hf:${esc(repo)}/${esc(f.file)}" data-b="${f.bytes || 0}" title="${T("Download it, convert it for Janas and check it")}">${T("Get")}</button>`}`}</span></div>`;
   }).join("") || `<div class="note hff">${T("No GGUF or JNS file.")}</div>`;
+  fitHfCols(box);
   for (const b of box.querySelectorAll("button.get")) b.onclick = () => getModel(b.dataset.s, +b.dataset.b);
-  /* a file looked at before its download: its header read for its kind */
+  /* a file looked at before its download: its header read for its kind,
+     a spinner in the button's place meanwhile (its words went on two
+     lines) */
   for (const b of box.querySelectorAll("button.chk"))
     b.onclick = async () => {
-      const row = b.closest(".hff"), file = row.dataset.f;
-      b.disabled = true; b.textContent = T("Checking…");
+      const r = b.closest(".hff"), file = r.dataset.f;
+      b.disabled = true;
+      b.style.width = b.offsetWidth + "px";
+      b.innerHTML = `<span class="spin" aria-label="${esc(T("Checking…"))}"></span>`;
       const c = await ask(`hf/check?repo=${encodeURIComponent(repo)}&file=${encodeURIComponent(file)}`).catch(() => ({state: "unknown"}));
       const st = {
         likely: {label: T("Likely to run"), cls: "fits", tip: T("Its kind of model ({arch}) is one this engine runs. Not yet proven: the conversion and the first load will tell.", {arch: c.arch})},
@@ -187,8 +249,9 @@ async function hfFiles(repo) {
         closed: {label: T("Not available"), cls: "big", tip: T("{why}. A gated model must be accepted on its page first, with a token.", {why: c.why || T("Hugging Face would not give it")})},
         unknown: {label: T("Not known"), cls: "", tip: T("Its header could not be read: only a conversion would tell.")},
       }[c.state] || {label: T("Not known"), cls: "", tip: ""};
-      row.querySelector(".hfst").innerHTML = `<span class="badge ${st.cls}" title="${esc(st.tip)}">${esc(st.label)}</span>`;
-      row.querySelector(".hfst").title = st.tip;
+      r.querySelector(".hfst").innerHTML = `<span class="badge ${st.cls}" title="${esc(st.tip)}">${esc(st.label)}</span>`;
+      r.querySelector(".hfst").title = st.tip;
+      b.remove(); /* Get keeps its place, the second of the two */
     };
 }
 
@@ -231,14 +294,48 @@ async function licenceAgreed(name) {
     buttons: [{label: T("Get"), value: "ok", primary: true}, {label: T("Cancel"), value: "no"}]});
   return d.button === "ok";
 }
+/* a GGUF of Hugging Face: kept as it is, or converted ("jns"); a JNS as
+   it is; "" cancelled */
+async function chooseHfForm(spec) {
+  if (!/\.gguf$/i.test(spec)) return "jns";
+  const d = await dialog({title: T("Keep it as it is, or convert it?"),
+    html: T("Janas opens a GGUF as it is, with the same answers as converted. Converted, its experts are read in one piece and, where memory runs short, at fewer bits: faster where the model does not fit in memory, and the better one to run several models at once. As it is, it stays one file that other programs (llama.cpp and the like) read too."),
+    buttons: [{label: T("Convert it"), value: "jns", primary: true}, {label: T("Keep it as it is"), value: "gguf"}, {label: T("Cancel"), value: ""}]});
+  return d.button || "";
+}
+/* where the model fits whole in memory, which form to keep: the converted
+   file or the GGUF as it is (discussion #89); "" cancelled */
+async function chooseForm(name) {
+  const e = catalog && catalog.models ? catalog.models.find((x) => x.name === name) : null;
+  if (!e || !e.gguf_file) return "jns";
+  const html = (e.gguf_fits
+    ? T("{name} fits whole in this machine's memory, so it can be kept in either form, with the same answers from both.", {name: esc(name)})
+    : T("{name} does not fit whole in this machine's memory: part of it is read from the disk while it answers, and there the converted file is faster. The answers are the same from both.", {name: esc(name)}))
+    + "<br><br>" + (e.gguf_fits
+      ? T("<b>Converted file</b> (.jns, {gb} GB): Janas's own. Its experts are read in one piece and, where memory runs short, at fewer bits: the better one to run several models at once, each with less memory.", {gb: e.jns_gb.toFixed(1)})
+      : T("<b>Converted file</b> (.jns, {gb} GB), recommended here: its experts are read in one piece and, where memory runs short, at fewer bits.", {gb: e.jns_gb.toFixed(1)}))
+    + "<br><br>" + (e.gguf_fits
+      ? T("<b>Original GGUF</b> ({gb} GB): opened as it is, one file that other programs (llama.cpp and the like) read too.", {gb: e.gguf_gb.toFixed(1)})
+      : T("<b>Original GGUF</b> ({gb} GB): opened as it is, one file that other programs (llama.cpp and the like) read too; slower here.", {gb: e.gguf_gb.toFixed(1)}));
+  const d = await dialog({title: T("Which form of {name}?", {name}), html,
+    buttons: [{label: T("Converted file"), value: "jns", primary: true}, {label: T("Original GGUF"), value: "gguf"}, {label: T("Cancel"), value: ""}]});
+  return d.button || "";
+}
 async function getModel(name, bytes) {
   if (!await licenceAgreed(name)) return;
+  const form = name.startsWith("hf:") ? await chooseHfForm(name) : await chooseForm(name);
+  if (!form) return;
   /* got again: its ended boxes may show again */
-  for (const k of [...dlClosed]) if (k.startsWith(name + "\u0000")) { dlClosed.delete(k); dlFading.delete(k); }
+  for (const k of [...dlClosed]) if (k.startsWith(name + "|")) { dlClosed.delete(k); dlFading.delete(k); }
   /* its buttons off at once, before the first status comes back */
   for (const b of document.querySelectorAll("button.get, button.vget"))
     if ((b.dataset.m || b.dataset.s) === name) { b.disabled = true; b.textContent = T("Getting…"); }
-  const r = await fetch("/brebus/get/start", {method: "POST", body: JSON.stringify({model: name, bytes: bytes || 0})});
+  await startGet(name, bytes, form);
+}
+/* a download asked of janas-get, in the form chosen ("" a file of Hugging
+   Face's, as it is) */
+async function startGet(name, bytes, form) {
+  const r = await fetch("/brebus/get/start", {method: "POST", body: JSON.stringify({model: name, bytes: bytes || 0, form: form || ""})});
   const j = await r.json();
   if (!r.ok) { say(j.error || T("it did not start")); getStatus(); return; }
   getStatus();
@@ -250,7 +347,9 @@ let dlLast = "";
 async function getStatus() {
   const all = (await ask("get")).downloads || [];
   const box = $("#dl");
-  const key = (g) => g.model + "\u0000" + g.code;
+  /* not a NUL between them: an attribute's NUL is read back as another
+     character, and the box's X found no box to close */
+  const key = (g) => g.model + "|" + g.code;
   const shown = all.filter((g) => g.running || !dlClosed.has(key(g)));
   box.hidden = !shown.length;
   const html = shown.map((g) => {
@@ -266,7 +365,10 @@ async function getStatus() {
     const k = key(g);
     return `<div class="dlone dlend${dlFading.get(k) === "fade" ? " fading" : ""}" data-k="${esc(k)}"><span>${g.code === 0 ? T("<b>{m}</b> is ready: load it in My models.", {m: esc(g.model)})
       : g.code === -2 ? T("<b>{m}</b>: stopped. Get it again to go on from where it was.", {m: esc(g.model)})
-      : T("<b>{m}</b> did not download: {why}", {m: esc(g.model), why: esc(g.said || T("janas-get ended with {code}", {code: g.code}))})}</span><button class="act quiet dlx" title="${T("Close")}" aria-label="${T("Close")}">×</button></div>`;
+      : T("<b>{m}</b> did not download: {why}", {m: esc(g.model), why: esc(g.said || T("janas-get ended with {code}", {code: g.code}))})}</span>
+      ${g.code !== 0 ? `<button class="act quiet dlgo" data-m="${esc(g.model)}" data-f="${esc(g.form || "")}" title="${T("Download it again from where it stopped")}">${T("Resume")}</button>
+      <button class="act quiet dlrm" data-m="${esc(g.model)}" title="${T("Delete what was downloaded so far: a new Get starts from the beginning")}">${T("Delete the partial file")}</button>` : ""}
+      <button class="act quiet dlx" title="${T("Close")}" aria-label="${T("Close")}">×</button></div>`;
   }).join("");
   /* drawn again only when something in it changed: a box redrawn under the
      pointer loses its tooltip (and its hover) every second */
@@ -277,6 +379,17 @@ async function getStatus() {
       b.onclick = async () => { await fetch("/brebus/get/stop", {method: "POST", body: JSON.stringify({model: b.dataset.m})}); getStatus(); };
     for (const b of box.querySelectorAll(".dlx"))
       b.onclick = () => { dlClosed.add(b.closest(".dlend").dataset.k); getStatus(); };
+    for (const b of box.querySelectorAll(".dlgo"))
+      b.onclick = () => { dlClosed.add(b.closest(".dlend").dataset.k); startGet(b.dataset.m, 0, b.dataset.f); };
+    for (const b of box.querySelectorAll(".dlrm"))
+      b.onclick = async () => {
+        const r = await fetch("/brebus/get/clean", {method: "POST", body: JSON.stringify({model: b.dataset.m})});
+        const j = await r.json();
+        if (!r.ok) { say(j.error || T("it was not deleted")); return; }
+        dlClosed.add(b.closest(".dlend").dataset.k);
+        say(j.removed ? T("The partial file of {m} is deleted.", {m: b.dataset.m}) : T("There was no partial file of {m}.", {m: b.dataset.m}));
+        getStatus();
+      };
   }
   /* one that ended well closes by itself: ten seconds, then a second's
      fading; one that failed stays, its reason with it, until closed */

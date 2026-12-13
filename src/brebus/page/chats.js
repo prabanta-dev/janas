@@ -561,7 +561,7 @@ async function readTools() {
   $("#wsemb").hidden = !ws.path;
   $("#embnote").textContent = em.length
     ? T("The documents are searched by their words, and by their meaning with an embedding model, which finds what is said in other words. It indexes them again when changed.")
-    : T("The documents are searched by their words alone: get qwen3-embedding-0.6b in Discover to search them by their meaning too.");
+    : T("The documents are searched by their words alone: get qwen3-embedding-0.6b in Find models to search them by their meaning too.");
   $("#embsel").hidden = !em.length;
   $("#embsel").innerHTML = em.map((n) => `<option value="${esc(n)}"${n === tools.embedding ? " selected" : ""}>${esc(n)}</option>`).join("") +
     `<option value="none"${tools.embedding ? "" : " selected"}>${T("words only")}</option>`;

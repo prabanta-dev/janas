@@ -4,8 +4,8 @@
  * test_lamq.c - LookAtMyQuant's formats (src/llm/lamq.h): matrix blobs of
  * every format built here with random codes, scales and signs, at Qwen4's
  * widths, with and without the output's rotation, and checked:
- *  - the AVX2 kernels against the portable ones, 1 to 8 vectors (and 11:
- *    groups of 8), the rotated input to the bit;
+ *  - the SIMD kernels (AVX2, NEON) against the portable ones, 1 to 8
+ *    vectors (and 11: groups of 8), the rotated input to the bit;
  *  - the products against a reference in double built from the format's
  *    definition alone: each weight decoded by its own code here, the
  *    trellis's states read the other way (k bits at a time from the low
@@ -455,7 +455,7 @@ static void one_matrix(int fmt, uint32_t m, uint32_t n, int out_rot,
                 CHECK(e <= tol,
                       "%s %ux%u rot %d %s nv %u v %u: %g from the "
                       "reference (tolerance %g)",
-                      f, m, n, out_rot, path ? "avx2" : "portable", nv, v, e,
+                      f, m, n, out_rot, path ? "simd" : "portable", nv, v, e,
                       tol);
                 if (e / tol > worst_ref)
                     worst_ref = e / tol;
@@ -488,7 +488,7 @@ static void one_matrix(int fmt, uint32_t m, uint32_t n, int out_rot,
                         fabs(ya[(size_t)v * m + i] - yb[(size_t)v * m + i]);
                     double tol = 1e-5 * rown[i] * xn;
                     CHECK(d <= tol,
-                          "%s %ux%u nv %u: row %u avx2 %g portable "
+                          "%s %ux%u nv %u: row %u simd %g portable "
                           "%g",
                           f, m, n, nv, i, yb[(size_t)v * m + i],
                           ya[(size_t)v * m + i]);
@@ -546,7 +546,7 @@ static void one_matrix(int fmt, uint32_t m, uint32_t n, int out_rot,
                         float want = s * (float)q[j + v];
                         if (ya[(size_t)v * m + i] != want) {
                             CHECK(0, "%s %ux%u %s: weight (%u, %u) %g, not %g",
-                                  f, m, n, path ? "avx2" : "portable", i, j + v,
+                                  f, m, n, path ? "simd" : "portable", i, j + v,
                                   ya[(size_t)v * m + i], want);
                             bad = 1;
                         }
@@ -589,7 +589,7 @@ static void rotations(int simd)
                 janas_lamq_rot_in(b, n, s);
                 janas_lamq_simd(1);
                 CHECK(!memcmp(a, b, n * sizeof(float)),
-                      "rot_in %u: avx2 and portable differ", n);
+                      "rot_in %u: simd and portable differ", n);
                 memcpy(b, x, n * sizeof(float));
                 janas_lamq_rot_out(b, n, s);
                 float *c = malloc(n * sizeof(float));
@@ -598,7 +598,7 @@ static void rotations(int simd)
                 janas_lamq_rot_out(c, n, s);
                 janas_lamq_simd(1);
                 CHECK(!memcmp(b, c, n * sizeof(float)),
-                      "rot_out %u: avx2 and portable differ", n);
+                      "rot_out %u: simd and portable differ", n);
                 free(c);
             }
             if (n <= 2048) { /* the dense one */
@@ -910,8 +910,8 @@ static void ple(void)
 int main(void)
 {
     int simd = janas_lamq_simd(-1);
-    printf("test_lamq: kernels %s\n",
-           simd ? "AVX2 and portable" : "portable (no AVX2 here)");
+    printf("test_lamq: kernels %s\n", simd ? "SIMD (AVX2 or NEON) and portable"
+                                           : "portable (no SIMD here)");
     struct janas_pool *pool = janas_pool_create(3, NULL);
     CHECK(pool, "no pool");
     static const uint32_t ns[] = {128, 512, 2048, 4096};
@@ -928,7 +928,7 @@ int main(void)
     one_matrix(LAMQ_NVFP4R, 8, 16, 0, pool, simd);
     one_matrix(LAMQ_BF16, 8, 3, 0, pool, simd);
     printf("test_lamq: worst error / tolerance: %.3f against the reference, "
-           "%.3f avx2 against portable\n",
+           "%.3f simd against portable\n",
            worst_ref, worst_simd);
     rotations(simd);
     refusals();

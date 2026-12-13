@@ -656,15 +656,10 @@ static int load_mtp(struct janas_llm_model *m, const char *path, char *err,
         snprintf(err, err_len, "out of memory for the MTP block");
         return -1;
     }
-    for (uint64_t done = 0; done < h->resident_bytes;) {
-        ssize_t r = pread(m->mtp_j.fd, m->mtp_res + done,
-                          janas_io_len(h->resident_bytes - done),
-                          (off_t)(h->resident_offset + done));
-        if (r <= 0) {
-            snprintf(err, err_len, "cannot read the MTP block");
-            return -1;
-        }
-        done += (uint64_t)r;
+    if (janas_jns_pread(&m->mtp_j, m->mtp_res, (size_t)h->resident_bytes,
+                        h->resident_offset) != 0) {
+        snprintf(err, err_len, "cannot read the MTP block");
+        return -1;
     }
     uint32_t dm = m->d_model;
     m->mtp = m->mtp_own_cache = 1;
@@ -1046,13 +1041,12 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
         uint64_t end =
             done < skip_a && !m->ple_ram ? skip_a : m->j.h.resident_bytes;
-        ssize_t r = pread(m->j.fd, m->resident + done, janas_io_len(end - done),
-                          (off_t)(m->j.h.resident_offset + done));
-        if (r <= 0) {
+        if (janas_jns_pread(&m->j, m->resident + done, (size_t)(end - done),
+                            m->j.h.resident_offset + done) != 0) {
             snprintf(err, err_len, "cannot read the resident region");
             goto fail;
         }
-        done += (uint64_t)r;
+        done = end;
     }
     head16_to_q8_0(m, "output.weight");
     head16_to_q8_0(m, "token_embd.weight");

@@ -295,6 +295,8 @@ It stands on the work of others, and says so:
 - **`janas-github`** reads [GitHub](https://github.com)'s REST API; **`janas-git`** runs [git](https://git-scm.com).
 - **`janas-wiki`** reads [Wikipedia](https://www.wikipedia.org) through its API; the text is Wikipedia's, under CC BY-SA 4.0, and every answer gives the page's address.
 - **The people who tried it on their own machines** and reported what they saw, in the issues of this repository: their reports changed the engine more than once (the threads it picks, the prompt's progress, the GPU's diagnosis).
+- **Jeferson-Schmidt** showed, in [issue #93](https://github.com/prabanta-dev/janas/issues/93), with measurements, that a long prompt read block by block fetched the same experts from the disk again for every block, and proposed reading it layer by layer: now a prompt of 4,096 tokens on Qwen4-35B-A3B, with 8 GiB of cache for its experts, reads 54 GB from the disk instead of 297.
+- **Pioshin** suggested, in [discussion #61](https://github.com/prabanta-dev/janas/discussions/61), the [monitor](docs/monitor.md): what the engine is doing while it answers, in a browser or in the terminal.
 
 ## Licence
 

@@ -704,6 +704,97 @@ double janas_llm_model_pass_seconds(const struct janas_llm_model *m)
     return m->last_pass_s;
 }
 
+static int forward_output(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
+                          float *logits, int all_logits, int fin);
+
+/* Layer l of the plain loop on the block in m->x (n tokens from pos0),
+   prefetch: the next layer's experts read ahead for the block (not where
+   the next layer runs other blocks first: janas_llm_model_forward_group).
+   0, -1 failed, 1 an observer stopped the forward. */
+static int std_layer(struct janas_llm_model *m, uint32_t l, uint32_t n,
+                     uint32_t pos0, int prefetch)
+{
+    uint32_t dm = m->d_model;
+    m->ana_layer = l; /* the Ana-Net probe's row */
+    const struct layer *ly = &m->layers[l];
+    janas_m_norm_quant(m, f32(m, ly->attn_norm), 0, n);
+    if (m->npu) /* the NPU's calibration (JANAS_NPU_A8=1) */
+        janas_m_npu_calib(m, 3, l, m->xn, n, dm, dm);
+    trace_row(m, "attn_norm", m->xn + (size_t)(n - 1) * dm, dm);
+    if (ly->rec)
+        janas_m_rec_layer(m, ly, n);
+    else
+        janas_m_attn_layer(m, ly, n, pos0);
+    /* the early predictor: layer l + 1's router on the state before
+       layer l's experts (its norm and router buffers are made again
+       just below) */
+    if (m->pred_fn && m->pred_early && l + 1 < m->n_layer &&
+        janas_m_route_predict(m, l + 1, n) != 0)
+        return -1;
+    if (m->pf_on && n == 1 && l + 1 < m->n_layer)
+        janas_m_prefetch(m, l);
+    else if (m->pfb_on && n >= PFB_MIN_N && l + 1 < m->n_layer && prefetch)
+        janas_m_prefetch_block(m, l, n);
+    janas_m_norm_quant(m, f32(m, ly->ffn_norm), 0, n);
+    if (m->npu)
+        janas_m_npu_calib(m, 1, l, m->xn, n, dm, dm);
+    trace_row(m, "post_norm", m->xn + (size_t)(n - 1) * dm, dm);
+    if (ly->post_ffn) {
+        /* the FFN's output normalized before the residual: summed
+           into a zeroed x, the residual aside */
+        memcpy(m->xres, m->x, (size_t)n * dm * sizeof(float));
+        memset(m->x, 0, (size_t)n * dm * sizeof(float));
+    }
+    if (m->n_obs) /* the observers (observe.h) */
+        janas_m_obs_ffn_input(m, l, m->xn, n, dm);
+    if (ly->pre_norm2) {
+        /* Gemma 4's mixture: the dense branch on xn / xq as normed
+           above, then the experts' branch */
+        size_t bytes = (size_t)n * dm * sizeof(float);
+        if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n,
+                              MOE_SHARED) != 0)
+            return -1;
+        run_tok(m, ly, n, branch1_worker);
+        trace_row(m, "ffn_mlp", m->xbr + (size_t)(n - 1) * dm, dm);
+        run_tok(m, ly, n, prep2_worker);
+        memset(m->x, 0, bytes);
+        if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n,
+                              MOE_ROUTED) != 0)
+            return -1;
+        run_tok(m, ly, n, branch2_worker);
+        trace_row(m, "ffn_moe_comb", m->x + (size_t)(n - 1) * dm, dm);
+    } else if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n,
+                                 MOE_ALL) != 0) {
+        return -1;
+    }
+    if (ly->post_ffn) {
+        struct tok_job st = {
+            .m = m, .ly = ly, .w = f32(m, ly->post_ffn), .n = n};
+        if (n < 2)
+            sandwich_worker(&st, 0, 1);
+        else
+            janas_pool_run(m->compute, sandwich_worker, &st);
+    }
+    if (m->ple_dim)
+        janas_m_ple_layer(m, ly, l, n);
+    if (m->pred_fn && !m->pred_early && l + 1 < m->n_layer &&
+        janas_m_route_predict(m, l + 1, n) != 0)
+        return -1;
+    if (m->trace) {
+        /* JANAS_TRACE=1: the state after each layer, last token of the
+           block, to compare with another implementation */
+        const float *v = m->x + (size_t)(n - 1) * dm;
+        double nn = 0;
+        for (uint32_t i = 0; i < dm; i++)
+            nn += (double)v[i] * v[i];
+        fprintf(stderr, "l_out-%-3u norm %10.4f  %9.4f %9.4f %9.4f %9.4f\n", l,
+                sqrt(nn), v[0], v[1], v[2], v[3]);
+    }
+    if (m->n_obs && janas_m_obs_layer_out(m, l, m->x, n, dm))
+        return 1; /* an observer stops the forward here */
+    return 0;
+}
+
 static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
                    uint32_t pos0, float *logits, int all_logits)
 {
@@ -714,7 +805,6 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
         if (tokens[j] < 0 || (uint32_t)tokens[j] >= m->n_vocab)
             return -1;
     uint32_t dm = m->d_model;
-    size_t nbd = dm / JANAS_QK;
     for (uint32_t j = 0; j < n; j++) {
         /* a picture's token: its embedding from the encoder */
         const float *pic = janas_m_on_cur(m) && m->cur->n_media
@@ -810,87 +900,29 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
         return -1; /* the NPU failed halfway: no state to go on from */
     for (uint32_t l = npu_layers > 0 ? (uint32_t)npu_layers : 0; l < m->n_layer;
          l++) {
-        m->ana_layer = l; /* the Ana-Net probe's row */
-        const struct layer *ly = &m->layers[l];
-        janas_m_norm_quant(m, f32(m, ly->attn_norm), 0, n);
-        if (m->npu) /* the NPU's calibration (JANAS_NPU_A8=1) */
-            janas_m_npu_calib(m, 3, l, m->xn, n, dm, dm);
-        trace_row(m, "attn_norm", m->xn + (size_t)(n - 1) * dm, dm);
-        if (ly->rec)
-            janas_m_rec_layer(m, ly, n);
-        else
-            janas_m_attn_layer(m, ly, n, pos0);
-        /* the early predictor: layer l + 1's router on the state before
-           layer l's experts (its norm and router buffers are made again
-           just below) */
-        if (m->pred_fn && m->pred_early && l + 1 < m->n_layer &&
-            janas_m_route_predict(m, l + 1, n) != 0)
+        int r = std_layer(m, l, n, pos0, 1);
+        if (r < 0)
             return -1;
-        if (m->pf_on && n == 1 && l + 1 < m->n_layer)
-            janas_m_prefetch(m, l);
-        else if (m->pfb_on && n >= PFB_MIN_N && l + 1 < m->n_layer)
-            janas_m_prefetch_block(m, l, n);
-        janas_m_norm_quant(m, f32(m, ly->ffn_norm), 0, n);
-        if (m->npu)
-            janas_m_npu_calib(m, 1, l, m->xn, n, dm, dm);
-        trace_row(m, "post_norm", m->xn + (size_t)(n - 1) * dm, dm);
-        if (ly->post_ffn) {
-            /* the FFN's output normalized before the residual: summed
-               into a zeroed x, the residual aside */
-            memcpy(m->xres, m->x, (size_t)n * dm * sizeof(float));
-            memset(m->x, 0, (size_t)n * dm * sizeof(float));
-        }
-        if (m->n_obs) /* the observers (observe.h) */
-            janas_m_obs_ffn_input(m, l, m->xn, n, dm);
-        if (ly->pre_norm2) {
-            /* Gemma 4's mixture: the dense branch on xn / xq as normed
-               above, then the experts' branch */
-            size_t bytes = (size_t)n * dm * sizeof(float);
-            if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n,
-                                  MOE_SHARED) != 0)
-                return -1;
-            run_tok(m, ly, n, branch1_worker);
-            trace_row(m, "ffn_mlp", m->xbr + (size_t)(n - 1) * dm, dm);
-            run_tok(m, ly, n, prep2_worker);
-            memset(m->x, 0, bytes);
-            if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n,
-                                  MOE_ROUTED) != 0)
-                return -1;
-            run_tok(m, ly, n, branch2_worker);
-            trace_row(m, "ffn_moe_comb", m->x + (size_t)(n - 1) * dm, dm);
-        } else if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n,
-                                     MOE_ALL) != 0) {
-            return -1;
-        }
-        if (ly->post_ffn) {
-            struct tok_job st = {
-                .m = m, .ly = ly, .w = f32(m, ly->post_ffn), .n = n};
-            if (n < 2)
-                sandwich_worker(&st, 0, 1);
-            else
-                janas_pool_run(m->compute, sandwich_worker, &st);
-        }
-        if (m->ple_dim)
-            janas_m_ple_layer(m, ly, l, n);
-        if (m->pred_fn && !m->pred_early && l + 1 < m->n_layer &&
-            janas_m_route_predict(m, l + 1, n) != 0)
-            return -1;
-        if (m->trace) {
-            /* JANAS_TRACE=1: the state after each layer, last token of the
-               block, to compare with another implementation */
-            const float *v = m->x + (size_t)(n - 1) * dm;
-            double nn = 0;
-            for (uint32_t i = 0; i < dm; i++)
-                nn += (double)v[i] * v[i];
-            fprintf(stderr, "l_out-%-3u norm %10.4f  %9.4f %9.4f %9.4f %9.4f\n",
-                    l, sqrt(nn), v[0], v[1], v[2], v[3]);
-        }
-        if (m->n_obs && janas_m_obs_layer_out(m, l, m->x, n, dm))
-            break; /* an observer stops the forward here */
+        if (r > 0)
+            break;
     }
     janas_m_ana_frame(m, n); /* the Ana-Net probe's picture */
 output:
-    ring_written(m, pos0, n); /* the rings hold up to here */
+    return forward_output(m, n, pos0, logits, all_logits, 1);
+}
+
+/* A pass's end, the block's layers done (m->x, or qwen4exp's streams):
+   the final norm, the hidden states kept for an MTP block, the logits (the
+   last token's, or all_logits every token's); fin: the pass done (the
+   rings and the recurrent states' logs), not where more of it follows
+   (janas_llm_model_forward_group). 0, or -1. */
+static int forward_output(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
+                          float *logits, int all_logits, int fin)
+{
+    uint32_t dm = m->d_model;
+    size_t nbd = dm / JANAS_QK;
+    if (fin)
+        ring_written(m, pos0, n); /* the rings hold up to here */
     double td = now();
     uint32_t first = all_logits ? 0 : n - 1;
     /* several pieces: the last row of each, side by side at the start of
@@ -969,10 +1001,255 @@ output:
         free(hg);
     }
     m->phase[JANAS_PH_OUTPUT] += now() - td;
-    if (m->a->rec)
+    if (fin && m->a->rec)
         for (uint32_t i = 0; i < m->n_parts; i++)
             rec_end(m->parts[i].seq, m->parts[i].pos0, m->parts[i].n);
     return 0;
+}
+
+/*
+ * A prompt layer by layer (issue #93): where the experts do not all fit
+ * in memory, a prompt of many blocks read block by block asks every layer
+ * for nearly all its experts once a block, and the cache, smaller than
+ * them, reads them again for each block - Qwen4-35B-A3B with a cache of
+ * 8 GiB read 59 GB for a prompt of 2,048 tokens in blocks of 256, 26 GB
+ * in one block of 2,048, slower to compute (12 Dec 2026). Here each layer
+ * runs over all the group's blocks, in order, before the next layer: its
+ * experts are read about once for the group, and each block is computed
+ * as it would be alone - the same operations on the same data in the same
+ * order, so the same bits as block by block. The pass on the CPU (the
+ * GPU's whole pass and the NPU's layers keep their own blocks), one
+ * sequence, the plain layers and qwen4exp's. Groups of up to 4,096
+ * tokens by default - 16 blocks of 256, 8 of 512: a prompt's step takes
+ * no longer, its states (qwen4exp's streams, 40 KB a token) stay at a few
+ * hundred MB - JANAS_PREFILL_GROUP=G the blocks of a group (0 or 1: none).
+ * Qwen4-35B-A3B Q4_K_M with a cache of 8 GiB, on the CPU, a prompt of
+ * 4,096 tokens: 258 GB read and 68.1 tokens/s block by block, 54.4 GB and
+ * 79.6 in one group; 2,048 tokens: 122 GB and 72.5, 56.4 GB and 81.1 in
+ * groups of 8 (12 Dec 2026). The logits the same to the bit.
+ */
+static uint32_t group_blocks(const struct janas_llm_model *m)
+{
+    static int asked = -2; /* -1: not asked, the default */
+    if (asked == -2) {
+        const char *e = getenv("JANAS_PREFILL_GROUP");
+        asked = e ? (atoi(e) < 0 ? 0 : atoi(e)) : -1;
+    }
+    int g = asked >= 0 ? asked : (int)(4096 / m->blk);
+    g = g > 64 ? 64 : g;
+    if (g < 2 || !m->cache || m->a->ds4 || m->a->ink || m->a->nh || m->a->swa ||
+        m->ple_dim || m->n_obs || m->pred_fn || m->lfx ||
+        janas_expert_cache_holds_all(m->cache, NULL, NULL))
+        return 0;
+    return (uint32_t)g;
+}
+
+uint32_t janas_llm_model_group_max(const struct janas_llm_model *m)
+{
+    return group_blocks(m) * m->blk;
+}
+
+/* janas_m_gpu_group's rows: the embeddings X's, their RoPE tables made */
+struct gpu_rows {
+    struct janas_llm_model *m;
+    const float *X;
+    uint32_t pos0;
+};
+
+static int gpu_rows(void *ctx, uint32_t r0, uint32_t c, const float **x)
+{
+    struct gpu_rows *q = ctx;
+    set_rope(q->m, c, q->pos0 + r0);
+    *x = q->X + (size_t)r0 * q->m->d_model;
+    return 0;
+}
+
+/* The group on the GPU whole (janas_llm_model_forward_group): 0 done, the
+   rings and the recurrent states' logs written and each block's MTP rows
+   (cb) made; 1 the whole pass not for it (the CPU's loop); 2 the whole
+   pass's, block by block; -1 failed. */
+static int gpu_group(struct janas_llm_model *m, const float *X, uint32_t n,
+                     uint32_t pos0, float *logits,
+                     int (*cb)(void *ctx, uint32_t row0, uint32_t nb),
+                     void *ctx)
+{
+    uint32_t dm = m->d_model, L = m->blk;
+    float *H = NULL;
+    if (m->mtp || m->asst) {
+        if (!(H = malloc(sizeof(float) * n * dm)))
+            return 1;
+    }
+    struct gpu_rows q = {.m = m, .X = X, .pos0 = pos0};
+    int rc = janas_m_gpu_group(m, n, pos0, gpu_rows, &q, logits, H);
+    if (rc != 0) {
+        free(H);
+        return rc > 0 ? rc : -1;
+    }
+    /* its head the whole vocabulary's: the others -inf here */
+    if (m->vs_n && mask_to_vocab(m, logits, 1) != 0)
+        rc = -1;
+    if (rc == 0) {
+        ring_written(m, pos0, n);
+        if (m->a->rec)
+            rec_end(m->cur, pos0, n);
+    }
+    /* each block's hidden states, then the caller's rows */
+    for (uint32_t r0 = 0; rc == 0 && r0 < n; r0 += L) {
+        uint32_t c = n - r0 < L ? n - r0 : L;
+        if (H)
+            memcpy(m->hid, H + (size_t)r0 * dm, sizeof(float) * c * dm);
+        if (cb && cb(ctx, r0, c) != 0)
+            rc = -1;
+    }
+    free(H);
+    return rc;
+}
+
+/* The group's layers on the NPU (qwen4exp's, janas_m_npu_hc_group), the
+   RoPE tables made for all its tokens: the streams into R. 0, -1 not
+   taken, -2 failed. */
+static int npu_group(struct janas_llm_model *m, const int32_t *tokens,
+                     const float *X, float *R, uint32_t n, uint32_t pos0)
+{
+    size_t h = (size_t)n * (m->n_rot / 2);
+    float *cs = malloc(sizeof(float) * h), *sn = malloc(sizeof(float) * h);
+    if (!cs || !sn) {
+        free(cs);
+        free(sn);
+        return -1;
+    }
+    float *scs = m->rope_cos, *ssn = m->rope_sin;
+    m->rope_cos = cs, m->rope_sin = sn;
+    set_rope(m, n, pos0);
+    int r = janas_m_npu_hc_group(m, tokens, n, pos0, X, R);
+    m->rope_cos = scs, m->rope_sin = ssn;
+    free(cs);
+    free(sn);
+    return r;
+}
+
+int janas_llm_model_forward_group(
+    struct janas_llm_model *m, const int32_t *tokens, uint32_t n, uint32_t pos0,
+    float *logits, int (*cb)(void *ctx, uint32_t row0, uint32_t nb), void *ctx)
+{
+    uint32_t B = m->blk, dm = m->d_model;
+    if (n <= B || n > group_blocks(m) * B || pos0 + n > m->n_ctx ||
+        (m->cur && m->cur->n_media) || (m->a->rec && rec_check(m->cur, pos0)))
+        return 1;
+    for (uint32_t j = 0; j < n; j++)
+        if (tokens[j] < 0 || (uint32_t)tokens[j] >= m->n_vocab)
+            return -1;
+    /* the configuration the tuner found best for blocks; not measured */
+    int cls = janas_tune_class(B);
+    janas_m_apply_candidate(m, janas_tuner_best(&m->tuner, cls), B);
+    size_t hd = m->hc_n ? (size_t)m->hc_n * dm : 0;
+    /* the NPU's layers: qwen4exp's as a group (model_npu_hc.c), a dense
+       model's block by block */
+    int npu = janas_m_npu_takes(m, B);
+    if (npu && !hd)
+        return 1;
+    float *X = malloc(sizeof(float) * n * dm),
+          *R = hd ? malloc(sizeof(float) * n * hd) : NULL;
+    if (!X || (hd && !R)) {
+        free(X);
+        free(R);
+        return 1;
+    }
+    m->fwd_pos0 = pos0;
+    m->one_part = (struct janas_llm_part){
+        .seq = m->cur, .tokens = tokens, .n = n, .pos0 = pos0};
+    m->parts = &m->one_part;
+    m->n_parts = 1;
+    m->part_row0[0] = 0;
+    m->part_row0[1] = n;
+    for (uint32_t j = 0; j < n; j++)
+        embed(m, tokens[j], X + (size_t)j * dm);
+    if (m->gtok_dev && pos0 == 0)
+        m->gtok_where = JANAS_GT_HOST;
+    /* where the group is not taken after all, the state as it was: the
+       blocks' passes begin it again */
+    uint32_t src = m->cur->src, replay = m->cur->replay,
+             base_pos = m->cur->base_pos;
+    if (m->a->rec)
+        rec_begin(m, m->cur, pos0);
+    float *sx = m->x, *sr = m->hc_res;
+    uint32_t nb = (n + B - 1) / B;
+    if (npu)
+        janas_m_gtok_host(m, 1); /* a state the GPU made newer, back */
+    /* the NPU's or the GPU's whole pass where it takes the prompt: there,
+       layer by layer too */
+    int rc = npu ? npu_group(m, tokens, X, R, n, pos0)
+                 : gpu_group(m, X, n, pos0, logits, cb, ctx);
+    if (npu && rc == 0)
+        goto ends; /* the layers done: each block's end */
+    if (npu && rc == -1)
+        rc = 2; /* not taken: block by block */
+    if (rc != 1) {
+        if (rc == 2)
+            m->cur->src = src, m->cur->replay = replay,
+            m->cur->base_pos = base_pos;
+        m->n_parts = 0;
+        free(X);
+        free(R);
+        return rc < 0 ? -1 : rc == 2 ? 1 : 0;
+    }
+    rc = 0;
+    janas_m_gtok_host(m, 1); /* a state the GPU made newer, back */
+    if (hd)
+        for (uint32_t b = 0; b < nb; b++) {
+            m->x = X + (size_t)b * B * dm;
+            m->hc_res = R + (size_t)b * B * hd;
+            janas_m_hc_start(m, n - b * B < B ? n - b * B : B);
+        }
+    for (uint32_t l = 0; l < m->n_layer && rc == 0; l++)
+        for (uint32_t b = 0; b < nb && rc == 0; b++) {
+            uint32_t r0 = b * B, c = n - r0 < B ? n - r0 : B;
+            m->x = X + (size_t)r0 * dm;
+            if (hd)
+                m->hc_res = R + (size_t)r0 * hd;
+            m->one_part.tokens = tokens + r0;
+            m->one_part.n = c;
+            m->one_part.pos0 = pos0 + r0;
+            m->part_row0[1] = c;
+            set_rope(m, c, pos0 + r0);
+            /* a recurrent layer's later blocks go on from the state the
+               block before left, nothing to replay */
+            uint32_t rp = m->cur->replay;
+            if (b)
+                m->cur->replay = 0, m->rec_cont = 1;
+            rc = hd ? janas_m_hc_layer(m, l, tokens + r0, c, pos0 + r0)
+                 : std_layer(m, l, c, pos0 + r0, 0) < 0 ? -1
+                                                        : 0;
+            m->cur->replay = rp, m->rec_cont = 0;
+        }
+    /* each block's end: its hidden states (and the last one's logits),
+       then the caller's (an MTP block's rows) */
+ends:
+    for (uint32_t b = 0; b < nb && rc == 0; b++) {
+        uint32_t r0 = b * B, c = n - r0 < B ? n - r0 : B;
+        m->x = X + (size_t)r0 * dm;
+        if (hd)
+            m->hc_res = R + (size_t)r0 * hd;
+        if (forward_output(m, c, pos0 + r0, b + 1 == nb ? logits : NULL, 0,
+                           0) != 0 ||
+            (cb && cb(ctx, r0, c) != 0))
+            rc = -1;
+    }
+    m->x = sx, m->hc_res = sr;
+    m->one_part.tokens = tokens;
+    m->one_part.n = n;
+    m->one_part.pos0 = pos0;
+    m->part_row0[1] = n;
+    if (rc == 0) {
+        ring_written(m, pos0, n);
+        if (m->a->rec)
+            rec_end(m->cur, pos0, n);
+    }
+    m->n_parts = 0;
+    free(X);
+    free(R);
+    janas_m_arena_to_gpu(m);
+    return rc;
 }
 
 int janas_llm_model_forward_parts(struct janas_llm_model *m,

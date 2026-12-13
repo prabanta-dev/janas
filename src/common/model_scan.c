@@ -147,7 +147,14 @@ int janas_models_scan(const char *dir, struct janas_model_file *out, int max)
     int n = 0;
     struct dirent *e;
     while (n < max && (e = readdir(d))) {
-        if (!ends(e->d_name, ".jns") || not_chat(e->d_name))
+        /* a GGUF too, read as the JNS the converter would write from it
+           (src/llm/jns_gguf.h): of a split model only its first part */
+        const char *sp = strstr(e->d_name, "-of-");
+        int gguf =
+            ends(e->d_name, ".gguf") &&
+            !(sp && sp - e->d_name >= 6 && strncmp(sp - 6, "-00001", 6) != 0) &&
+            strncmp(e->d_name, "mtp-", 4) != 0;
+        if ((!ends(e->d_name, ".jns") && !gguf) || not_chat(e->d_name))
             continue;
         struct janas_model_file *m = &out[n];
         memset(m, 0, sizeof *m);
@@ -180,7 +187,8 @@ int janas_models_scan(const char *dir, struct janas_model_file *out, int max)
         janas_jns_close(&j);
         if (!chat)
             continue;
-        size_t len = strlen(e->d_name) - 4;
+        /* the name without its extension: .jns, or .gguf */
+        size_t len = strlen(e->d_name) - (gguf ? 5 : 4);
         if (len >= sizeof m->name)
             len = sizeof m->name - 1;
         memcpy(m->name, e->d_name, len);

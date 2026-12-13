@@ -20,6 +20,7 @@
 #include "deltanet.h"
 #include "tuner.h"
 #include "gpu.h"
+#include "kv_sim.h"
 #include "matvec.h"
 #include "quant.h"
 #include "vmath.h"
@@ -185,6 +186,10 @@ static void qkv_item(const struct tok_job *t, uint32_t j, uint32_t h)
         float sc = 1.0f / sqrtf((float)(ss / hd) + m->eps);
         for (uint32_t i = 0; i < hd; i++)
             vr[i] *= sc;
+    }
+    if (janas_kv_sim_on()) { /* fewer bits, simulated (kv_sim.h) */
+        janas_kv_sim_row(kv, hd, 0);
+        janas_kv_sim_row(vr, hd, 1);
     }
     /* eight bits with a scale of their own: the largest of the head's
        numbers becomes 127, so the error is under half a step of a range
@@ -456,4 +461,18 @@ void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
                        uint32_t n, uint32_t pos0, double ta)
 {
     attn_core(m, ly, n, pos0, ta, n);
+}
+
+void janas_m_attn_core_qsa(struct janas_llm_model *m, const struct layer *ly,
+                           uint32_t n, uint32_t pos0, double ta)
+{
+    uint32_t dense = n;
+    if (m->ix_heads && ly->ix_q) {
+        uint64_t lim =
+            (uint64_t)(m->ix_top / m->ix_ratio + 1) * m->ix_ratio - 1;
+        dense = pos0 >= lim ? 0 : lim - pos0 < n ? (uint32_t)(lim - pos0) : n;
+    }
+    attn_core(m, ly, n, pos0, ta, dense);
+    if (m->ix_heads && ly->ix_q)
+        janas_m_qsa(m, ly, n, pos0);
 }

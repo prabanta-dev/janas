@@ -298,6 +298,7 @@ struct janas_gpu {
     uint64_t b16_calls, b16_staged; /* janas_gpu_bf16_mv's, staged among them */
     VkDeviceSize atom;              /* nonCoherentAtomSize */
     float ts_period;                /* nanoseconds a timestamp tick */
+    uint64_t ts_mask; /* the timestamps' valid bits: the counter wraps */
     /* keep-alive: an empty dispatch every keep_us while running, so that
        the GPU does not fall asleep between products (waking it costs up to
        ~0.5 ms per submission) */

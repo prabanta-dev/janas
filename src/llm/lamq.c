@@ -3,12 +3,13 @@
 /*
  * lamq.c - LookAtMyQuant's matrices (lamq.h): the blob's check, the
  * rotations, the portable decoders and products, and the choice of the
- * AVX2 kernels (lamq_avx2.c) where the processor has them.
+ * AVX2 kernels (lamq_avx2.c) where the processor has them, of the NEON
+ * ones (lamq_neon.c) on 64-bit ARM.
  *
  * The portable code is the reference: plain loops written from the
- * format's definition, one column at a time. The AVX2 FWHT gives the same
- * bits as the portable one; the AVX2 products add in another order, so
- * they agree with the portable ones to float's rounding.
+ * format's definition, one column at a time. The AVX2 and NEON FWHTs give
+ * the same bits as the portable one; their products add in another order,
+ * so they agree with the portable ones to float's rounding.
  */
 #include <math.h>
 #include <stdlib.h>
@@ -28,8 +29,13 @@ float janas_lamq_e4m3[256];
 #if defined(__x86_64__)
 int janas_lamq_has_avx2;
 #endif
-/* the kernels in use: 1 AVX2, 0 the portable ones */
+/* the kernels in use: 1 AVX2 (NEON on 64-bit ARM, which always has it), 0
+   the portable ones */
+#if defined(__aarch64__)
+static int use_simd = 1;
+#else
 static int use_simd;
+#endif
 
 /* E4M3 (bias 7, subnormals, no infinities, 0x7f and 0xff read as 0) and
    the kernels' choice, before main: nothing races on them */
@@ -57,6 +63,9 @@ int janas_lamq_simd(int on)
 #if defined(__x86_64__)
     if (on >= 0)
         use_simd = on && janas_lamq_has_avx2;
+#elif defined(__aarch64__)
+    if (on >= 0)
+        use_simd = on != 0;
 #else
     (void)on;
 #endif
@@ -217,6 +226,11 @@ static void fwht(float *v, uint32_t n)
 #if defined(__x86_64__)
     if (use_simd && n >= 8) {
         janas_lamq_fwht_avx2(v, n);
+        return;
+    }
+#elif defined(__aarch64__)
+    if (use_simd && n >= 4) {
+        janas_lamq_fwht_neon(v, n);
         return;
     }
 #endif
@@ -383,6 +397,14 @@ void janas_lamq_rows(const struct janas_lamq_hdr *b, const float *xr, float *y,
             const float *tab = b->fmt == LAMQ_NVFP4R ? janas_lamq_e2m1
                                                      : janas_lamq_table(b->fmt);
             janas_lamq_rows_avx2(b->fmt, rows, b->row_bytes, b->cols, tab,
+                                 outer, x, b->cols, nv, r0, r1, yv, b->rows);
+            continue;
+        }
+#elif defined(__aarch64__)
+        if (use_simd && b->cols % 8 == 0) {
+            const float *tab = b->fmt == LAMQ_NVFP4R ? janas_lamq_e2m1
+                                                     : janas_lamq_table(b->fmt);
+            janas_lamq_rows_neon(b->fmt, rows, b->row_bytes, b->cols, tab,
                                  outer, x, b->cols, nv, r0, r1, yv, b->rows);
             continue;
         }

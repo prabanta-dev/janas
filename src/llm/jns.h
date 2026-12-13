@@ -3,10 +3,11 @@
 /*
  * jns.h - the Janas-LLM model file (JNS).
  *
- * The engine never reads GGUF: an offline converter (tools/gguf2jns.c)
- * rewrites a model into this layout, built for streaming experts with
- * O_DIRECT. All integers are little-endian; every region starts on a
- * JANAS_JNS_ALIGN boundary and has a length that is a multiple of it.
+ * An offline converter (tools/gguf2jns.c) rewrites a model into this
+ * layout, built for streaming experts with O_DIRECT; the engine reads a GGUF
+ * too, as the file the converter would write from it (jns_gguf.h). All integers
+ * are little-endian; every region starts on a JANAS_JNS_ALIGN boundary and has
+ * a length that is a multiple of it.
  *
  *   offset 0      header, JANAS_JNS_ALIGN bytes (struct janas_jns_header)
  *   layer table   n_layer entries (struct janas_jns_layer)
@@ -127,6 +128,8 @@ _Static_assert(sizeof(struct janas_jns_layer) == 192, "jns layer");
 _Static_assert(sizeof(struct janas_jns_layer_v2) == 112, "jns layer v2");
 _Static_assert(sizeof(struct janas_jns_tensor) == 128, "jns tensor");
 
+struct janas_gg;
+
 struct janas_jns {
     int fd; /* opened O_RDONLY; experts are read with O_DIRECT by the cache */
     struct janas_jns_header h;
@@ -138,6 +141,9 @@ struct janas_jns {
     /* layers whose levels were written as zero (hf2jns_mtp before issue #6)
        and are read as the whole slot: for jns_check to say */
     uint32_t zero_levels;
+    /* a GGUF read as the JNS gguf2jns would write from it (jns_gguf.h):
+       fd -1, every read through janas_jns_pread and the cache's own */
+    struct janas_gg *gg;
     /* in memory only: the bytes an expert slot of the model's layers holds
        once its experts are made over where they are used (model_iqt.c: IQ1_M
        as IQ1_T, IQ2's as IQ2_T), where that is more than a read brings;
@@ -160,9 +166,19 @@ uint32_t janas_crc32(uint32_t crc, const void *data, size_t n);
 int janas_jns_parse(const uint8_t *image, size_t bytes, uint64_t file_bytes,
                     struct janas_jns *out, char *err, size_t err_len);
 
-/* Opens and validates a file. Returns 0 or a negative error. */
+/* The same with the matrices of an expert slot starting on multiples of
+   align bytes (256 in a file; a GGUF's 32 where it is read directly). */
+int janas_jns_parse_aligned(const uint8_t *image, size_t bytes,
+                            uint64_t file_bytes, struct janas_jns *out,
+                            char *err, size_t err_len, uint64_t align);
+
+/* Opens and validates a file: a JNS, or a GGUF read as the JNS gguf2jns
+   would write from it (jns_gguf.h). Returns 0 or a negative error. */
 int janas_jns_open(const char *path, struct janas_jns *out, char *err,
                    size_t err_len);
+/* n bytes of the file at off into dst, whichever it is: 0, or -1. */
+int janas_jns_pread(const struct janas_jns *j, void *dst, size_t n,
+                    uint64_t off);
 void janas_jns_close(struct janas_jns *j);
 
 /*

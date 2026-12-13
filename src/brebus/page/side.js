@@ -289,7 +289,7 @@ $("#modelbtn").onclick = () => {
     note: `${gib(modelInfo[n].bytes)}${modelInfo[n].vision ? " · " + T("sees pictures") : ""}${isLoaded(n) && server.model !== n ? " · " + T("loaded") : ""}`,
     run: () => useModel(n)}));
   /* no Unload here: the chat needs a model (My models and Server have it) */
-  items.push("-", {label: T("Other models…"), icon: "compass", note: T("Discover"), run: () => show("discover")});
+  items.push("-", {label: T("Other models…"), icon: "compass", note: T("Find models"), run: () => show("discover")});
   popMenu($("#modelbtn"), items, true);
 };
 function useModel(name) {

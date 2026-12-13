@@ -60,6 +60,8 @@ static void set_key(struct janas_model_pick *cm, const char *base)
     size_t n = strlen(cm->key);
     if (n > 4 && strcmp(cm->key + n - 4, ".jns") == 0)
         cm->key[n - 4] = 0;
+    else if (n > 5 && strcmp(cm->key + n - 5, ".gguf") == 0)
+        cm->key[n - 5] = 0;
 }
 
 /* The catalog's chat models, numbered from 1, with what is already here. */
@@ -118,9 +120,8 @@ struct janas_model_item *janas_model_items(const char *dir, int *n, int *n_here)
     for (int i = 0; i < janas_catalog_n; i++) {
         const struct janas_model_entry *m = &janas_catalog[i];
         char p[4400];
-        snprintf(p, sizeof p, "%s/%s", dir, m->out);
-        if (!listed(m) || !is_file(p))
-            continue;
+        if (!listed(m) || !janas_catalog_here(m, dir, p, sizeof p))
+            continue; /* neither its converted file nor its GGUF */
         it[k] = (struct janas_model_item){
             .entry = m, .gb = file_gb(p), .ram_gb = m->ram_gb};
         snprintf(it[k].name, sizeof it[k].name, "%s", m->name);
@@ -133,10 +134,14 @@ struct janas_model_item *janas_model_items(const char *dir, int *n, int *n_here)
         const char *base = strrchr(f[j].path, '/');
         base = base ? base + 1 : f[j].path;
         int known = 0;
-        for (int i = 0; i < janas_catalog_n && !known; i++)
+        for (int i = 0; i < janas_catalog_n && !known; i++) {
+            const char *g = janas_catalog[i].parts[0], *gs;
+            gs = g && (gs = strrchr(g, '/')) ? gs + 1 : g;
             known = strcmp(janas_catalog[i].out, base) == 0 ||
+                    (gs && strcmp(gs, base) == 0) ||
                     (janas_catalog[i].extra_out &&
                      strcmp(janas_catalog[i].extra_out, base) == 0);
+        }
         if (known)
             continue;
         it[k] = (struct janas_model_item){.gb = (double)f[j].bytes / 1e9};
@@ -149,8 +154,7 @@ struct janas_model_item *janas_model_items(const char *dir, int *n, int *n_here)
     for (int i = 0; i < janas_catalog_n; i++) {
         const struct janas_model_entry *m = &janas_catalog[i];
         char p[4400];
-        snprintf(p, sizeof p, "%s/%s", dir, m->out);
-        if (!listed(m) || is_file(p))
+        if (!listed(m) || janas_catalog_here(m, dir, p, sizeof p))
             continue;
         it[k] = (struct janas_model_item){.entry = m,
                                           .gb = m->jns_repo ? m->jns_gb
@@ -169,7 +173,7 @@ struct janas_model_item *janas_model_items(const char *dir, int *n, int *n_here)
 
 /* janas-get, beside this program, for the model into dir; 0 if it made it */
 static int fetch(const char *prog, const struct janas_model_entry *m,
-                 const char *dir)
+                 const char *dir, int form)
 {
     char self[4096], tool[4200];
     if (janas_exe_path(self, sizeof self) < 0)
@@ -179,7 +183,8 @@ static int fetch(const char *prog, const struct janas_model_entry *m,
         return -1;
     *slash = 0;
     snprintf(tool, sizeof(tool), "%s/janas-get", self);
-    const char *argv[] = {tool, m->name, "--dir", dir, NULL};
+    const char *argv[] = {
+        tool, m->name, "--dir", dir, form == 2 ? "--gguf" : "--jns", NULL};
     struct janas_proc pr;
     char err[256];
     if (janas_proc_start(&pr, argv, NULL, NULL, -1, -1, -1, 0, err,
@@ -243,7 +248,8 @@ int janas_model_pick(const char *prog, const char *arg,
     memset(cm, 0, sizeof(*cm));
     if (arg && is_file(arg))
         return take_file(arg, cm);
-    if (arg && (strchr(arg, '/') || strstr(arg, ".jns"))) {
+    if (arg &&
+        (strchr(arg, '/') || strstr(arg, ".jns") || strstr(arg, ".gguf"))) {
         fprintf(stderr, "%s: there is no file %s\n", prog, arg);
         return -1;
     }
@@ -300,9 +306,10 @@ int janas_model_pick(const char *prog, const char *arg,
     }
     cm->entry = m;
     set_key(cm, m->name);
-    snprintf(cm->path, sizeof(cm->path), "%s/%s", cm->dir, m->out);
-    if (is_file(cm->path))
+    /* its converted file, or its GGUF (janas-get --gguf) */
+    if (janas_catalog_here(m, cm->dir, cm->path, sizeof(cm->path)))
         return 0;
+    snprintf(cm->path, sizeof(cm->path), "%s/%s", cm->dir, m->out);
     if (!isatty(STDIN_FILENO)) {
         fprintf(stderr, "%s: %s is not here yet: janas-get %s\n", prog, m->name,
                 m->name);
@@ -310,13 +317,27 @@ int janas_model_pick(const char *prog, const char *arg,
     }
     if (choose_dir(prog, cm->dir, sizeof(cm->dir)) != 0)
         return -1;
-    snprintf(cm->path, sizeof(cm->path), "%s/%s", cm->dir, m->out);
-    if (is_file(cm->path))
+    if (janas_catalog_here(m, cm->dir, cm->path, sizeof(cm->path)))
         return 0;
+    /* the GGUF or the converted file, where the model has a GGUF */
+    int form = 1;
+    if (janas_catalog_has_gguf(m)) {
+        char t[2048], b[64];
+        janas_catalog_choice_text(m, t, sizeof(t));
+        fprintf(stderr, "%s", t);
+        if (!ask_line("Which one? [1] ", b, sizeof(b)))
+            return -1;
+        form = b[0] == '2' ? 2 : 1;
+    }
     char q[512];
     /* converted already, from Hugging Face (janas-get); the catalog's
        GGUF converted here only where that file is missing there */
-    if (m->jns_repo)
+    if (form == 2)
+        snprintf(q, sizeof(q),
+                 "%s is not here: download its GGUF (%.1f GB) with its "
+                 "prediction file?",
+                 m->name, m->gguf_gb);
+    else if (m->jns_repo)
         snprintf(q, sizeof(q),
                  "%s is not here: download it (%.1f GB) with its prediction "
                  "file?",
@@ -328,8 +349,9 @@ int janas_model_pick(const char *prog, const char *arg,
                  m->name, m->gguf_gb, m->gguf_gb * 2.0 + 0.5);
     if (!janas_ask_yes(q))
         return -1;
-    if (fetch(prog, m, cm->dir) != 0 || !is_file(cm->path)) {
-        fprintf(stderr, "%s: %s was not made\n", prog, cm->path);
+    if (fetch(prog, m, cm->dir, form) != 0 ||
+        !janas_catalog_here(m, cm->dir, cm->path, sizeof(cm->path))) {
+        fprintf(stderr, "%s: %s was not made\n", prog, m->name);
         return -1;
     }
     return 0;
@@ -350,11 +372,17 @@ const char *janas_model_pick_draft(const struct janas_model_pick *cm, char *buf,
 const char *janas_model_pick_mtp(const struct janas_model_pick *cm, char *buf,
                                  size_t len)
 {
+    size_t pl = strlen(cm->path);
+    int gguf = pl > 5 && strcmp(cm->path + pl - 5, ".gguf") == 0;
     if (cm->entry) {
         if (cm->entry->extra == JANAS_EXTRA_NONE || !cm->entry->extra_out)
             return NULL;
         snprintf(buf, len, "%s/%s", cm->dir, cm->entry->extra_out);
-        return is_file(buf) ? buf : NULL;
+        if (is_file(buf))
+            return buf;
+        if (!gguf)
+            return NULL;
+        /* a GGUF of the catalog's: the block it keeps as its last one */
     }
     int32_t rc = janas_llm_find_mtp(cm->path, buf, len);
     /* a file beside the model not taken: why, once (the chat looks twice

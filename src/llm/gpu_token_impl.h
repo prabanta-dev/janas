@@ -50,6 +50,7 @@ struct push_at {
        query heads are split into (G of them each); window: positions a
        token sees (0: all) */
     uint32_t ls, flags, hg, window;
+    uint32_t nt; /* attn_tile.comp: the block's tokens */
 };
 struct push_am {
     uint32_t part[2], q256[2], q32[2];
@@ -185,6 +186,9 @@ _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
    shared memory takes: the query heads of a KV head times hd, and times a
    run. */
 #define ATT_RUN 128
+/* the shortest block attn_tile.comp takes: below, a tile is mostly
+   empty (Qwen3-4B, 37 tokens: the same time as attn_decode.comp) */
+#define ATT_TILE_MIN 64
 #define JANAS_GT_POS_BYTES 20 /* the pass's words at o_pos */
 #define ATT_MAXQ 2048
 #define ATT_MAXS 1024
@@ -314,6 +318,12 @@ struct janas_gpu_tok {
        at_g[0] */
     VkShaderModule sm_at2, sm_pa;
     VkPipeline p_at2, p_pa; /* p_pa: ple_act.comp */
+    /* attn_tile.comp, for blocks of at least ATT_TILE_MIN tokens where it
+       applies (janas_gt_att_tile_ok; JANAS_GPU_ATT_TILE=0: never): its
+       tokens a workgroup, 32 / at_g[0] */
+    VkShaderModule sm_att;
+    VkPipeline p_att;
+    uint32_t att_t;
     uint32_t at_g[2];
     uint32_t at_hd[2]; /* and the head's numbers of each kind */
     int gelu;          /* the feed-forward's activation: md's */
@@ -366,6 +376,22 @@ struct janas_gpu_tok {
        command buffer of their rows' copies */
     uint32_t pend_nc;
     VkCommandBuffer cb_rows;
+    /* a group of blocks layer by layer (janas_gpu_tok_group): what each
+       block carries between its segments, kept here while the others run
+       (gpu_token_moe.c janas_gt_run_group) */
+    struct stage stash;
+    size_t stash_per;
+    uint32_t stash_len;
+    /* ... and the submissions of the shapes a group's blocks have that
+       seg_cb, recorded for one number of runs a shape, does not hold:
+       each shape's for its runs, the oldest given up first */
+#define GT_GSEG 16
+    struct gseg {
+        VkCommandBuffer *cb;
+        uint32_t n, nch, age;
+        int ai, hi;
+    } gseg[GT_GSEG];
+    uint32_t gseg_age;
     VkShaderModule sm_tk, sm_ga, sm_cb, sm_sm;
     VkPipeline p_tk, p_ga, p_cb, p_sm;
     size_t o_r, o_pe, o_pw, o_shw, o_sh, o_xg, o_egu, o_eh, o_dout, o_gt, o_inv,
@@ -598,9 +624,32 @@ void janas_gt_rec_plan(struct janas_gpu *g, struct janas_gpu_tok *t,
                        VkPipeline *bound, uint32_t n);
 void janas_gt_free_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
                             VkCommandBuffer **seg);
+/* The group's submissions of other shapes (t->gseg), freed */
+void janas_gt_free_gseg(struct janas_gpu *g, struct janas_gpu_tok *t);
 int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
                           const struct janas_gpu_tok_model *md, uint32_t n,
                           uint32_t first, int ai, int hi, uint32_t nch);
+/* The submissions of a block shape ([n][ai][hi]) recorded for nch runs
+   (made again if recorded for others), or NULL */
+VkCommandBuffer *janas_gt_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
+                                   uint32_t n, int ai, int hi, uint32_t nch);
+/* Room in the card's memory for what nbk blocks of at most lmax tokens
+   carry between their segments (t->stash, t->stash_per a block): 0, or
+   -1. */
+int janas_gt_stash_make(struct janas_gpu *g, struct janas_gpu_tok *t,
+                        const struct janas_gpu_tok_model *md, uint32_t nbk,
+                        uint32_t lmax);
+/* nbk blocks of len[b] tokens segment by segment, each segment over all
+   the blocks before the next (block b's attention in nch[b] runs, as its
+   own pass would have): in(b)
+   puts block b's inputs in place before its first segment, out(b) reads
+   its outputs after its last (the last block's logits, every block's
+   hidden states with hi). 0, or -1. */
+int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
+                       const struct janas_gpu_tok_model *md, uint32_t nbk,
+                       const uint32_t *len, const uint32_t *nch, int hi,
+                       int (*in)(void *ctx, uint32_t b),
+                       int (*out)(void *ctx, uint32_t b), void *ctx);
 
 #endif
 #endif

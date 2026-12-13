@@ -291,4 +291,33 @@ int janas_gpu_tok_run(struct janas_gpu *g, struct janas_gpu_tok *t,
                       uint32_t src, uint32_t dst, uint32_t replay,
                       uint32_t log_row);
 
+/* The most blocks of a group (janas_gpu_tok_group) */
+#define JANAS_GT_GROUP_MAX 256
+
+/*
+ * A prompt layer by layer on the card (issue #93): nbk blocks (2 ..
+ * JANAS_GT_GROUP_MAX) of len[b] tokens from position pos[b], one after the
+ * other, a mixture's segments each over all the blocks before the next,
+ * so that a layer's experts go to the card once for them all rather than
+ * once a block - what a block carries between its segments kept on the
+ * card meanwhile. prep(b) gives block b's embeddings and RoPE tables (as
+ * janas_gpu_tok_run's x, cs, sn) before its first segment; done(b) is
+ * called after its last, with its final hidden states where hidden asks
+ * for them (len[b] x dm), and the last block's last logits are in logits.
+ * The recurrent state as a block's pieces in janas_gpu_tok_run (src, dst,
+ * replay before the first); each block as long as janas_gpu_tok_run
+ * would take it there (janas_gpu_tok_block_at), its attention in the same
+ * runs, so that it gives the same bits. 0; 1 not for this model or group,
+ * nothing done; -1 failed, -2 failed after the replay changed the base.
+ */
+int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
+                        const struct janas_gpu_tok_model *md, uint32_t nbk,
+                        const uint32_t *pos, const uint32_t *len,
+                        int (*prep)(void *ctx, uint32_t b, const float **x,
+                                    const float **cs, const float **sn),
+                        float *logits,
+                        int (*done)(void *ctx, uint32_t b, const float *hidden),
+                        int hidden, void *ctx, uint32_t src, uint32_t dst,
+                        uint32_t replay);
+
 #endif

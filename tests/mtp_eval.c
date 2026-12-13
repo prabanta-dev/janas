@@ -7,6 +7,8 @@
  *
  * Usage: mtp_eval <model.jns> <mtp.jns> <tokens.int32> [pos=h|pos=t]
  *                 [cache=MiB]
+ * Besides agreement: how often the main model's choice is among the block's
+ * best 2, 3 or 4 candidates, what drafts as a tree would keep.
  * pos=h (default): the row pairing token t_{i+1} with hidden state h_i runs
  * at position i; pos=t: at position i + 1 (row 0 then pairs t_0 with a zero
  * state). cache: the expert cache (20480 MiB by default). A row of hidden
@@ -26,6 +28,15 @@ static uint32_t argmax(const float *v, uint32_t n)
         if (v[i] > v[b])
             b = i;
     return b;
+}
+
+/* where the token t stands among v's values: 0 = the largest */
+static uint32_t rank_of(const float *v, uint32_t n, uint32_t t)
+{
+    uint32_t r = 0;
+    for (uint32_t i = 0; i < n; i++)
+        r += v[i] > v[t] || (v[i] == v[t] && i < t);
+    return r;
 }
 
 int main(int argc, char **argv)
@@ -86,7 +97,7 @@ int main(int argc, char **argv)
     /* MTP rows i = 0 .. n - 2: token t_{i+1}, hidden h_i (row i + 1 of
        hid; row 0 is zero), guessing t_{i+2}; with pos=t a first row pairs
        t_0 with the zero state at position 0 */
-    uint32_t agree = 0, text = 0, rows = 0;
+    uint32_t agree = 0, text = 0, rows = 0, rank[5] = {0};
     uint32_t start = pos_t ? 0 : 1; /* first hid row used */
     for (uint32_t r = start; r < n; r += B) {
         uint32_t b = n - r < B ? n - r : B;
@@ -103,6 +114,8 @@ int main(int argc, char **argv)
                 continue;
             uint32_t g = argmax(logits + (size_t)k * nv, nv);
             agree += g == main_next[i];
+            uint32_t rk = rank_of(logits + (size_t)k * nv, nv, main_next[i]);
+            rank[rk < 4 ? rk : 4]++;
             text += g == (uint32_t)tok[i + 1];
             rows++;
         }
@@ -111,6 +124,14 @@ int main(int argc, char **argv)
            "text %u/%u (%.1f%%)\n",
            pos_t ? "pos=t" : "pos=h", agree, rows, 100.0 * agree / rows, text,
            rows, 100.0 * text / rows);
+    /* how many of the main model's choices a tree of the block's best
+       candidates would hold, by width: what a wider draft could keep */
+    printf("the main model's choice among the block's candidates:");
+    for (uint32_t k = 0, sum = 0; k < 4; k++) {
+        sum += rank[k];
+        printf(" top-%u %.1f%%", k + 1, 100.0 * sum / rows);
+    }
+    printf(", beyond %.1f%%\n", 100.0 * rank[4] / rows);
     free(logits);
     free(hid);
     free(main_next);

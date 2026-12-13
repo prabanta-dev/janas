@@ -408,13 +408,9 @@ int janas_m_ple_inputs(struct janas_llm_model *m, const int32_t *tokens,
         if (m->ple_ram) /* the table in memory (janas_llm_options) */
             src = (const uint8_t *)data(m, m->ple_tok) +
                   (uint64_t)tok * row_bytes;
-        for (size_t done = 0; !m->ple_ram && done < row_bytes;) {
-            ssize_t r =
-                pread(m->j.fd, raw + done, row_bytes - done, at + (off_t)done);
-            if (r <= 0)
-                return -1;
-            done += (size_t)r;
-        }
+        if (!m->ple_ram &&
+            janas_jns_pread(&m->j, raw, row_bytes, (uint64_t)at) != 0)
+            return -1;
         janas_dequantize((int)m->ple_tok->type, src, m->ple_row, W);
         float *p = m->ple + (size_t)j * W;
         for (uint32_t l = 0; l < m->n_layer; l++) {

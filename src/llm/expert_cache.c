@@ -12,6 +12,7 @@
 #include "common/aligned.h"
 #include "common/reopen.h"
 #include "common/uring.h"
+#include "jns_gguf.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -217,6 +218,21 @@ static void drop_slot(struct janas_expert_cache *c, int32_t s)
     c->cls[slot_class(c, s)].filled--;
 }
 
+/* A GGUF's part opened for its experts' pages: O_DIRECT where asked and
+   the filesystem takes it, else buffered */
+static int gg_open(const char *path, int direct)
+{
+    if (!path)
+        return -1;
+#ifdef O_DIRECT
+    int fd = direct ? open(path, O_RDONLY | O_CLOEXEC | O_DIRECT) : -1;
+#else
+    int fd = -1;
+    (void)direct;
+#endif
+    return fd >= 0 ? fd : open(path, O_RDONLY | O_CLOEXEC);
+}
+
 static void io_worker(void *arg, int tid, int n_threads)
 {
     (void)tid;
@@ -227,9 +243,16 @@ static void io_worker(void *arg, int tid, int n_threads)
         if (i >= c->n_jobs)
             return;
         const struct janas_ec_read *r = &c->jobs[i];
+        if (r->virt) { /* a slot the GGUF's plan makes */
+            if (janas_gg_read(c->j->gg, r->offset, r->dst, r->bytes) != 0) {
+                atomic_store(&c->io_error, 1);
+                return;
+            }
+            continue;
+        }
         uint64_t done = 0;
         while (done < r->bytes) {
-            ssize_t n = pread(c->fd, r->dst + done, r->bytes - done,
+            ssize_t n = pread(r->fd, r->dst + done, r->bytes - done,
                               (off_t)(r->offset + done));
             if (n < 0 && errno == EINTR)
                 continue;
@@ -255,12 +278,12 @@ static int submit_jobs(struct janas_expert_cache *c)
     c->io_t0 = now();
     int rc = 0;
     for (size_t i = 0; i < c->n_jobs && rc == 0; i++) {
-        if (janas_uring_read(c->ring, c->fd, c->jobs[i].dst, c->jobs[i].bytes,
-                             c->jobs[i].offset) != 0) {
+        if (janas_uring_read(c->ring, c->jobs[i].fd, c->jobs[i].dst,
+                             c->jobs[i].bytes, c->jobs[i].offset) != 0) {
             /* more reads at once than the ring holds: take these first */
             if (janas_uring_submit(c->ring) != 0 ||
                 janas_uring_wait(c->ring) != 0 ||
-                janas_uring_read(c->ring, c->fd, c->jobs[i].dst,
+                janas_uring_read(c->ring, c->jobs[i].fd, c->jobs[i].dst,
                                  c->jobs[i].bytes, c->jobs[i].offset) != 0) {
                 rc = -1;
                 break;
@@ -268,7 +291,7 @@ static int submit_jobs(struct janas_expert_cache *c)
         }
         c->st.bytes_read += c->jobs[i].bytes;
     }
-    c->n_jobs = 0;
+    c->n_jobs = 0, c->n_virt = 0;
     return rc == 0 ? janas_uring_submit(c->ring) : rc;
 }
 
@@ -294,7 +317,7 @@ static int pool_read_jobs(struct janas_expert_cache *c)
     c->st.io_seconds += now() - t0;
     for (size_t i = 0; i < c->n_jobs; i++)
         c->st.bytes_read += c->jobs[i].bytes;
-    c->n_jobs = 0;
+    c->n_jobs = 0, c->n_virt = 0;
     return atomic_load(&c->io_error) ? -1 : 0;
 }
 
@@ -311,7 +334,7 @@ static int pool_read_jobs(struct janas_expert_cache *c)
  */
 static int by_ring(const struct janas_expert_cache *c)
 {
-    if (!c->ring)
+    if (!c->ring || c->n_virt) /* slots made by the GGUF's plan: the pool */
         return 0;
     return c->n_jobs <= c->ring_batch ||
            (c->ring_deep && c->n_jobs >= c->ring_deep);
@@ -397,10 +420,33 @@ int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e)
     take_slot(c, s, k);
     layer_push_front(c, s);
     touch(c, s);
+    uint64_t bytes = expert_bytes(c, layer, e);
+    if (c->j->gg) {
+        /* a GGUF's: its matrices' pages straight into the slot where its
+           plan lays them out so, else the slot made through it */
+        struct janas_gg_rd rd[3];
+        int n = janas_gg_slot_reads(c->j->gg, layer, e, bytes, rd);
+        for (int i = 0; i < n; i++)
+            c->jobs[c->n_jobs++] =
+                (struct janas_ec_read){.offset = rd[i].off,
+                                       .bytes = rd[i].len,
+                                       .dst = slot_addr(c, s) + rd[i].at,
+                                       .fd = c->gfd[rd[i].part]};
+        if (n == 0) {
+            c->jobs[c->n_jobs++] = (struct janas_ec_read){
+                .offset = janas_jns_expert_offset(c->j, layer, e),
+                .bytes = bytes,
+                .dst = slot_addr(c, s),
+                .virt = 1};
+            c->n_virt++;
+        }
+        return s;
+    }
     c->jobs[c->n_jobs++] = (struct janas_ec_read){
         .offset = janas_jns_expert_offset(c->j, layer, e),
-        .bytes = expert_bytes(c, layer, e),
-        .dst = slot_addr(c, s)};
+        .bytes = bytes,
+        .dst = slot_addr(c, s),
+        .fd = c->fd};
     return s;
 }
 
@@ -500,7 +546,20 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
    ms buffered with a 2000 MiB cache, the page cache having the rest. A
    probe, kept for filesystems where O_DIRECT is another thing (ZFS) */
     const char *eio = getenv("JANAS_EXPERT_IO");
-    c->fd = janas_reopen_read(j->fd, !(eio && !strcmp(eio, "buffered")));
+    int direct = !(eio && !strcmp(eio, "buffered"));
+    if (j->gg) {
+        /* a GGUF's parts, each opened again for its experts' pages */
+        c->n_gfd = janas_gg_parts(j->gg);
+        for (int i = 0; i < c->n_gfd; i++)
+            c->gfd[i] = gg_open(janas_gg_part_path(j->gg, i), direct);
+        c->fd = c->n_gfd ? gg_open(janas_gg_part_path(j->gg, 0), direct) : -1;
+        for (int i = 0; i < c->n_gfd; i++)
+            if (c->gfd[i] < 0) {
+                close(c->fd);
+                c->fd = -1;
+            }
+    } else
+        c->fd = janas_reopen_read(j->fd, direct);
     /* on 2 MB boundaries, for a GPU that imports it (model_load.c
        janas_m_huge_pages) */
     size_t arena_bytes = (used + JANAS_ARENA_GUARD + JANAS_HUGE_PAGE - 1) /
@@ -513,7 +572,8 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
     c->prev = malloc(n_slots * sizeof(int32_t));
     c->next = malloc(n_slots * sizeof(int32_t));
     c->stamp = calloc(n_slots, sizeof(uint64_t));
-    c->jobs = malloc(n_slots * sizeof(struct janas_ec_read));
+    /* a GGUF's expert in up to three reads */
+    c->jobs = malloc(3 * n_slots * sizeof(struct janas_ec_read));
     /* the MTP file's block may come as a layer after the model's: one list
        more than there are layers costs nothing */
     c->lprev = malloc(n_slots * sizeof(int32_t));
@@ -694,6 +754,9 @@ void janas_expert_cache_destroy(struct janas_expert_cache *c)
     pthread_mutex_destroy(&c->api_lock);
     if (c->fd >= 0)
         close(c->fd);
+    for (int i = 0; i < c->n_gfd; i++)
+        if (c->gfd[i] >= 0)
+            close(c->gfd[i]);
     if (!c->arena_foreign)
         janas_aligned_free(c->arena);
     free(c->where);
@@ -852,7 +915,18 @@ int janas_expert_cache_rebase(struct janas_expert_cache *c, uint8_t *arena)
     /* the new memory takes no O_DIRECT reads (a GPU driver's mapping):
        the file opened again without it, for the loads that may still come
        (the MTP block's slots read through a descriptor of their own) */
-    int fd = busy ? -1 : janas_reopen_read(c->j->fd, 0);
+    int fd = busy       ? -1
+             : c->j->gg ? gg_open(janas_gg_part_path(c->j->gg, 0), 0)
+                        : janas_reopen_read(c->j->fd, 0);
+    /* a GGUF's parts, buffered too */
+    int gfd[256];
+    for (int i = 0; fd >= 0 && i < c->n_gfd; i++)
+        if ((gfd[i] = gg_open(janas_gg_part_path(c->j->gg, i), 0)) < 0) {
+            while (i-- > 0)
+                close(gfd[i]);
+            close(fd);
+            fd = -1;
+        }
     int wfd = fd >= 0 && w ? janas_reopen_read(c->j->fd, 0) : -1;
     if (fd < 0 || (w && wfd < 0)) {
         if (fd >= 0)
@@ -865,6 +939,10 @@ int janas_expert_cache_rebase(struct janas_expert_cache *c, uint8_t *arena)
     memcpy(arena, c->arena, arena_used(c));
     close(c->fd);
     c->fd = fd;
+    for (int i = 0; i < c->n_gfd; i++) {
+        close(c->gfd[i]);
+        c->gfd[i] = gfd[i];
+    }
     if (!c->arena_foreign)
         janas_aligned_free(c->arena);
     c->arena = arena;
@@ -960,6 +1038,14 @@ int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
         int kc = janas_ec_key_class(c, k);
         if (!room[kc])
             continue;
+        /* a GGUF's expert ahead only where its pages go straight in */
+        struct janas_gg_rd rd[3];
+        int nrd = c->j->gg
+                      ? janas_gg_slot_reads(c->j->gg, layer, ids[i],
+                                            expert_bytes(c, layer, ids[i]), rd)
+                      : 0;
+        if (c->j->gg && nrd == 0)
+            continue;
         int32_t s = victim(c, kc);
         if (s == NONE)
             continue; /* its class has none to give; another may */
@@ -968,9 +1054,24 @@ int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
         unlink_slot(c, s);
         push_back(c, s);
         uint64_t b = expert_bytes(c, layer, ids[i]);
-        if (janas_uring_read(c->pf_ring[p], c->fd, slot_addr(c, s), b,
-                             janas_jns_expert_offset(c->j, layer, ids[i])) !=
-            0) { /* the ring is full: this one stays unread */
+        int queued = 0, ok = 1;
+        if (nrd == 0) {
+            ok = janas_uring_read(
+                     c->pf_ring[p], c->fd, slot_addr(c, s), b,
+                     janas_jns_expert_offset(c->j, layer, ids[i])) == 0;
+        } else {
+            for (; ok && queued < nrd; queued++)
+                ok = janas_uring_read(c->pf_ring[p], c->gfd[rd[queued].part],
+                                      slot_addr(c, s) + rd[queued].at,
+                                      rd[queued].len, rd[queued].off) == 0;
+            /* a part of its reads queued: those in flight finished first,
+               the slot then given up */
+            if (!ok && queued > 1) {
+                janas_uring_submit(c->pf_ring[p]);
+                janas_uring_wait(c->pf_ring[p]);
+            }
+        }
+        if (!ok) { /* the ring is full: this one stays unread */
             drop_slot(c, s);
             break;
         }

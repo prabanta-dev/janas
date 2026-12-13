@@ -202,12 +202,22 @@ static void catalog(struct janas_buf *o)
         str(o, e->out);
         janas_buf_puts(o, ", \"repo\": ");
         str(o, e->repo ? e->repo : "");
+        /* its GGUF's first part, kept as it is by a download as GGUF */
+        const char *gf = e->parts[0] ? strrchr(e->parts[0], '/') : NULL;
+        janas_buf_puts(o, ", \"gguf_file\": ");
+        str(o, gf ? gf + 1 : e->parts[0] ? e->parts[0] : "");
         janas_buf_printf(o,
                          ", \"download_gb\": %.2f, \"ram_gb\": %d, \"fits\": "
-                         "%d, \"chat\": %d, \"test_only\": %d, \"speech\": %d}",
+                         "%d, \"chat\": %d, \"test_only\": %d, \"speech\": %d",
                          e->jns_repo ? e->jns_gb : e->gguf_gb, e->ram_gb,
                          gb + 1.0 >= e->ram_gb, !e->not_chat, e->test_only,
                          e->speech);
+        /* the GGUF a choice here: held whole either way (discussion #89) */
+        janas_buf_printf(o,
+                         ", \"jns_gb\": %.2f, \"gguf_gb\": %.2f, "
+                         "\"gguf_fits\": %d}",
+                         e->jns_repo ? e->jns_gb : e->gguf_gb, e->gguf_gb,
+                         janas_catalog_gguf_fits(e));
     }
     janas_buf_puts(o, "]}");
 }

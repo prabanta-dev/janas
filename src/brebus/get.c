@@ -9,7 +9,9 @@
  * it said last, the reason when it fails. Stopped, it leaves its .part file:
  * started again, the download goes on from there. Besides the catalog's models,
  * any file of Hugging Face as janas-get takes it, hf:<owner>/<repo>/<file>: a
- * JNS as it is, a GGUF converted here.
+ * JNS as it is, a GGUF converted here. A catalog's model that fits whole in
+ * memory may come as its GGUF, kept as it is ("form": "gguf", janas-get
+ * --gguf), the page having asked.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,9 +147,15 @@ int brebus_get_start(struct brebus *b, const char *body, size_t n,
     /* what it writes: a catalog's model its size (a GGUF converted here:
        twice, the GGUF and the JNS, while it works), a file of Hugging Face
        the size the page saw, a GGUF twice too */
-    double need = m ? (m->jns_repo ? m->jns_gb : m->gguf_gb * 2.0)
-                    : janas_json_num(janas_json_get(o, "bytes"), 0) / 1e9 *
-                          (strstr(name, ".gguf") ? 2.0 : 1.0);
+    /* a catalog's model as its GGUF, kept as it is, or converted */
+    const char *form = o ? janas_json_str(janas_json_get(o, "form")) : NULL;
+    /* a file of Hugging Face too: a GGUF kept as it is */
+    int as_gguf = form && !strcmp(form, "gguf");
+    int as_jns = m && form && !strcmp(form, "jns");
+    double need = as_gguf && m ? m->gguf_gb
+                  : m          ? (m->jns_repo ? m->jns_gb : m->gguf_gb * 2.0)
+                      : janas_json_num(janas_json_get(o, "bytes"), 0) / 1e9 *
+                            (strstr(name, ".gguf") && !as_gguf ? 2.0 : 1.0);
     const char *who = m ? m->name : name;
     /* a free place, the same model not twice, and the room: the disk's
        free space less what the others still have to write */
@@ -193,7 +201,13 @@ int brebus_get_start(struct brebus *b, const char *body, size_t n,
     }
     char exe[4200];
     snprintf(exe, sizeof exe, "%s/janas-get%s", b->bin_dir, b->suffix);
-    const char *argv[] = {exe, m ? m->name : name, "--dir", b->models_dir,
+    const char *argv[] = {exe,
+                          m ? m->name : name,
+                          "--dir",
+                          b->models_dir,
+                          as_gguf  ? "--gguf"
+                          : as_jns ? "--jns"
+                                   : NULL,
                           NULL};
     int fd[2];
     if (janas_pipe(fd) != 0) {
@@ -222,6 +236,10 @@ int brebus_get_start(struct brebus *b, const char *body, size_t n,
     g->stopped = 0;
     g->code = 0;
     g->need_gb = need;
+    snprintf(g->form, sizeof g->form, "%s",
+             as_gguf  ? "gguf"
+             : as_jns ? "jns"
+                      : "");
     if (pthread_create(&g->th, NULL, reader, g) != 0) {
         janas_proc_kill(&g->proc, 1);
         janas_proc_wait(&g->proc, -1, NULL);
@@ -274,6 +292,8 @@ static void one_status(struct brebus_get *g, struct janas_buf *out)
     str(out, g->step);
     janas_buf_puts(out, ", \"said\": ");
     str(out, g->said);
+    janas_buf_puts(out, ", \"form\": ");
+    str(out, g->form);
     /* -2: stopped from the page; else janas-get's exit status */
     janas_buf_printf(out,
                      ", \"done_gb\": %.2f, \"total_gb\": %.2f, \"percent\": "
@@ -299,4 +319,48 @@ void brebus_get_status(struct brebus *b, struct janas_buf *out)
         one_status(g, out);
     }
     janas_buf_puts(out, "]}");
+}
+
+/* the partial download of file (its last part of a path) in dir: removed,
+   with the note of a Hugging Face file's repository; 1 if there was one */
+static int clean_one(const char *dir, const char *file)
+{
+    if (!file || !*file)
+        return 0;
+    const char *base = strrchr(file, '/');
+    base = base ? base + 1 : file;
+    char p[4600];
+    snprintf(p, sizeof p, "%s/%s.part.from", dir, base);
+    remove(p);
+    snprintf(p, sizeof p, "%s/%s.part", dir, base);
+    return remove(p) == 0;
+}
+
+int brebus_get_clean(struct brebus *b, const char *model, struct janas_buf *out)
+{
+    if (!model || !*model)
+        return fail(out, "no model");
+    for (int i = 0; i < BREBUS_GETS; i++) {
+        struct brebus_get *x = &b->get[i];
+        pthread_mutex_lock(&x->mu);
+        int on = x->running && !strcmp(x->model, model);
+        pthread_mutex_unlock(&x->mu);
+        if (on)
+            return fail(out, "it is being downloaded: stop it first");
+    }
+    const struct janas_model_entry *m = janas_catalog_find(model);
+    int n = 0;
+    if (m) {
+        n += clean_one(b->models_dir, m->out);
+        n += clean_one(b->models_dir, m->extra_out);
+        n += clean_one(b->models_dir, m->extra_src);
+        for (int p = 0; p < JANAS_CATALOG_PARTS && m->parts[p]; p++)
+            n += clean_one(b->models_dir, m->parts[p]);
+    } else if (good_hf(model)) {
+        n += clean_one(b->models_dir, model);
+    } else {
+        return fail(out, "no such model in the catalog");
+    }
+    janas_buf_printf(out, "{\"removed\": %d}", n);
+    return 0;
 }

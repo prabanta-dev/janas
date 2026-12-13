@@ -94,6 +94,9 @@ struct janas_ec_read {
     uint64_t offset;
     uint64_t bytes;
     uint8_t *dst;
+    /* the descriptor read (a GGUF's part's, jns_gguf.h), or a slot made
+       through janas_gg_read (virt: never on the ring) */
+    int fd, virt;
 };
 
 /* A class's slots, first to first + n - 1, from off in the arena, and its
@@ -110,8 +113,12 @@ struct janas_ec_slots {
 
 struct janas_expert_cache {
     const struct janas_jns *j;
-    int level;         /* 1 to 3: how much of a slot is read (see the header) */
-    int fd;            /* O_DIRECT, independent of the jns descriptor */
+    int level; /* 1 to 3: how much of a slot is read (see the header) */
+    int fd;    /* O_DIRECT, independent of the jns descriptor */
+    /* a GGUF read as a JNS (jns_gguf.h): each part's descriptor, O_DIRECT,
+       and the jobs queued that its plan makes (janas_gg_read) */
+    int gfd[256], n_gfd;
+    size_t n_virt;
     int arena_foreign; /* the arena belongs to another (a GPU): not freed */
     struct janas_pool *io;
 

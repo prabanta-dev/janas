@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 
 #include "common/catalog.h"
+#include "common/sysinfo.h"
 
 const struct janas_model_entry janas_catalog[] = {
     {.name = "qwen3-0.6b",
@@ -732,4 +733,73 @@ int janas_mkdirs(const char *dir)
         return -1;
     struct stat st;
     return stat(p, &st) == 0 && S_ISDIR(st.st_mode) ? 0 : -1;
+}
+
+int janas_catalog_gguf_fits(const struct janas_model_entry *m)
+{
+    if (!m || !m->parts[0] || m->speech || m->gguf_gb <= 0)
+        return 0;
+    uint64_t total = janas_mem_total(), reserve = total / 5;
+    if (reserve < ((uint64_t)2 << 30))
+        reserve = (uint64_t)2 << 30;
+    double need = m->gguf_gb * 1e9 + (double)reserve + (double)(2ull << 30);
+    return total && need <= (double)total;
+}
+
+int janas_catalog_has_gguf(const struct janas_model_entry *m)
+{
+    return m && m->parts[0] && !m->speech && m->gguf_gb > 0;
+}
+
+void janas_catalog_choice_text(const struct janas_model_entry *m, char *out,
+                               size_t len)
+{
+    double mem = (double)janas_mem_total() / (1ull << 30),
+           jgb = m->jns_gb > 0 ? m->jns_gb : m->gguf_gb;
+    if (janas_catalog_gguf_fits(m))
+        snprintf(out, len,
+                 "%s fits whole in this machine's memory (%.0f GB), so it can "
+                 "be kept in either form - the same answers from both:\n"
+                 "  1  the converted file (.jns, %.1f GB): Janas's own; its "
+                 "experts read in one piece and, where memory runs short, at "
+                 "fewer bits - the better one to run several models at once, "
+                 "each with less memory\n"
+                 "  2  the original GGUF (%.1f GB): opened as it is, one file "
+                 "other programs (llama.cpp and the like) read too\n",
+                 m->name, mem, jgb, m->gguf_gb);
+    else
+        snprintf(out, len,
+                 "%s does not fit whole in this machine's memory (%.0f GB): "
+                 "part of it is read from the disk while it answers, and "
+                 "there the converted file is faster - the same answers from "
+                 "both:\n"
+                 "  1  the converted file (.jns, %.1f GB), recommended: its "
+                 "experts read in one piece and, where memory runs short, at "
+                 "fewer bits\n"
+                 "  2  the original GGUF (%.1f GB): opened as it is, one file "
+                 "other programs (llama.cpp and the like) read too; slower "
+                 "here\n",
+                 m->name, mem, jgb, m->gguf_gb);
+}
+
+static int file_here(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+int janas_catalog_here(const struct janas_model_entry *m, const char *dir,
+                       char *path, size_t len)
+{
+    snprintf(path, len, "%s/%s", dir, m->out);
+    if (file_here(path))
+        return 1;
+    if (m->parts[0]) {
+        const char *base = strrchr(m->parts[0], '/');
+        snprintf(path, len, "%s/%s", dir, base ? base + 1 : m->parts[0]);
+        if (file_here(path))
+            return 2;
+    }
+    path[0] = 0;
+    return 0;
 }

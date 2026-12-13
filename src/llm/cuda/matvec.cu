@@ -732,3 +732,43 @@ KERNEL b32_matvec(KARGS(u8) KARG_KIND KARG_ROW)
     }
 }
 
+
+#if defined(__NVPTX__) || defined(__AMDGPU__)
+/* bf16 weights (rows x cols, row after row) times float vectors, as the
+   CPU computes them with AVX2 (bf16.h janas_bf16_dot) and as Vulkan's
+   bf16_matvec.comp does: eight threads a row, thread l the fused
+   multiply-adds of the elements 8k + l in order; the eight added as
+   janas_hsum8 does, through the block's shared memory; the elements past
+   the last eight multiplied, then added one at a time, by the row's first
+   thread; then the scale. The same float operations, so the same bits.
+   16 rows a block of 128 threads. The arguments as the others': nb is the
+   row's elements, x the vectors as floats (vector v at float v * xs), kind
+   the scale's bits. */
+KERNEL bf16_matvec_w(KARGS(u16) KARG_KIND KARG_ROW)
+{
+    SHARED float part[128];
+    u32 tid = thread_index(), lane = tid & 7u;
+    u32 row = block_index() * 16u + (tid >> 3);
+    u32 cols = nb, n8 = cols / 8u * 8u;
+    float scale = bits_f(kind);
+    for (u32 v = 0; v < nv; v++) {
+        GLOBAL const u16 *W = w + (U64)row * cols;
+        GLOBAL const u32 *X = x + (U64)v * xs;
+        float acc = 0.0f;
+        if (row < rows)
+            for (u32 i = lane; i < n8; i += 8u)
+                acc = FMA(bits_f((u32)W[i] << 16), bits_f(X[i]), acc);
+        part[tid] = acc;
+        barrier();
+        if (row < rows && lane == 0u) {
+            float s = hsum8(&part[tid]);
+            for (u32 i = n8; i < cols; i++) {
+                float t = bits_f((u32)W[i] << 16) * bits_f(X[i]);
+                s = s + t;
+            }
+            y[(U64)v * ys + row] = s * scale;
+        }
+        barrier();
+    }
+}
+#endif

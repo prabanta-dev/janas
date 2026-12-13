@@ -179,7 +179,8 @@ void janas_lamq_finish(const struct janas_lamq_hdr *b, float *y,
 void janas_lamq_matvec(const struct janas_lamq_hdr *b, struct janas_pool *pool,
                        const float *x, float *y, uint32_t n_vec);
 /* The kernels of the rotations and products: on = 1 the AVX2 ones where
-   the processor has them (the default), 0 the portable ones, the reference
+   the processor has them, the NEON ones on 64-bit ARM (the default), 0 the
+   portable ones, the reference
    (for the tests and the benchmark); -1 changes nothing. Returns the
    choice before. Between products only. */
 int janas_lamq_simd(int on);

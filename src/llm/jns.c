@@ -5,6 +5,8 @@
  */
 #define _GNU_SOURCE
 #include "jns.h"
+#include "jns_gguf.h"
+#include "common/io_chunk.h"
 
 #include <fcntl.h>
 #include <stdarg.h>
@@ -427,6 +429,16 @@ const struct janas_jns_tensor *janas_jns_tensor(const struct janas_jns *j,
 int janas_jns_parse(const uint8_t *image, size_t bytes, uint64_t file_bytes,
                     struct janas_jns *out, char *err, size_t err_len)
 {
+    return janas_jns_parse_aligned(image, bytes, file_bytes, out, err, err_len,
+                                   256);
+}
+
+int janas_jns_parse_aligned(const uint8_t *image, size_t bytes,
+                            uint64_t file_bytes, struct janas_jns *out,
+                            char *err, size_t err_len, uint64_t malign)
+{
+    if (malign == 0)
+        malign = 256;
     memset(out, 0, sizeof(*out));
     out->fd = -1;
     struct janas_jns_header *h = &out->h;
@@ -600,7 +612,7 @@ int janas_jns_parse(const uint8_t *image, size_t bytes, uint64_t file_bytes,
                 __builtin_add_overflow(
                     total, mx->type == 215 ? (uint64_t)mx->cols * 4 : 0,
                     &total) ||
-                total != mx->bytes || mx->offset % 256 ||
+                total != mx->bytes || mx->offset % malign ||
                 !inside(mx->offset, mx->bytes, 0, ly->slot_bytes)) {
                 janas_jns_close(out);
                 return fail(err, err_len, "layer %u matrix %d: bad geometry", l,
@@ -706,6 +718,39 @@ int janas_jns_open(const char *path, struct janas_jns *out, char *err,
 {
     memset(out, 0, sizeof(*out));
     out->fd = -1;
+    /* a GGUF: read as the JNS the converter would write from it, in the
+       layout that reads its experts' pages straight into their slots */
+    /* "<file.gguf>#mtp": the MTP block that GGUF keeps as its last one */
+    size_t pl = strlen(path);
+    if (pl > 9 && !strcmp(path + pl - 4, "#mtp") &&
+        !strncmp(path + pl - 9, ".gguf", 5)) {
+        char gp[4096];
+        snprintf(gp, sizeof(gp), "%.*s", (int)(pl - 4), path);
+        struct janas_gg *g;
+        if (janas_gg_open(gp, JANAS_GG_DIRECT, JANAS_GG_MTP, &g, err, err_len,
+                          NULL) != 0)
+            return -1;
+        if (janas_gg_jns(g, out, err, err_len) != 0) {
+            janas_gg_close(g);
+            return -1;
+        }
+        return 0;
+    }
+    if (janas_gg_is_gguf(path) == 1) {
+        struct janas_gg *g;
+        /* JANAS_GGUF_LAYOUT=write: gguf2jns's slots, every expert made
+           through a buffered read (a probe) */
+        const char *lo = getenv("JANAS_GGUF_LAYOUT");
+        int layout =
+            lo && !strcmp(lo, "write") ? JANAS_GG_WRITE : JANAS_GG_DIRECT;
+        if (janas_gg_open(path, layout, 0, &g, err, err_len, NULL) != 0)
+            return -1;
+        if (janas_gg_jns(g, out, err, err_len) != 0) {
+            janas_gg_close(g);
+            return -1;
+        }
+        return 0;
+    }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return fail(err, err_len, "cannot open %s", path);
@@ -740,8 +785,26 @@ int janas_jns_open(const char *path, struct janas_jns *out, char *err,
     return 0;
 }
 
+int janas_jns_pread(const struct janas_jns *j, void *dst, size_t n,
+                    uint64_t off)
+{
+    if (j->gg)
+        return janas_gg_read(j->gg, off, dst, n);
+    uint8_t *d = dst;
+    for (size_t done = 0; done < n;) {
+        ssize_t r =
+            pread(j->fd, d + done, janas_io_len(n - done), (off_t)(off + done));
+        if (r <= 0)
+            return -1;
+        done += (size_t)r;
+    }
+    return 0;
+}
+
 void janas_jns_close(struct janas_jns *j)
 {
+    if (j->gg)
+        janas_gg_close(j->gg);
     if (j->fd >= 0)
         close(j->fd);
     free(j->layers);

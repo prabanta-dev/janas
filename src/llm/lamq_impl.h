@@ -2,9 +2,10 @@
    Copyright (C) 2026 Maurizio Cammalleri */
 /*
  * lamq_impl.h - what the files of LookAtMyQuant's formats share among
- * themselves (lamq.c, lamq_table.c, lamq_avx2.c, and gpu_lamq.c for the
- * tables its shader reads), not for the rest of Janas: the scalar
- * decoders, the E2M1 and E4M3 values, the AVX2 kernels.
+ * themselves (lamq.c, lamq_table.c, lamq_avx2.c, lamq_neon.c, and
+ * gpu_lamq.c for the tables its shader reads), not for the rest of Janas:
+ * the scalar decoders, the E2M1 and E4M3 values, the AVX2 and NEON
+ * kernels.
  */
 #ifndef JANAS_LLM_LAMQ_IMPL_H
 #define JANAS_LLM_LAMQ_IMPL_H
@@ -51,6 +52,16 @@ extern int janas_lamq_has_avx2;
    vectors, n a multiple of 8. tab: fmt's table (E2M1 for nvfp4r). */
 void janas_lamq_fwht_avx2(float *v, uint32_t n);
 void janas_lamq_rows_avx2(int fmt, const uint8_t *rows, uint32_t row_bytes,
+                          uint32_t n, const float *tab, float outer,
+                          const float *x, uint32_t xs, uint32_t nv, uint32_t r0,
+                          uint32_t r1, float *y, uint32_t ys);
+#endif
+
+#if defined(__aarch64__)
+/* The NEON kernels, the same contracts as the AVX2 ones (n a multiple of
+   4 for the FWHT, of 8 for the rows). */
+void janas_lamq_fwht_neon(float *v, uint32_t n);
+void janas_lamq_rows_neon(int fmt, const uint8_t *rows, uint32_t row_bytes,
                           uint32_t n, const float *tab, float outer,
                           const float *x, uint32_t xs, uint32_t nv, uint32_t r0,
                           uint32_t r1, float *y, uint32_t ys);

@@ -166,6 +166,15 @@ void janas_cuda_destroy(struct janas_cuda *c)
 const char *janas_cuda_name(const struct janas_cuda *c) { return c->name; }
 const char *janas_cuda_about(const struct janas_cuda *c) { return c->about; }
 const char *janas_cuda_last(const struct janas_cuda *c) { return c->last; }
+/* bf16 products: Vulkan's shader through vk_metal, not these kernels */
+int janas_cuda_bf16_mv(struct janas_cuda *c, const uint16_t *w, const float *x,
+                       float *y, size_t rows, size_t cols, size_t n,
+                       float scale)
+{
+    (void)c, (void)w, (void)x, (void)y, (void)rows, (void)cols, (void)n,
+        (void)scale;
+    return -1;
+}
 
 void janas_cuda_card(const struct janas_cuda *c, char *buf, size_t len)
 {

@@ -101,6 +101,7 @@ struct janas_cuda {
     CUfunction q3k, q4k, q5k, q6k, q80, b32, iq4xs;
     /* the same with 32 threads a row (WARP_NB blocks at most) */
     CUfunction q3k_w, q4k_w, q5k_w, q6k_w, iq4xs_w;
+    CUfunction bf16_w; /* bf16 weights on float vectors, NULL if absent */
     CUstream st;
     char name[256], about[512];
     int cc_major, cc_minor, driver;
@@ -232,6 +233,9 @@ static struct janas_cuda *open_api(int hip, char *err, size_t err_len)
                  why(c, r));
         goto fail;
     }
+    /* the bf16 products: without them those stay on the CPU */
+    if (c->cuModuleGetFunction(&c->bf16_w, c->mod, "bf16_matvec_w"))
+        c->bf16_w = NULL;
     size_t free_b = 0, total_b = 0;
     c->cuMemGetInfo_v2(&free_b, &total_b);
     c->room = free_b / 100 * 85;
@@ -551,6 +555,44 @@ int janas_cuda_finish(struct janas_cuda *c, int *waited)
     return 0;
 }
 
+int janas_cuda_bf16_mv(struct janas_cuda *c, const uint16_t *w, const float *x,
+                       float *y, size_t rows, size_t cols, size_t n,
+                       float scale)
+{
+    if (c->busy || c->broken || !c->bf16_w || !rows || !cols || !n)
+        return -1;
+    size_t xb = n * cols * sizeof(float), yb = n * rows * sizeof(float);
+    if (xb > X_STAGE || yb > Y_STAGE || rows > UINT32_MAX - 15)
+        return -1;
+    const struct drv_region *r = find(c, w, rows * cols * 2);
+    if (!r)
+        return -1;
+    c->cuCtxSetCurrent(c->ctx);
+    memcpy(c->xh, x, xb);
+    CUdeviceptr wd = r->dev + (CUdeviceptr)((const uint8_t *)w - r->host);
+    uint32_t a_rows = (uint32_t)rows, a_cols = (uint32_t)cols,
+             a_nv = (uint32_t)n, a_xs = (uint32_t)cols, a_ys = (uint32_t)rows,
+             a_scale;
+    memcpy(&a_scale, &scale, sizeof a_scale);
+    void *args[] = {&wd,   &c->xd, &c->yd, &a_rows, &a_cols,
+                    &a_nv, &a_xs,  &a_ys,  &a_scale};
+    /* eight threads a row: 16 rows a block */
+    unsigned blocks = (unsigned)((rows + 15) / 16);
+    if (c->cuMemcpyHtoDAsync_v2(c->xd, c->xh, xb, c->st) ||
+        c->cuLaunchKernel(c->bf16_w, blocks, 1, 1, ROWS_A_BLOCK, 1, 1, 0, c->st,
+                          args, NULL) ||
+        c->cuMemcpyDtoHAsync_v2(c->yh, c->yd, yb, c->st) ||
+        c->cuStreamSynchronize(c->st)) {
+        c->broken = 1; /* the card failed: the CPU from now on */
+        c->cuStreamSynchronize(c->st);
+        return -1;
+    }
+    memcpy(y, c->yh, yb);
+    snprintf(c->last, sizeof c->last, "bf16_matvec_w (%s)",
+             c->hip ? "HIP" : "CUDA");
+    return 0;
+}
+
 #else /* built without CUDA's or HIP's kernels */
 
 struct janas_cuda *janas_cuda_create(char *err, size_t err_len)
@@ -627,6 +669,14 @@ const char *janas_cuda_last(const struct janas_cuda *c)
 {
     (void)c;
     return "";
+}
+int janas_cuda_bf16_mv(struct janas_cuda *c, const uint16_t *w, const float *x,
+                       float *y, size_t rows, size_t cols, size_t n,
+                       float scale)
+{
+    (void)c, (void)w, (void)x, (void)y, (void)rows, (void)cols, (void)n,
+        (void)scale;
+    return -1;
 }
 
 #endif

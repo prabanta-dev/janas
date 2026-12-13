@@ -262,6 +262,28 @@ int npu_ir_scalar(struct npu_ir *g, const char *name, float v)
     return npu_ir_const(g, name, "f16", 1, &one, &h, 2);
 }
 
+int npu_ir_reshape(struct npu_ir *g, const char *name, int a, int nd,
+                   const int *dims)
+{
+    if (a < 0 || a >= g->nl || nd < 1 || nd > NPU_IR_DIMS)
+        return g->failed = 1, -1;
+    long long ea = 1, eb = 1;
+    int64_t sh[NPU_IR_DIMS];
+    for (int i = 0; i < g->nd[a]; i++)
+        ea *= g->dims[a][i];
+    for (int i = 0; i < nd; i++)
+        eb *= dims[i], sh[i] = dims[i];
+    if (ea != eb)
+        return g->failed = 1, -1;
+    char cn[64];
+    snprintf(cn, sizeof cn, "%s_shape", name);
+    int c =
+        npu_ir_const(g, cn, "i64", 1, &nd, sh, sizeof(int64_t) * (size_t)nd);
+    int in[2] = {a, c};
+    return layer(g, "Reshape", name, "<data special_zero=\"false\"/>", g->et[a],
+                 nd, dims, 2, in, NULL);
+}
+
 int npu_ir_matmul_tb(struct npu_ir *g, const char *name, int a, int b,
                      const char *names)
 {

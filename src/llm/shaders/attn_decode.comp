@@ -14,8 +14,9 @@
 // their maximum m, the sum l of e^(s - m), and the values weighted by e^(s
 // - m) (and the value's scale), written to part at (h nch + c)(hd + 2):
 // the hd sums, then m and l. attn_merge.comp joins the runs. Workgroup x =
-// kh nch + c; the runs past the token's position leave at once, so that
-// the dispatch recorded once serves every position. With list set
+// kh nch + c, y the token (taken run by run, below); the runs past the
+// token's position leave at once, so that the dispatch recorded once
+// serves every position. With list set
 // (qwen4exp's sparse attention, ix_select.comp) token j reads the positions
 // of row j of list (ls words: their count, then the positions) instead of
 // 0 .. pos + j, run c the c-th C of them. Gemma 4: a KV head's query
@@ -84,10 +85,16 @@ uint comp(uvec4 v, uint i) { return i == 0u ? v.x : i == 1u ? v.y : i == 2u ? v.
 void main()
 {
     uint t = gl_LocalInvocationID.x, hd = p.hd;
-    uint u = gl_WorkGroupID.x / p.nch, c = gl_WorkGroupID.x % p.nch, kh = u / p.hg;
+    /* consecutive workgroups take consecutive tokens of one run, which
+       read the same keys and values while they are in the GPU's cache:
+       Qwen3-4B, a block of 256 tokens at 4,096, 29-31 ms a layer instead
+       of 38-40 on the Arc GPU of Meteor Lake, the same bits (3 Dec 2026) */
+    uint wid = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint xid = wid / gl_NumWorkGroups.y;
+    uint u = xid / p.nch, c = xid % p.nch, kh = u / p.hg;
     bool q16 = Q16, kv16 = KV16, ring = (p.flags & 4u) != 0u;
-    /* token j of a block (workgroup y): positions 0 .. pos + j */
-    uint j0 = gl_WorkGroupID.y;
+    /* token j of a block: positions 0 .. pos + j */
+    uint j0 = wid % gl_NumWorkGroups.y;
     bool lst = p.list.x != 0u || p.list.y != 0u;
     RP LP = RP(p.list);
     uint npos = lst ? LP.v[j0 * p.ls] : RP(p.pos).v[0] + j0 + 1u, p0 = c * C;

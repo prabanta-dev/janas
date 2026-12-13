@@ -58,17 +58,26 @@ static int get_json(const char *url, struct janas_buf *b, char *err, size_t en)
     return janas_hf_get_url(url, NULL, NULL, b, NULL, 0, err, en);
 }
 
-int brebus_hf_search(struct brebus *b, const char *q, struct janas_buf *out)
+int brebus_hf_search(struct brebus *b, const char *q, const char *sort,
+                     struct janas_buf *out)
 {
     (void)b;
     if (!q || !*q || strlen(q) > 200)
         return fail(out, "say a few words of the model's name");
+    /* the order Hugging Face gives its first 100 in (the most downloaded,
+       by default; the page sorts them by its columns) */
+    static const char *const SORTS[] = {"downloads", "likes", "createdAt",
+                                        "lastModified"};
+    const char *by = SORTS[0];
+    for (size_t i = 0; sort && i < sizeof SORTS / sizeof *SORTS; i++)
+        if (!strcmp(sort, SORTS[i]))
+            by = SORTS[i];
     char enc[700], url[1000], err[300];
     urlenc(q, enc, sizeof enc);
     snprintf(url, sizeof url,
              "https://huggingface.co/api/models?search=%s&filter=gguf"
-             "&sort=downloads&direction=-1&limit=30",
-             enc);
+             "&sort=%s&direction=-1&limit=100",
+             enc, by);
     struct janas_buf r = {0};
     if (get_json(url, &r, err, sizeof err) != 0) {
         janas_buf_free(&r);
@@ -86,9 +95,13 @@ int brebus_hf_search(struct brebus *b, const char *q, struct janas_buf *out)
             continue;
         janas_buf_puts(out, k++ ? ", {\"id\": " : "{\"id\": ");
         str(out, id);
-        janas_buf_printf(out, ", \"downloads\": %.0f, \"likes\": %.0f}",
+        janas_buf_printf(out, ", \"downloads\": %.0f, \"likes\": %.0f",
                          janas_json_num(janas_json_get(e, "downloads"), 0),
                          janas_json_num(janas_json_get(e, "likes"), 0));
+        const char *made = janas_json_str(janas_json_get(e, "createdAt"));
+        janas_buf_puts(out, ", \"created\": ");
+        str(out, made ? made : "");
+        janas_buf_puts(out, "}");
     }
     janas_buf_puts(out, "]}");
     janas_json_free(d);

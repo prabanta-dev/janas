@@ -12,7 +12,8 @@
  * group of 256 (qwen4exp's 640, its shared experts' down matrices Q8_0).
  * Then bf16 weights on float vectors (janas_gpu_bf16_mv) against the CPU's
  * eight lanes (bf16.h), with x and y where the GPU shares them and through
- * its stages.
+ * its stages; a GPU that refuses them all (no bf16 kernel there) leaves
+ * them to the CPU, as the engine does, and that is no error.
  *
  * Every product runs twice: all its rows on the GPU, with the name of the
  * shader that computed them, and shared with the CPU as the engine does
@@ -800,13 +801,22 @@ int main(void)
     uint16_t *w16 = NULL;
     float *bx = NULL, *by = NULL;
     int b16_bad = check_bf16(g, &b16_runs, &b16_refused, &w16, &bx, &by);
-    printf("  %-9s %-6s %3d products", "bf16",
-           b16_bad || b16_refused ? "WRONG" : "ok", b16_runs);
-    if (b16_bad)
-        printf(", %d wrong", b16_bad);
-    if (b16_refused)
-        printf(", %d refused", b16_refused);
-    printf("\n");
+    /* every one refused: this GPU has no bf16 products (Metal's kernels,
+       a driver without the shader), the engine leaves them to the CPU - not
+       an error; some refused and others taken would be one */
+    int b16_none = b16_refused && !b16_runs && !b16_bad;
+    if (b16_none) {
+        printf("  %-9s %-6s not on this GPU: left to the CPU (%d refused)\n",
+               "bf16", "-", b16_refused);
+    } else {
+        printf("  %-9s %-6s %3d products", "bf16",
+               b16_bad || b16_refused ? "WRONG" : "ok", b16_runs);
+        if (b16_bad)
+            printf(", %d wrong", b16_bad);
+        if (b16_refused)
+            printf(", %d refused", b16_refused);
+        printf("\n");
+    }
 
     /* the wrong ones, by shader */
     int culprits = 0;
@@ -899,7 +909,7 @@ int main(void)
         }
     }
 
-    int bad = wrong || failed || b16_bad || b16_refused;
+    int bad = wrong || failed || b16_bad || (b16_refused && !b16_none);
     printf("\nsummary: %d products, %d wrong, %d left to the CPU, %d calls "
            "failed; bf16 %d, %d wrong, %d refused; %d shader%s at fault\n",
            runs, wrong, refused, failed, b16_runs, b16_bad, b16_refused,
@@ -907,9 +917,14 @@ int main(void)
     if (bad)
         printf("Please paste everything above into an issue at "
                "https://github.com/prabanta-dev/janas/issues\n");
-    printf("gpu_check (%s, subgroups of %u): %d shapes, bf16 %d (%d "
-           "refused), %s\n",
-           name, sg, runs, b16_runs, b16_refused, bad ? "FAILED" : "ok");
+    if (b16_none)
+        printf("gpu_check (%s, subgroups of %u): %d shapes, bf16 on the "
+               "CPU, %s\n",
+               name, sg, runs, bad ? "FAILED" : "ok");
+    else
+        printf("gpu_check (%s, subgroups of %u): %d shapes, bf16 %d (%d "
+               "refused), %s\n",
+               name, sg, runs, b16_runs, b16_refused, bad ? "FAILED" : "ok");
     janas_pool_destroy(pool);
     janas_aligned_free(w);
     janas_aligned_free(w6);

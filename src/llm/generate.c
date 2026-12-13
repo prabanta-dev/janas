@@ -263,8 +263,9 @@ static int mtp_step(struct janas_llm_model *m, const int32_t *hist,
 /* What was learned of the tokens generated lately, by position (a ring:
    a pass generates at most MAX_SPEC_K + 1, and they are read soon after) */
 #define LP_RING 64
-#define CK_MAX 8 /* checkpoints kept: a reply and the tools' turns before it   \
-                  */
+#define CK_MAX                                                                 \
+    8 /* checkpoints kept: a reply and the tools' turns before it              \
+       */
 
 struct janas_llm_session {
     struct janas_llm_model *m;
@@ -825,6 +826,18 @@ int janas_llm_session_append(struct janas_llm_session *s, const int32_t *tokens,
     return 0;
 }
 
+/* an MTP block's rows after each block of a group
+ * (janas_llm_model_forward_group) */
+static int group_mtp(void *ctx, uint32_t row0, uint32_t nb)
+{
+    struct janas_llm_session *s = ctx;
+    uint32_t p = s->n_kv + row0;
+    return s->mtp ? janas_llm_mtp_forward(s->m, s->hist + p + 1,
+                                          janas_llm_model_hidden(s->m), nb, p,
+                                          NULL, 0)
+                  : 0;
+}
+
 int janas_llm_session_prefill_step(struct janas_llm_session *s)
 {
     on_seq(s);
@@ -837,19 +850,33 @@ int janas_llm_session_prefill_step(struct janas_llm_session *s)
     if (s->n_kv + 1 < s->n) {
         uint32_t p = s->n_kv, b = s->n - 1 - p;
         uint32_t most = janas_llm_model_max_block(m);
-        if (b > most)
-            b = most;
-        b = janas_llm_model_media_cut(m, p, b);
-        b = ck_cut(s, p, b);
-        if (janas_llm_model_forward(m, s->hist + p, b, p, s->logits, 0) != 0)
+        /* several blocks layer by layer, where the model reads its experts
+           fewer times so (janas_llm_model_forward_group) */
+        uint32_t gmax = janas_llm_model_group_max(m), g = b < gmax ? b : gmax;
+        int gr = 1;
+        if (g > most && (g = ck_cut(s, p, g)) > most)
+            gr = janas_llm_model_forward_group(m, s->hist + p, g, p, s->logits,
+                                               group_mtp, s);
+        if (gr < 0)
             return -1;
+        if (gr == 0) {
+            b = g;
+        } else {
+            if (b > most)
+                b = most;
+            b = janas_llm_model_media_cut(m, p, b);
+            b = ck_cut(s, p, b);
+            if (janas_llm_model_forward(m, s->hist + p, b, p, s->logits, 0) !=
+                0)
+                return -1;
+            /* the MTP block's rows: token t_{i+1} with hidden state h_i, at
+               position i, so its attention sees the whole sequence */
+            if (s->mtp && janas_llm_mtp_forward(m, s->hist + p + 1,
+                                                janas_llm_model_hidden(m), b, p,
+                                                NULL, 0) != 0)
+                return -1;
+        }
         s->call_start = p;
-        /* the MTP block's rows: token t_{i+1} with hidden state h_i, at
-           position i, so its attention sees the whole sequence */
-        if (s->mtp &&
-            janas_llm_mtp_forward(m, s->hist + p + 1, janas_llm_model_hidden(m),
-                                  b, p, NULL, 0) != 0)
-            return -1;
         s->n_kv += b;
         s->st.prompt_tokens += b;
         ck_take(s);

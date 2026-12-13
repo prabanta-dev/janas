@@ -81,4 +81,30 @@ int janas_models_dir(char *buf, size_t len);
 /* Makes dir and its parents (mode 0755). 0 if it is there afterwards. */
 int janas_mkdirs(const char *dir);
 
+/*
+ * The GGUF or the converted file (discussion #89): the engine opens either
+ * with the same answers. A model whose GGUF, beside the margin the engine
+ * leaves to the system (a fifth of the memory, 2 GiB at least) and 2 GiB
+ * for its context, fits in this machine's memory is held whole either way:
+ * then the user is asked which to keep (janas_catalog_choice_text). Where
+ * it does not, the converted file: its experts read in one piece, and the
+ * down matrix in bit planes that a machine short of memory reads at fewer
+ * bits. 1 when the GGUF is a choice for this machine (it fits, and the
+ * catalog names it), 0 when not.
+ */
+int janas_catalog_gguf_fits(const struct janas_model_entry *m);
+/* Whether the catalog names a GGUF the model can be kept as: then the
+   user is asked, wherever it fits (with the converted file recommended
+   where it does not). */
+int janas_catalog_has_gguf(const struct janas_model_entry *m);
+/* The text asking it (lines ending in a newline), for a terminal or a
+   page: the two choices, 1 the converted file, 2 the GGUF; worded by
+   whether the model fits in memory. */
+void janas_catalog_choice_text(const struct janas_model_entry *m, char *out,
+                               size_t len);
+/* The model's file in dir, the converted one or the GGUF's first part,
+   into path: 1 the converted, 2 the GGUF, 0 neither. */
+int janas_catalog_here(const struct janas_model_entry *m, const char *dir,
+                       char *path, size_t len);
+
 #endif

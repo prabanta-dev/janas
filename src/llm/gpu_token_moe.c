@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <time.h>
 
 #include "quant.h"
@@ -777,11 +778,82 @@ static int cpu_part(struct janas_gpu *g, struct janas_gpu_tok *t,
     return g->vkEndCommandBuffer(t->cb_rows) == VK_SUCCESS ? 0 : -1;
 }
 
-/* A mixture's block: its n_layer + 1 submissions, each recorded once for
-   its shape and runs, the CPU's plan between two of them. 0, or -1. */
-int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
-                          const struct janas_gpu_tok_model *md, uint32_t n,
-                          uint32_t first, int ai, int hi, uint32_t nch)
+/* Segment s of a block of n tokens (seg: its shape's submissions): the
+   plan of layer s - 1 on the CPU, then the submissions; ahead: layer s's
+   experts read while the GPU computes. 0, or -1. */
+static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
+                    const struct janas_gpu_tok_model *md, VkCommandBuffer *seg,
+                    uint32_t s, uint32_t n, uint32_t first, int hi,
+                    uint32_t nch, int ahead)
+{
+    struct timespec p0, p1;
+    if (t->qp)
+        clock_gettime(CLOCK_MONOTONIC, &p0);
+    if (s && plan(g, t, md, s - 1, n) != 0)
+        return -1;
+    if (t->qp) {
+        clock_gettime(CLOCK_MONOTONIC, &p1);
+        t->plan_ns += (double)(p1.tv_sec - p0.tv_sec) * 1e9 +
+                      (double)(p1.tv_nsec - p0.tv_nsec);
+    }
+    /* layer s's experts read while the GPU computes up to its router's
+       choice, as the CPU's path reads the next layer's (model_ffn.c
+       janas_m_prefetch_block): without, the GPU waited for each layer's
+       reads, and on Qwen3.6-35B, whose experts do not all fit, the cache
+       found 79% of them instead of 87% and the prompt was no faster (10
+       Oct 2026) */
+    if (ahead && s + 1 < t->n_seg) {
+        /* those the card's tier does not hold: the ones it holds were
+           read again from the disk into slots of the cache in memory,
+           giving up others that the next block read again in turn - on an
+           RTX 5060 Ti a prompt went at 245-269 tokens/s, where the CPU
+           alone read it at 385-400 (issue #50, 16 Nov 2026) */
+        uint32_t want[4096], nw = 0; /* n_expert <= 4096, checked */
+        for (uint32_t e = 0; e < md->n_expert; e++)
+            if (!t->slot_of || t->slot_of[(size_t)s * md->n_expert + e] < 0)
+                want[nw++] = e;
+        if (nw)
+            md->prefetch(md->ctx, s, want, nw);
+    }
+    /* past the first: the segment's products of the experts, then the
+       rest - the CPU computing its experts between the two submissions,
+       the GPU its own. qwen4exp's streams too: until 6 Dec 2026 they went
+       whole, the rows of the experts the card's tier lacked never computed
+       (on a card with memory of its own the top token was the CPU's at 4
+       positions of 60) */
+    int split = s != 0;
+    VkCommandBuffer *a = &seg[2 * s], *b = &seg[2 * s + 1];
+    if ((!*a && janas_gt_make_cb(g, t, md, a, n, first, hi, nch, (int)s,
+                                 split) != 0) ||
+        (split && !*b &&
+         janas_gt_make_cb(g, t, md, b, n, first, hi, nch, (int)s, 2) != 0))
+        return -1;
+    VkCommandBuffer pre = t->cp_pending ? g->cb : VK_NULL_HANDLE;
+    t->cp_pending = 0;
+    if (!split) {
+        if (janas_gt_submit_wait2(g, pre, a) != 0)
+            return -1;
+    } else if (!t->pend_nc) {
+        VkCommandBuffer l3[3] = {pre, *a, *b};
+        if (janas_gt_submit_list(g, l3, 3, 1) != 0)
+            return -1;
+    } else {
+        VkCommandBuffer l2[2] = {pre, *a};
+        if (janas_gt_submit_list(g, l2, 2, 0) != 0 ||
+            cpu_part(g, t, md, s - 1, n) != 0)
+            return -1;
+        VkCommandBuffer r2[2] = {t->cb_rows, *b};
+        if (janas_gt_submit_list(g, r2, 2, 1) != 0)
+            return -1;
+    }
+    t->pend_nc = 0;
+    return 0;
+}
+
+/* The submissions of a block shape ([n][ai][hi]) recorded for nch runs,
+   or NULL (out of memory) */
+VkCommandBuffer *janas_gt_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
+                                   uint32_t n, int ai, int hi, uint32_t nch)
 {
     VkCommandBuffer **seg = &t->seg_cb[n][ai][hi];
     if (*seg && t->seg_nch[n][ai][hi] != nch)
@@ -789,76 +861,244 @@ int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (!*seg) {
         *seg = calloc(2 * t->n_seg, sizeof(**seg));
         if (!*seg)
-            return -1;
+            return NULL;
         t->seg_nch[n][ai][hi] = nch;
     }
+    return *seg;
+}
+
+/* A group's submissions for a block shape and its runs: seg_cb's where it
+   holds them for those runs or holds none, else one of t->gseg - never one
+   this group took already (age past start): NULL then, or out of memory. */
+static VkCommandBuffer *group_segments(struct janas_gpu *g,
+                                       struct janas_gpu_tok *t, uint32_t n,
+                                       int ai, int hi, uint32_t nch,
+                                       uint32_t start)
+{
+    if (!t->seg_cb[n][ai][hi] || t->seg_nch[n][ai][hi] == nch)
+        return janas_gt_segments(g, t, n, ai, hi, nch);
+    struct gseg *old = NULL;
+    for (int i = 0; i < GT_GSEG; i++) {
+        struct gseg *e = &t->gseg[i];
+        if (e->cb && e->n == n && e->ai == ai && e->hi == hi && e->nch == nch) {
+            e->age = ++t->gseg_age;
+            return e->cb;
+        }
+        if (!e->cb) { /* a free one first */
+            if (!old || old->cb)
+                old = e;
+        } else if (e->age <= start && (!old || (old->cb && e->age < old->age)))
+            old = e;
+    }
+    if (!old)
+        return NULL;
+    janas_gt_free_segments(g, t, &old->cb);
+    if (!(old->cb = calloc(2 * t->n_seg, sizeof(*old->cb))))
+        return NULL;
+    old->n = n, old->ai = ai, old->hi = hi, old->nch = nch;
+    old->age = ++t->gseg_age;
+    return old->cb;
+}
+
+void janas_gt_free_gseg(struct janas_gpu *g, struct janas_gpu_tok *t)
+{
+    for (int i = 0; i < GT_GSEG; i++)
+        janas_gt_free_segments(g, t, &t->gseg[i].cb);
+}
+
+/* A mixture's block: its n_layer + 1 submissions, each recorded once for
+   its shape and runs, the CPU's plan between two of them. 0, or -1. */
+int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
+                          const struct janas_gpu_tok_model *md, uint32_t n,
+                          uint32_t first, int ai, int hi, uint32_t nch)
+{
+    VkCommandBuffer *seg = janas_gt_segments(g, t, n, ai, hi, nch);
+    if (!seg)
+        return -1;
     /* a block whose tokens choose some 4 times each expert or more: those
        few that no token takes are under 2% (e^-4) */
     int ahead = md->prefetch && (size_t)n * md->k >= 4 * (size_t)md->n_expert;
     t->cp_pending = 0, t->pend_nc = 0;
-    for (uint32_t s = 0; s < t->n_seg; s++) {
-        struct timespec p0, p1;
-        if (t->qp)
-            clock_gettime(CLOCK_MONOTONIC, &p0);
-        if (s && plan(g, t, md, s - 1, n) != 0)
+    for (uint32_t s = 0; s < t->n_seg; s++)
+        if (seg_step(g, t, md, seg, s, n, first, hi, nch, ahead) != 0)
             return -1;
-        if (t->qp) {
-            clock_gettime(CLOCK_MONOTONIC, &p1);
-            t->plan_ns += (double)(p1.tv_sec - p0.tv_sec) * 1e9 +
-                          (double)(p1.tv_nsec - p0.tv_nsec);
-        }
-        /* layer s's experts read while the GPU computes up to its router's
-           choice, as the CPU's path reads the next layer's (model_ffn.c
-           janas_m_prefetch_block): without, the GPU waited for each
-           layer's reads, and on Qwen3.6-35B, whose experts do not all fit,
-           the cache found 79% of them instead of 87% and the prompt was
-           no faster (10 Oct 2026) */
-        if (ahead && s + 1 < t->n_seg) {
-            /* those the card's tier does not hold: the ones it holds were
-               read again from the disk into slots of the cache in memory,
-               giving up others that the next block read again in turn -
-               on an RTX 5060 Ti a prompt went at 245-269 tokens/s, where
-               the CPU alone read it at 385-400 (issue #50, 16 Nov 2026) */
-            uint32_t want[4096], nw = 0; /* n_expert <= 4096, checked */
-            for (uint32_t e = 0; e < md->n_expert; e++)
-                if (!t->slot_of || t->slot_of[(size_t)s * md->n_expert + e] < 0)
-                    want[nw++] = e;
-            if (nw)
-                md->prefetch(md->ctx, s, want, nw);
-        }
-        /* past the first: the segment's products of the experts, then the
-           rest - the CPU computing its experts between the two
-           submissions, the GPU its own. qwen4exp's streams too: until 6 Dec
-           2026 they went whole, the rows of the experts the card's tier
-           lacked never computed (on a card with memory of its own the top
-           token was the CPU's at 4 positions of 60) */
-        int split = s != 0;
-        VkCommandBuffer *a = &(*seg)[2 * s], *b = &(*seg)[2 * s + 1];
-        if ((!*a && janas_gt_make_cb(g, t, md, a, n, first, hi, nch, (int)s,
-                                     split) != 0) ||
-            (split && !*b &&
-             janas_gt_make_cb(g, t, md, b, n, first, hi, nch, (int)s, 2) != 0))
-            return -1;
-        VkCommandBuffer pre = t->cp_pending ? g->cb : VK_NULL_HANDLE;
-        t->cp_pending = 0;
-        if (!split) {
-            if (janas_gt_submit_wait2(g, pre, a) != 0)
-                return -1;
-        } else if (!t->pend_nc) {
-            VkCommandBuffer l3[3] = {pre, *a, *b};
-            if (janas_gt_submit_list(g, l3, 3, 1) != 0)
-                return -1;
-        } else {
-            VkCommandBuffer l2[2] = {pre, *a};
-            if (janas_gt_submit_list(g, l2, 2, 0) != 0 ||
-                cpu_part(g, t, md, s - 1, n) != 0)
-                return -1;
-            VkCommandBuffer r2[2] = {t->cb_rows, *b};
-            if (janas_gt_submit_list(g, r2, 2, 1) != 0)
-                return -1;
-        }
-        t->pend_nc = 0;
+    return 0;
+}
+
+/*
+ * A group of blocks layer by layer (issue #93; janas_gpu_tok_group): what
+ * a block carries from one of its segments to the next - the residual's
+ * two buffers, the feed-forward's input (floats, and quantized in blocks of
+ * 256 and of 32), the shared expert's output and weight, the router's
+ * choice and weights, its RoPE tables and the pass's words - kept for each
+ * block in t->stash while the others run the same segment. Every other
+ * buffer is made and used within a segment. The ranges of a block of n
+ * tokens, at most GT_CARRY; their bytes in the stash, 256-aligned.
+ */
+#define GT_CARRY 12
+static uint32_t carry(const struct janas_gpu_tok *t,
+                      const struct janas_gpu_tok_model *md, uint32_t n,
+                      size_t *off, size_t *len, size_t *total)
+{
+    uint32_t qd = md->n_head * md->hd, nc = 0;
+    size_t big = md->dm > qd ? md->dm : qd,
+           q = (size_t)n * big / JANAS_QK * 320, f = (size_t)n * md->dm * 4,
+           p = (size_t)n * md->k * 4;
+    size_t o[] = {t->o_x,  t->o_x1, t->o_q256, t->o_q32,  t->o_xnf, t->o_sh,
+                  t->o_pe, t->o_pw, t->o_shw,  t->o_rope, t->o_pos},
+           l[] = {f,
+                  f,
+                  q,
+                  q,
+                  f,
+                  f,
+                  p,
+                  p,
+                  (size_t)n * 4,
+                  (size_t)n * md->n_rot * 4,
+                  JANAS_GT_POS_BYTES};
+    size_t at = 0;
+    for (uint32_t i = 0; i < sizeof(o) / sizeof(o[0]); i++) {
+        off[nc] = o[i];
+        len[nc++] = l[i];
+        at += (l[i] + 255) / 256 * 256;
     }
+    *total = at;
+    return nc;
+}
+
+/* Block sb's carried ranges into its place in the stash (sb >= 0), then
+   block lb's back from there (lb >= 0), in one submission, waited for. */
+static int stash_move(struct janas_gpu *g, struct janas_gpu_tok *t,
+                      const struct janas_gpu_tok_model *md, int sb, uint32_t sn,
+                      int lb, uint32_t ln)
+{
+    size_t off[GT_CARRY], len[GT_CARRY], per = t->stash_per;
+    carry(t, md, t->stash_len, off, len, &per); /* each block's place */
+    VkCommandBufferBeginInfo bb = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (g->vkResetCommandBuffer(g->cb, 0) != VK_SUCCESS ||
+        g->vkBeginCommandBuffer(g->cb, &bb) != VK_SUCCESS)
+        return -1;
+    VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                          .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                          .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT |
+                                           VK_ACCESS_MEMORY_WRITE_BIT};
+    for (int k = 0; k < 2; k++) {
+        int b = k ? lb : sb;
+        if (b < 0)
+            continue;
+        size_t lo[GT_CARRY], ll[GT_CARRY], tot;
+        uint32_t nr = carry(t, md, k ? ln : sn, lo, ll, &tot);
+        VkBufferCopy cp[GT_CARRY];
+        size_t at = (size_t)b * per;
+        for (uint32_t i = 0; i < nr; i++) {
+            cp[i] = (VkBufferCopy){.srcOffset = k ? at : lo[i],
+                                   .dstOffset = k ? lo[i] : at,
+                                   .size = ll[i]};
+            at += (len[i] + 255) / 256 * 256;
+        }
+        g->vkCmdPipelineBarrier(g->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
+                                0, NULL, 0, NULL);
+        g->vkCmdCopyBuffer(g->cb, k ? t->stash.buf : t->buf.buf,
+                           k ? t->buf.buf : t->stash.buf, nr, cp);
+        /* on a card with memory of its own the plan reads the router's
+           choice, and cpu_part the experts' input, from the mirror, where
+           a segment's end left the last block's: the loaded block's too */
+        if (k && t->local) {
+            VkBufferCopy mc[GT_CARRY];
+            uint32_t nm = 0;
+            for (uint32_t i = 0; i < nr; i++)
+                if (lo[i] == t->o_pe || (lo[i] == t->o_xnf && t->n_slot)) {
+                    mc[nm] = cp[i];
+                    mc[nm++].dstOffset = lo[i];
+                }
+            if (nm)
+                g->vkCmdCopyBuffer(g->cb, t->stash.buf, t->mirror.buf, nm, mc);
+        }
+    }
+    g->vkCmdPipelineBarrier(g->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                            NULL, 0, NULL);
+    if (g->vkEndCommandBuffer(g->cb) != VK_SUCCESS)
+        return -1;
+    VkSubmitInfo sub = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                        .commandBufferCount = 1,
+                        .pCommandBuffers = &g->cb};
+    pthread_mutex_lock(&g->qlock);
+    int ok = g->vkQueueSubmit(g->queue, 1, &sub, g->fence) == VK_SUCCESS;
+    pthread_mutex_unlock(&g->qlock);
+    ok = ok && g->vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX) ==
+                   VK_SUCCESS;
+    g->vkResetFences(g->dev, 1, &g->fence);
+    if (ok && lb >= 0 && t->local) {
+        janas_gt_mirror_cache(g, t, t->o_pe, (size_t)ln * md->k * 4, 0);
+        janas_gt_mirror_cache(g, t, t->o_xnf, (size_t)ln * md->dm * 4, 0);
+    }
+    return ok ? 0 : -1;
+}
+
+int janas_gt_stash_make(struct janas_gpu *g, struct janas_gpu_tok *t,
+                        const struct janas_gpu_tok_model *md, uint32_t nbk,
+                        uint32_t lmax)
+{
+    size_t off[GT_CARRY], len[GT_CARRY], per;
+    carry(t, md, lmax, off, len, &per);
+    t->stash_per = per;
+    t->stash_len = lmax;
+    if (t->stash.buf && t->stash.bytes >= per * nbk)
+        return 0;
+    janas_g_free_stage(g, &t->stash);
+    return janas_g_make_local(g, &t->stash, per * nbk);
+}
+
+int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
+                       const struct janas_gpu_tok_model *md, uint32_t nbk,
+                       const uint32_t *len, const uint32_t *nch, int hi,
+                       int (*in)(void *ctx, uint32_t b),
+                       int (*out)(void *ctx, uint32_t b), void *ctx)
+{
+    /* each block's submissions: its logits (the last one's) or none */
+    VkCommandBuffer *seg[JANAS_GT_GROUP_MAX];
+    if (nbk > JANAS_GT_GROUP_MAX)
+        return -1;
+    uint32_t start = t->gseg_age;
+    for (uint32_t b = 0; b < nbk; b++) {
+        if (len[b] < 1 || len[b] > t->nb ||
+            !(seg[b] = group_segments(g, t, len[b], b + 1 < nbk ? 2 : 0, hi,
+                                      nch[b], start)))
+            return -1;
+    }
+    int ahead =
+        md->prefetch && (size_t)len[0] * md->k >= 4 * (size_t)md->n_expert;
+    t->cp_pending = 0, t->pend_nc = 0;
+    for (uint32_t s = 0; s < t->n_seg; s++)
+        for (uint32_t b = 0; b < nbk; b++) {
+            if (!s && in(ctx, b) != 0)
+                return -1;
+            uint32_t first = b + 1 < nbk ? len[b] : len[b] - 1;
+            if (seg_step(g, t, md, seg[b], s, len[b], first, hi, nch[b],
+                         ahead && !b) != 0)
+                return -1;
+            if (s + 1 == t->n_seg) { /* done: its outputs, the next back */
+                if (out(ctx, b) != 0 ||
+                    (b + 1 < nbk &&
+                     stash_move(g, t, md, -1, 0, (int)b + 1, len[b + 1]) != 0))
+                    return -1;
+                continue;
+            }
+            /* this block aside, the next one back (block 0 again past the
+               last); the first segment's blocks start from their inputs */
+            int nb = b + 1 < nbk ? (int)b + 1 : 0;
+            int lb = b + 1 < nbk && !s ? -1 : nb;
+            if (lb == (int)b)
+                continue;
+            if (stash_move(g, t, md, (int)b, len[b], lb,
+                           lb < 0 ? 0 : len[lb]) != 0)
+                return -1;
+        }
     return 0;
 }
 

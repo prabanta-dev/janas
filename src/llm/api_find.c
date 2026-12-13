@@ -342,6 +342,17 @@ int32_t janas_llm_find_mtp(const char *model_path, char *out, int32_t cap)
         }
     }
     closedir(d);
+    /* a GGUF that keeps the block as its last one (unsloth's Qwen4): that
+       block, read from it (jns_gguf.h), where no file beside it is */
+    size_t ml = strlen(model_path);
+    if (!best[0] && ml > 5 && !strcmp(model_path + ml - 5, ".gguf")) {
+        char mp[8192];
+        snprintf(mp, sizeof(mp), "%s#mtp", model_path);
+        if (janas_jns_open(mp, &j, err, sizeof(err)) == 0) {
+            janas_jns_close(&j);
+            snprintf(best, sizeof(best), "%s", mp);
+        }
+    }
     if (!best[0] && n_notes)
         return janas_api_fail(JANAS_LLM_EMODEL, "%s%s", note,
                               n_notes > 1 ? " (and more files)" : "");

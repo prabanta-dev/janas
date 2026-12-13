@@ -134,6 +134,9 @@ td.tag .badge, td.tag button.act { min-width: 74px; border-radius: 999px; }
 .dlone.dlend { display: flex; justify-content: space-between; align-items: center; gap: 12px;
   transition: opacity 1s ease; }
 .dlone.dlend.fading { opacity: 0; }
+/* an ended one's words take the room; its buttons each on one line */
+.dlone.dlend > span { flex: 1 1 auto; min-width: 0; }
+.dlone.dlend > button { flex: none; white-space: nowrap; }
 #dl[hidden] { display: none; }
 button.act { all: unset; cursor: pointer; display: inline-flex; align-items: center;
              justify-content: center; box-sizing: border-box; height: 26px;
@@ -295,10 +298,15 @@ details[open] > summary { margin-bottom: 8px; }
 .find .hit .l2 { overflow: hidden; text-overflow: ellipsis; }
 .find .hit .l3 { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
                  font-style: italic; }
-/* the search fields' clear button: a white cross on a round grey */
+/* the search fields' clear button: the plain ×, in the text's colour
+   (a mask of the cross painted with it), stronger under the pointer */
 input[type=search]::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; cursor: pointer;
-  width: 16px; height: 16px; border-radius: 50%; background: var(--dim) no-repeat center / 10px
-  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M2 2l6 6M8 2l-6 6' stroke='white' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E"); }
+  width: 16px; height: 16px; margin-left: 6px; background-color: var(--fg); opacity: .65;
+  -webkit-mask: no-repeat center / 14px
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 3l10 10M13 3L3 13' stroke='black' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");
+  mask: no-repeat center / 14px
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 3l10 10M13 3L3 13' stroke='black' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E"); }
+input[type=search]::-webkit-search-cancel-button:hover { opacity: 1; }
 #talk { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 #bar { display: flex; gap: 10px; align-items: center; margin-bottom: 10px;
        color: var(--dim); font-size: 13px; }
@@ -312,9 +320,9 @@ input[type=search]::-webkit-search-cancel-button { -webkit-appearance: none; app
 .setf input:not([type=range]):not([type=checkbox]) { width: 130px; }
 .hfget { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 16px;
          max-width: 900px; }
-.hfget input { flex: 1; min-width: 260px; padding: 6px 10px; border-radius: 8px;
+.hfget input { flex: 1; min-width: 260px; padding: 7px 10px; border-radius: 8px;
                border: 1px solid var(--line); background: var(--panel); color: var(--fg);
-               font: 13px var(--mono); }
+               font: 14px var(--sans); }
 .hfget .note { flex-basis: 100%; }
 /* the forms that add a skill and an extension: buttons of one width, so
    their fields are as long as each other */
@@ -352,13 +360,65 @@ nav button.ws { margin: 0 6px 10px; padding: 4px 8px; font-size: 12px; color: va
                    font: 13px var(--mono); overflow: hidden; text-overflow: ellipsis;
                    white-space: nowrap; }
 #wsrecent button:hover { background: var(--panel); }
-#hfres { display: flex; flex-direction: column; gap: 4px; margin: -8px 0 16px; }
-#hfres .hfm { all: unset; cursor: pointer; padding: 6px 10px; border-radius: 8px;
-              display: flex; justify-content: space-between; gap: 10px; font-size: 13px; }
-#hfres .hfm:hover { background: var(--panel); }
-#hfres .hfm small, #hfres .hff small { color: var(--dim); }
-#hfres .hff { align-items: center; gap: 10px; /* the grid of .hff, below */
-              padding: 4px 10px 4px 24px; font: 14px var(--sans); }
+/* Find models: two tabs (Janas's catalog, Hugging Face's search); the
+   catalog's filters; columns sorted by a click, their arrow centred on
+   the name */
+.findtabs { margin: 8px 0 14px; }
+.findtabs button { padding: 6px 16px; font-size: 14px; }
+#discover .findtab[hidden] { display: none; }
+#discover .findtab > p.note { font-size: 14px; color: var(--fg); opacity: .8; max-width: 900px; line-height: 1.5; }
+.catbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 10px 0 12px; }
+.catbar #catq { flex: 1 1 320px; max-width: 560px; padding: 7px 10px; border-radius: 8px;
+                border: 1px solid var(--line); background: var(--panel); color: var(--fg); font: 14px var(--sans); }
+.catbar .tog { font-size: 14px; }
+.catbar #catcount { margin-left: auto; }
+th.sort { cursor: pointer; user-select: none; white-space: nowrap; }
+th.sort:hover, th.sort.on { color: var(--accent); }
+th.sort > span { display: inline-flex; align-items: center; gap: 5px; }
+th.sort > span::after { content: "\2195"; opacity: .35; font-size: 11px; line-height: 1; }
+th.sort[data-dir="up"] > span::after { content: "\25B2"; opacity: 1; font-size: 8px; }
+th.sort[data-dir="down"] > span::after { content: "\25BC"; opacity: 1; font-size: 8px; }
+th.num.sort > span { justify-content: flex-end; }
+/* Hugging Face's search: its field with its own ×, Enter to search */
+.hfget input[type=search] { font: 14px var(--sans); }
+.hfget input[type=search] { height: 36px; box-sizing: border-box; }
+#hfcount { flex-basis: 100%; font-size: 14px; }
+/* its results: a table as the catalog's, a row opened by a click */
+#hftab tr.hfm { cursor: pointer; }
+/* downloads, likes, published: as wide as their names and arrows, their
+   values fitted; the model's name takes the rest */
+#hftab th:nth-child(n+3), #hftab tr.hfm td:nth-child(n+3) { width: 1%; white-space: nowrap; }
+#hftab tr.hfm:hover, #hftab tr.hfm:focus-visible { background: var(--side); outline: none; }
+#hftab tr.hfm .hfcell { display: inline-flex; align-items: center; gap: 6px; }
+#hftab tr.hfm .hfarrow { display: inline-flex; align-items: center; justify-content: center; flex: none;
+                         width: 1em; height: 1em; font-size: 16px; line-height: 1;
+                         color: var(--dim); transition: transform .15s; }
+#hftab tr.hfm.open .hfarrow { transform: rotate(90deg); }
+#hftab tr.hfx > td { padding: 0 8px 10px 28px; }
+/* a model's files, opened: one grid for all of them (each row a subgrid),
+   so their columns line up - the name; the size, as wide as its widest
+   and kept apart from the next; the state, left-aligned, as wide as its
+   longest in this language; Check and Get, as wide as the wider of their
+   words (fitHfCols measures both), or a note wrapped in their place. The row
+   under the pointer marked, its buttons too */
+#hftab .hffiles { --hfb: 7.5em; --hfs: 10em; --hfg: 8px; display: grid; column-gap: 24px;
+                  grid-template-columns: minmax(0, 1fr) auto var(--hfs) calc(2 * var(--hfb) + var(--hfg)); }
+#hftab .hffiles > .note { grid-column: 1 / -1; }
+#hftab .hff { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center;
+              padding: 6px 10px; border-radius: 8px; font: 14px var(--sans); }
+#hftab .hff:hover { background: var(--side); }
+#hftab .hff .fname { min-width: 0; overflow-wrap: anywhere; }
+#hftab .hff .fsize { white-space: nowrap; color: var(--fg); opacity: .8; }
+#hftab .hff .hfst { justify-content: flex-start; text-align: left; }
+#hftab .hfact { display: grid; grid-template-columns: var(--hfb) var(--hfb); column-gap: var(--hfg); align-items: center; }
+#hftab .hfact button { width: var(--hfb); min-width: 0; justify-content: center; white-space: nowrap; }
+#hftab .hfact button.get { grid-column: 2; }
+#hftab .hfact .fwhy { grid-column: 1 / -1; font-size: 14px; line-height: 1.35; color: var(--fg); opacity: .75;
+                      white-space: normal; overflow-wrap: anywhere; text-align: left; }
+/* a button at work: a spinner in its place */
+.spin { display: inline-block; width: 14px; height: 14px; border-radius: 50%; border: 2px solid currentColor;
+        border-right-color: transparent; animation: spin .8s linear infinite; vertical-align: middle; }
+@keyframes spin { to { transform: rotate(360deg); } }
 @media print {
   nav, #under, #archbar, #bar, #form, #chips, #artpane, .msgact, .msgbar, .msgacts { display: none !important; }
   .msgfoot { justify-content: flex-start !important; }
@@ -514,27 +574,10 @@ input[type=checkbox]:disabled { opacity: .45; cursor: default; }
    longest word in any language (both kept in a grid, one shown) */
 #hfsearch { max-width: none; margin-bottom: 4px; }
 #hfsearch input { flex: 1; min-width: 0; }
-#hfgo { display: inline-grid; justify-items: center; }
-#hfgo > span { grid-area: 1 / 1; }
-#hfgo > span[hidden] { display: block; visibility: hidden; }
 #hfsearch + .note { margin: 0 0 16px; }
 /* My models: buttons that keep their size whatever they say */
-/* a Hub file's row: its name, its size, how far it is from running here,
-   its action - four columns of fixed widths, each centred on the row */
-.hff { display: grid; grid-template-columns: minmax(0, 1fr) 210px 230px 8em; gap: 10px;
-       align-items: center; font: 14px var(--sans); }
-.hff .fname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hff .fsize { text-align: right; white-space: nowrap; }
-.hff .hfst { justify-content: flex-start; }
-.hff .hfst .badge { justify-content: flex-start; justify-self: start; } /* the dots in a column */
-.hff > button.get { justify-self: end; min-width: 7.5em; }
-.hff .fwhy { justify-self: end; text-align: right; font-size: 12px; }
-.hfhead { display: flex; align-items: center; gap: 10px; margin: 4px 0; }
-.hfhead #hfclear { margin-left: auto; }
-@media (max-width: 900px) { .hff { grid-template-columns: minmax(0, 1fr) auto; } }
 .hff .badge, .hff button { font-family: var(--sans); }
 #hfres { max-width: none; }
-.hff > span:first-child { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
 .hfst { display: inline-flex; gap: 6px; align-items: center; }
 .hfst .badge { height: 22px; font-size: 11px; }
 .hfst button.chk { min-width: 6.5em; }
@@ -593,16 +636,11 @@ td.tag .badge { height: 30px; }
 
 /* a file's state: words with a coloured dot, not a pill that reads as a
    button */
-.hfst .badge { border: 0; height: auto; min-width: 0; padding: 0; border-radius: 0; font-size: 13px;
+.hfst .badge { border: 0; height: auto; min-width: 0; padding: 0; border-radius: 0; font-size: 14px;
                color: var(--dim); gap: 6px; justify-content: flex-start; }
 .hfst .badge::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--line); flex: none; }
 .hfst .badge.fits { color: var(--ok); } .hfst .badge.fits::before { background: var(--ok); }
 .hfst .badge.big { color: var(--warn); } .hfst .badge.big::before { background: var(--warn); }
-#hfres .hff, .hff { display: grid; grid-template-columns: minmax(0, 1fr) 200px 150px 7.5em 7.5em; }
-.hff .hfst { display: contents; }
-.hff .hfst > .badge { grid-column: 3; }
-.hff .hfst > .chk { grid-column: 4; }
-.hff > button.get, .hff .fwhy { grid-column: 5; }
 /* the row under the field: every icon of one size, evenly spaced */
 #under { gap: 6px; }
 #under button.ico, #under .modelbtn, #ctxring { height: 32px; box-sizing: border-box; }
@@ -616,7 +654,7 @@ td.tag .badge { height: 30px; }
 :root { --btn-r: 8px; }
 button.act, button.act.quiet, td.tag button.act, .badge, td.tag .badge, #chips span, #send,
 .msgico, .pop button, nav button, nav button.gadd, nav button.rmore, #under button.ico, .modelbtn,
-#chatmore, .ctitle, .seg, .find .hit, #hfres .hfm { border-radius: var(--btn-r); }
+#chatmore, .ctitle, .seg, .find .hit { border-radius: var(--btn-r); }
 .seg button { border-radius: 0; }
 
 /* the chat's field close to the window's lower edge: the page's own

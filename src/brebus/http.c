@@ -309,6 +309,7 @@ static enum MHD_Result handler(void *cls, struct MHD_Connection *conn,
                                          "/brebus/models/remove",
                                          "/brebus/get/start",
                                          "/brebus/get/stop",
+                                         "/brebus/get/clean",
                                          "/brebus/python/install",
                                          "/brebus/python/remove",
                                          "/brebus/autostart",
@@ -721,8 +722,13 @@ routes:
                 !strcmp(url, "/brebus/hf/files"))) {
         const char *q = MHD_lookup_connection_value(
             conn, MHD_GET_ARGUMENT_KIND, url[11] == 's' ? "q" : "repo");
-        int rc = url[11] == 's' ? brebus_hf_search(b, q, &o)
-                                : brebus_hf_files(b, q, &o);
+        int rc =
+            url[11] == 's'
+                ? brebus_hf_search(b, q,
+                                   MHD_lookup_connection_value(
+                                       conn, MHD_GET_ARGUMENT_KIND, "sort"),
+                                   &o)
+                : brebus_hf_files(b, q, &o);
         return json(conn, rc ? 400 : 200, &o);
     }
     if (post && (!strcmp(url, "/brebus/models-dir") ||
@@ -1142,6 +1148,19 @@ routes:
         janas_json_free(d);
         brebus_get_status(b, &o);
         return json(conn, 200, &o);
+    }
+    if (post && !strcmp(url, "/brebus/get/clean")) {
+        char err[160];
+        struct janas_json_doc *d =
+            r->body.n ? janas_json_parse(r->body.p, r->body.n, err, sizeof err)
+                      : NULL;
+        int rc = brebus_get_clean(
+            b,
+            d ? janas_json_str(janas_json_get(janas_json_root(d), "model"))
+              : NULL,
+            &o);
+        janas_json_free(d);
+        return json(conn, rc ? 400 : 200, &o);
     }
     if (get && !strcmp(url, "/brebus/get")) {
         brebus_get_status(b, &o);

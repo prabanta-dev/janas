@@ -1139,8 +1139,9 @@ static int quiet_no(const char *why)
     return -1;
 }
 
-int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
-                      int all, float *logits)
+/* Whether a pass of n tokens from pos goes whole to the GPU, its commands
+   made where they are not yet: 0, or -1 (the products' path). */
+static int whole_ready(struct janas_llm_model *m, uint32_t pos, uint32_t n)
 {
     if (m->gtok_state < 0)
         return quiet_no("it failed or was refused before");
@@ -1248,6 +1249,103 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
         }
         m->gtok_state = 1;
     }
+    return 0;
+}
+
+/* janas_m_gpu_group's blocks for janas_gpu_tok_group: block b's rows from
+   r0[b], len[b] of them */
+struct mgrp {
+    struct janas_llm_model *m;
+    int (*prep)(void *ctx, uint32_t r0, uint32_t c, const float **x);
+    void *ctx;
+    float *hid;
+    const uint32_t *r0, *len;
+};
+
+static int mgrp_prep(void *c, uint32_t b, const float **x, const float **cs,
+                     const float **sn)
+{
+    struct mgrp *q = c;
+    if (q->prep(q->ctx, q->r0[b], q->len[b], x) != 0)
+        return -1;
+    *cs = q->m->rope_cos;
+    *sn = q->m->rope_sin;
+    return 0;
+}
+
+static int mgrp_done(void *c, uint32_t b, const float *hidden)
+{
+    struct mgrp *q = c;
+    if (q->hid && hidden)
+        memcpy(q->hid + (size_t)q->r0[b] * q->m->d_model, hidden,
+               (size_t)q->len[b] * q->m->d_model * sizeof(float));
+    return 0;
+}
+
+int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
+                      int (*prep)(void *ctx, uint32_t r0, uint32_t c,
+                                  const float **x),
+                      void *ctx, float *logits, float *hid)
+{
+    if (whole_ready(m, pos0, n) != 0)
+        return 1;
+    /* from here the whole pass takes the prompt: 2 where not as a group */
+    if (m->hc_n || m->ple_dim || m->a->swa)
+        return 2;
+    /* the pieces block by block would have: the CPU's blocks of m->blk,
+       each in pieces as long as the GPU takes them (janas_m_gpu_token) */
+    uint32_t pos[JANAS_GT_GROUP_MAX], len[JANAS_GT_GROUP_MAX],
+        r0[JANAS_GT_GROUP_MAX], nbk = 0, rows = m->a->rec ? m->d_conv : 1;
+    for (uint32_t c0 = 0; c0 < n; c0 += m->blk) {
+        uint32_t c = n - c0 < m->blk ? n - c0 : m->blk;
+        for (uint32_t j = 0, k; j < c; j += k) {
+            uint32_t nb =
+                janas_gpu_tok_block_at(m->gtok, &m->gtok_md, pos0 + c0 + j);
+            k = c - j < nb ? c - j : nb;
+            if (c - j - k > 0 && c - j - k + 1 < rows)
+                k -= rows; /* the last piece long enough */
+            if (nbk == JANAS_GT_GROUP_MAX || k < 1)
+                return 2;
+            r0[nbk] = c0 + j, pos[nbk] = pos0 + c0 + j, len[nbk++] = k;
+        }
+    }
+    if (nbk < 2)
+        return 2;
+    /* the state the CPU changed last: to the GPU's copy first */
+    if (m->gtok_dev && m->gtok_where == JANAS_GT_HOST) {
+        if (sync_state(m, 1) != 0)
+            return 2;
+        m->gtok_push++;
+        m->gtok_where = JANAS_GT_SAME;
+    }
+    struct mgrp q = {
+        .m = m, .prep = prep, .ctx = ctx, .hid = hid, .r0 = r0, .len = len};
+    int rc = janas_gpu_tok_group(m->gpu, m->gtok, &m->gtok_md, nbk, pos, len,
+                                 mgrp_prep, logits, mgrp_done, hid != NULL, &q,
+                                 m->cur->src, 1 - m->cur->src, m->cur->replay);
+    if (rc == 1)
+        return 2;
+    if (rc != 0) {
+        if (getenv("JANAS_GPU_VERBOSE"))
+            fprintf(stderr,
+                    "janas: a prompt's group on the GPU failed at "
+                    "position %u (%u tokens)\n",
+                    pos0, n);
+        if (m->gtok_dev)
+            m->gtok_where = JANAS_GT_HOST;
+        return rc;
+    }
+    if (m->gtok_dev)
+        m->gtok_where = JANAS_GT_DEV;
+    m->gtok_runs[2] += nbk;
+    return 0;
+}
+
+int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
+                      int all, float *logits)
+{
+    if (whole_ready(m, pos, n) != 0)
+        return -1;
     /* a longer block (a prompt, only its last logits wanted) in pieces:
        each piece's keys and values in the cache before the next */
     uint32_t half = m->n_rot / 2;

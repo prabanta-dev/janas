@@ -214,14 +214,9 @@ int janas_m_assist_load(struct janas_llm_model *m, const char *path,
         rd[1 + l].len = a->j.layers[l].slot_bytes;
     }
     for (uint32_t i = 0; i <= a->n_layer; i++)
-        for (uint64_t done = 0; done < rd[i].len;) {
-            ssize_t r =
-                pread(a->j.fd, rd[i].dst + done, janas_io_len(rd[i].len - done),
-                      (off_t)(rd[i].off + done));
-            if (r <= 0)
-                return fail(err, err_len, path, "cannot read it");
-            done += (uint64_t)r;
-        }
+        if (janas_jns_pread(&a->j, rd[i].dst, (size_t)rd[i].len, rd[i].off) !=
+            0)
+            return fail(err, err_len, path, "cannot read it");
     uint32_t d = a->d;
     if (!(a->embd = aneed(a, "token_embd.weight", 0, d, m->n_vocab)) ||
         !(a->out_norm = aneed(a, "output_norm.weight", 1, d, 0)) ||

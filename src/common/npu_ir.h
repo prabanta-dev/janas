@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NPU_IR_LAYERS 160
+#define NPU_IR_LAYERS 400
 #define NPU_IR_DIMS 4
 
 struct npu_ir {
@@ -56,6 +56,9 @@ int npu_ir_fake_quantize(struct npu_ir *g, const char *name, int a, float lo,
                          float hi, int levels);
 /* a constant of one FP16 number, broadcast against anything */
 int npu_ir_scalar(struct npu_ir *g, const char *name, float v);
+/* a with the same elements in another shape (opset1 Reshape) */
+int npu_ir_reshape(struct npu_ir *g, const char *name, int a, int nd,
+                   const int *dims);
 /* a x b^T for 2-D a (m x k) and b (n x k) */
 int npu_ir_matmul_tb(struct npu_ir *g, const char *name, int a, int b,
                      const char *names);

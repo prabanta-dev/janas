@@ -822,6 +822,19 @@ void janas_m_arena_to_gpu(struct janas_llm_model *m);
    the GPU failed after replaying on the base in place, the state lost. */
 int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
                       int all, float *logits);
+/* A prompt of n tokens from pos0 layer by layer on the GPU whole, in the
+   pieces its blocks of m->blk would take (janas_gpu_tok_group), to the
+   same bits: prep(r0, c) gives
+   the rows r0 .. r0 + c's embeddings (*x) and leaves their RoPE tables in
+   m->rope_cos and m->rope_sin; the last token's logits into logits, every
+   token's hidden states into hid (n x dm) where it is given. 0; 1 the
+   whole pass does not take the prompt; 2 it takes it, not as a group
+   (block by block then); nothing done for either; -1 failed, -2 failed
+   with the state lost. */
+int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
+                      int (*prep)(void *ctx, uint32_t r0, uint32_t c,
+                                  const float **x),
+                      void *ctx, float *logits, float *hid);
 void janas_m_apply_candidate(struct janas_llm_model *m, int cand, uint32_t nv);
 /* The token's state for the CPU, on a card with memory of its own: what
    the GPU made newer copied back first; write: the CPU is about to change
@@ -896,6 +909,23 @@ int janas_m_npu_ffn_finish(struct janas_llm_model *m,
  * (the block cannot be finished).
  */
 int janas_m_npu_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+/*
+ * qwen4exp's layers on the NPU (model_npu_hc.c; JANAS_NPU_HC=0 not): each layer
+ * two graphs - the streams' sum and mix and the input products; the output
+ * product, the sum, the mix before the FFN and the shared expert - the
+ * recurrence or the attention and the routed experts on the CPU between
+ * them, the block in two halves taking turns. 0 done (m->hc_res the
+ * streams after the last layer), -1 not done (nothing touched), -2 failed
+ * halfway.
+ */
+int janas_m_npu_hc(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
+                   uint32_t pos0);
+/* A prompt's group of nt tokens (embeddings X) layer by layer through the
+   same graphs, its RoPE tables for all of them in m->rope_cos and
+   m->rope_sin: the streams after the last layer into R (nt x hc_n x dm).
+   0; -1 not taken, nothing done; -2 failed halfway. */
+int janas_m_npu_hc_group(struct janas_llm_model *m, const int32_t *tokens,
+                         uint32_t nt, uint32_t pos0, const float *X, float *R);
 /* The calibration of the NPU's INT8 activations (JANAS_NPU_A8=1): rows of
    width values (stride apart) of an input of layer l's products, at site
    0 the attention's output (wo), 1 the FFN's norm (gate, up), 2 the FFN's
@@ -937,6 +967,10 @@ void janas_m_residual(struct janas_llm_model *m, uint32_t n);
 void janas_m_post_norm(struct janas_llm_model *m, const float *w, uint32_t n);
 void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
                        uint32_t n, uint32_t pos0, double ta);
+/* The same with qwen4exp's sparse attention past its budget, as
+   janas_m_attn_layer does it (the indexer reads m->xn). */
+void janas_m_attn_core_qsa(struct janas_llm_model *m, const struct layer *ly,
+                           uint32_t n, uint32_t pos0, double ta);
 void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                         uint32_t n, uint32_t pos0);
 void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
@@ -1004,7 +1038,16 @@ int janas_m_hc_requant(struct janas_llm_model *m, char *err, size_t err_len);
 void janas_m_hc_free(struct janas_llm_model *m);
 int janas_m_hc_layers(struct janas_llm_model *m, const int32_t *tokens,
                       uint32_t n, uint32_t pos0);
+/* the same in parts (janas_llm_model_forward_group): the streams set to
+   the embeddings in m->x, then layer l on them (0, or -1) */
+void janas_m_hc_start(struct janas_llm_model *m, uint32_t n);
+int janas_m_hc_layer(struct janas_llm_model *m, uint32_t l,
+                     const int32_t *tokens, uint32_t n, uint32_t pos0);
 void janas_m_hc_head(struct janas_llm_model *m, uint32_t first, uint32_t n);
+/* The n-gram embeddings of the layer that has them added to the streams in
+   m->hc_res, for n tokens from pos0 (tokens theirs). 0, or -1. */
+int janas_m_hc_ng(struct janas_llm_model *m, const struct layer *ly,
+                  const int32_t *tokens, uint32_t n, uint32_t pos0);
 /* The MTP block of qwen4exp (janas_llm_mtp_forward): the tokens'
    embeddings in x and the rope set, hidden the trunk's residual after its
    last layer (hc_n x d_model a row, janas_llm_model_hidden); the block's

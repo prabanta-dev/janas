@@ -786,6 +786,17 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
     g->atom =
         pp.limits.nonCoherentAtomSize ? pp.limits.nonCoherentAtomSize : 64;
     g->ts_period = pp.limits.timestampPeriod;
+    /* the queue's timestamps count in timestampValidBits bits and wrap:
+       the integrated Arc GPU's 36, at 52 ns a tick, every hour, which put
+       one phase of a long profile at 3.6e12 ms (3 Dec 2026) */
+    {
+        uint32_t nf = 16;
+        VkQueueFamilyProperties qf[16];
+        g->vkGetPhysicalDeviceQueueFamilyProperties(g->pd, &nf, qf);
+        uint32_t vb = family < nf ? qf[family].timestampValidBits : 64;
+        g->ts_mask =
+            vb == 0 || vb >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << vb) - 1;
+    }
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
@@ -3441,8 +3452,12 @@ int janas_gpu_dense_mm(struct janas_gpu *g, int bf16, const void *w,
 int janas_gpu_bf16_mv(struct janas_gpu *g, const uint16_t *w, const float *x,
                       float *y, size_t rows, size_t cols, size_t n, float scale)
 {
+    /* an NVIDIA or AMD card through its maker's API: matvec.cu's kernel,
+       the same bits */
     if (g && g->cuda)
-        return -1;
+        return g->only_fast || n == 0 || n < g->min_n
+                   ? -1
+                   : janas_cuda_bf16_mv(g->cuda, w, x, y, rows, cols, n, scale);
     /* not in a pass the tuner gave the CPU (janas_gpu_set_only_fast) */
     if (!g || g->busy || g->broken || g->only_fast || !g->pipe_b16 || n == 0 ||
         rows == 0 || cols == 0 || n < g->min_n)

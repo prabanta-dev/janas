@@ -89,23 +89,11 @@ static const struct janas_jns_tensor *tensor_of(const struct janas_jns *j,
 /* LookAtMyQuant's n-gram table (lamq.h): its header, signs, buckets of
    the rows and their prefix counts read into memory, checked; its rows
    stay on the disk */
-static int pread_all(int fd, void *p, size_t n, uint64_t at)
-{
-    for (size_t done = 0; done < n;) {
-        ssize_t r = pread(fd, (uint8_t *)p + done, janas_io_len(n - done),
-                          (off_t)(at + done));
-        if (r <= 0)
-            return -1;
-        done += (size_t)r;
-    }
-    return 0;
-}
-
 static int ngl_open(struct janas_llm_model *m, const struct janas_jns_tensor *t)
 {
     struct janas_lamq_ple *h = malloc(sizeof(*h));
     if (!h || t->bytes < sizeof(*h) ||
-        pread_all(m->j.fd, h, sizeof(*h), t->offset) != 0 ||
+        janas_jns_pread(&m->j, h, sizeof(*h), t->offset) != 0 ||
         h->magic != LAMQ_MAGIC || h->width != m->ng_dim ||
         h->n_rows != t->dims[1] || h->n_buckets == 0 ||
         h->n_buckets > LAMQ_PLE_MAX || h->block_rows != 4096 ||
@@ -128,10 +116,11 @@ static int ngl_open(struct janas_llm_model *m, const struct janas_jns_tensor *t)
         h->s_in_off + ns > t->bytes ||
         h->bucket_id_off + h->n_rows > t->bytes ||
         h->prefix_off + np > t->bytes ||
-        pread_all(m->j.fd, m->ngl_sin, ns, t->offset + h->s_in_off) != 0 ||
-        pread_all(m->j.fd, m->ngl_bucket, h->n_rows,
-                  t->offset + h->bucket_id_off) != 0 ||
-        pread_all(m->j.fd, m->ngl_prefix, np, t->offset + h->prefix_off) != 0) {
+        janas_jns_pread(&m->j, m->ngl_sin, ns, t->offset + h->s_in_off) != 0 ||
+        janas_jns_pread(&m->j, m->ngl_bucket, h->n_rows,
+                        t->offset + h->bucket_id_off) != 0 ||
+        janas_jns_pread(&m->j, m->ngl_prefix, np, t->offset + h->prefix_off) !=
+            0) {
         free(h);
         return -1;
     }
@@ -726,14 +715,9 @@ static int ng_embed(struct janas_llm_model *m, uint32_t p, float *e)
                              e + (size_t)h * m->ng_dim, m->ng_dim);
             continue;
         }
-        off_t at = (off_t)(m->ng_tab->offset + (uint64_t)row[h] * rb);
-        for (size_t done = 0; done < rb;) {
-            ssize_t r =
-                pread(m->j.fd, m->ng_raw + done, rb - done, at + (off_t)done);
-            if (r <= 0)
-                return -1;
-            done += (size_t)r;
-        }
+        if (janas_jns_pread(&m->j, m->ng_raw, rb,
+                            m->ng_tab->offset + (uint64_t)row[h] * rb) != 0)
+            return -1;
         janas_dequantize((int)m->ng_tab->type, m->ng_raw,
                          e + (size_t)h * m->ng_dim, m->ng_dim);
     }
@@ -857,6 +841,12 @@ static int ng_layer(struct janas_llm_model *m, const struct layer *ly,
     return 0;
 }
 
+int janas_m_hc_ng(struct janas_llm_model *m, const struct layer *ly,
+                  const int32_t *tokens, uint32_t n, uint32_t pos0)
+{
+    return ng_layer(m, ly, tokens, n, pos0);
+}
+
 /*
  * The context moved along (janas_llm_model_shift): positions keep .. keep +
  * drop - 1 forgotten, those after them drop places down. The conv's
@@ -908,8 +898,7 @@ int janas_m_hc_shift(struct janas_llm_model *m, uint32_t keep, uint32_t drop,
 
 /* ------------------------------------------------------------ the layers */
 
-int janas_m_hc_layers(struct janas_llm_model *m, const int32_t *tokens,
-                      uint32_t n, uint32_t pos0)
+void janas_m_hc_start(struct janas_llm_model *m, uint32_t n)
 {
     size_t dm = m->d_model, hd = (size_t)m->hc_n * dm;
     /* every stream starts as the embedding */
@@ -917,52 +906,69 @@ int janas_m_hc_layers(struct janas_llm_model *m, const int32_t *tokens,
         for (uint32_t c = 0; c < m->hc_n; c++)
             memcpy(m->hc_res + j * hd + c * dm, m->x + j * dm,
                    dm * sizeof(float));
-    for (uint32_t l = 0; l < m->n_layer; l++) {
-        m->ana_layer = l;
-        const struct layer *ly = &m->layers[l];
-        if (l == m->ng_layer && ng_layer(m, ly, tokens, n, pos0) != 0)
-            return -1;
-        hc_mix(m, ly->hc_norm[0], ly->hc_down[0], ly->hc_up[0],
-               ly->hc_inject[0], 0, n);
-        trace_row(m, "hc_attn_mixed", m->xn + (size_t)(n - 1) * dm,
-                  (uint32_t)dm);
-        /* the sublayers add their outputs to x: zero, the output alone */
-        memset(m->x, 0, (size_t)n * dm * sizeof(float));
-        if (ly->rec)
-            janas_m_rec_layer(m, ly, n);
-        else
-            janas_m_attn_layer(m, ly, n, pos0);
-        hc_combine(m, n);
-        hc_mix(m, ly->hc_norm[1], ly->hc_down[1], ly->hc_up[1],
-               ly->hc_inject[1], 0, n);
-        trace_row(m, "hc_ffn_mixed", m->xn + (size_t)(n - 1) * dm,
-                  (uint32_t)dm);
-        memset(m->x, 0, (size_t)n * dm * sizeof(float));
-        if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n,
-                              MOE_ALL) != 0)
-            return -1;
-        trace_row(m, "ffn_out", m->x + (size_t)(n - 1) * dm, (uint32_t)dm);
-        hc_combine(m, n);
-        if (m->trace) {
-            /* JANAS_TRACE=1: the last stream after each layer, last token,
-               as llama.cpp's l_last row (job/tests/c/layer_trace.c) */
-            const float *v = m->hc_res + (size_t)(n - 1) * hd + hd - dm;
-            double nn = 0;
+}
+
+int janas_m_hc_layer(struct janas_llm_model *m, uint32_t l,
+                     const int32_t *tokens, uint32_t n, uint32_t pos0)
+{
+    size_t dm = m->d_model, hd = (size_t)m->hc_n * dm;
+    (void)hd;
+    m->ana_layer = l;
+    const struct layer *ly = &m->layers[l];
+    if (l == m->ng_layer && ng_layer(m, ly, tokens, n, pos0) != 0)
+        return -1;
+    hc_mix(m, ly->hc_norm[0], ly->hc_down[0], ly->hc_up[0], ly->hc_inject[0], 0,
+           n);
+    trace_row(m, "hc_attn_mixed", m->xn + (size_t)(n - 1) * dm, (uint32_t)dm);
+    /* the sublayers add their outputs to x: zero, the output alone */
+    memset(m->x, 0, (size_t)n * dm * sizeof(float));
+    if (ly->rec)
+        janas_m_rec_layer(m, ly, n);
+    else
+        janas_m_attn_layer(m, ly, n, pos0);
+    hc_combine(m, n);
+    hc_mix(m, ly->hc_norm[1], ly->hc_down[1], ly->hc_up[1], ly->hc_inject[1], 0,
+           n);
+    trace_row(m, "hc_ffn_mixed", m->xn + (size_t)(n - 1) * dm, (uint32_t)dm);
+    memset(m->x, 0, (size_t)n * dm * sizeof(float));
+    if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n, MOE_ALL) != 0)
+        return -1;
+    trace_row(m, "ffn_out", m->x + (size_t)(n - 1) * dm, (uint32_t)dm);
+    hc_combine(m, n);
+    if (m->trace) {
+        /* JANAS_TRACE=1: the last stream after each layer, last token,
+           as llama.cpp's l_last row (job/tests/c/layer_trace.c) */
+        const float *v = m->hc_res + (size_t)(n - 1) * hd + hd - dm;
+        double nn = 0;
+        for (size_t i = 0; i < dm; i++)
+            nn += (double)v[i] * v[i];
+        fprintf(stderr, "l_out-%-3u norm %10.4f  %9.4f %9.4f %9.4f %9.4f\n", l,
+                sqrt(nn), v[0], v[1], v[2], v[3]);
+        /* JANAS_TRACE=3: every stream, the first one first */
+        for (uint32_t st = 0; m->trace >= 3 && st < m->hc_n; st++) {
+            const float *w = m->hc_res + (size_t)(n - 1) * hd + st * dm;
+            double sn = 0;
             for (size_t i = 0; i < dm; i++)
-                nn += (double)v[i] * v[i];
-            fprintf(stderr, "l_out-%-3u norm %10.4f  %9.4f %9.4f %9.4f %9.4f\n",
-                    l, sqrt(nn), v[0], v[1], v[2], v[3]);
-            /* JANAS_TRACE=3: every stream, the first one first */
-            for (uint32_t st = 0; m->trace >= 3 && st < m->hc_n; st++) {
-                const float *w = m->hc_res + (size_t)(n - 1) * hd + st * dm;
-                double sn = 0;
-                for (size_t i = 0; i < dm; i++)
-                    sn += (double)w[i] * w[i];
-                fprintf(stderr,
-                        "l_stream-%u-%-3u norm %10.4f  %9.4f %9.4f %9.4f\n", st,
-                        l, sqrt(sn), w[0], w[1], w[2]);
-            }
+                sn += (double)w[i] * w[i];
+            fprintf(stderr, "l_stream-%u-%-3u norm %10.4f  %9.4f %9.4f %9.4f\n",
+                    st, l, sqrt(sn), w[0], w[1], w[2]);
         }
     }
+    return 0;
+}
+
+int janas_m_hc_layers(struct janas_llm_model *m, const int32_t *tokens,
+                      uint32_t n, uint32_t pos0)
+{
+    /* the whole layers on the NPU, where the pass has it */
+    int r = janas_m_npu_hc(m, tokens, n, pos0);
+    if (r == 0)
+        return 0;
+    if (r == -2)
+        return -1;
+    janas_m_hc_start(m, n);
+    for (uint32_t l = 0; l < m->n_layer; l++)
+        if (janas_m_hc_layer(m, l, tokens, n, pos0) != 0)
+            return -1;
     return 0;
 }

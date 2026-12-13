@@ -123,7 +123,8 @@ int janas_gpu_dense_mm(struct janas_gpu *g, int bf16, const void *w,
  * with n vectors of cols floats in x and y[v * rows + r], computed as the
  * CPU computes them with AVX2 and FMA (bf16.h): the same bits, so for any
  * n the GPU takes (janas_gpu_min_n); x and y in place where the GPU shares
- * them with the host, else through its stages. Waited for. Not in a pass
+ * them with the host, else through its stages (on CUDA and HIP, always:
+ * matvec.cu's bf16_matvec_w). Waited for. Not in a pass
  * the tuner gave the CPU (janas_gpu_set_only_fast). 0, or -1 with nothing
  * written (the caller computes it). Qwen3.8-Flash-Next's mixes of the
  * streams, 1.25 GB of weights a token: a reply's tokens on a card with

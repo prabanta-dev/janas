@@ -251,6 +251,91 @@ function put(el, prop, v) {
   return true;
 }
 
+/* ---- Find models: Janas's catalog, filtered and sorted (kept in this
+   browser) ---- */
+/* the families, newest first: the catalog's names begin with them (the
+   longer before the shorter they begin with) */
+const FAMILIES = [["qwen4", "Qwen4"], ["qwen3.8-flash", "Qwen3.8-Flash"], ["qwen3.8", "Qwen3.8"],
+  ["bonsai", "Bonsai"], ["qwen3.6", "Qwen3.6"], ["gemma-4", "Gemma 4"], ["deepseek", "DeepSeek"],
+  ["nemotron", "Nemotron"], ["inkling", "Inkling"], ["qwen3.5", "Qwen3.5"], ["qwen3-next", "Qwen3-Next"],
+  ["qwen3-coder", "Qwen3-Coder"], ["qwen3-embedding", "Qwen3-Embedding"], ["qwen3", "Qwen3"], ["whisper", "Whisper"]];
+const family = (name) => FAMILIES.findIndex(([p]) => name.startsWith(p));
+let catHave = new Set();
+let catState = {q: "", fam: "", fit: false, mine: false, k: "name", dir: 1};
+try { Object.assign(catState, JSON.parse(localStorage.getItem("brebus.catalog") || "{}")); } catch (e) {}
+if (!["name", "size", "mem"].includes(catState.k)) catState.k = "name", catState.dir = 1;
+/* Find models' two tabs: Janas's catalog, Hugging Face's search (kept) */
+function findTab(t) {
+  for (const b of document.querySelectorAll("#discover .findtabs button")) {
+    b.classList.toggle("on", b.dataset.t === t);
+    b.setAttribute("aria-selected", b.dataset.t === t ? "true" : "false");
+  }
+  for (const p of document.querySelectorAll("#discover .findtab")) p.hidden = p.dataset.t !== t;
+  try { sessionStorage.setItem("brebus.findtab", t); } catch (e) {}
+}
+for (const b of document.querySelectorAll("#discover .findtabs button")) b.onclick = () => findTab(b.dataset.t);
+/* the tab kept while Brebus runs (its window's session), the catalog
+   again when it starts */
+try { localStorage.removeItem("brebus.findtab"); findTab(sessionStorage.getItem("brebus.findtab") === "hf" ? "hf" : "cat"); } catch (e) {}
+function catSave() { try { localStorage.setItem("brebus.catalog", JSON.stringify(catState)); } catch (e) {} }
+const catInstalled = (x) => catHave.has(x.file) || (x.gguf_file && catHave.has(x.gguf_file));
+function drawCatalog() {
+  if (!catalog) return;
+  const all = catalog.models.filter((x) => !x.test_only);
+  /* the families the catalog has, in their order */
+  /* the families the catalog has, by name (every family first) */
+  const fams = [...new Set(all.map((x) => family(x.name)))].filter((f) => f >= 0)
+    .sort((a, b) => FAMILIES[a][1].localeCompare(FAMILIES[b][1], undefined, {numeric: true}));
+  put($("#catfam"), "innerHTML", `<option value="">${T("Every family")}</option>` +
+    fams.map((f) => `<option value="${esc(FAMILIES[f][0])}"${catState.fam === FAMILIES[f][0] ? " selected" : ""}>${esc(FAMILIES[f][1])}</option>`).join(""));
+  $("#catq").value = catState.q;
+  $("#catfit").checked = catState.fit;
+  $("#catmine").checked = catState.mine;
+  const words = catState.q.toLowerCase().split(/\s+/).filter(Boolean);
+  const shown = all.filter((x) => {
+    const f = family(x.name), hay = (x.name + " " + x.what + " " + (f >= 0 ? FAMILIES[f][1] : "")).toLowerCase();
+    return words.every((w) => hay.includes(w)) &&
+      (!catState.fam || (f >= 0 && FAMILIES[f][0] === catState.fam)) &&
+      (!catState.fit || x.fits) && (!catState.mine || catInstalled(x));
+  });
+  /* by the column asked (by name at first), the name between equals */
+  const by = {name: (x) => x.name, size: (x) => x.download_gb, mem: (x) => x.ram_gb};
+  const k = by[catState.k] || by.name;
+  shown.sort((a, b) => {
+    const u = k(a), v = k(b);
+    const c = typeof u === "string" ? u.localeCompare(v, undefined, {numeric: true}) : u - v;
+    return (c || a.name.localeCompare(b.name, undefined, {numeric: true})) * catState.dir;
+  });
+  for (const th of document.querySelectorAll("#cattab th.sort")) {
+    const on = th.dataset.k === catState.k;
+    th.classList.toggle("on", on);
+    th.dataset.dir = on ? (catState.dir > 0 ? "up" : "down") : "";
+    th.title = T("Sort by this column; again for the other way");
+  }
+  put($("#catcount"), "textContent", shown.length === all.length ? "" : T("{n} of {m} models", {n: shown.length, m: all.length}));
+  $("#cat").innerHTML = shown.map((x) =>
+    `<tr><td><b>${esc(x.name)}</b><br><span class="mono" style="color:var(--dim)">${esc(x.file)}</span></td>
+     <td>${esc(x.what)}</td><td class="num">${x.download_gb.toFixed(1)} GB</td>
+     <td class="num">${x.ram_gb} GB</td>
+     <td class="tag">${x.fits ? '<span class="badge fits">' + T("fits") + '</span>' : '<span class="badge big">' + T("needs more") + '</span>'}</td>
+     <td class="tag">${catInstalled(x) ? '<span class="badge">' + T("installed") + '</span>'
+       : `<button class="act quiet get" data-m="${esc(x.name)}" title="${esc(T("Download it into the models' folder, checked against its published fingerprint"))}">${T("Get")}</button>`}</td></tr>`
+  ).join("") || '<tr><td colspan="6" class="empty">' + T("No model of the catalog matches.") + '</td></tr>';
+  for (const b of document.querySelectorAll("#cat button.get"))
+    b.onclick = () => getModel(b.dataset.m);
+}
+$("#catq").addEventListener("input", (e) => { catState.q = e.target.value; catSave(); drawCatalog(); });
+$("#catfam").onchange = (e) => { catState.fam = e.target.value; catSave(); drawCatalog(); };
+$("#catfit").onchange = (e) => { catState.fit = e.target.checked; catSave(); drawCatalog(); };
+$("#catmine").onchange = (e) => { catState.mine = e.target.checked; catSave(); drawCatalog(); };
+for (const th of document.querySelectorAll("#cattab th.sort"))
+  th.onclick = () => {
+    /* a column: up, then down, and so on */
+    if (catState.k !== th.dataset.k) { catState.k = th.dataset.k; catState.dir = 1; }
+    else catState.dir = -catState.dir;
+    catSave(); drawCatalog();
+  };
+
 async function mine() {
   const c = catalog = catalog || await ask("catalog");
   const my = await ask("models");
@@ -262,17 +347,8 @@ async function mine() {
     try { settings = await ask("settings"); } catch (e) { settings = {}; }
   srvForm();
   if (typeof drawExt === "function") drawExt();
-  const have = new Set(my.models.map((x) => x.path.split("/").pop()));
-  $("#cat").innerHTML = c.models.filter((x) => !x.test_only).map((x) =>
-    `<tr><td><b>${esc(x.name)}</b><br><span class="mono" style="color:var(--dim)">${esc(x.file)}</span></td>
-     <td>${esc(x.what)}</td><td class="num">${x.download_gb.toFixed(1)} GB</td>
-     <td class="num">${x.ram_gb} GB</td>
-     <td class="tag">${x.fits ? '<span class="badge fits">' + T("fits") + '</span>' : '<span class="badge big">' + T("needs more") + '</span>'}</td>
-     <td class="tag">${have.has(x.file) ? '<span class="badge">' + T("installed") + '</span>'
-       : `<button class="act quiet get" data-m="${esc(x.name)}" title="${esc(T("Download it into the models' folder, checked against its published fingerprint"))}">${T("Get")}</button>`}</td></tr>`
-  ).join("") || '<tr><td colspan="6" class="empty">' + T("None.") + '</td></tr>';
-  for (const b of document.querySelectorAll("button.get"))
-    b.onclick = () => getModel(b.dataset.m);
+  catHave = new Set(my.models.map((x) => x.path.split("/").pop()));
+  drawCatalog();
   $("#dir").value = my.dir;
   $("#mine").innerHTML = my.models.map((x) =>
     `<tr><td><b>${esc(x.name)}</b></td>
@@ -283,7 +359,7 @@ async function mine() {
        <button class="act quiet rep" data-m="${esc(x.name)}" title="${esc(T("Tell Janas's makers that this model does not work fully with Janas"))}">${T("Report")}</button>
        <button class="act quiet rmm" data-m="${esc(x.name)}" title="${esc(T("Delete it from this computer"))}">${T("Remove")}</button></td></tr>
      <tr class="set" data-m="${esc(x.name)}" hidden><td colspan="5">${setForm(x)}</td></tr>`
-  ).join("") || '<tr><td colspan="5" class="empty">' + T("None yet: get one in Discover, or with <code>janas-get</code>.") + '</td></tr>';
+  ).join("") || '<tr><td colspan="5" class="empty">' + T("None yet: get one in Find models, or with <code>janas-get</code>.") + '</td></tr>';
   for (const b of document.querySelectorAll("button.load"))
     b.onclick = () => loadModel(b.dataset.m, b);
   for (const b of document.querySelectorAll("button.rep"))
@@ -297,8 +373,8 @@ async function mine() {
       }
       const v = {name: b.dataset.m, size: gib(x.bytes)};
       const q = isLoaded(b.dataset.m)
-        ? T("{name} ({size}) is deleted from this computer; it can be got again in Discover. It is loaded now: it is unloaded first.", v)
-        : T("{name} ({size}) is deleted from this computer; it can be got again in Discover.", v);
+        ? T("{name} ({size}) is deleted from this computer; it can be got again in Find models. It is loaded now: it is unloaded first.", v)
+        : T("{name} ({size}) is deleted from this computer; it can be got again in Find models.", v);
       if (!await yes(q, T("Remove this model?"), T("Remove"))) return;
       const r = await fetch("/brebus/models/remove", {method: "POST", body: JSON.stringify({name: b.dataset.m})});
       const j = await r.json();
