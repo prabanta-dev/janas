@@ -117,6 +117,9 @@ int janas_llm_session_slide(struct janas_llm_session *s, uint32_t keep,
                             uint32_t drop);
 void janas_llm_session_destroy(struct janas_llm_session *s);
 
+/* The sampling temperature from the next token on (t >= 0), the random
+   sequence going on; the one before. t < 0 only asks. */
+float janas_llm_session_temperature(struct janas_llm_session *s, float t);
 /* New sampling and speculation settings, from the next pass on. The seed
    restarts the random sequence. Returns 0 or -1 (invalid options). */
 int janas_llm_session_set_options(struct janas_llm_session *s,

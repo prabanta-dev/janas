@@ -216,6 +216,9 @@ static void table_entry(uint32_t *e, VkDeviceAddress w, VkDeviceAddress x,
 #define TIER_SCAN 16
 /* The tier in allocations of 1 GiB at most: some drivers take no larger */
 #define TIER_PIECE ((size_t)1 << 30)
+/* MiB kept on the card for a group's stash and the like, made after the
+   tier where the room is the driver's (janas_gt_tier_create) */
+#define TIER_AFTER_MB 256
 
 static VkDeviceAddress tier_addr(const struct janas_gpu_tok *t, uint32_t s)
 {
@@ -228,8 +231,18 @@ int janas_gt_tier_create(struct janas_gpu *g, struct janas_gpu_tok *t,
 {
     size_t sb = (md->slot_bytes + 255) / 256 * 256,
            all = (size_t)md->n_layer * md->n_expert;
-    /* what the caller asks, within the room the card has left */
+    /* what the caller asks, within the room the card has left; where that
+       room is what the driver says is free (janas_gpu_room_live), less
+       what is made after the tier: its stage of reads, the plan of its
+       slots (janas_gt_tier_fill) and a group's stash
+       (janas_gt_stash_make, qwen4exp's streams 160 MB at 4,096 tokens) */
     size_t want = md->tier_bytes, room = janas_gpu_local_room(g);
+    if (room && janas_gpu_room_live(g)) {
+        size_t after = UP_SLOTS * sb + all * 48 + ((size_t)TIER_AFTER_MB << 20);
+        room = room > after ? room - after : 0;
+        if (!room)
+            return -1;
+    }
     if (room && want > room)
         want = room;
     size_t per = TIER_PIECE / sb, n = want / sb;

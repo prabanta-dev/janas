@@ -61,7 +61,7 @@ What it answers:
 
 | Request | |
 |---|---|
-| `GET /v1/models`, `GET /v1/models/{model}` | the models it runs, with a `description` of how they run here; `DELETE` answers that a model read from a file is not deleted through the API |
+| `GET /v1/models`, `GET /v1/models/{model}` | the models it runs, with a `description` of how they run here, `supported_parameters` (the request's fields that set the sampling or bound a reply, as OpenRouter lists them) and `default_sampling` (what a request that sets none is sampled with: the model's makers' values, Janas's where they say nothing); `DELETE` answers that a model read from a file is not deleted through the API |
 | `POST /v1/chat/completions` | a conversation, the reply whole or streamed (`"stream": true`, server-sent events), with tools, JSON output, log-probabilities and more than one reply (below) |
 | `GET`, `POST`, `DELETE /v1/chat/completions/{id}`, `GET /v1/chat/completions`, `.../messages` | the completions a client asked to keep (`"store": true`): read, listed with their `metadata`, changed, deleted |
 | `POST /v1/completions` | raw text to continue, no chat format around it, the model's special tokens written in it read as those tokens (`<|im_start|>`, `<|fim_prefix|>`...), as llama.cpp reads them; several prompts, token ids, `echo`, `logprobs`, `best_of`, `suffix` |
@@ -77,7 +77,8 @@ What it answers:
 | `POST /v1/moderations` | asked of the chat model (below) |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/embed`, `/api/embeddings` | Ollama's API, for the programs that know a local model only as Ollama's (below) |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic's Messages API, for Claude Code and the clients made for it (below) |
-| `GET /health` | `{"status":"ok"}` |
+| `GET /health` | `{"status":"ok"}`, with `state` (`ready`; `warming` while the expert cache fills in the background, the requests answered meanwhile; `calibrating` while the model's calibration runs) and `preload` (the experts loaded of those meant to be); no key needed |
+| `GET /metrics` | with `--monitor`: the monitor's counters in Prometheus's text format (below) |
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -155,4 +156,6 @@ A client that lets you set the address of an OpenAI-compatible API should need n
 
 **The calibration.** `GET /janas/calibration` says where the model's calibration stands (as [the chat](chat.md) describes it): `tuned` (0 never, 1 partly, 2 done), `running`, `fraction` and `seconds`, the kind of pass, the devices and the threads being tried, `long` (it may well take some tens of minutes), `hardware` (`same`, `changed` with its `changes`, or `unknown`), and `eco_cost`, how much longer prompts and replies take without the GPU (-1: not measured). `POST /janas/calibration` calibrates before the next request, `.../retune` does it with the saved choices forgotten, `.../stop` stops it keeping what was measured, `.../keep` keeps the choices on changed hardware. Each answers the state. Brebus, `janas-setup serve` and the page of `--monitor` use them. Started without `--calibrate` on a model that is not calibrated, the server says so on stderr, and how to calibrate it; on hardware changed since the calibration it lists the changes and the two routes, and changes nothing by itself.
 
-**The monitor.** With `--monitor`, `http://127.0.0.1:8080/monitor` shows the engine at work, a sample a second: the latest replies, the expert cache, memory and processor. What it shows and how: [docs/monitor.md](monitor.md).
+**The monitor.** With `--monitor`, `http://127.0.0.1:8080/monitor` shows the engine at work, a sample a second: the latest replies, the expert cache, memory and processor. What it shows and how: [docs/monitor.md](monitor.md). The same switch serves `GET /metrics`, its counters in Prometheus's text format, for the programs that gather llama-server's: `janas:prompt_tokens_total` and `janas:tokens_predicted_total` (the endings llama-server gives its own), the replies, the requests waiting, the expert cache (`janas:expert_cache_bytes`, `janas:expert_cache_hit_ratio`, experts asked for, found, read, bytes read, seconds waited, the background filling), the card's tier of experts, the process's resident memory and the machine's available memory. Counters and sizes only, never a prompt or a reply, and behind the key where there is one.
+
+**Starting it from another program.** The server listens once the model is open, and says where its start stands on stderr in lines that keep their words: `janas-server: state: opening`, then `ready` (from then on `/health` answers) or `failed`, and `stopping` when it is asked to stop. `/health` then says whether the expert cache is still filling (`warming`) or the model is being calibrated (`calibrating`); requests are answered in both.

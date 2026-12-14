@@ -225,6 +225,9 @@ int janas_gpu_shares_host(const struct janas_gpu *g);
 /* Bytes of a card's own memory still free for Janas (85% of it, less what
    it took); 0 on a GPU that shares the host's memory. */
 size_t janas_gpu_local_room(const struct janas_gpu *g);
+/* 1 where that room is what the driver says is free now (Vulkan's memory
+   budget), so that buffers already made are out of it; 0 otherwise. */
+int janas_gpu_room_live(const struct janas_gpu *g);
 /* Bytes of host memory and the GPU's copy of them made the same: to the
    device (to_device 1) or back to the host (0), for buffers both write on
    a card with memory of its own; nothing where the GPU shares the host's

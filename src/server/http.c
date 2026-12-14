@@ -437,12 +437,8 @@ static enum MHD_Result dispatch(struct srv_req *r)
                      MHD_create_response_from_buffer_static(sizeof(up) - 1, up),
                      "text/plain; charset=utf-8");
     }
-    if (strcmp(r->path, "/health") == 0 && strcmp(r->method, "GET") == 0) {
-        static const char ok[] = "{\"status\":\"ok\"}";
-        return queue(r->conn, 200,
-                     MHD_create_response_from_buffer_copy(sizeof(ok) - 1, ok),
-                     "application/json");
-    }
+    if (strcmp(r->path, "/health") == 0 && strcmp(r->method, "GET") == 0)
+        return (enum MHD_Result)srv_health(r); /* metrics.c */
     if (r->srv->cfg.test && strcmp(r->method, "GET") == 0 &&
         (strcmp(r->path, "/test") == 0 || strcmp(r->path, "/test/") == 0)) {
         /* the page asks for the key itself: it is not behind it. It may
@@ -508,6 +504,11 @@ static enum MHD_Result dispatch(struct srv_req *r)
     if (r->srv->cfg.monitor && strcmp(r->method, "GET") == 0 &&
         strcmp(r->path, "/monitor/events") == 0)
         return (enum MHD_Result)srv_monitor_events(r);
+    /* the monitor's counters for Prometheus, as llama-server's /metrics
+       (metrics.c) */
+    if (r->srv->cfg.monitor && strcmp(r->method, "GET") == 0 &&
+        strcmp(r->path, "/metrics") == 0)
+        return (enum MHD_Result)srv_metrics(r);
     /* Ollama's API, for the programs that know a local model only as
        Ollama's (ollama.c) */
     srv_handler ol = srv_ollama_route(r->method, r->path);

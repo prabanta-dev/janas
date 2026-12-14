@@ -108,6 +108,8 @@ struct janas_sampler;
 struct janas_sampler *janas_sampler_create(uint32_t n_vocab);
 void janas_sampler_destroy(struct janas_sampler *s);
 
+/* The temperature alone, the random sequence going on; the previous one */
+float janas_sampler_temperature(struct janas_sampler *s, float t);
 /* New settings; the random sequence restarts from seed. */
 void janas_sampler_set(struct janas_sampler *s,
                        const struct janas_sample_params *p, uint64_t seed);

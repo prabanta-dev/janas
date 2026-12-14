@@ -175,10 +175,15 @@ struct janas_llm_chat {
        breakers_of */
     uint8_t *breakers;
     char breakers_of[256];
-    int replying;   /* a reply is being read */
-    int closed;     /* the last reply ended with a stop token */
-    int ended;      /* the reply is over: the next call says DONE */
-    int in_think;   /* the reply is in its reasoning part */
+    int replying; /* a reply is being read */
+    int closed;   /* the last reply ended with a stop token */
+    int ended;    /* the reply is over: the next call says DONE */
+    int in_think; /* the reply is in its reasoning part */
+    /* JANAS_REASONING_TEMP (api_reply.c phase_temperature): the phase the
+       sampler's temperature was last set for (0 none yet, 1 the answer, 2
+       the reasoning), and the answer's temperature */
+    int t_phase;
+    float t_answer;
     int ink_effort; /* Inkling: its effort message written in the sequence */
     int in_turn;    /* Gemma: the reply continues the model's turn (after the
                        tools' answers), no new turn to open */

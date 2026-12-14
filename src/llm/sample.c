@@ -95,6 +95,13 @@ void janas_sampler_set(struct janas_sampler *s,
     s->n_draws = 0;
 }
 
+float janas_sampler_temperature(struct janas_sampler *s, float t)
+{
+    float was = s->p.temperature;
+    s->p.temperature = t;
+    return was;
+}
+
 void janas_sampler_breakers(struct janas_sampler *s, const uint8_t *is)
 {
     s->breaker = is;

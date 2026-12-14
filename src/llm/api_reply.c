@@ -4,6 +4,7 @@
  * api_reply.c - the public API: the reply, piece by piece, and its counters
  * (see include/janas/llm.h).
  */
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -336,6 +337,37 @@ static void take(janas_llm_chat *c, int32_t t)
 }
 
 /*
+ * JANAS_REASONING_TEMP=x, an experiment (6 Dec 2026): the reasoning
+ * sampled at temperature x, the answer at the chat's own - more freedom
+ * while the model thinks, more care when it answers. The chat's temperature
+ * is the one its session had at its first token; drafts (speculate) are
+ * sampled with the phase they were drafted in.
+ */
+static pthread_once_t rt_once = PTHREAD_ONCE_INIT;
+static float rt = -1.0f; /* the reasoning's temperature, < 0 none */
+
+static void rt_read(void)
+{
+    const char *e = getenv("JANAS_REASONING_TEMP");
+    if (e && *e)
+        rt = strtof(e, NULL);
+}
+
+static void phase_temperature(janas_llm_chat *c)
+{
+    pthread_once(&rt_once, rt_read);
+    if (rt < 0.0f || !c->s)
+        return;
+    if (c->t_phase == 0)
+        c->t_answer = janas_llm_session_temperature(c->s, -1.0f);
+    int want = c->in_think ? 2 : 1;
+    if (c->t_phase == want)
+        return;
+    janas_llm_session_temperature(c->s, want == 2 ? rt : c->t_answer);
+    c->t_phase = want;
+}
+
+/*
  * The reasoning at max_reasoning tokens, closed for the model: a sentence of
  * ours, the format's closing mark (</think>, Gemma's <channel|>) and, after
  * </think>, the blank line the model itself writes there; the answer follows
@@ -461,6 +493,7 @@ int32_t janas_llm_chat_next(janas_llm_chat *c, char *buf, int32_t cap,
             t = c->forced[c->i_forced++]; /* in the session already */
             got = 1;
         } else {
+            phase_temperature(c);
             r = janas_llm_session_next(c->s, &t);
             got = r == 0;
             if (got && c->nuc_pending) { /* Nucleus mode: the gate decides */

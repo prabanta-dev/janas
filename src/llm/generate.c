@@ -480,6 +480,16 @@ static int sampler_setup(struct janas_llm_session *s)
     return 0;
 }
 
+float janas_llm_session_temperature(struct janas_llm_session *s, float t)
+{
+    float was = s->o.temperature;
+    if (t >= 0.0f) {
+        s->o.temperature = t;
+        janas_sampler_temperature(s->smp, t);
+    }
+    return was;
+}
+
 int janas_llm_session_set_options(struct janas_llm_session *s,
                                   const struct janas_gen_options *o)
 {

@@ -650,6 +650,13 @@ static size_t tier_bytes(const struct janas_llm_model *m)
     size_t room = janas_gpu_local_room(m->gpu), keep = (size_t)1 << 30;
     if (!room)
         return keep;
+    /* where the room is what the driver says is free, the tier takes what
+       is free when it is made (janas_gt_tier_create), the token's buffers
+       then already out of it: a GiB kept here for them was kept twice -
+       a 6 GB RTX 3050 had 1.2 GiB free under a tier of 2480 MiB (issue
+       #91) */
+    if (janas_gpu_room_live(m->gpu))
+        return room;
     return room > keep ? room - keep : 0;
 }
 

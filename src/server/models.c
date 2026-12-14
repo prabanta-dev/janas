@@ -7,6 +7,7 @@
  */
 #include "server.h"
 
+#include <math.h>
 #include <microhttpd.h>
 #include <string.h>
 #include <yyjson.h>
@@ -35,6 +36,13 @@ static yyjson_mut_val *speech_obj(struct srv_req *r, yyjson_mut_doc *d)
     return o;
 }
 
+/* a float parameter as the decimal it was written as (0.7, not
+   0.699999988) */
+static double dec(float x)
+{
+    return round((double)x * 1e6) / 1e6;
+}
+
 static yyjson_mut_val *model_obj(struct srv_req *r, yyjson_mut_doc *d)
 {
     yyjson_mut_val *o = yyjson_mut_obj(d);
@@ -60,6 +68,31 @@ static yyjson_mut_val *model_obj(struct srv_req *r, yyjson_mut_doc *d)
                 yyjson_mut_arr_add_strncpy(d, la, p, n);
             p += n + (e != NULL);
         }
+    /* the request's fields that set the sampling, as OpenRouter lists a
+       model's supported_parameters, and the values a request that sets
+       none is sampled with: the model's makers' (its file's
+       general.sampling.*), Janas's where they say nothing */
+    yyjson_mut_val *sp = yyjson_mut_obj_add_arr(d, o, "supported_parameters");
+    for (const char *const *q = srv_request_params; *q; q++)
+        yyjson_mut_arr_add_str(d, sp, *q);
+    struct janas_llm_chat_params ds = {.size = sizeof ds};
+    if (janas_llm_sampling(srv_engine_llm(r->srv->engine), NULL, &ds) ==
+        JANAS_LLM_OK) {
+        yyjson_mut_val *dv = yyjson_mut_obj_add_obj(d, o, "default_sampling");
+        yyjson_mut_obj_add_real(d, dv, "temperature", dec(ds.temperature));
+        yyjson_mut_obj_add_int(d, dv, "top_k", ds.top_k);
+        yyjson_mut_obj_add_real(d, dv, "top_p", dec(ds.top_p));
+        yyjson_mut_obj_add_real(d, dv, "min_p", dec(ds.min_p));
+        yyjson_mut_obj_add_real(d, dv, "typical_p", dec(ds.typical_p));
+        yyjson_mut_obj_add_real(d, dv, "repeat_penalty",
+                                dec(ds.repeat_penalty));
+        yyjson_mut_obj_add_real(d, dv, "presence_penalty",
+                                dec(ds.presence_penalty));
+        yyjson_mut_obj_add_real(d, dv, "frequency_penalty",
+                                dec(ds.frequency_penalty));
+        yyjson_mut_obj_add_int(d, dv, "mirostat", ds.mirostat);
+        yyjson_mut_obj_add_strcpy(d, dv, "samplers", ds.samplers);
+    }
     if (r->srv->cfg.test) { /* for the test page: Janas presents itself */
         yyjson_mut_val *j = yyjson_mut_obj_add_obj(d, o, "janas");
         yyjson_mut_obj_add_str(d, j, "system",

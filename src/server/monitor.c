@@ -167,6 +167,7 @@ static int event(struct mon_stream *ms)
     ms->bad = 0;
     put(ms, "data: {\"t\":%.3f,\"model\":", now() - ms->t0);
     put_str(ms, ms->srv->cfg.model_id);
+    put(ms, ",\"version\":\"%s\"", JANAS_VERSION);
     put(ms, ",\"arch\":");
     put_str(ms, mi ? mi->arch : "");
     put(ms, ",\"description\":");

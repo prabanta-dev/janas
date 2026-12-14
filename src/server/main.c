@@ -196,7 +196,8 @@ static void usage(FILE *f)
         "                    http://<host>:<port>/monitor: the reply being\n"
         "                    written, the last ones, the expert cache, the\n"
         "                    memory and the processor (counters and times,\n"
-        "                    never the text)\n"
+        "                    never the text), and the same counters for\n"
+        "                    Prometheus at /metrics\n"
         "  --verbose         one line per request on stderr\n"
         "  --version, --help\n");
 }
@@ -694,10 +695,15 @@ int main(int argc, char **argv)
         srv_store_free(s.store);
         return 1;
     }
+    /* the start's states, one line each in words that stay the same for
+       the programs that start the server (opening, ready, failed,
+       stopping): GET /health answers from ready on */
+    fprintf(stderr, "janas-server: state: opening\n");
     fprintf(stderr, "janas-server: opening %s...\n", c->model_path);
     s.engine = srv_engine_start(c, err, sizeof(err));
     if (!s.engine) {
         fprintf(stderr, "janas-server: %s\n", err);
+        fprintf(stderr, "janas-server: state: failed\n");
         freeaddrinfo(ai);
         srv_speech_stop(&s);
         srv_files_close(s.files);
@@ -719,6 +725,7 @@ int main(int argc, char **argv)
                         "directory or thread\n");
     if (srv_http_start(&s, ai->ai_addr, err, sizeof(err)) != 0) {
         fprintf(stderr, "janas-server: %s\n", err);
+        fprintf(stderr, "janas-server: state: failed\n");
         freeaddrinfo(ai);
         srv_runs_stop();
         srv_containers_stop();
@@ -769,8 +776,9 @@ int main(int argc, char **argv)
                 c->tls_cert ? "https" : "http", strchr(c->host, ':') ? "[" : "",
                 strcmp(c->host, "0.0.0.0") ? c->host : "127.0.0.1",
                 strchr(c->host, ':') ? "]" : "", (unsigned)c->port);
+    fprintf(stderr, "janas-server: state: ready\n");
     janas_stop_wait();
-    fprintf(stderr, "janas-server: stopping\n");
+    fprintf(stderr, "janas-server: state: stopping\n");
     srv_monitor_stop(); /* its streams end, or the server waits for them */
     srv_engine_cancel_clients(s.engine);
     srv_http_stop(&s);

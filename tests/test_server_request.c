@@ -372,12 +372,83 @@ static void indent(void)
     }
 }
 
+/* every field GET /v1/models lists as supported_parameters is one the
+   reading takes: a value out of its range refused (so it is read), or,
+   where any value goes, one accepted; a field added to the list without a
+   case here fails */
+static void params_listed(void)
+{
+    static const struct {
+        const char *name, *value;
+        int refused;
+    } cases[] = {
+        {"temperature", "9", 1},
+        {"top_p", "2", 1},
+        {"top_k", "-1", 1},
+        {"min_p", "2", 1},
+        {"typical_p", "2", 1},
+        {"top_n_sigma", "1000", 1},
+        {"repeat_penalty", "1000", 1},
+        {"repeat_last_n", "-5", 1},
+        {"presence_penalty", "5", 1},
+        {"frequency_penalty", "5", 1},
+        {"xtc_probability", "2", 1},
+        {"xtc_threshold", "2", 1},
+        {"dry_multiplier", "1000", 1},
+        {"dry_base", "0", 1},
+        {"dry_allowed_length", "-1", 1},
+        {"dry_penalty_last_n", "-5", 1},
+        {"mirostat", "5", 1},
+        {"mirostat_tau", "1000", 1},
+        {"mirostat_eta", "2", 1},
+        {"dynatemp_range", "1000", 1},
+        {"dynatemp_exponent", "1000", 1},
+        {"samplers", "5", 1},
+        {"seed", "7", 0},
+        {"max_tokens", "-1", 1},
+        {"max_completion_tokens", "-1", 1},
+        {"n", "0", 1},
+        {"stop", "5", 1},
+        {"logit_bias", "5", 1},
+        {"logprobs", "true", 0},
+        {"top_logprobs", "50", 1},
+        {"response_format", "{\"type\":\"bogus\"}", 1},
+        {"tools", "5", 1},
+        {"tool_choice", "\"none\"", 0},
+        {"reasoning_effort", "\"none\"", 0},
+        {"stream", "true", 0},
+    };
+    size_t nc = sizeof cases / sizeof *cases, listed = 0;
+    for (const char *const *q = srv_request_params; *q; q++, listed++) {
+        size_t i = 0;
+        while (i < nc && strcmp(cases[i].name, *q))
+            i++;
+        CHECK(i < nc, "supported parameter '%s' has no case here", *q);
+        if (i == nc)
+            continue;
+        char body[256];
+        snprintf(body, sizeof body,
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],"
+                 "\"%s\":%s}",
+                 cases[i].name, cases[i].value);
+        const char *err = parse(body, 1, NULL);
+        if (cases[i].refused)
+            CHECK(err != NULL, "'%s': %s not refused: is it read?",
+                  cases[i].name, cases[i].value);
+        else
+            CHECK(err == NULL, "'%s': %s refused (%s)", cases[i].name,
+                  cases[i].value, err);
+    }
+    CHECK(listed == nc, "%zu cases for %zu listed parameters", nc, listed);
+}
+
 int main(void)
 {
     valid();
     invalid();
     mangled();
     indent();
+    params_listed();
     printf("test_server_request: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

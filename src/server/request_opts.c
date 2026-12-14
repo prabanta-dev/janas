@@ -103,6 +103,45 @@ static int read_store(struct srv_perr *e, struct srv_parsed *pr,
     return (pr->metadata = srv_json_text(md, NULL)) ? 0 : -1;
 }
 
+/* every field this file reads that sets the sampling or bounds a reply
+   (server.h): kept beside the reading, test_server_request checks each */
+const char *const srv_request_params[] = {"temperature",
+                                          "top_p",
+                                          "top_k",
+                                          "min_p",
+                                          "typical_p",
+                                          "top_n_sigma",
+                                          "repeat_penalty",
+                                          "repeat_last_n",
+                                          "presence_penalty",
+                                          "frequency_penalty",
+                                          "xtc_probability",
+                                          "xtc_threshold",
+                                          "dry_multiplier",
+                                          "dry_base",
+                                          "dry_allowed_length",
+                                          "dry_penalty_last_n",
+                                          "mirostat",
+                                          "mirostat_tau",
+                                          "mirostat_eta",
+                                          "dynatemp_range",
+                                          "dynatemp_exponent",
+                                          "samplers",
+                                          "seed",
+                                          "max_tokens",
+                                          "max_completion_tokens",
+                                          "n",
+                                          "stop",
+                                          "logit_bias",
+                                          "logprobs",
+                                          "top_logprobs",
+                                          "response_format",
+                                          "tools",
+                                          "tool_choice",
+                                          "reasoning_effort",
+                                          "stream",
+                                          NULL};
+
 /*
  * llama.cpp's sampling, by its server's names: the numbers into the chat's
  * parameters (the library checks them with the rest when the reply

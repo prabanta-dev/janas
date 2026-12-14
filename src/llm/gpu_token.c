@@ -96,6 +96,21 @@ size_t janas_gpu_local_room(const struct janas_gpu *g)
     return keep > g->local_bytes ? (size_t)(keep - g->local_bytes) : 0;
 }
 
+int janas_gpu_room_live(const struct janas_gpu *g)
+{
+    if (!g || g->cuda || g->broken || !g->discrete)
+        return 0;
+    VkDeviceSize heap = 0;
+    uint32_t hi = 0;
+    for (uint32_t i = 0; i < g->mp.memoryHeapCount; i++)
+        if ((g->mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+            g->mp.memoryHeaps[i].size > heap) {
+            heap = g->mp.memoryHeaps[i].size;
+            hi = i;
+        }
+    return janas_g_heap_free((struct janas_gpu *)g, hi) != SIZE_MAX;
+}
+
 /* The GPU's address of host memory in one of its regions, 0 if none. */
 VkDeviceAddress janas_gt_addr_of(const struct janas_gpu *g, const void *p,
                                  size_t bytes)
@@ -1826,6 +1841,12 @@ int janas_gpu_shares_host(const struct janas_gpu *g)
 }
 
 size_t janas_gpu_local_room(const struct janas_gpu *g)
+{
+    (void)g;
+    return 0;
+}
+
+int janas_gpu_room_live(const struct janas_gpu *g)
 {
     (void)g;
     return 0;

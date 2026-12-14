@@ -413,6 +413,14 @@ int srv_infill(struct srv_req *r); /* POST /infill, llama.cpp's */
    when the server stops */
 int srv_monitor_events(struct srv_req *r);
 void srv_monitor_stop(void);
+/* GET /metrics, with --monitor: its counters in Prometheus's format; GET
+   /health, where the engine stands (metrics.c) */
+int srv_metrics(struct srv_req *r);
+int srv_health(struct srv_req *r);
+/* The fields of a chat or completion request that set how a reply is
+   sampled or bounded, as request_opts.c reads them (GET /v1/models lists
+   them as supported_parameters); NULL at the end. */
+extern const char *const srv_request_params[];
 /* ollama.c: the handler of one of Ollama's routes (/api/...), or NULL */
 srv_handler srv_ollama_route(const char *method, const char *path);
 /* anthropic.c: Anthropic's Messages API, POST /v1/messages and
