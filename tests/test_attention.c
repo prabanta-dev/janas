@@ -481,10 +481,10 @@ static void fmt_unit(void)
         float f;
         uint32_t bits = (x & 0x80000000u) | (0x33000000u + x % 0x14800000u);
         memcpy(&f, &bits, 4);
-        uint16_t h = janas_kv_f2h(f);
 #if defined(__x86_64__)
+        /* the conversion against F16C's, where the CPU has it */
         if (__builtin_cpu_supports("f16c")) {
-            uint16_t r = f16c_h(f);
+            uint16_t h = janas_kv_f2h(f), r = f16c_h(f);
             if (fabsf(f) < 65504.0f && r != h)
                 bad_h++;
         }

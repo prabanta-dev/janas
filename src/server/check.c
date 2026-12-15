@@ -219,7 +219,7 @@ static int says_no(const char *out)
 static int run_mcp(struct srv *s, yyjson_val *spec, const struct work *w,
                    char **detail)
 {
-    const char *h[34];
+    const char *h[34] = {0};
     char *own[34] = {0};
     int nh = 0;
     yyjson_val *hd = yyjson_obj_get(spec, "headers");
