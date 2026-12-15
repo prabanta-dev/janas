@@ -68,6 +68,7 @@ Janas-LLM, the inference engine of Janas, runs large language models on ordinary
 | `gguf2jns` | converts a GGUF file (Q4_K_M and the other types `MODELS.md` lists) to the `.jns` file Janas reads |
 | `jns_planes` | cuts the experts of a converted mixture into bit planes, so that fewer bits can be read when the memory is short |
 | `hf2jns_mtp` | makes a model's multi-token prediction block from its original checkpoint |
+| `hf2jns_eagle3` | makes a model's EAGLE-3 draft head from its checkpoint |
 | `hf2jns_ds4` | converts DeepSeek-V4-Flash from DeepSeek's own checkpoint, read from Hugging Face by ranges: only the `.jns` is written |
 | `hf2jns_vision` | makes a model's vision encoder (its pictures) from its original checkpoint |
 | `hf2jns_whisper` | converts a Whisper model, for dictation and transcription |

@@ -82,19 +82,22 @@ fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad  Qwen3-Coder-30
 bee7d25509e911a195cbf05a157e69bb05a62d2241cca2c4fdcfef269dcb2bdd  qwen3-coder-30b-a3b-q4km.jns   (gguf2jns)
 ```
 
-**Qwen3-0.6B**, from [`unsloth/Qwen3-0.6B-GGUF`](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) (the Qwen team's own repository no longer has a Q4_K_M), dense, and the model that guesses Qwen3-4B's tokens (`--draft`). Converted in one step; two conversions give the same bytes.
+**Qwen3-0.6B**, from [`unsloth/Qwen3-0.6B-GGUF`](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) (the Qwen team's own repository no longer has a Q4_K_M), dense, and the model that guesses the tokens of Qwen3-4B with an importance matrix (`--draft`). Converted in one step; two conversions give the same bytes.
 
 ```
 ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a  Qwen3-0.6B-Q4_K_M.gguf
 9174da760919b16b9f3a4ae8738c2d53605412f40bb2c0fe68d60174bf8a4fb5  qwen3-0.6b-q4km.jns   (gguf2jns)
 ```
 
-**Qwen3-4B**, from [`Qwen/Qwen3-4B-GGUF`](https://huggingface.co/Qwen/Qwen3-4B-GGUF). This one is dense: it has no experts to route, so its feed-forward becomes the single slot of each layer, and half its layers keep a `down` matrix in Q4_K, which has no planes to cut.
+**Qwen3-4B**, from [`Qwen/Qwen3-4B-GGUF`](https://huggingface.co/Qwen/Qwen3-4B-GGUF). This one is dense: it has no experts to route, so its feed-forward becomes the single slot of each layer, and half its layers keep a `down` matrix in Q4_K, which has no planes to cut. Its drafts come from AngelSlim's EAGLE-3 head, [`AngelSlim/Qwen3-4B_eagle3`](https://huggingface.co/AngelSlim/Qwen3-4B_eagle3) (Tencent, Apache 2.0, revision `fd331e59`), converted by `hf2jns_eagle3` from its `config.json` and `model.safetensors` beside the converted model; two conversions give the same bytes.
 
 ```
 7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5  Qwen3-4B-Q4_K_M.gguf
 e8ed44bdd3c612ce3ec1204a4b9db671115efab4a2ada384c70cf6492d430291  qwen3-4b-q4km-flat.jns   (gguf2jns)
 1cbd8ebfdf14aee05777f5278e655382f040cdedc21d282e93806fc8cf279fc5  qwen3-4b-q4km.jns   (jns_planes)
+1fc560b1fe78e79cd31255da282651f7802bb41a8dc42c7c79e7333f036c5195  config.json   (AngelSlim/Qwen3-4B_eagle3)
+58ac5bbfdd71047ebaa5d5535b895c2af37004eb820ca2dda55bd7666658853e  model.safetensors   (AngelSlim/Qwen3-4B_eagle3)
+c5133fa8cd115bee2d046bf568bd80153c8ce43ff76e9a97575c33c2e2045f87  qwen3-4b-q4km-eagle3.jns   (hf2jns_eagle3)
 ```
 
 **Qwen3-4B with an importance matrix** (`qwen3-4b-imatrix`), from [`bartowski/Qwen_Qwen3-4B-GGUF`](https://huggingface.co/bartowski/Qwen_Qwen3-4B-GGUF): the same weight types as Qwen's Q4_K_M, quantized with an importance matrix.

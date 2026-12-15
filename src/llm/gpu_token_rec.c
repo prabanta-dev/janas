@@ -328,8 +328,16 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     uint32_t hd = ly->hd, nkv = ly->n_kv;
     uint32_t qd = md->n_head * hd, kvd = nkv * hd;
     size_t qs = qd + 2 * kvd;
-    size_t cache = (size_t)nkv * ly->cap * hd << md->kv16,
+    size_t cache = (size_t)nkv * ly->cap * janas_kv_row_bytes(md->kt, hd),
+           vcache = (size_t)nkv * ly->cap * janas_kv_row_bytes(md->vt, hd),
            scales = (size_t)nkv * ly->cap * 4;
+    /* the cache's formats (kv_format.h): keys and values of sixteen bits
+       (integers, half floats or bfloat16) with q in float; values of four
+       bits */
+    int wide = janas_kv_wide(md->kt), v4 = md->vt == JANAS_KVT_Q4R;
+    uint32_t wk = md->kt == JANAS_KVT_F16    ? 1u
+                  : md->kt == JANAS_KVT_BF16 ? 2u
+                                             : 0u;
     VkDeviceAddress B = t->buf.addr, QKV = B + t->o_qkv, YWO = B + t->o_ywo,
                     ROPE = B + (ly->swa ? t->o_rope2 : t->o_rope),
                     POS = B + t->o_pos;
@@ -366,7 +374,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         return -1;
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_QKV);
-    int q16 = !md->kv16 && janas_gt_q16_on(hd);
+    int q16 = !wide && janas_gt_q16_on(hd);
     struct push_qk pq = {.n_head = md->n_head,
                          .n_kv = nkv,
                          .hd = hd,
@@ -376,8 +384,9 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                          .eps = md->eps,
                          .flags = (ly->q_norm ? 0u : 1u) |
                                   (ly->k_norm ? 0u : 2u) | (q16 ? 4u : 0u) |
-                                  (md->kv16 ? 8u : 0u) | (ly->ring ? 16u : 0u) |
-                                  (v_is_k ? 32u : 0u) | (md->vnorm ? 64u : 0u)};
+                                  (wide ? 8u : 0u) | (ly->ring ? 16u : 0u) |
+                                  (v_is_k ? 32u : 0u) | (md->vnorm ? 64u : 0u) |
+                                  wk << 7 | (v4 ? 512u : 0u)};
     janas_g_push_addr(pq.pos, POS);
     janas_g_push_addr(pq.qkv, QKV);
     janas_g_push_addr(pq.qn,
@@ -386,7 +395,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                       ly->k_norm ? janas_gt_addr_of(g, ly->k_norm, hd * 4) : 0);
     janas_g_push_addr(pq.rope, ROPE);
     janas_g_push_addr(pq.kc, janas_gt_addr_of(g, ly->kc, cache));
-    janas_g_push_addr(pq.vc, janas_gt_addr_of(g, ly->vc, cache));
+    janas_g_push_addr(pq.vc, janas_gt_addr_of(g, ly->vc, vcache));
     janas_g_push_addr(pq.ks, janas_gt_addr_of(g, ly->ks, scales));
     janas_g_push_addr(pq.vs, janas_gt_addr_of(g, ly->vs, scales));
     janas_gt_bind(g, bound, t->p_qk);
@@ -409,7 +418,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                          .qs = (uint32_t)qs,
                          .ps = (uint32_t)janas_gt_part_tok(t, md, t->rec_nch),
                          .ls = t->ix_ls,
-                         .flags = (q16 ? 1u : 0u) | (md->kv16 ? 2u : 0u) |
+                         .flags = (q16 ? 1u : 0u) | (wide ? 2u : 0u) |
                                   (ly->ring ? 4u : 0u),
                          .hg = gt / ga,
                          .window = ly->window};
@@ -419,14 +428,14 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         janas_g_push_addr(pa.list, B + t->o_ixlist);
     janas_g_push_addr(pa.q, QKV);
     janas_g_push_addr(pa.kc, janas_gt_addr_of(g, ly->kc, cache));
-    janas_g_push_addr(pa.vc, janas_gt_addr_of(g, ly->vc, cache));
+    janas_g_push_addr(pa.vc, janas_gt_addr_of(g, ly->vc, vcache));
     janas_g_push_addr(pa.ks, janas_gt_addr_of(g, ly->ks, scales));
     janas_g_push_addr(pa.vs, janas_gt_addr_of(g, ly->vs, scales));
     janas_g_push_addr(pa.part, B + t->o_part);
     /* a long block in tiles of att_t tokens (attn_tile.comp), where this
        layer is of the kind it was made for */
     if (t->p_att && n >= ATT_TILE_MIN && !k2 && ga == t->at_g[0] && ga == gt &&
-        hd == t->at_hd[0] && !q16 && !md->kv16 && !md->ix_heads) {
+        hd == t->at_hd[0] && !q16 && !wide && !v4 && !md->ix_heads) {
         pa.nt = n;
         janas_gt_bind(g, bound, t->p_att);
         janas_gt_push(g, &pa, sizeof(pa));

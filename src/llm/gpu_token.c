@@ -298,12 +298,19 @@ static int check_model(const struct janas_gpu *g,
         if (!ga || ly->hd > md->hd || ly->hd % 16 || ly->n_rot > ly->hd ||
             ly->n_rot % 2 || ly->n_kv > md->n_kv ||
             ga * ATT_RUN > ATT_MAXS_G(ga) ||
-            /* sixteen-bit values: a thread 8 numbers of the G heads, at
-               most 256 threads (attn_decode.comp's SH would be 0) */
-            (md->kv16 && ga * ly->hd > 2048) || ly->cap == 0 ||
-            ly->cap > md->cap ||
+            /* sixteen-bit or four-bit values: a thread 8 numbers of the G
+               heads, at most 256 threads (attn_decode.comp's SH would be
+               0) */
+            ((janas_kv_wide(md->vt) || md->vt == JANAS_KVT_Q4R) &&
+             ga * ly->hd > 2048) ||
+            /* four-bit values: turned back in the shared memory of a
+               workgroup's heads, whole (a power of two numbers) */
+            (md->vt == JANAS_KVT_Q4R && (ly->hd & (ly->hd - 1))) ||
+            ly->cap == 0 || ly->cap > md->cap ||
             (ly->swa ? ly->n_rot > md->n_rot_swa : ly->n_rot > md->n_rot) ||
-            (md->kv16 && (md->ix_heads || md->n_rec)))
+            /* qwen4exp's list of positions read eight-bit rows only */
+            (md->ix_heads &&
+             (md->kt != JANAS_KVT_I8 || md->vt != JANAS_KVT_I8)))
             return fail(err, len, "a shape the token's shaders do not take");
         if (!kinds[0] || kinds[0] == ga)
             kinds[0] = ga;
@@ -367,7 +374,10 @@ static int check_model(const struct janas_gpu *g,
             }
         if (md->gated_q && (ly->wq.type == JANAS_Q6_K_P || ly->wq.plane[0]))
             return fail(err, len, "a gated query in planes");
-        size_t cache = (size_t)ly->n_kv * ly->cap * ly->hd << md->kv16;
+        size_t cache = (size_t)ly->n_kv * ly->cap *
+                       janas_kv_row_bytes(md->kt, ly->hd),
+               vcache = (size_t)ly->n_kv * ly->cap *
+                        janas_kv_row_bytes(md->vt, ly->hd);
         if ((!md->hc && (!janas_gt_addr_of(g, ly->attn_norm, md->dm * 4) ||
                          !janas_gt_addr_of(g, ly->ffn_norm, md->dm * 4))) ||
             (ly->q_norm && !janas_gt_addr_of(g, ly->q_norm, ly->hd * 4)) ||
@@ -383,7 +393,7 @@ static int check_model(const struct janas_gpu *g,
                                 (size_t)md->ple_dim * md->dm * 4) ||
               !janas_gt_addr_of(g, ly->ple_post, md->dm * 4))) ||
             !janas_gt_addr_of(g, ly->kc, cache) ||
-            !janas_gt_addr_of(g, ly->vc, cache) ||
+            !janas_gt_addr_of(g, ly->vc, vcache) ||
             !janas_gt_addr_of(g, ly->ks, (size_t)ly->n_kv * ly->cap * 4) ||
             !janas_gt_addr_of(g, ly->vs, (size_t)ly->n_kv * ly->cap * 4))
             return fail(err, len,
@@ -687,13 +697,15 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
                               &t->sm_qk, &t->p_qk, 0) != VK_SUCCESS ||
         janas_g_make_pipeline_sg(
             g, janas_spv_attn_decode, sizeof(janas_spv_attn_decode), &t->sm_at,
-            &t->p_at, janas_gt_att_kind(t->at_g[0], t->at_hd[0], md->kv16),
+            &t->p_at,
+            janas_gt_att_kind(t->at_g[0], t->at_hd[0], md->kt, md->vt),
             att_sg()) == 0 ||
-        (t->at_g[1] && janas_g_make_pipeline_sg(
-                           g, janas_spv_attn_decode,
-                           sizeof(janas_spv_attn_decode), &t->sm_at2, &t->p_at2,
-                           janas_gt_att_kind(t->at_g[1], t->at_hd[1], md->kv16),
-                           att_sg()) == 0) ||
+        (t->at_g[1] &&
+         janas_g_make_pipeline_sg(
+             g, janas_spv_attn_decode, sizeof(janas_spv_attn_decode),
+             &t->sm_at2, &t->p_at2,
+             janas_gt_att_kind(t->at_g[1], t->at_hd[1], md->kt, md->vt),
+             att_sg()) == 0) ||
         (md->ple_dim &&
          janas_g_make_pipeline(g, janas_spv_ple_act, sizeof(janas_spv_ple_act),
                                &t->sm_pa, &t->p_pa, 0) != VK_SUCCESS) ||
@@ -746,9 +758,9 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         const char *te = getenv("JANAS_GPU_ATT_TILE");
         const char *ts = getenv("JANAS_GPU_ATT_TILE_SG");
         uint32_t ga = t->at_g[0], ahd = t->at_hd[0];
-        if ((!te || atoi(te) != 0) && !t->at_g[1] && !md->kv16 &&
-            !md->ix_heads && !janas_gt_q16_on(ahd) && ga && 32 % ga == 0 &&
-            ahd % 16 == 0 && ahd <= 256 &&
+        if ((!te || atoi(te) != 0) && !t->at_g[1] && md->kt == JANAS_KVT_I8 &&
+            md->vt == JANAS_KVT_I8 && !md->ix_heads && !janas_gt_q16_on(ahd) &&
+            ga && 32 % ga == 0 && ahd % 16 == 0 && ahd <= 256 &&
             /* subgroups of 8 where the size may be chosen: on the Arc GPU
                of Meteor Lake 23-25 ms a layer against 38-47 with 16 (its
                accumulators spill) */

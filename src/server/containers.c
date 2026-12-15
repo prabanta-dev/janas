@@ -45,6 +45,11 @@ const char *srv_containers_off(void)
     return OFF;
 }
 
+void srv_container_remove(const char *cid)
+{
+    (void)cid;
+}
+
 int srv_container_for(struct srv *s, yyjson_val *spec, char *id, size_t cap,
                       const char **why)
 {
@@ -1194,18 +1199,32 @@ int srv_containers_get(struct srv_req *r)
     return ret;
 }
 
+/* under mu: 1 when it was there */
+static int remove_locked(const char *cid)
+{
+    yyjson_doc *m = meta_of(cid);
+    if (m) {
+        expire(cid);
+        char p[4600];
+        snprintf(p, sizeof p, "%s/%s", work, cid);
+        rm_tree(p);
+    }
+    yyjson_doc_free(m);
+    return m != NULL;
+}
+
+void srv_container_remove(const char *cid)
+{
+    pthread_mutex_lock(&mu);
+    remove_locked(cid);
+    pthread_mutex_unlock(&mu);
+}
+
 int srv_containers_delete(struct srv_req *r)
 {
     pthread_mutex_lock(&mu);
-    yyjson_doc *m = meta_of(r->param[0]);
-    if (m) {
-        expire(r->param[0]);
-        char p[4600];
-        snprintf(p, sizeof p, "%s/%s", work, r->param[0]);
-        rm_tree(p);
-    }
+    int m = remove_locked(r->param[0]);
     pthread_mutex_unlock(&mu);
-    yyjson_doc_free(m);
     if (!m)
         return not_found(r, "container", r->param[0]);
     char out[512];

@@ -106,12 +106,14 @@ struct janas_gpu_tok_model {
        layers' */
     uint32_t n_layer, dm, n_head, n_kv, hd, n_rot, ff, n_vocab, cap;
     float eps, attn_scale;
-    /* Gemma 4: GELU in place of SiLU, keys and values at sixteen bits (q
-       left in float for them), V normalized without weights; the
+    /* Gemma 4: GELU in place of SiLU, V normalized without weights; kt
+       and vt the formats of the cache's key and value rows (kv_format.h:
+       eight bits, or sixteen with q left in float for them - Gemma 4's -
+       or the others of the user's choice); the
        sliding-window layers' RoPE dimensions and their tables (n_rot_swa
        / 2 cos and sin a token, set before each run), the most tokens a
        block the rings leave room for (0: no ring) */
-    int gelu, kv16, vnorm;
+    int gelu, kt, vt, vnorm;
     uint32_t n_rot_swa, ring_room;
     const float *cs_swa, *sn_swa;
     /* Gemma 4's per-layer embeddings: ple_dim numbers a layer and token

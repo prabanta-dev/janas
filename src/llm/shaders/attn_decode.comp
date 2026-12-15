@@ -25,8 +25,12 @@
 // not fit one); a window (a token sees its last `window` positions, the
 // runs wholly before them leave, the positions before it weigh nothing);
 // a ring (position q in row q mod cap); keys and values at sixteen bits
-// (flags' bit 1) with q in float, the scores float products. The GPU's own order of the sums:
-// not the CPU's bits (attention.c), the same result to rounding.
+// (flags' bit 1) with q in float, the scores float products: integers with
+// their scales, or half floats or bfloat16 (KIND); values at four bits
+// (kv_format.h Q4R: groups of 32 at a half-float scale, the row turned),
+// whose weighted sums are turned back here before they are written. The
+// GPU's own order of the sums: not the CPU's bits (attention.c), the same
+// result to rounding.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -45,6 +49,9 @@ layout(constant_id = 2) const uint KIND = 4;
 const uint G = KIND & 255u; /* query heads a KV head */
 const bool Q16 = (KIND & 256u) != 0u;
 const bool KV16 = (KIND & 512u) != 0u;
+const uint WK = (KIND >> 10u) & 3u; /* sixteen bits: 0 integers, 1 half
+                                       floats, 2 bfloat16 */
+const bool V4 = (KIND & 4096u) != 0u; /* values of four bits */
 const uint C = 128u;       /* positions a run: gpu_token.c ATT_RUN */
 /* G x hd and G x C: 2048 and 1024, or G x 256 and G x 128 where G is
    larger than 8 (Qwen3.8-Flash-Next's 12; gpu_token.c att_maxq) */
@@ -81,6 +88,26 @@ shared uint spos[C];        /* the run's positions in the cache */
 int byte_of(uint w, uint i) { return bitfieldExtract(int(w), int(8u * i), 8); }
 
 uint comp(uvec4 v, uint i) { return i == 0u ? v.x : i == 1u ? v.y : i == 2u ? v.z : v.w; }
+
+/* the number in half hh (0 low, 1 high) of a word of a sixteen-bit row */
+float wide_of(uint w, uint hh)
+{
+    if (WK == 1u) {
+        vec2 f = unpackHalf2x16(w);
+        return hh == 0u ? f.x : f.y;
+    }
+    if (WK == 2u)
+        return uintBitsToFloat(hh == 0u ? w << 16 : w & 0xffff0000u);
+    return float(bitfieldExtract(int(w), int(16u * hh), 16));
+}
+
+/* the turn's fixed signs (kv_format.c sign_of) */
+float sign_of(uint i)
+{
+    uint h = i * 2654435761u;
+    h ^= h >> 15;
+    return ((h >> 7) & 1u) != 0u ? -1.0 : 1.0;
+}
 
 void main()
 {
@@ -142,7 +169,7 @@ void main()
             for (uint w = qq; w < hd / 8u; w += 4u) {
                 uvec4 k4 = KC.v[w8 + w];
                 for (uint e = 0; e < 8u; e++) {
-                    float kv = float(bitfieldExtract(int(comp(k4, e / 2u)), int(16u * (e % 2u)), 16));
+                    float kv = wide_of(comp(k4, e / 2u), e % 2u);
                     for (uint g = 0; g < G; g++)
                         df[g] += sq[g * hd + 8u * w + e] * kv;
                 }
@@ -233,7 +260,35 @@ void main()
        heads): a thread 16 dimensions of one head. SH: the slice sets left
        for the shared memory. */
     uint SH;
-    if (kv16) {
+    if (V4) {
+        /* four-bit values: a thread 8 dimensions of one head - eight
+           bytes a load, their low or high halves, and the group's scale
+           folded into the position's weight */
+        uint U = G * hd / 8u;
+        SH = min(256u / U, MAXQ / (G * hd));
+        if (t < U * SH) {
+            uint uu = t % U, sl_ = t / U, g = uu / (hd / 8u), d0 = (uu % (hd / 8u)) * 8u;
+            uint gi = d0 / 32u, kk = d0 % 32u, bo = gi * 16u + kk % 16u;
+            uint sh = kk >= 16u ? 4u : 0u, vrow = (hd / 2u + hd / 16u + 7u) / 8u * 8u;
+            B2 VC2 = B2(p.vc);
+            RP VW = RP(p.vc);
+            float a[8];
+            for (uint k = 0; k < 8u; k++)
+                a[k] = 0.0;
+            for (uint j = sl_; j < n; j += SH) {
+                uint rb = spos[j] * vrow; /* the row's first byte */
+                uvec2 b2 = VC2.v[(rb + bo) / 8u];
+                vec2 hs = unpackHalf2x16(VW.v[(rb + hd / 2u) / 4u + gi / 2u]);
+                float wj = sc[g * C + j] * (gi % 2u == 0u ? hs.x : hs.y);
+                for (uint k = 0; k < 8u; k++) {
+                    uint by = (k < 4u ? b2.x : b2.y) >> (8u * (k % 4u));
+                    a[k] += wj * float(int((by >> sh) & 15u) - 8);
+                }
+            }
+            for (uint k = 0; k < 8u; k++)
+                sq[sl_ * G * hd + g * hd + d0 + k] = a[k];
+        }
+    } else if (kv16) {
         /* sixteen-bit values: a thread 8 dimensions of one head, eight
            numbers a load */
         uint U = G * hd / 8u;
@@ -247,7 +302,7 @@ void main()
                 uvec4 v4 = VC.v[(spos[j] * hd + d0) / 8u];
                 float wj = sc[g * C + j];
                 for (uint k = 0; k < 8u; k++)
-                    a[k] += wj * float(bitfieldExtract(int(comp(v4, k / 2u)), int(16u * (k % 2u)), 16));
+                    a[k] += wj * wide_of(comp(v4, k / 2u), k % 2u);
             }
             for (uint k = 0; k < 8u; k++)
                 sq[sl_ * G * hd + g * hd + d0 + k] = a[k];
@@ -296,14 +351,41 @@ void main()
     }
     barrier();
     W O = W(p.part);
-    for (uint k = t; k < G * hd; k += 256u) {
-        uint g = k / hd, i = k % hd;
-        float a = sq[k];
-        for (uint q = 1u; q < SH; q++)
-            a += sq[q * G * hd + k];
-        uint h = u * G + g;
-        O.v[j0 * p.ps + (h * p.nch + c) * (hd + 2u) + i] = a;
-    }
+    if (V4) {
+        /* the slices added, then each head's sum turned back: the
+           transform's stages in the shared memory, divided by hd, the
+           signs */
+        for (uint k = t; k < G * hd; k += 256u) {
+            float a = sq[k];
+            for (uint q = 1u; q < SH; q++)
+                a += sq[q * G * hd + k];
+            sq[k] = a;
+        }
+        barrier();
+        for (uint len = 1u; len < hd; len <<= 1) {
+            for (uint k = t; k < G * hd / 2u; k += 256u) {
+                uint g = k / (hd / 2u), kk = k % (hd / 2u);
+                uint i = g * hd + (kk / len) * 2u * len + kk % len;
+                float a = sq[i], b = sq[i + len];
+                sq[i] = a + b;
+                sq[i + len] = a - b;
+            }
+            barrier();
+        }
+        float inv = 1.0 / float(hd);
+        for (uint k = t; k < G * hd; k += 256u) {
+            uint g = k / hd, i = k % hd, h = u * G + g;
+            O.v[j0 * p.ps + (h * p.nch + c) * (hd + 2u) + i] = sq[k] * inv * sign_of(i);
+        }
+    } else
+        for (uint k = t; k < G * hd; k += 256u) {
+            uint g = k / hd, i = k % hd;
+            float a = sq[k];
+            for (uint q = 1u; q < SH; q++)
+                a += sq[q * G * hd + k];
+            uint h = u * G + g;
+            O.v[j0 * p.ps + (h * p.nch + c) * (hd + 2u) + i] = a;
+        }
     if (t < G) {
         /* the head's maximum and sum, from the eights in their order */
         float m = r8[t * (C / 8u)], l = 0.0;

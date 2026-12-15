@@ -55,6 +55,8 @@ static struct {
     unsigned (*g_idle_add)(source_fn, P);
     P (*webkit_web_view_new_with_related_view)(P);
     void (*gtk_widget_destroy)(P);
+    void (*gtk_window_present)(P);
+    const char *(*webkit_web_view_get_uri)(P);
     /* the page told a step of the closing: WebKitGTK 2.40's, or the older
        one (both looked for, neither needed) */
     void (*webkit_web_view_evaluate_javascript)(P, const char *, long,
@@ -210,7 +212,19 @@ int brebus_pick(int file, const char *title, char *out, size_t n)
 }
 
 /* a page of Brebus's own opened apart (its engine monitor): a second
-   window, closed with its page; another site's goes to the browser */
+   window, closed with its page; another site's goes to the browser. A page
+   already open apart is brought to the front, not opened again. */
+#define APART_MAX 16
+static P apart_view[APART_MAX], apart_win[APART_MAX];
+
+static void apart_gone(P win, P data)
+{
+    (void)data;
+    for (int i = 0; i < APART_MAX; i++)
+        if (apart_win[i] == win)
+            apart_view[i] = apart_win[i] = NULL;
+}
+
 static void popup_ready(P view, P win)
 {
     (void)view;
@@ -235,6 +249,14 @@ static P create(P view, P action, P data)
             brebus_open_outside(uri);
         return NULL;
     }
+    for (int i = 0; i < APART_MAX; i++) {
+        const char *at =
+            apart_view[i] ? w.webkit_web_view_get_uri(apart_view[i]) : NULL;
+        if (at && !strcmp(at, uri)) {
+            w.gtk_window_present(apart_win[i]);
+            return NULL;
+        }
+    }
     P win = w.gtk_window_new(0);
     w.gtk_window_set_title(win, "Brebus");
     w.gtk_window_set_default_size(win, 1100, 760);
@@ -245,6 +267,13 @@ static P create(P view, P action, P data)
     w.g_signal_connect_data(nv, "ready-to-show", (P)popup_ready, win, NULL, 0);
     w.g_signal_connect_data(nv, "close", (P)popup_close, win, NULL, 0);
     w.gtk_container_add(win, nv);
+    for (int i = 0; i < APART_MAX; i++)
+        if (!apart_view[i]) {
+            apart_view[i] = nv, apart_win[i] = win;
+            w.g_signal_connect_data(win, "destroy", (P)apart_gone, NULL, NULL,
+                                    0);
+            break;
+        }
     return nv;
 }
 
@@ -416,6 +445,8 @@ int brebus_window(const char *url, volatile sig_atomic_t *quit, char *why,
     SYM(g_idle_add)
     SYM(webkit_web_view_new_with_related_view)
     SYM(gtk_widget_destroy)
+    SYM(gtk_window_present)
+    SYM(webkit_web_view_get_uri)
     *(void **)&w.webkit_web_view_evaluate_javascript =
         dlsym(lib, "webkit_web_view_evaluate_javascript");
     *(void **)&w.webkit_web_view_run_javascript =

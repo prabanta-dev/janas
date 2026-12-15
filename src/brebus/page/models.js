@@ -69,6 +69,14 @@ function setForm(x) {
           ${[["vulkan", T("Vulkan (every maker)")], ["cuda", "CUDA (NVIDIA)"], ["hip", T("HIP (AMD, with ROCm or the HIP SDK)")]]
             .map(([d, l]) => `<option value="${d}"${v.gpu_api === d ? " selected" : ""}>${l}</option>`).join("")}</select>
         <span class="note">${T("Vulkan does the most on the card; CUDA and HIP are its makers' own ways, for the parts Janas has written for them.")}</span></label>
+      <label>${T("How exactly it keeps the chat in mind")}
+        <select name="kv"><option value="">${T("chosen by Janas: 8 bits, the values at 4 where memory is short, 16 for Gemma 4")}</option>
+          ${[["8", T("8 bits")], ["16", T("16 bits: the most exact, twice the memory")],
+             ["k8v4", T("keys at 8 bits, values at 4: less memory")],
+             ["fp16", T("half floats (fp16), as llama.cpp keeps them")],
+             ["bf16", T("bfloat16 (bf16), as the model's makers keep them")]]
+            .map(([d, l]) => `<option value="${d}"${v.kv === d ? " selected" : ""}>${l}</option>`).join("")}</select>
+        <span class="note">${T("What it has read of the chat is kept as numbers (the KV cache): fewer bits leave more memory to the model and to longer chats, more bits keep them closer to the model's own arithmetic.")}</span></label>
       <label>${T("Chats answered at the same time")} <input name="parallel" type="number" min="1" max="8" placeholder="${T("from the memory")}" value="${v.parallel || ""}">
         <span class="note">${T("For other programs using the model through the server too: each one takes memory of its own.")}</span></label>
     </details>
@@ -81,7 +89,7 @@ async function saveSettings(f) {
   if (p >= 1 && p <= 8) v.parallel = p;
   if (f.think.value) v.think = f.think.value === "on";
   if (f.eco.checked) v.eco = true;
-  for (const n of ["prompt_on", "drafts_on", "reply_on", "gpu_api"]) if (f[n].value) v[n] = f[n].value;
+  for (const n of ["prompt_on", "drafts_on", "reply_on", "gpu_api", "kv"]) if (f[n].value) v[n] = f[n].value;
   /* its sampling: what is filled (kept as it was when the breakers are
      not JSON, which is said) */
   const smp = samplingRead(f);
@@ -452,13 +460,14 @@ async function status() {
        ${server.lan_url ? `<dt>${T("On the local network")}</dt><dd><code>${esc(server.lan_url)}</code>, <code>${esc(base(server.lan_url))}</code></dd>` : ""}
        ${server.https ? `<dt>${T("Certificate")}</dt><dd>${T("Brebus's own, its fingerprint (SHA-256): {fp}", {fp: `<code class="fp">${esc(server.fingerprint)}</code>`})}</dd>` : ""}
        <dt>${T("Key")}</dt><dd>${server.api_key ? "<code>" + esc(server.api_key) + "</code>" : T("none: no key")}</dd>
-       <dt>${T("Engine monitor")}</dt><dd>${T("<a>open it</a>: the reply being written, the engine's memory and devices").replace("<a>", '<a href="/monitor" target="_blank" rel="noopener">')}</dd>
+       <dt>${T("Engine monitor")}</dt><dd>${T("<a>open it</a>: the reply being written, the engine's memory and devices").replace("<a>", '<a href="/monitor" target="_blank" data-monitor>')}</dd>
        ${(server.loaded || []).length > 1 ? `<dt>${T("Loaded")}</dt><dd>${server.loaded.map((l) => `<div class="ldone"><span><b>${esc(l.model)}</b> <code>${esc(l.url)}</code>${l.lan_url ? ` <code>${esc(l.lan_url)}</code>` : ""}</span> <button class="act quiet unl" data-m="${esc(l.model)}" title="${T("Unload it, freeing its memory")}">${T("Unload")}</button></div>`).join("")}<span class="note">${T("The chat uses the one it names; each has its own address for programs.")}</span></dd>` : ""}`
     : `<dt>${T("State")}</dt><dd>${T("off")}${server.error ? " - " + esc(server.error) : ""}</dd>
        <dt>${T("To start it")}</dt><dd>${T("choose a model under the chat's field, or load one in My models")}</dd>`;
   if (put($("#srv"), "innerHTML", srvHtml))
     for (const b of $("#srv").querySelectorAll("button.unl"))
       b.onclick = () => unload(b.dataset.m);
+    for (const a of $("#srv").querySelectorAll("a[data-monitor]")) a.onclick = openMonitor;
   for (const b of document.querySelectorAll("button.load"))
   {
     const cur = server.running && b.dataset.m === server.model, on = isLoaded(b.dataset.m);

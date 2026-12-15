@@ -41,7 +41,7 @@ static void open_drop(void *data)
 static const char *const open_known[] = {
     "context",   "cacheGiB", "reserveGiB", "mtp",        "draft",
     "mode",      "gpu",      "preload",    "expertBits", "headBits",
-    "attention", "quality",  NULL};
+    "attention", "quality",  "kv",         NULL};
 
 /* one of the strings, as its index; -1 after throwing */
 static int choice(napi_env env, napi_value o, const char *name,
@@ -142,6 +142,13 @@ static int open_options(napi_env env, napi_value o, struct open_job *oj)
         return -1;
     if (r)
         oj->p.min_quality = k; /* JANAS_LLM_QUALITY_*: low 0, high 2 */
+    /* in the order of JANAS_LLM_KV_* */
+    static const char *const kv[] = {"auto", "8",    "16", "k8v4",
+                                     "fp16", "bf16", NULL};
+    if ((r = choice(env, o, "kv", kv, &k)) < 0)
+        return -1;
+    if (r)
+        oj->p.kv_mode = k;
     return 0;
 }
 

@@ -15,6 +15,33 @@
 #include "server/engine.c"
 #include "server/fim.c"
 #include "server/images.c"
+#include "server/check.c"
+
+/* check.c runs code in the cage of containers.c: not linked here */
+void srv_cell_free(struct srv_cell *c)
+{
+    (void)c;
+}
+
+int srv_container_for(struct srv *s, yyjson_val *spec, char *id, size_t cap,
+                      const char **why)
+{
+    (void)s, (void)spec, (void)id, (void)cap;
+    *why = "no containers here";
+    return -1;
+}
+
+int srv_container_run(struct srv *s, const char *id, const char *code,
+                      struct srv_cell *out)
+{
+    (void)s, (void)id, (void)code, (void)out;
+    return -1;
+}
+
+void srv_container_remove(const char *cid)
+{
+    (void)cid;
+}
 
 /* images.c reads files from the store: none here */
 int srv_files_get(struct srv_files *f, const char *id, struct srv_file *out)
@@ -442,6 +469,53 @@ static void params_listed(void)
     CHECK(listed == nc, "%zu cases for %zu listed parameters", nc, listed);
 }
 
+/* janas_check: the request's own check of its replies (check.c) */
+static void checks(void)
+{
+#define ASK "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}],\"n\":3,"
+    static const struct {
+        const char *body;
+        const char *code; /* NULL: taken */
+        int python, first;
+    } cases[] = {
+        {ASK "\"janas_check\":{\"type\":\"python\",\"code\":\"assert 1\"}}",
+         NULL, 1, 1},
+        {ASK "\"janas_check\":{\"type\":\"mcp\",\"server_url\":"
+             "\"http://127.0.0.1:1/mcp\",\"tool\":\"t\",\"arguments\":"
+             "{\"x\":\"{{candidate}}\"},\"stop\":\"none\"}}",
+         NULL, 0, 0},
+        {ASK "\"janas_check\":3}", "invalid_value", 0, 0},
+        {ASK "\"janas_check\":{\"type\":\"shell\",\"code\":\"ls\"}}",
+         "invalid_value", 0, 0},
+        {ASK "\"janas_check\":{\"type\":\"python\"}}", "invalid_value", 0, 0},
+        {ASK "\"janas_check\":{\"type\":\"mcp\",\"tool\":\"t\"}}",
+         "invalid_value", 0, 0},
+        {ASK "\"janas_check\":{\"type\":\"mcp\",\"server_url\":\"u\","
+             "\"tool\":\"t\",\"arguments\":[1]}}",
+         "invalid_value", 0, 0},
+        {ASK "\"janas_check\":{\"type\":\"python\",\"code\":\"1\","
+             "\"stop\":\"later\"}}",
+         "invalid_value", 0, 0},
+    };
+#undef ASK
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        struct srv_job *j = NULL;
+        const char *err = parse(cases[i].body, 1, &j);
+        if (cases[i].code) {
+            CHECK(err && !strcmp(err, cases[i].code),
+                  "check case %zu: %s instead of %s", i, err ? err : "taken",
+                  cases[i].code);
+            continue;
+        }
+        CHECK(!err && j && j->check_json &&
+                  j->check_python == cases[i].python &&
+                  j->check_first == cases[i].first && j->won == -1,
+              "check case %zu: not taken as it should (%s)", i,
+              err ? err : "fields");
+        srv_job_release(j);
+    }
+}
+
 int main(void)
 {
     valid();
@@ -449,6 +523,7 @@ int main(void)
     mangled();
     indent();
     params_listed();
+    checks();
     printf("test_server_request: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

@@ -119,6 +119,14 @@ static int convert(const char *first, const char *out, int panels)
 /* The catalog's GGUF downloaded and converted here, its prediction file
    made beside it: the way before the converted files were on Hugging
    Face, and the one --from-gguf takes */
+/* what a model's prediction file is, for the messages */
+static const char *extra_word(const struct janas_model_entry *m)
+{
+    return m->extra == JANAS_EXTRA_GGUF     ? "assistant"
+           : m->extra == JANAS_EXTRA_EAGLE3 ? "EAGLE-3 head"
+                                            : "MTP block";
+}
+
 static int from_gguf(const struct janas_model_entry *m, const char *dir,
                      int keep, int no_mtp)
 {
@@ -195,6 +203,30 @@ static int from_gguf(const struct janas_model_entry *m, const char *dir,
                 return 1;
             if (!keep)
                 remove(src);
+        } else if (m->extra == JANAS_EXTRA_EAGLE3) {
+            /* in a folder of its own: its files have generic names */
+            char sub[4096], cfg[4096], st[4096];
+            snprintf(sub, sizeof(sub), "%s/%s.src", dir, m->extra_out);
+            mkdir(sub, 0755);
+            printf("== its EAGLE-3 head, from %s (hf2jns_eagle3)\n",
+                   m->extra_repo);
+            if (get_fetch(m->extra_repo, "config.json", sub, m->extra_cfg_sha,
+                          0) != 0 ||
+                get_fetch(m->extra_repo, m->extra_src, sub, m->extra_src_sha,
+                          0) != 0)
+                return 1;
+            get_local(cfg, sizeof(cfg), sub, "config.json");
+            get_local(st, sizeof(st), sub, m->extra_src);
+            char *argv[] = {"hf2jns_eagle3", out, cfg, st, xout, NULL};
+            fflush(stdout);
+            if (get_run("hf2jns_eagle3", argv) != 0 ||
+                check(xout, m->extra_sha, "hf2jns_eagle3") != 0)
+                return 1;
+            if (!keep) {
+                remove(cfg);
+                remove(st);
+                rmdir(sub);
+            }
         } else if (m->extra == JANAS_EXTRA_GGUF) {
             char src[4096];
             printf("== its assistant\n");
@@ -327,14 +359,13 @@ static int gguf_only(const struct janas_model_entry *m, const char *dir,
     if (!m->jns_repo) {
         printf("note: its %s is made only beside the converted file; the "
                "model runs without it\n",
-               m->extra == JANAS_EXTRA_GGUF ? "assistant" : "MTP block");
+               extra_word(m));
         return 0;
     }
     if (have(dir, m->extra_out, m->extra_sha))
         return 0;
     printf("== its %s, converted (%s)\n",
-           m->extra == JANAS_EXTRA_GGUF ? "assistant" : "MTP block",
-           m->jns_repo);
+           extra_word(m), m->jns_repo);
     return get_fetch(m->jns_repo, m->extra_out, dir, m->extra_sha, 0) == 0 ? 0
                                                                            : 1;
 }
@@ -367,8 +398,7 @@ static int from_catalog(const struct janas_model_entry *m, const char *dir,
             return 1;
     }
     if (extra && !have(dir, m->extra_out, m->extra_sha)) {
-        printf("== its %s\n",
-               m->extra == JANAS_EXTRA_GGUF ? "assistant" : "MTP block");
+        printf("== its %s\n", extra_word(m));
         int r = get_fetch(m->jns_repo, m->extra_out, dir, m->extra_sha, 1);
         if (r == -2) {
             printf("   not on Hugging Face yet (or unreachable): made "

@@ -66,6 +66,7 @@ int main(void)
         digest(models, m->name, m->jns_sha);
         digest(models, m->name, m->extra_src_sha);
         digest(models, m->name, m->extra_sha);
+        digest(models, m->name, m->extra_cfg_sha);
         /* the converted file on Hugging Face: the project's own
            organization, a repository of the model's name, its size */
         if (m->jns_repo &&

@@ -543,6 +543,16 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
         argv[k++] = janas_devices_options[i];
         argv[k++] = on_v[i];
     }
+    /* the KV cache's numbers, when the user chose them: else Janas's */
+    static char kv_v[8];
+    const char *kv = o ? janas_json_str(janas_json_get(o, "kv")) : NULL;
+    if (kv && strlen(kv) < sizeof kv_v &&
+        (!strcmp(kv, "8") || !strcmp(kv, "16") || !strcmp(kv, "k8v4") ||
+         !strcmp(kv, "fp16") || !strcmp(kv, "bf16"))) {
+        snprintf(kv_v, sizeof kv_v, "%s", kv);
+        argv[k++] = "--kv";
+        argv[k++] = kv_v;
+    }
     argv[k] = NULL;
     /* the GPU's way, when the user chose one: else Janas's (Vulkan, then
        CUDA or HIP where there is no Vulkan) */
@@ -1137,7 +1147,7 @@ void brebus_server_start_last(struct brebus *b)
         janas_json_write(&body, tp);
     }
     static const char *const STR[] = {"prompt_on", "drafts_on", "reply_on",
-                                      "gpu_api"};
+                                      "gpu_api", "kv"};
     for (size_t i = 0; s && i < sizeof STR / sizeof *STR; i++) {
         const char *v = janas_json_str(janas_json_get(s, STR[i]));
         if (v) {

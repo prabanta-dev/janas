@@ -466,7 +466,7 @@ static int hc_build(struct janas_llm_model *m, char *err, size_t len)
     if (m->ng_layer < m->n_layer) {
         size_t hb = ((size_t)m->ng_cap * hd * 4 + 4095) & ~(size_t)4095;
         if (!m->gtok_ng_in) {
-            if (janas_gpu_import(m->gpu, m->ng_hist, hb) != 0) {
+            if (janas_gpu_import(m->gpu, m->seq0.ng_hist, hb) != 0) {
                 snprintf(err, len, "the n-gram ring cannot be imported");
                 return -1;
             }
@@ -476,7 +476,7 @@ static int hc_build(struct janas_llm_model *m, char *err, size_t len)
         md->ng_kernel = m->ng_kernel;
         md->ng_len = m->ng_len;
         md->ng_cap = m->ng_cap;
-        md->ng_hist = m->ng_hist;
+        md->ng_hist = m->seq0.ng_hist;
         md->ng_emb = m->ng_emb;
     }
     if (m->ix_heads && m->n_attn) {
@@ -502,8 +502,8 @@ static int hc_build(struct janas_llm_model *m, char *err, size_t len)
                     ~(size_t)4095,
                pb = ((size_t)m->n_attn * nbk * d * 4 + 4095) & ~(size_t)4095;
         if (!m->gtok_ix_in) {
-            if (janas_gpu_import(m->gpu, m->ix_raw, rb) != 0 ||
-                janas_gpu_import(m->gpu, m->ix_pool, pb) != 0) {
+            if (janas_gpu_import(m->gpu, m->seq0.ix_raw, rb) != 0 ||
+                janas_gpu_import(m->gpu, m->seq0.ix_pool, pb) != 0) {
                 snprintf(err, len, "the indexer's keys cannot be imported");
                 return -1;
             }
@@ -538,10 +538,11 @@ static int sync_state(struct janas_llm_model *m, int to_device)
             continue;
         uint32_t s = ly->slot;
         size_t kb = m->kv_off[s + 1] - m->kv_off[s],
+               vb = m->vv_off[s + 1] - m->vv_off[s],
                sb = (m->ks_off[s + 1] - m->ks_off[s]) * sizeof(float);
         if (janas_gpu_sync(g, m->cur->kcache + m->kv_off[s], kb, to_device) !=
                 0 ||
-            janas_gpu_sync(g, m->cur->vcache + m->kv_off[s], kb, to_device) !=
+            janas_gpu_sync(g, m->cur->vcache + m->vv_off[s], vb, to_device) !=
                 0 ||
             janas_gpu_sync(g, m->cur->kscale + m->ks_off[s], sb, to_device) !=
                 0 ||
@@ -568,16 +569,16 @@ static int sync_state(struct janas_llm_model *m, int to_device)
        passes, and ix_piece after the GPU's): sent, never brought back over
        the CPU's newer ones */
     if (m->gtok_ng_in &&
-        janas_gpu_sync(g, m->ng_hist,
+        janas_gpu_sync(g, m->seq0.ng_hist,
                        (size_t)m->ng_cap * m->hc_n * m->d_model * 4,
                        to_device) != 0)
         return -1;
     if (m->gtok_ix_in && to_device) {
         size_t nbk = (m->n_ctx + m->ix_ratio - 1) / m->ix_ratio;
-        if (janas_gpu_sync(g, m->ix_raw,
+        if (janas_gpu_sync(g, m->seq0.ix_raw,
                            (size_t)m->n_attn * m->n_ctx * m->ix_dim * 2,
                            1) != 0 ||
-            janas_gpu_sync(g, m->ix_pool,
+            janas_gpu_sync(g, m->seq0.ix_pool,
                            (size_t)m->n_attn * nbk * m->ix_dim * 4, 1) != 0)
             return -1;
     }
@@ -606,12 +607,14 @@ static int ix_piece(struct janas_llm_model *m, uint32_t p0, uint32_t k,
                 ? janas_gpu_sync(m->gpu,
                                  m->gtok_att_in + s * JANAS_GPU_TOK_BLOCK * dm,
                                  (size_t)k * dm * sizeof(float), 0)
-                : janas_gpu_sync(m->gpu, m->ix_raw + (s * m->n_ctx + p0) * d,
+                : janas_gpu_sync(m->gpu,
+                                 m->seq0.ix_raw + (s * m->n_ctx + p0) * d,
                                  (size_t)k * d * 2, 1) |
-                      (b1 > b0 ? janas_gpu_sync(m->gpu,
-                                                m->ix_pool + (s * nbk + b0) * d,
-                                                (size_t)(b1 - b0) * d * 4, 1)
-                               : 0);
+                      (b1 > b0
+                           ? janas_gpu_sync(
+                                 m->gpu, m->seq0.ix_pool + (s * nbk + b0) * d,
+                                 (size_t)(b1 - b0) * d * 4, 1)
+                           : 0);
         if (rc != 0)
             return -1;
     }
@@ -764,7 +767,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         return -1;
     if (!m->gtok_kv) {
         if (janas_gpu_import(m->gpu, m->cur->kcache, m->kv_bytes) != 0 ||
-            janas_gpu_import(m->gpu, m->cur->vcache, m->kv_bytes) != 0 ||
+            janas_gpu_import(m->gpu, m->cur->vcache, m->vv_bytes) != 0 ||
             janas_gpu_import(m->gpu, m->cur->kscale, m->ks_bytes) != 0 ||
             janas_gpu_import(m->gpu, m->cur->vscale, m->ks_bytes) != 0) {
             snprintf(err, len, "the KV cache cannot be imported");
@@ -900,8 +903,10 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
                 g->ix_k = data(m, ly->ix_k);
                 g->ix_qn = f32(m, ly->ix_qn);
                 g->ix_kn = f32(m, ly->ix_kn);
-                g->ix_raw = m->ix_raw + (size_t)ly->slot * m->n_ctx * m->ix_dim;
-                g->ix_pool = m->ix_pool + (size_t)ly->slot * nbk * m->ix_dim;
+                g->ix_raw =
+                    m->seq0.ix_raw + (size_t)ly->slot * m->n_ctx * m->ix_dim;
+                g->ix_pool =
+                    m->seq0.ix_pool + (size_t)ly->slot * nbk * m->ix_dim;
             }
         }
         for (int p = 0; p < 3; p++) {
@@ -975,7 +980,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         }
         if (!ly->rec) {
             g->kc = m->cur->kcache + m->kv_off[ly->slot];
-            g->vc = m->cur->vcache + m->kv_off[ly->slot];
+            g->vc = m->cur->vcache + m->vv_off[ly->slot];
             g->ks = m->cur->kscale + m->ks_off[ly->slot];
             g->vs = m->cur->vscale + m->ks_off[ly->slot];
         }
@@ -1016,7 +1021,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         /* Gemma 4: the q and k norms scale the scores */
         .attn_scale = m->a->swa ? 1.0f : 1.0f / sqrtf((float)hd),
         .gelu = m->a->gelu,
-        .kv16 = m->kv16,
+        .kt = m->kt,
+        .vt = m->vt,
         .vnorm = m->a->swa,
         .n_rot_swa = m->a->swa ? m->n_rot_swa : 0,
         .ring_room = room,
@@ -1154,6 +1160,9 @@ static int whole_ready(struct janas_llm_model *m, uint32_t pos, uint32_t n)
         return quiet_no("it failed or was refused before");
     if (m->a->ds4 || m->a->ink)
         return -1;
+    /* an EAGLE-3 head reads layers' inputs on the CPU's layer loop */
+    if (m->eg)
+        return quiet_no("an EAGLE-3 head reads its layers on the CPU");
     /* LookAtMyQuant's weights: their products on the GPU (gpu_lamq.c),
        the token's shaders do not read them */
     if (m->lamq)
@@ -1351,6 +1360,10 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
 int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
                       int all, float *logits)
 {
+    /* qwen4exp: the GPU was given the model's own sequence's rings and
+       keys; another sequence's pass stays on the CPU */
+    if (m->hc_n && m->cur != &m->seq0)
+        return -1;
     if (whole_ready(m, pos, n) != 0)
         return -1;
     /* a longer block (a prompt, only its last logits wanted) in pieces:
@@ -1437,6 +1450,6 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
             return -2;
     }
     if (m->hc_n)
-        m->ng_hi = pos + n;
+        m->seq0.ng_hi = pos + n;
     return 0;
 }

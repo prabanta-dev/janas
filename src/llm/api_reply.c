@@ -479,6 +479,10 @@ int32_t janas_llm_chat_next(janas_llm_chat *c, char *buf, int32_t cap,
         if (c->stats.input_tokens >= 1024)
             janas_metrics_progress(c, 1); /* the whole prompt, read */
         janas_api_nuc_arm(c); /* Nucleus mode: the gate on the first pass */
+        if (c->hold_input) {  /* the prompt read, for janas_llm_chat_copy */
+            c->hold_input = 0;
+            return JANAS_LLM_OK;
+        }
     }
     if (!c->ended && c->npend < 4) {
         int32_t t = -1;

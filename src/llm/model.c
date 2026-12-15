@@ -47,6 +47,7 @@
 #include "tuner.h"
 #include "gpu.h"
 #include "jmath.h"
+#include "kv_format.h"
 #include "matvec.h"
 #include "quant.h"
 #include "vmath.h"
@@ -143,6 +144,13 @@ static void rope_media(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
                           &m->rope_cos[(size_t)j * half + i]);
         }
     }
+}
+
+static void set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+
+void janas_m_set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
+{
+    set_rope(m, n, pos0);
 }
 
 static void set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
@@ -270,29 +278,16 @@ static void softcap_worker(void *arg, int tid, int n_threads)
    in its bits again: a rotation can take a pair past the largest number of
    the row, so the scale is found anew. row: int8 or int16 (wide). */
 static void unrotate_row(void *row, float *scale, uint32_t hd, uint32_t half,
-                         const float *cs, const float *sn, int wide)
+                         const float *cs, const float *sn, int type)
 {
-    float tmp[512], mx = 0.0f, z = *scale;
-    int8_t *r8 = row;
-    int16_t *r16 = row;
-    for (uint32_t i = 0; i < hd; i++)
-        tmp[i] = (wide ? (float)r16[i] : (float)r8[i]) * z;
+    float tmp[512];
+    janas_kv_get(type, row, *scale, hd, tmp);
     for (uint32_t i = 0; i < half; i++) {
         float a = tmp[i], b = tmp[i + half];
         tmp[i] = a * cs[i] + b * sn[i];
         tmp[i + half] = b * cs[i] - a * sn[i];
     }
-    for (uint32_t i = 0; i < hd; i++)
-        if (fabsf(tmp[i]) > mx)
-            mx = fabsf(tmp[i]);
-    float top = wide ? 32767.0f : 127.0f, inv = mx > 0 ? top / mx : 0.0f;
-    for (uint32_t i = 0; i < hd; i++) {
-        if (wide)
-            r16[i] = (int16_t)lrintf(tmp[i] * inv);
-        else
-            r8[i] = (int8_t)lrintf(tmp[i] * inv);
-    }
-    *scale = mx / top;
+    *scale = janas_kv_put(type, tmp, hd, row, NULL);
 }
 
 /*
@@ -320,7 +315,6 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
     if (m->hc_n && janas_m_hc_shift(m, keep, drop, n_kv) != 0)
         return -1;
     uint32_t move = n_kv - keep - drop, slots = m->n_attn + (m->mtp ? 1u : 0u);
-    size_t elt = (size_t)1 << m->kv16;
     float cs[256], sn[256];
     uint8_t *ring_tmp = NULL;
     for (uint32_t sl = 0; sl < slots; sl++) {
@@ -339,38 +333,39 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
                 theta /= ff[i];
             janas_sincosf(theta, &sn[i], &cs[i]);
         }
-        size_t row = hd * elt;
+        size_t row = janas_kv_row_bytes(m->kt, hd),
+               vrow = janas_kv_row_bytes(m->vt, hd);
         for (uint32_t h = 0; h < m->kv_heads[sl]; h++) {
             uint8_t *k =
                 (uint8_t *)m->cur->kcache + m->kv_off[sl] + h * cap * row;
             uint8_t *v =
-                (uint8_t *)m->cur->vcache + m->kv_off[sl] + h * cap * row;
+                (uint8_t *)m->cur->vcache + m->vv_off[sl] + h * cap * vrow;
             float *kz = m->cur->kscale + m->ks_off[sl] + (size_t)h * cap;
             float *vz = m->cur->vscale + m->ks_off[sl] + (size_t)h * cap;
             if (!m->kv_ring[sl]) {
                 if (move) {
                     memmove(k + keep * row, k + (keep + drop) * row,
                             move * row);
-                    memmove(v + keep * row, v + (keep + drop) * row,
-                            move * row);
+                    memmove(v + keep * vrow, v + (keep + drop) * vrow,
+                            move * vrow);
                     memmove(kz + keep, kz + keep + drop, move * sizeof(float));
                     memmove(vz + keep, vz + keep + drop, move * sizeof(float));
                 }
                 for (uint32_t p = keep; p < keep + move && half; p++)
-                    unrotate_row(k + p * row, kz + p, hd, half, cs, sn,
-                                 m->kv16);
+                    unrotate_row(k + p * row, kz + p, hd, half, cs, sn, m->kt);
                 continue;
             }
             /* a ring: the positions it still has, from a copy of it, each
                to its new row (they cannot land on a kept one: see the
                bound on lo) */
             if (!ring_tmp &&
-                !(ring_tmp = malloc(2 * (size_t)cap * (row + sizeof(float)))))
+                !(ring_tmp =
+                      malloc((size_t)cap * (row + vrow + 2 * sizeof(float)))))
                 return -1;
             uint8_t *tk = ring_tmp, *tv = tk + cap * row;
-            float *tkz = (float *)(void *)(tv + cap * row), *tvz = tkz + cap;
+            float *tkz = (float *)(void *)(tv + cap * vrow), *tvz = tkz + cap;
             memcpy(tk, k, cap * row);
-            memcpy(tv, v, cap * row);
+            memcpy(tv, v, cap * vrow);
             memcpy(tkz, kz, cap * sizeof(float));
             memcpy(tvz, vz, cap * sizeof(float));
             uint32_t lo = keep + drop;
@@ -379,12 +374,12 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
             for (uint32_t p = lo; p < n_kv; p++) {
                 uint32_t src = p % cap, dst = (p - drop) % cap;
                 memcpy(k + dst * row, tk + src * row, row);
-                memcpy(v + dst * row, tv + src * row, row);
+                memcpy(v + dst * vrow, tv + src * vrow, vrow);
                 kz[dst] = tkz[src];
                 vz[dst] = tvz[src];
                 if (half)
                     unrotate_row(k + dst * row, kz + dst, hd, half, cs, sn,
-                                 m->kv16);
+                                 m->kt);
             }
         }
     }
@@ -717,6 +712,8 @@ static int std_layer(struct janas_llm_model *m, uint32_t l, uint32_t n,
     uint32_t dm = m->d_model;
     m->ana_layer = l; /* the Ana-Net probe's row */
     const struct layer *ly = &m->layers[l];
+    if (m->eg) /* an EAGLE-3 head reads some layers' inputs */
+        janas_m_eagle_keep(m, l, n);
     janas_m_norm_quant(m, f32(m, ly->attn_norm), 0, n);
     if (m->npu) /* the NPU's calibration (JANAS_NPU_A8=1) */
         janas_m_npu_calib(m, 3, l, m->xn, n, dm, dm);
@@ -895,7 +892,9 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
     }
     /* a dense block's first layers on the NPU, graph by graph, as many as
        it holds (model_npu.c); the others here */
-    int npu_layers = janas_m_on_cur(m) ? janas_m_npu_layers(m, n, pos0) : 0;
+    /* (not with an EAGLE-3 head, which reads layers' inputs here) */
+    int npu_layers =
+        janas_m_on_cur(m) && !m->eg ? janas_m_npu_layers(m, n, pos0) : 0;
     if (npu_layers == -2)
         return -1; /* the NPU failed halfway: no state to go on from */
     for (uint32_t l = npu_layers > 0 ? (uint32_t)npu_layers : 0; l < m->n_layer;
@@ -941,7 +940,9 @@ static int forward_output(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
         td = now(); /* the mix's time is the mixes' */
     } else
         janas_m_norm_quant(m, f32(m, m->out_norm), keep ? 0 : first, n);
-    if (keep && !m->hc_n && !m->a->ds4) /* DeepSeek-V4's: its streams */
+    if (m->eg) /* an EAGLE-3 head's: the layers' inputs, fused */
+        janas_m_eagle_fc(m, n);
+    else if (keep && !m->hc_n && !m->a->ds4) /* DeepSeek-V4's: its streams */
         memcpy(m->hid, m->xn, (size_t)n * dm * sizeof(float));
     uint32_t n_out = n - first;
     if (gather) {
@@ -1133,8 +1134,11 @@ int janas_llm_model_forward_group(
     float *logits, int (*cb)(void *ctx, uint32_t row0, uint32_t nb), void *ctx)
 {
     uint32_t B = m->blk, dm = m->d_model;
+    /* an EAGLE-3 head keeps layers' inputs of a block's rows: block by
+       block */
     if (n <= B || n > group_blocks(m) * B || pos0 + n > m->n_ctx ||
-        (m->cur && m->cur->n_media) || (m->a->rec && rec_check(m->cur, pos0)))
+        (m->cur && m->cur->n_media) || m->eg ||
+        (m->a->rec && rec_check(m->cur, pos0)))
         return 1;
     for (uint32_t j = 0; j < n; j++)
         if (tokens[j] < 0 || (uint32_t)tokens[j] >= m->n_vocab)
@@ -1296,6 +1300,16 @@ uint32_t janas_llm_model_max_block(const struct janas_llm_model *m)
 int janas_llm_model_has_mtp(const struct janas_llm_model *m)
 {
     return m->mtp || m->asst;
+}
+
+int janas_llm_model_is_eagle(const struct janas_llm_model *m)
+{
+    return m->eg != NULL;
+}
+
+int janas_llm_model_kv_mode(const struct janas_llm_model *m)
+{
+    return m->kv_mode;
 }
 
 int janas_llm_mtp_chain_fixed(const struct janas_llm_model *m)
@@ -1504,6 +1518,16 @@ int janas_llm_mtp_draft(struct janas_llm_model *m, const int32_t *tokens,
             m, tokens[n - 1], hidden + (size_t)(n - 1) * dm, pos0 + n - 1,
             m->mtp_hid + (size_t)(n - 1) * dm, token, conf);
     }
+    if (m->eg) { /* an EAGLE-3 head: its own draft vocabulary */
+        if (n < 1 || n > m->blk || pos0 + n > m->n_ctx)
+            return -1;
+        for (uint32_t j = 0; j < n; j++)
+            if (tokens[j] < 0 || (uint32_t)tokens[j] >= m->n_vocab)
+                return -1;
+        janas_m_apply_candidate(
+            m, janas_tuner_best(&m->tuner, janas_tune_class(n)), n);
+        return janas_m_eagle_draft(m, tokens, hidden, n, pos0, token, conf);
+    }
     if (janas_llm_mtp_forward(m, tokens, hidden, n, pos0, NULL, 0) != 0)
         return -1;
     janas_m_apply_candidate(m, janas_tuner_best(&m->tuner, 0),
@@ -1554,6 +1578,9 @@ int janas_llm_mtp_forward(struct janas_llm_model *m, const int32_t *tokens,
             return -1;
     janas_m_apply_candidate(m, janas_tuner_best(&m->tuner, janas_tune_class(n)),
                             n);
+    if (m->eg)
+        return janas_m_eagle_forward(m, tokens, hidden, n, pos0, logits,
+                                     all_logits);
     uint32_t dm = m->d_model;
     size_t nbd = dm / JANAS_QK, nbc = 2 * dm / JANAS_QK;
     const struct layer *ly = &m->mtp_layer;

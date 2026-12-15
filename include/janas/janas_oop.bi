@@ -52,6 +52,16 @@ enum AttentionMode explicit
     Fast = JANAS_LLM_ATTN_FAST   '' sixteen-bit integers, an exact integer sum
 end enum
 
+'' the numbers of the KV cache (janas_llm_params.kv_mode)
+enum KvCacheMode explicit
+    Auto = JANAS_LLM_KV_AUTO
+    Bits8 = JANAS_LLM_KV_8   '' integers with a scale
+    Bits16 = JANAS_LLM_KV_16
+    K8V4 = JANAS_LLM_KV_K8V4 '' values at four bits: 22% less memory
+    Fp16 = JANAS_LLM_KV_FP16 '' half floats, as llama.cpp
+    Bf16 = JANAS_LLM_KV_BF16 '' bfloat16, as the model's reference
+end enum
+
 '' reasoning before the reply, on the models that do it
 enum ThinkMode explicit
     ModelDefault = -1
@@ -227,6 +237,7 @@ public:
     declare const property ExpertsMost() as long
     declare const property ExpertBits() as long
     declare const property Attention() as AttentionMode
+    declare const property KvCache() as KvCacheMode '' the mode chosen
     declare const property EmbedDim() as long '' 0: the model gives no embeddings
     declare function Embed(byref text as const string, vector() as single, _
                            byval dims as long = 0) as boolean
@@ -836,6 +847,11 @@ end property
 property Model.Attention() as AttentionMode
     if this.IsOpen = false then return AttentionMode.Auto
     return cast(AttentionMode, janas_llm_attn_scores(hs->llm))
+end property
+
+property Model.KvCache() as KvCacheMode
+    if this.IsOpen = false then return KvCacheMode.Auto
+    return cast(KvCacheMode, janas_llm_kv_mode(hs->llm))
 end property
 
 property Model.EmbedDim() as long

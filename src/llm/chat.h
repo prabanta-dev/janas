@@ -244,6 +244,9 @@ struct janas_llm_chat {
     uint32_t eta_steps;
     double eta_w, eta_sx, eta_sc, eta_sxx, eta_sxc, eta_last;
     int keep_prompt;
+    /* janas_llm_chat_hold_input: the next janas_llm_chat_next that ends
+       the prompt returns before the reply's first pass */
+    int hold_input;
     uint32_t last_at, tools_tokens;
     /* the metrics (metrics.c): the reply's number, the last progress told */
     unsigned long m_seq;

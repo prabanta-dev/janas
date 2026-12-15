@@ -1,15 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
 /*
- * attention.h - causal grouped-query attention over an eight-bit KV cache
- * (spans that attend both ways set call by call).
+ * attention.h - causal grouped-query attention over a KV cache of eight-bit
+ * rows, or of the other formats of kv_format.h (spans that attend both ways
+ * set call by call).
  *
- * The keys and values of one layer are laid out n_head_kv x n_ctx x
- * head_dim as signed bytes, with one float scale per position and KV head
- * (n_head_kv x n_ctx): the value of a weight is its byte times the scale of
- * its position. Half the bytes of half precision, which at a long context is
- * what attention costs, and the error is well under what the model's own
- * quantization already carries. The positions of a KV head are contiguous. A
+ * The keys and values of one layer are laid out n_head_kv x n_ctx rows of
+ * head_dim numbers, by default signed bytes, with one float scale per
+ * position and KV head (n_head_kv x n_ctx): the value of a weight is its
+ * byte times the scale of its position. Half the bytes of half precision,
+ * which at a long context is what attention costs, and the error is well
+ * under what the model's own quantization already carries
+ * (janas_attn_set_kv for the others). The positions of a KV head are
+ * contiguous. A
  * call attends a block of n tokens at positions pos0 .. pos0 + n - 1, whose
  * keys and values must already be in the cache. The result of a token does not
  * depend on the block it runs in: blocks and token-by-token calls agree bit for
@@ -70,10 +73,12 @@ void janas_attn_set_scale(struct janas_attn *a, float scale);
 /* A sliding window: token p sees positions p - window + 1 .. p only; 0 (the
    default) for all. The cache still holds every position. */
 void janas_attn_set_window(struct janas_attn *a, uint32_t window);
-/* Keys and values of sixteen bits (int16 with the same scale per position
-   and KV head) instead of eight; the scores are then computed over the float
-   query (FLOAT). Twice the bytes, some 250 times finer: Gemma 4 needs it. */
-void janas_attn_set_kv16(struct janas_attn *a, int on);
+/* The formats of the key and the value rows (kv_format.h JANAS_KVT_*), I8
+   both until set. Keys of sixteen bits (I16, F16, BF16) have their scores
+   computed over the float query (FLOAT): twice the bytes of eight, some
+   250 times finer - Gemma 4 needs it. Values of four bits (Q4R) are added
+   turned and their sum turned back once a token and head. */
+void janas_attn_set_kv(struct janas_attn *a, int kt, int vt);
 /*
  * A ring (with a window): the cache holds n_ctx positions, n_ctx a multiple
  * of 256, position p in row p mod n_ctx; a call must fit in it, window and

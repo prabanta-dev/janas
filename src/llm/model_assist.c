@@ -282,10 +282,10 @@ int janas_m_assist_load(struct janas_llm_model *m, const char *path,
                                     m->kv_cap[s_swa], n_thr, attn_scores);
     if (!a->attn || !a->attn_swa)
         return fail(err, err_len, path, "out of memory");
-    janas_attn_set_kv16(a->attn, m->kv16);
+    janas_attn_set_kv(a->attn, m->kt, m->vt);
     janas_attn_set_scale(a->attn, 1.0f);
     janas_attn_set_ring(a->attn, m->kv_ring[s_full]);
-    janas_attn_set_kv16(a->attn_swa, m->kv16);
+    janas_attn_set_kv(a->attn_swa, m->kt, m->vt);
     janas_attn_set_scale(a->attn_swa, 1.0f);
     janas_attn_set_ring(a->attn_swa, m->kv_ring[s_swa]);
     janas_attn_set_window(a->attn_swa, m->window > 1 ? m->window - 1 : 1);
@@ -415,7 +415,7 @@ int janas_m_assist_draft(struct janas_llm_model *m, int32_t token,
         janas_attn_run(L->swa ? a->attn_swa : a->attn, m->compute, a->q,
                        m->cur->kcache + m->kv_off[L->slot],
                        m->cur->kscale + m->ks_off[L->slot],
-                       m->cur->vcache + m->kv_off[L->slot],
+                       m->cur->vcache + m->vv_off[L->slot],
                        m->cur->vscale + m->ks_off[L->slot], 1, p, a->att);
         janas_q8k_quantize(a->att, a->attq, qd);
         mvt(m, a, L->wo, a->attq, a->xn);

@@ -70,6 +70,12 @@ static void usage(FILE *f)
         "                    the experts at four bits and the light ones not\n"
         "                    in memory left out, medium four bits only,\n"
         "                    high nothing lowered\n"
+        "  --kv K            the numbers of the KV cache: auto (default: 16\n"
+        "                    for Gemma 4, k8v4 where the memory does not\n"
+        "                    hold every expert, else 8), 8 or 16 (integers\n"
+        "                    with a scale), k8v4 (values at four bits, 22%%\n"
+        "                    less memory), fp16 (half floats, as llama.cpp),\n"
+        "                    bf16 (bfloat16, as the model's reference)\n"
         "  --no-gpu          never give the GPU work\n"
         "  --retune          measure again how this model runs fastest\n"
         "                    here, the choices saved for it left aside\n"
@@ -229,6 +235,7 @@ static const char *const OPTIONS[] = {"--help",
                                       "--specialist-gate",
                                       "--mode",
                                       "--quality",
+                                      "--kv",
                                       "--think",
                                       "--embedding-model",
                                       "--speech-model",
@@ -439,6 +446,11 @@ int main(int argc, char **argv)
         } else if (!strcmp(a, "--quality")) {
             static const char *const levels[] = {"low", "medium", "high"};
             c->llm.min_quality = choice(argc, argv, &i, levels, 3);
+        } else if (!strcmp(a, "--kv")) {
+            /* in the order of JANAS_LLM_KV_* */
+            static const char *const kv[] = {"auto", "8",    "16",
+                                             "k8v4", "fp16", "bf16"};
+            c->llm.kv_mode = choice(argc, argv, &i, kv, 6);
         } else if (!strcmp(a, "--mode")) {
             static const char *const modes[] = {"auto", "eco", "max"};
             int m = choice(argc, argv, &i, modes, 3);

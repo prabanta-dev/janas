@@ -20,6 +20,7 @@
 #include "deltanet.h"
 #include "tuner.h"
 #include "gpu.h"
+#include "kv_format.h"
 #include "kv_sim.h"
 #include "matvec.h"
 #include "quant.h"
@@ -176,7 +177,6 @@ static void qkv_item(const struct tok_job *t, uint32_t j, uint32_t h)
         rms_norm(kv, kv, f32(m, ly->k_norm), hd, m->eps);
     rope_neox(kv, ly->n_rot, cs, sn);
     uint32_t p = t->pos0 + (j - t->first), row = t->ring ? p % t->cap : p;
-    size_t at = ((size_t)h * t->cap + row) * hd;
     size_t as = (size_t)h * t->cap + row;
     float *vr = m->vv + (size_t)j * kvd + (size_t)h * hd;
     if (m->a->swa) { /* Gemma 4: V normalized, without weights */
@@ -191,37 +191,17 @@ static void qkv_item(const struct tok_job *t, uint32_t j, uint32_t h)
         janas_kv_sim_row(kv, hd, 0);
         janas_kv_sim_row(vr, hd, 1);
     }
-    /* eight bits with a scale of their own: the largest of the head's
-       numbers becomes 127, so the error is under half a step of a range
-       the numbers themselves set */
-    float mk = 0.0f, mv = 0.0f;
-    for (uint32_t i = 0; i < hd; i++) {
-        float a = fabsf(kv[i]), b = fabsf(vr[i]);
-        if (a > mk)
-            mk = a;
-        if (b > mv)
-            mv = b;
-    }
-    if (m->kv16) { /* sixteen bits: the largest becomes 32767 */
-        t->kc_scale[as] = mk / 32767.0f;
-        t->vc_scale[as] = mv / 32767.0f;
-        float ik = mk > 0 ? 32767.0f / mk : 0.0f;
-        float iv = mv > 0 ? 32767.0f / mv : 0.0f;
-        int16_t *kc = (int16_t *)(void *)t->kc, *vc = (int16_t *)(void *)t->vc;
-        for (uint32_t i = 0; i < hd; i++) {
-            kc[at + i] = (int16_t)lrintf(kv[i] * ik);
-            vc[at + i] = (int16_t)lrintf(vr[i] * iv);
-        }
-        return;
-    }
-    t->kc_scale[as] = mk / 127.0f;
-    t->vc_scale[as] = mv / 127.0f;
-    float ik = mk > 0 ? 127.0f / mk : 0.0f;
-    float iv = mv > 0 ? 127.0f / mv : 0.0f;
-    for (uint32_t i = 0; i < hd; i++) {
-        t->kc[at + i] = (int8_t)lrintf(kv[i] * ik);
-        t->vc[at + i] = (int8_t)lrintf(vr[i] * iv);
-    }
+    /* in the cache's formats (kv_format.h): eight bits by default, the
+       largest of the head's numbers becoming 127, so the error is under
+       half a step of a range the numbers themselves set */
+    int held = 0;
+    t->kc_scale[as] = janas_kv_put(
+        m->kt, kv, hd, t->kc + as * janas_kv_row_bytes(m->kt, hd), &held);
+    t->vc_scale[as] = janas_kv_put(
+        m->vt, vr, hd, t->vc + as * janas_kv_row_bytes(m->vt, hd), &held);
+    if (held && !__atomic_exchange_n(&m->kv_held_said, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "janas: a key or value past 65504 held there in the "
+                        "half-float KV cache (fp16): bf16 or 16 keep it\n");
 }
 
 static void qkv_worker(void *arg, int tid, int n_threads)
@@ -317,26 +297,29 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
     float *qout = m->a->attn_gate ? m->big : m->q;
     /* no k: the keys and values of an earlier layer, already cached */
     int nt = !ly->wk ? 1 : ly->wv ? 3 : 2;
+    /* an EAGLE-3 head's layer reads its input twice as wide, from catq */
+    const void *in = ly->wide_in ? (const void *)m->catq : (const void *)m->xq;
+    uint32_t cin = ly->wide_in ? 2 * dm : dm;
     struct janas_matvec_task t[3] = {{.type = (int)ly->wq->type,
                                       .w = data(m, ly->wq),
-                                      .x = m->xq,
+                                      .x = in,
                                       .y = qout,
                                       .rows = m->a->attn_gate ? 2 * qd : qd,
-                                      .cols = dm,
+                                      .cols = cin,
                                       .n_vec = n},
                                      {.type = ly->wk ? (int)ly->wk->type : 0,
                                       .w = ly->wk ? data(m, ly->wk) : NULL,
-                                      .x = m->xq,
+                                      .x = in,
                                       .y = m->kk,
                                       .rows = kvd,
-                                      .cols = dm,
+                                      .cols = cin,
                                       .n_vec = n},
                                      {.type = ly->wv ? (int)ly->wv->type : 0,
                                       .w = ly->wv ? data(m, ly->wv) : NULL,
-                                      .x = m->xq,
+                                      .x = in,
                                       .y = m->vv,
                                       .rows = kvd,
-                                      .cols = dm,
+                                      .cols = cin,
                                       .n_vec = n}};
     janas_m_products(m, janas_m_gpu(m, 0), t, (size_t)nt);
     if (nt == 2) /* Gemma 4's full layers: V is K, before K's norm */
@@ -411,7 +394,7 @@ static void attn_core(struct janas_llm_model *m, const struct layer *ly,
                              .kc_scale = sq->kscale + m->ks_off[ly->slot],
                              .vc_scale = sq->vscale + m->ks_off[ly->slot],
                              .kc = sq->kcache + m->kv_off[ly->slot],
-                             .vc = sq->vcache + m->kv_off[ly->slot],
+                             .vc = sq->vcache + m->vv_off[ly->slot],
                              .cap = m->kv_cap[ly->slot],
                              .ring = m->kv_ring[ly->slot]};
         janas_pool_run(m->compute, qkv_worker, &tj);
@@ -438,7 +421,7 @@ static void attn_core(struct janas_llm_model *m, const struct layer *ly,
         uint32_t r0 = many ? m->part_row0[i] : 0;
         struct janas_seq *sq = pt->seq;
         int8_t *kc = sq->kcache + m->kv_off[ly->slot];
-        int8_t *vc = sq->vcache + m->kv_off[ly->slot];
+        int8_t *vc = sq->vcache + m->vv_off[ly->slot];
         float *kcs = sq->kscale + m->ks_off[ly->slot];
         float *vcs = sq->vscale + m->ks_off[ly->slot];
         uint32_t nd = !many && dense < pt->n ? dense : pt->n;

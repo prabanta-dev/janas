@@ -294,6 +294,27 @@ int janas_m_hc_layer_load(struct janas_llm_model *m, const struct janas_jns *j,
 
 /* The buffers of a block of blk tokens; the rings hold the conv's history
    and the tokens' contexts for a block and what comes before it. */
+int janas_m_hc_seq_alloc(struct janas_llm_model *m, struct janas_seq *s)
+{
+    if (!m->hc_n || m->ng_layer >= m->n_layer)
+        return 0;
+    size_t hd = (size_t)m->hc_n * m->d_model;
+    s->ng_tok = malloc((size_t)m->ng_cap * sizeof(int32_t));
+    /* whole pages: the GPU may be given the model's own (model_gpu.c) */
+    s->ng_hist = janas_aligned_alloc(
+        4096, ((size_t)m->ng_cap * hd * sizeof(float) + 4095) & ~4095ul);
+    s->ng_hi = 0;
+    return s->ng_tok && s->ng_hist ? 0 : -1;
+}
+
+void janas_m_hc_seq_free(struct janas_seq *s)
+{
+    free(s->ng_tok);
+    janas_aligned_free(s->ng_hist);
+    s->ng_tok = NULL;
+    s->ng_hist = NULL;
+}
+
 int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
 {
     size_t B = m->blk, hd = (size_t)m->hc_n * m->d_model;
@@ -317,10 +338,12 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
         size_t rb =
             m->ngl ? 2 * m->ng_dim + 64
                    : janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
-        m->ng_tok = malloc((size_t)m->ng_cap * sizeof(int32_t));
-        /* whole pages: the GPU may be given it (model_gpu.c) */
-        m->ng_hist = janas_aligned_alloc(
-            4096, ((size_t)m->ng_cap * hd * sizeof(float) + 4095) & ~4095ul);
+        /* the model's own sequence's rings (model_seq.c makes the
+           others') */
+        if (janas_m_hc_seq_alloc(m, &m->seq0) != 0) {
+            snprintf(err, err_len, "out of memory");
+            return -1;
+        }
         /* the embeddings, and at bf16 after them */
         m->ng_emb = janas_m_out_alloc(m, 2 * B * dm * sizeof(float));
         m->ng_kq = janas_m_out_alloc(m, B * hd * sizeof(float));
@@ -328,8 +351,8 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
         m->ng_gv = malloc(B * hd * sizeof(float));
         m->ng_raw = malloc(rb + 64);
         m->ng_q = malloc(B * dm / JANAS_QK * sizeof(*m->ng_q));
-        if (!m->ng_tok || !m->ng_hist || !m->ng_emb || !m->ng_kq ||
-            !m->ng_val || !m->ng_gv || !m->ng_raw || !m->ng_q) {
+        if (!m->ng_emb || !m->ng_kq || !m->ng_val || !m->ng_gv || !m->ng_raw ||
+            !m->ng_q) {
             snprintf(err, err_len, "out of memory");
             return -1;
         }
@@ -345,8 +368,7 @@ void janas_m_hc_free(struct janas_llm_model *m)
     janas_aligned_free(m->hc_lo);
     janas_aligned_free(m->hc_gate);
     janas_aligned_free(m->hc_inj);
-    free(m->ng_tok);
-    janas_aligned_free(m->ng_hist);
+    janas_m_hc_seq_free(&m->seq0);
     janas_aligned_free(m->ng_emb);
     janas_aligned_free(m->ng_kq);
     janas_aligned_free(m->ng_val);
@@ -659,23 +681,26 @@ int janas_m_hc_mtp(struct janas_llm_model *m, const float *hidden, uint32_t n,
 
 /* ---------------------------------------------------- the n-gram layer */
 
-/* token at position p (ng_hi and what came before it, in the ring) */
-static int32_t ring_tok(const struct janas_llm_model *m, uint32_t p)
+/* token at position p of sequence sq (ng_hi and what came before it, in
+   the ring) */
+static int32_t ring_tok(const struct janas_llm_model *m,
+                        const struct janas_seq *sq, uint32_t p)
 {
-    return m->ng_tok[p % m->ng_cap];
+    return sq->ng_tok[p % m->ng_cap];
 }
 
 /* the rows of the table the token at position p reads: heads in the order
    of the lengths, 2 first */
-static void ng_rows(const struct janas_llm_model *m, uint32_t p, uint32_t *row)
+static void ng_rows(const struct janas_llm_model *m, const struct janas_seq *sq,
+                    uint32_t p, uint32_t *row)
 {
     int64_t ctx[JANAS_NG_MAX_LEN];
-    ctx[0] = ring_tok(m, p);
+    ctx[0] = ring_tok(m, sq, p);
     int cut = 0;
     for (uint32_t s = 1; s < m->ng_len; s++) {
         /* the token s back; none before the start: EOS from there on, as
            an EOS among them - not the token's own */
-        int32_t t = !cut && p >= s ? ring_tok(m, p - s) : -1;
+        int32_t t = !cut && p >= s ? ring_tok(m, sq, p - s) : -1;
         cut = cut || t < 0 || t == m->ng_eos;
         ctx[s] = cut ? m->ng_eos : t;
     }
@@ -691,10 +716,11 @@ static void ng_rows(const struct janas_llm_model *m, uint32_t p, uint32_t *row)
 }
 
 /* a token's embeddings: its rows of the table, read from the file */
-static int ng_embed(struct janas_llm_model *m, uint32_t p, float *e)
+static int ng_embed(struct janas_llm_model *m, const struct janas_seq *sq,
+                    uint32_t p, float *e)
 {
     uint32_t row[JANAS_NG_MAX_HEADS], heads = (m->ng_len - 1) * m->ng_per;
-    ng_rows(m, p, row);
+    ng_rows(m, sq, p, row);
     if (m->ngl) { /* LookAtMyQuant's (lamq.h) */
         for (uint32_t h = 0; h < heads; h++)
             if (janas_lamq_ple_row(m->ngl, m->ngl_bucket, m->ngl_prefix,
@@ -724,10 +750,13 @@ static int ng_embed(struct janas_llm_model *m, uint32_t p, float *e)
     return 0;
 }
 
+/* a piece of the pass: rows r0 .. r0 + n - 1 of the block, positions pos0
+   on, of sequence sq */
 struct ng_job {
     struct janas_llm_model *m;
     const struct layer *ly;
-    uint32_t n, pos0;
+    struct janas_seq *sq;
+    uint32_t r0, n, pos0;
 };
 
 /* the streams' gates, the gated values and the conv's inputs */
@@ -740,9 +769,10 @@ static void gate_worker(void *arg, int tid, int n_threads)
     const float *nk = f32(m, ly->ng_nkey), *nq = f32(m, ly->ng_nquery),
                 *nc = f32(m, ly->ng_nconv);
     float isd = 1.0f / sqrtf((float)dm);
-    for (uint32_t j = (uint32_t)tid; j < a->n; j += (uint32_t)n_threads) {
+    for (uint32_t i = (uint32_t)tid; i < a->n; i += (uint32_t)n_threads) {
+        uint32_t j = a->r0 + i;
         float *key = m->ng_kq + j * hd, *gv = m->ng_gv + j * hd;
-        float *in = m->ng_hist + (size_t)((a->pos0 + j) % m->ng_cap) * hd;
+        float *in = a->sq->ng_hist + (size_t)((a->pos0 + i) % m->ng_cap) * hd;
         const float *val = m->ng_val + j * dm;
         for (uint32_t c = 0; c < m->hc_n; c++) {
             float *kc = key + c * dm, *g = gv + c * dm;
@@ -751,13 +781,13 @@ static void gate_worker(void *arg, int tid, int n_threads)
             rms_norm(g, m->hc_res + j * hd + c * dm, nq + c * dm, (uint32_t)dm,
                      m->eps);
             double dot = 0.0;
-            for (size_t i = 0; i < dm; i++)
-                dot += (double)kc[i] * g[i];
+            for (size_t k = 0; k < dm; k++)
+                dot += (double)kc[k] * g[k];
             float s = (float)dot * isd;
             float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
             float gt = sigmoid(s > 0 ? mag : s < 0 ? -mag : 0.0f);
-            for (size_t i = 0; i < dm; i++)
-                g[i] = val[i] * gt;
+            for (size_t k = 0; k < dm; k++)
+                g[k] = val[k] * gt;
             rms_norm(in + c * dm, g, nc + c * dm, (uint32_t)dm, m->eps);
         }
     }
@@ -770,16 +800,16 @@ static void conv_worker(void *arg, int tid, int n_threads)
     struct ng_job *a = arg;
     struct janas_llm_model *m = a->m;
     const float *w = a->ly->ng_conv;
+    const float *hist = a->sq->ng_hist;
     size_t hd = (size_t)m->hc_n * m->d_model, K = m->ng_kernel;
-    for (uint32_t j = (uint32_t)tid; j < a->n; j += (uint32_t)n_threads) {
-        uint32_t p = a->pos0 + j;
+    for (uint32_t i = (uint32_t)tid; i < a->n; i += (uint32_t)n_threads) {
+        uint32_t j = a->r0 + i, p = a->pos0 + i;
         const float *tap[8];
         for (size_t k = 0; k < K; k++) {
             /* tap k reads (K - 1 - k) * ng_len positions back */
             uint32_t back = (uint32_t)(K - 1 - k) * m->ng_len;
-            tap[k] = p >= back
-                         ? m->ng_hist + (size_t)((p - back) % m->ng_cap) * hd
-                         : NULL; /* before the start: zeros */
+            tap[k] = p >= back ? hist + (size_t)((p - back) % m->ng_cap) * hd
+                               : NULL; /* before the start: zeros */
         }
         float *s = m->hc_res + j * hd;
         const float *gv = m->ng_gv + j * hd;
@@ -795,49 +825,94 @@ static void conv_worker(void *arg, int tid, int n_threads)
     }
 }
 
+/* a piece's tokens into its sequence's ring and their embeddings into rows
+   r0 on of ng_emb */
+static int ng_begin(struct janas_llm_model *m, struct janas_seq *sq,
+                    const int32_t *tokens, uint32_t r0, uint32_t n,
+                    uint32_t pos0)
+{
+    uint32_t hist = (m->ng_kernel - 1) * m->ng_len;
+    uint32_t need = pos0 < hist ? 0 : pos0 - hist; /* oldest position read */
+    if (pos0 == 0)
+        sq->ng_hi = 0;
+    /* the history must be there: not past what the ring has seen, nor
+       older than it keeps */
+    if (pos0 > sq->ng_hi ||
+        (pos0 && sq->ng_hi > m->ng_cap && need < sq->ng_hi - m->ng_cap))
+        return -1;
+    for (uint32_t j = 0; j < n; j++)
+        sq->ng_tok[(pos0 + j) % m->ng_cap] = tokens[j];
+    for (uint32_t j = 0; j < n; j++)
+        if (ng_embed(m, sq, pos0 + j,
+                     m->ng_emb + (size_t)(r0 + j) * m->d_model) != 0)
+            return -1;
+    return 0;
+}
+
 int janas_m_hc_ng_begin(struct janas_llm_model *m, const int32_t *tokens,
                         uint32_t n, uint32_t pos0)
 {
     if (m->ng_layer >= m->n_layer)
         return 0;
-    uint32_t hist = (m->ng_kernel - 1) * m->ng_len;
-    uint32_t need = pos0 < hist ? 0 : pos0 - hist; /* oldest position read */
-    if (pos0 == 0)
-        m->ng_hi = 0;
-    /* the history must be there: not past what the ring has seen, nor
-       older than it keeps */
-    if (pos0 > m->ng_hi ||
-        (pos0 && m->ng_hi > m->ng_cap && need < m->ng_hi - m->ng_cap))
-        return -1;
-    for (uint32_t j = 0; j < n; j++)
-        m->ng_tok[(pos0 + j) % m->ng_cap] = tokens[j];
-    for (uint32_t j = 0; j < n; j++)
-        if (ng_embed(m, pos0 + j, m->ng_emb + (size_t)j * m->d_model) != 0)
-            return -1;
-    return 0;
+    return ng_begin(m, m->cur, tokens, 0, n, pos0);
+}
+
+/* the pieces of the pass (janas_llm_model_forward_parts), each on its own
+   sequence's rings; one on m->cur otherwise */
+static uint32_t ng_pieces(struct janas_llm_model *m, const int32_t *tokens,
+                          uint32_t n, uint32_t pos0, struct ng_job *job,
+                          const struct layer *ly)
+{
+    if (janas_m_on_cur(m)) {
+        job[0] = (struct ng_job){
+            .m = m, .ly = ly, .sq = m->cur, .r0 = 0, .n = n, .pos0 = pos0};
+        (void)tokens;
+        return 1;
+    }
+    for (uint32_t i = 0; i < m->n_parts; i++)
+        job[i] = (struct ng_job){.m = m,
+                                 .ly = ly,
+                                 .sq = m->parts[i].seq,
+                                 .r0 = m->part_row0[i],
+                                 .n = m->parts[i].n,
+                                 .pos0 = m->parts[i].pos0};
+    return m->n_parts;
 }
 
 static int ng_layer(struct janas_llm_model *m, const struct layer *ly,
                     const int32_t *tokens, uint32_t n, uint32_t pos0)
 {
-    if (janas_m_hc_ng_begin(m, tokens, n, pos0) != 0)
+    struct ng_job one, *job = &one;
+    if (!janas_m_on_cur(m) && !(job = malloc(m->n_parts * sizeof(*job))))
         return -1;
-    size_t dm = m->d_model, hd = (size_t)m->hc_n * dm;
+    uint32_t np = ng_pieces(m, tokens, n, pos0, job, ly);
+    for (uint32_t i = 0; i < np; i++)
+        if (ng_begin(m, job[i].sq, tokens + job[i].r0, job[i].r0, job[i].n,
+                     job[i].pos0) != 0) {
+            if (job != &one)
+                free(job);
+            return -1;
+        }
+    size_t dm = m->d_model;
     float *eb = m->ng_emb + (size_t)m->blk * dm;
     to_bf16(m->ng_emb, eb, (size_t)n * dm);
     product(m, ly->ng_key, m->ng_emb, eb, m->ng_q, m->ng_kq, n, 1.0f);
     product(m, ly->ng_value, m->ng_emb, eb, m->ng_q, m->ng_val, n, 1.0f);
-    struct ng_job a = {.m = m, .ly = ly, .n = n, .pos0 = pos0};
-    if (n < 2)
-        gate_worker(&a, 0, 1);
-    else
-        janas_pool_run(m->compute, gate_worker, &a);
-    if (n < 2)
-        conv_worker(&a, 0, 1);
-    else
-        janas_pool_run(m->compute, conv_worker, &a);
-    m->ng_hi = pos0 + n;
-    (void)hd;
+    /* each piece's gates first, then its conv, which reads the inputs the
+       gates wrote for the positions before */
+    for (uint32_t i = 0; i < np; i++) {
+        if (job[i].n < 2)
+            gate_worker(&job[i], 0, 1);
+        else
+            janas_pool_run(m->compute, gate_worker, &job[i]);
+        if (job[i].n < 2)
+            conv_worker(&job[i], 0, 1);
+        else
+            janas_pool_run(m->compute, conv_worker, &job[i]);
+        job[i].sq->ng_hi = job[i].pos0 + job[i].n;
+    }
+    if (job != &one)
+        free(job);
     return 0;
 }
 
@@ -860,12 +935,13 @@ int janas_m_hc_shift(struct janas_llm_model *m, uint32_t keep, uint32_t drop,
 {
     if (m->ng_layer >= m->n_layer || n_kv == 0)
         return 0;
+    struct janas_seq *sq = m->cur;
     uint32_t hist = (m->ng_kernel - 1) * m->ng_len, n = n_kv - drop;
     uint32_t from = n > hist ? n - hist : 0;
     size_t hd = (size_t)m->hc_n * m->d_model;
     /* the ring must reach n_kv (places past it, drafts taken back, are
        computed again) and still hold every place read */
-    if (m->ng_hi < n_kv)
+    if (sq->ng_hi < n_kv)
         return -1;
     float *tmp = malloc((size_t)(n - from) * hd * sizeof(float));
     int32_t *tok = malloc((size_t)(n - from) * sizeof(int32_t) + 1);
@@ -876,23 +952,24 @@ int janas_m_hc_shift(struct janas_llm_model *m, uint32_t keep, uint32_t drop,
     }
     for (uint32_t q = from; q < n; q++) {
         uint32_t old = q < keep ? q : q + drop; /* where it was */
-        if (m->ng_hi > m->ng_cap && old < m->ng_hi - m->ng_cap) {
+        if (sq->ng_hi > m->ng_cap && old < sq->ng_hi - m->ng_cap) {
             free(tmp);
             free(tok);
             return -1;
         }
         memcpy(tmp + (size_t)(q - from) * hd,
-               m->ng_hist + (size_t)(old % m->ng_cap) * hd, hd * sizeof(float));
-        tok[q - from] = m->ng_tok[old % m->ng_cap];
+               sq->ng_hist + (size_t)(old % m->ng_cap) * hd,
+               hd * sizeof(float));
+        tok[q - from] = sq->ng_tok[old % m->ng_cap];
     }
     for (uint32_t q = from; q < n; q++) {
-        memcpy(m->ng_hist + (size_t)(q % m->ng_cap) * hd,
+        memcpy(sq->ng_hist + (size_t)(q % m->ng_cap) * hd,
                tmp + (size_t)(q - from) * hd, hd * sizeof(float));
-        m->ng_tok[q % m->ng_cap] = tok[q - from];
+        sq->ng_tok[q % m->ng_cap] = tok[q - from];
     }
     free(tmp);
     free(tok);
-    m->ng_hi = n;
+    sq->ng_hi = n;
     return 0;
 }
 

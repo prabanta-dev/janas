@@ -38,8 +38,10 @@ layout(push_constant) uniform P {
     float eps;
     uint flags; /* bit 0: q's heads not normalized, bit 1: k's; bit 2: q
                    at sixteen bits; bit 3: keys and values at sixteen
-                   bits, q in float; bit 4: a ring; bit 5: V is K; bit 6:
-                   V normalized */
+                   bits, q in float - bits 7 and 8 their kind: 0
+                   integers, 1 half floats, 2 bfloat16; bit 4: a ring;
+                   bit 5: V is K; bit 6: V normalized; bit 9: values at
+                   four bits (kv_format.h Q4R) */
     uvec2 pos; /* the token's position, read at run time: row pos */
 } p;
 
@@ -155,6 +157,63 @@ float rms_scale(uint n)
 }
 float head_max(float s) { return wg_max(s); }
 
+/* kv_format.c's conversions, the same bits: a half rounded to nearest
+   even (held at +-65504), a bfloat16 too, and a half back, exactly */
+uint f2h(float f)
+{
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u, ax = x & 0x7fffffffu;
+    if (ax > 0x7f800000u)
+        return sign | 0x7e00u;
+    if (ax >= 0x477fe000u)
+        return sign | 0x7bffu;
+    if (ax < 0x33000000u)
+        return sign;
+    int e = int(ax >> 23) - 127;
+    uint m = (ax & 0x7fffffu) | 0x800000u, h;
+    if (e < -14) {
+        uint sh = uint(-(e + 1)), rem = m & ((1u << sh) - 1u), hw = 1u << (sh - 1u);
+        h = m >> sh;
+        if (rem > hw || (rem == hw && (h & 1u) != 0u))
+            h++;
+    } else {
+        h = (uint(e + 15) << 10) | ((ax & 0x7fffffu) >> 13);
+        uint rem = ax & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u))
+            h++;
+    }
+    return sign | h;
+}
+
+uint f2bf(float f)
+{
+    uint x = floatBitsToUint(f);
+    if ((x & 0x7fffffffu) > 0x7f800000u)
+        return (x >> 16) | 0x40u;
+    return (x + 0x7fffu + ((x >> 16) & 1u)) >> 16;
+}
+
+float h2f(uint h)
+{
+    uint sign = (h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;
+    if (e == 31u)
+        return uintBitsToFloat(sign | 0x7f800000u | (m << 13));
+    if (e != 0u)
+        return uintBitsToFloat(sign | ((e + 112u) << 23) | (m << 13));
+    precise float f = float(m) * 5.9604644775390625e-8; /* 2^-24: exact */
+    return uintBitsToFloat(floatBitsToUint(f) | sign);
+}
+
+/* the turn's fixed signs (kv_format.c sign_of) */
+float sign_of(uint i)
+{
+    uint h = i * 2654435761u;
+    h ^= h >> 15;
+    return ((h >> 7) & 1u) != 0u ? -1.0 : 1.0;
+}
+
+shared uint sdh[16]; /* four-bit values: the groups' scales as halves */
+
 void main()
 {
     uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, hd = p.hd;
@@ -264,6 +323,23 @@ void main()
     if ((p.flags & 16u) != 0u)
         row %= p.cap;
     U KC = U(p.kc), VC = U(p.vc);
+    uint wkind = (p.flags >> 7) & 3u;
+    if ((p.flags & 8u) != 0u && wkind != 0u) {
+        /* half floats or bfloat16, two a word, the scales 1 */
+        uint at2 = (kh * p.cap + row) * hd / 2u; /* words */
+        for (uint w = t; w < hd / 2u; w += 128u) {
+            float k0 = sw[2u * w], k1 = sw[2u * w + 1u];
+            float v0 = sv[2u * w], v1 = sv[2u * w + 1u];
+            KC.v[at2 + w] = wkind == 1u ? f2h(k0) | (f2h(k1) << 16) : f2bf(k0) | (f2bf(k1) << 16);
+            VC.v[at2 + w] = wkind == 1u ? f2h(v0) | (f2h(v1) << 16) : f2bf(v0) | (f2bf(v1) << 16);
+        }
+        if (t == 0u) {
+            F KS = F(p.ks), VS = F(p.vs);
+            KS.v[kh * p.cap + row] = 1.0;
+            VS.v[kh * p.cap + row] = 1.0;
+        }
+        return;
+    }
     if ((p.flags & 8u) != 0u) {
         /* sixteen bits: the largest becomes 32767, two numbers a word */
         float ik = mk > 0.0 ? div_cr(32767.0, mk) : 0.0, iv = mv > 0.0 ? div_cr(32767.0, mv) : 0.0;
@@ -282,6 +358,7 @@ void main()
         return;
     }
     float ik = mk > 0.0 ? div_cr(127.0, mk) : 0.0, iv = mv > 0.0 ? div_cr(127.0, mv) : 0.0;
+    bool v4 = (p.flags & 512u) != 0u;
     for (uint i = t; i < hd; i += 128u) {
         qk[i] = int(roundEven(sw[i] * ik));
         qv[i] = int(roundEven(sv[i] * iv));
@@ -292,13 +369,60 @@ void main()
         KC.v[at / 4u + w] = (uint(qk[4u * w]) & 0xffu) | ((uint(qk[4u * w + 1u]) & 0xffu) << 8) |
                             ((uint(qk[4u * w + 2u]) & 0xffu) << 16) |
                             ((uint(qk[4u * w + 3u]) & 0xffu) << 24);
-        VC.v[at / 4u + w] = (uint(qv[4u * w]) & 0xffu) | ((uint(qv[4u * w + 1u]) & 0xffu) << 8) |
-                            ((uint(qv[4u * w + 2u]) & 0xffu) << 16) |
-                            ((uint(qv[4u * w + 3u]) & 0xffu) << 24);
+        if (!v4)
+            VC.v[at / 4u + w] = (uint(qv[4u * w]) & 0xffu) | ((uint(qv[4u * w + 1u]) & 0xffu) << 8) |
+                                ((uint(qv[4u * w + 2u]) & 0xffu) << 16) |
+                                ((uint(qv[4u * w + 3u]) & 0xffu) << 24);
     }
     if (t == 0u) {
         F KS = F(p.ks), VS = F(p.vs);
         KS.v[kh * p.cap + row] = div_cr(mk, 127.0);
-        VS.v[kh * p.cap + row] = div_cr(mv, 127.0);
+        VS.v[kh * p.cap + row] = v4 ? 1.0 : div_cr(mv, 127.0);
+    }
+    if (!v4)
+        return;
+    /* four-bit values (kv_format.c put_q4, the same bits): the row turned
+       - the signs, then the transform's adds and subtracts stage by stage
+       - then each group of 32 at its half-float scale */
+    for (uint i = t; i < hd; i += 128u)
+        sv[i] = sv[i] * sign_of(i);
+    barrier();
+    for (uint len = 1u; len < hd; len <<= 1) {
+        for (uint k = t; k < hd / 2u; k += 128u) {
+            uint i = (k / len) * 2u * len + k % len;
+            precise float a = sv[i], b = sv[i + len];
+            precise float s0 = a + b, s1 = a - b;
+            sv[i] = s0;
+            sv[i + len] = s1;
+        }
+        barrier();
+    }
+    uint ng = hd / 32u, vrow = (hd / 2u + hd / 16u + 7u) / 8u * 8u;
+    uint vat = (kh * p.cap + row) * vrow / 4u; /* words */
+    if (t < ng) {
+        float mx = 0.0;
+        for (uint i = 0; i < 32u; i++)
+            mx = max(mx, abs(sv[32u * t + i]));
+        uint dh = f2h(div_cr(mx, 7.0));
+        float d = h2f(dh), id = d > 0.0 ? div_cr(1.0, d) : 0.0;
+        sdh[t] = dh;
+        for (uint w = 0; w < 4u; w++) {
+            uint word = 0u;
+            for (uint e = 0; e < 4u; e++) {
+                uint k = 4u * w + e;
+                precise float pa = sv[32u * t + k] * id, pb = sv[32u * t + k + 16u] * id;
+                int qa = clamp(int(roundEven(pa)), -7, 7) + 8;
+                int qb = clamp(int(roundEven(pb)), -7, 7) + 8;
+                word |= (uint(qa) | (uint(qb) << 4)) << (8u * e);
+            }
+            VC.v[vat + 4u * t + w] = word;
+        }
+    }
+    barrier();
+    /* the scales two a word after the groups, then the row's padding */
+    uint sw0 = vat + hd / 8u, nsw = (vrow - hd / 2u) / 4u;
+    for (uint w = t; w < nsw; w += 128u) {
+        uint g0 = 2u * w;
+        VC.v[sw0 + w] = g0 < ng ? sdh[g0] | (g0 + 1u < ng ? sdh[g0 + 1u] << 16 : 0u) : 0u;
     }
 }

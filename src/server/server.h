@@ -179,6 +179,18 @@ struct srv_choice {
     int done;
     double score; /* the mean log-probability, for best_of */
     uint32_t tokens, reasoning_tokens;
+    /* janas_check (check.c): where its check stands, and what the check
+       said (its output, or why it failed) */
+    int check;
+    char *check_detail;
+};
+
+enum {
+    SRV_CHECK_NONE,    /* not checked: no check, or not run */
+    SRV_CHECK_RUNNING, /* under way */
+    SRV_CHECK_PASSED,
+    SRV_CHECK_FAILED,
+    SRV_CHECK_STOPPED /* cut short: another reply had passed */
 };
 
 /* A request for the model, filled by a handler, run by the engine. */
@@ -227,6 +239,18 @@ struct srv_job {
     int n_mcp;
     int n_choices; /* replies to generate */
     int n_keep;    /* of which to return (best_of: the best n_keep) */
+    /* the engine's own, on its thread: the next choice to begin, the
+       places writing one, the first error of those that ended */
+    int next_k, n_writing;
+    int32_t end_rc;
+    /* janas_check (check.c): the request's check as JSON, its kind, whether
+       the first reply that passes stops the others, the server it runs
+       through; under mu: the checks under way, the engine over with the
+       job (done waits for both), the reply that passed first (-1) */
+    char *check_json;
+    int check_python, check_first;
+    struct srv *srv_ctx;
+    int checks_running, engine_over, won;
 
     /* what the engine writes, under mu */
     pthread_mutex_t mu;

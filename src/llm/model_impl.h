@@ -39,6 +39,9 @@ struct layer {
     uint32_t slot; /* index among the layers of its kind: KV or state */
     /* attention geometry: the model's, or per kind of layer (Gemma 4) */
     uint32_t hd, n_kv, n_rot;
+    /* an EAGLE-3 head's layer (model_eagle.c): q, k and v read
+       [norm(embedding); norm(fused state)], 2 d_model wide, from catq */
+    int wide_in;
     int swa; /* sliding window, its own RoPE table and attention */
     /* wv NULL: V is K (Gemma 4's full layers) */
     const struct janas_jns_tensor *attn_norm, *wq, *wk, *wv, *wo, *q_norm,
@@ -136,7 +139,8 @@ struct janas_seq {
      * position (a 2 KiB stride between the rows one head reads) defeated the
      * hardware prefetcher, which does not cross 4 KiB pages: every position
      * cost a DRAM access and attention took 6.5 ms per token instead of ~1.
-     * Half precision: attention at long context is bound by reading it.
+     * Rows of the formats of kv_format.h (eight bits unless asked
+     * otherwise): attention at long context is bound by reading them.
      */
     int8_t *kcache, *vcache;
     float *kscale, *vscale; /* one per position and KV head */
@@ -173,6 +177,16 @@ struct janas_seq {
     /* DeepSeek-V4's (model_ds4.c), made when first used */
     struct janas_ds4_seq *ds4;
     struct janas_ink_seq *ink; /* Inkling-2-Mini's (model_ink.c) */
+    /* qwen4exp's (model_hc.c, model_qsa.c): the n-gram rings - tokens and
+       the conv's inputs by position, ng_cap of them, ng_hi one past the
+       last written - and its sparse attention's raw keys of every position
+       (f16, n_attn x n_ctx x ix_dim) and pooled keys of every block. The
+       model's own sequence holds those the GPU is given (model_gpu.c) */
+    int32_t *ng_tok;
+    float *ng_hist;
+    uint32_t ng_hi;
+    uint16_t *ix_raw;
+    float *ix_pool;
 };
 
 struct janas_llm_model {
@@ -302,7 +316,14 @@ struct janas_llm_model {
        kv_heads its geometry. Uniform unless the layers differ (Gemma 4) */
     size_t *kv_off, *ks_off;
     uint32_t *kv_hd, *kv_heads;
-    int kv16; /* keys and values of 16 bits (arch, or JANAS_KV=8|16) */
+    /* the values' cache of slot s starts at vv_off[s] bytes: their rows
+       may be narrower than the keys' (k8v4) */
+    size_t *vv_off;
+    /* the cache's numbers (kv_format.h): the mode, resolved (never AUTO:
+       the caller's kv_mode or JANAS_KV, else janas_m_kv_auto's choice),
+       and the formats of the keys' and the values' rows */
+    int kv_mode, kt, vt;
+    int kv_held_said; /* 1 once a half-float cache held a number (said) */
     /* positions a slot holds per KV head: n_ctx, or for a sliding-window
        layer a ring of fewer (kv_ring), position p in row p mod kv_cap */
     uint32_t *kv_cap;
@@ -347,7 +368,8 @@ struct janas_llm_model {
     struct layer *layers;
     const struct janas_jns_tensor *tok_embd, *out_norm, *output;
 
-    size_t kv_bytes, ks_bytes; /* the caches' and the scales' allocations */
+    /* the keys' cache, the values' and each one's scales: allocations */
+    size_t kv_bytes, vv_bytes, ks_bytes;
     /* the whole token on the GPU (gpu_token.h, JANAS_GPU_TOKEN=1): 0 not
        tried yet, 1 ready, -1 not for this model; loads: the experts' loads
        it was built with (a change and it is built again) */
@@ -436,6 +458,8 @@ struct janas_llm_model {
     uint32_t mtp_cl;                      /* and layer index in mtp_cache */
     const struct janas_jns_tensor *eh_proj, *enorm, *hnorm, *mtp_norm;
     float *hid, *mtp_hid, *cat;
+    /* an EAGLE-3 head in place of a block (model_eagle.c): its own parts */
+    struct janas_eagle *eg;
     struct janas_block_q8k *catq;
     int mtp_open;
     /*
@@ -612,27 +636,25 @@ struct janas_llm_model {
        conv's kernel (its dilation is the longest n-gram), the hash's
        multipliers, the heads' rows in the table, the token that cuts a
        context. Tokens and the conv's inputs kept by position in rings of
-       ng_cap, ng_hi one past the last written. A block's embeddings, keys
+       ng_cap, in each sequence (struct janas_seq). A block's embeddings, keys
        (later the queries' norms), values, gated values and conv inputs, a
        row as read; the table read a row at a time from the file */
-    uint32_t ng_layer, ng_len, ng_per, ng_dim, ng_kernel, ng_cap, ng_hi;
+    uint32_t ng_layer, ng_len, ng_per, ng_dim, ng_kernel, ng_cap;
     uint64_t ng_mult[JANAS_NG_MAX_LEN];
     uint32_t ng_off[JANAS_NG_MAX_HEADS], ng_vocab[JANAS_NG_MAX_HEADS];
     int32_t ng_eos;
     const struct janas_jns_tensor *ng_tab;
-    int32_t *ng_tok;
-    float *ng_hist, *ng_emb, *ng_kq, *ng_val, *ng_gv;
+    float *ng_emb, *ng_kq, *ng_val, *ng_gv;
     uint8_t *ng_raw;
     struct janas_block_q8k *ng_q;
     /* its sparse attention (model_qsa.c; ix_heads 0: none): the indexer's
        heads and their size, the positions a query keeps in whole blocks
-       and the block; the raw keys of every position (f16, n_attn x n_ctx x
-       ix_dim), the pooled keys of every block, a block's queries and keys,
-       its input at bf16, a query's blocks' scores, a selection, the
+       and the block (the raw keys of every position and the pooled keys of
+       every block in each sequence: struct janas_seq), a block's queries and
+       keys, its input at bf16, a query's blocks' scores, a selection, the
        positions chosen */
     uint32_t ix_heads, ix_dim, ix_top, ix_ratio;
-    uint16_t *ix_raw;
-    float *ix_pool, *ix_qs, *ix_kb, *ix_xb, *ix_score;
+    float *ix_qs, *ix_kb, *ix_xb, *ix_score;
     uint32_t *ix_sel, *ix_pos;
     /* a token's scores of each head, its heads' sums; each thread's scratch
        for a prompt's blocks (ix_nscr 0: not made yet, -1: none) */
@@ -971,6 +993,25 @@ void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,
    janas_m_attn_layer does it (the indexer reads m->xn). */
 void janas_m_attn_core_qsa(struct janas_llm_model *m, const struct layer *ly,
                            uint32_t n, uint32_t pos0, double ta);
+/* model_eagle.c: an EAGLE-3 head, its file in mtp_j (janas_m_eagle_is:
+   whether a file is one); keep: layer l's input of the pass's n rows, if
+   the head reads it; fc: the kept inputs fused into hid; forward and draft:
+   janas_llm_mtp_forward's and _draft's */
+int janas_m_eagle_is(const struct janas_jns *j);
+int janas_m_eagle_load(struct janas_llm_model *m, char *err, size_t len);
+/* its buffers for blocks of m->blk rows, once that is known; 0 or -1 */
+int janas_m_eagle_buffers(struct janas_llm_model *m);
+void janas_m_eagle_free(struct janas_llm_model *m);
+void janas_m_eagle_keep(struct janas_llm_model *m, uint32_t l, uint32_t n);
+void janas_m_eagle_fc(struct janas_llm_model *m, uint32_t n);
+int janas_m_eagle_forward(struct janas_llm_model *m, const int32_t *tokens,
+                          const float *hidden, uint32_t n, uint32_t pos0,
+                          float *logits, int all_logits);
+int janas_m_eagle_draft(struct janas_llm_model *m, const int32_t *tokens,
+                        const float *hidden, uint32_t n, uint32_t pos0,
+                        int32_t *token, float *conf);
+/* the RoPE tables of a pass's n rows from pos0 (model.c) */
+void janas_m_set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
 void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                         uint32_t n, uint32_t pos0);
 void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
@@ -1032,6 +1073,10 @@ int janas_m_hc_layer_load(struct janas_llm_model *m, const struct janas_jns *j,
                           uint32_t l, struct layer *ly, char *err,
                           size_t err_len);
 int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len);
+/* a sequence's n-gram rings (the model's own: janas_m_hc_alloc), and
+   their end: 0, or -1 out of memory */
+int janas_m_hc_seq_alloc(struct janas_llm_model *m, struct janas_seq *s);
+void janas_m_hc_seq_free(struct janas_seq *s);
 /* the mixes' BF16 matrices quantized in place as JANAS_HC_MIX asks, once
    the resident region is read (model_hc_quant.c): 0, or -1 with err */
 int janas_m_hc_requant(struct janas_llm_model *m, char *err, size_t err_len);
@@ -1082,6 +1127,10 @@ int janas_m_hc_shift(struct janas_llm_model *m, uint32_t keep, uint32_t drop,
    over the positions chosen */
 int janas_m_qsa_load(struct janas_llm_model *m, char *err, size_t err_len);
 void janas_m_qsa_free(struct janas_llm_model *m);
+/* a sequence's raw and pooled keys (the model's own: janas_m_qsa_load),
+   and their end: 0, or -1 out of memory */
+int janas_m_qsa_seq_alloc(struct janas_llm_model *m, struct janas_seq *s);
+void janas_m_qsa_seq_free(struct janas_seq *s);
 void janas_m_qsa(struct janas_llm_model *m, const struct layer *ly, uint32_t n,
                  uint32_t pos0);
 /* The pooled keys of the blocks before n, from the raw keys put back (a

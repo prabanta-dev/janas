@@ -29,6 +29,7 @@
 #include "llm/generate.h"
 #include "llm/gpu.h"
 #include "llm/jns.h"
+#include "llm/kv_format.h"
 #include "llm/model.h"
 #include "llm/quant.h"
 #include "llm/tokenizer.h"
@@ -374,17 +375,18 @@ static int32_t find_format(janas_llm *llm, const struct janas_jns *j)
  * janas_llm_estimate's, the one same reckoning.
  */
 struct mem_need {
-    uint64_t resident;     /* the resident weights the engine reads in */
-    uint64_t experts;      /* a cache holding every expert slot */
-    uint64_t experts_t[4]; /* the same with the experts made over at level 1
-                              (IQ1_M), 2 (IQ2 too) and 3 (IQ3_XXS too),
-                              model_iqt.c; 0 where nothing changes */
-    uint64_t kv_token;     /* keys and values a token of context */
-    uint64_t ring_bytes;   /* sliding-window layers' rings, all positions */
-    uint32_t ring;         /* their positions */
-    uint64_t attn_part;    /* attention's partial results beside the cache */
-    uint64_t scratch;      /* a pass's scratch */
-    uint64_t npu;          /* the NPU's copies of its matrices (model_npu.c) */
+    uint64_t resident;        /* the resident weights the engine reads in */
+    uint64_t experts;         /* a cache holding every expert slot */
+    uint64_t experts_t[4];    /* the same with the experts made over at level 1
+                                 (IQ1_M), 2 (IQ2 too) and 3 (IQ3_XXS too),
+                                 model_iqt.c; 0 where nothing changes */
+    uint64_t kv_token;        /* keys and values a token of context */
+    uint32_t kv_len, len_swa; /* their heads' numbers (sliding layers') */
+    uint64_t ring_bytes;      /* sliding-window layers' rings, all positions */
+    uint32_t ring;            /* their positions */
+    uint64_t attn_part;       /* attention's partial results beside the cache */
+    uint64_t scratch;         /* a pass's scratch */
+    uint64_t npu;   /* the NPU's copies of its matrices (model_npu.c) */
     uint64_t table; /* the per-layer table, read a row at a time unless the
                        memory holds it (janas_llm_options ple_ram) */
 };
@@ -436,8 +438,33 @@ static uint64_t npu_need(const struct janas_jns *j)
     return n ? n / 10 * 13 + ((uint64_t)128 << 20) : 0;
 }
 
+/* the bytes a position and KV head takes in the cache of a mode (kv_format.h),
+   its heads of len numbers: a key row, a value row and their two scales */
+static uint64_t kv_pos(int kv_mode, uint32_t len)
+{
+    return janas_kv_row_bytes(janas_kv_ktype(kv_mode), len) +
+           janas_kv_row_bytes(janas_kv_vtype(kv_mode), len) + 8;
+}
+
+/* the mode a model of this family gets without the memory's say: the
+   caller's (or JANAS_KV's), else sixteen-bit integers where the family
+   wants them (Gemma 4) and eight bits elsewhere */
+static int kv_plain(const char *arch, size_t len, int asked)
+{
+    const char *e = getenv("JANAS_KV");
+    int em = janas_kv_mode_parse(e);
+    if (em >= 0)
+        asked = em;
+    const struct janas_arch *a = janas_arch_find(arch, len);
+    /* a state of its own format (DeepSeek-V4, Inkling): the loader says
+       that a mode asked is not used */
+    if (asked != JANAS_KV_AUTO || (a && (a->ds4 || a->ink)))
+        return asked;
+    return a && a->kv16 ? JANAS_KV_16 : JANAS_KV_8;
+}
+
 static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
-                     uint32_t min_block, struct mem_need *e)
+                     uint32_t min_block, int kv_mode, struct mem_need *e)
 {
     char arch[32] = "";
     janas_jns_meta_str(j, "general.architecture", arch, sizeof(arch));
@@ -483,7 +510,8 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
         jw->slot_grow = was;
     }
     /* what a token of context costs: keys and values of the layers that
-       have them, one byte a number with a scale per position and KV head */
+       have them, in the mode's rows (one byte a number by default) with a
+       scale per position and KV head */
     uint32_t n_layer = j->h.n_layer, kv_heads = 0, kv_len = 0, train = 0;
     char key[96];
     snprintf(key, sizeof(key), "%.32s.attention.head_count_kv", arch);
@@ -492,7 +520,7 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
     janas_jns_meta_u32(j, key, &kv_len);
     snprintf(key, sizeof(key), "%.32s.context_length", arch);
     janas_jns_meta_u32(j, key, &train);
-    uint64_t kv_token = (uint64_t)n_layer * kv_heads * (kv_len * 2 + 8);
+    uint64_t kv_token = (uint64_t)n_layer * kv_heads * kv_pos(kv_mode, kv_len);
     /* hybrids that give one count for all layers (Qwen3-Next, Qwen3.5 and
        3.6): only every full_attention_interval-th layer has keys and values
        (see model.c), plus the one of a prediction block. Counted on all of
@@ -506,7 +534,7 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
         janas_jns_meta_u32(j, key, &interval);
         if (interval > 0)
             kv_token = (uint64_t)(n_layer / interval + 1) * kv_heads *
-                       (kv_len * 2 + 8);
+                       kv_pos(kv_mode, kv_len);
     }
     /* hybrids say it layer by layer, with nothing where the layer is
        recurrent: those keep a state of fixed size instead of a cache */
@@ -549,9 +577,8 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
             if (arr)
                 memcpy(&h, per_layer + i, sizeof(h));
             uint32_t len = pat && pat[i] && len_swa ? len_swa : kv_len;
-            /* keys and values of one byte a number, or two (Gemma 4) */
-            uint64_t per =
-                h > 0 ? (uint64_t)h * (len * (a && a->kv16 ? 4 : 2) + 8) : 0;
+            /* keys and values in the mode's rows */
+            uint64_t per = h > 0 ? (uint64_t)h * kv_pos(kv_mode, len) : 0;
             if (pat && pat[i] && ring)
                 ring_bytes += per * ring;
             else
@@ -644,6 +671,8 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
         .experts = experts,
         .experts_t = {0, experts_t[1], experts_t[2], experts_t[3]},
         .kv_token = kv_token,
+        .kv_len = kv_len,
+        .len_swa = len_swa,
         .ring_bytes = ring_bytes,
         .ring = ring,
         .attn_part = attn_part,
@@ -723,7 +752,32 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
     /* a vision encoder beside it whose pictures attend both ways: the
        prefill block holds a picture whole */
     uint32_t pic_block = janas_api_picture_block(path);
-    mem_need(&j, p.n_ctx, p.mtp_path != NULL, pic_block, &e);
+    /* what is left to other programs: the caller's say, or a fifth of the
+       memory and at least 2 GiB */
+    uint64_t reserve = p.reserve_bytes;
+    if (reserve == 0) {
+        reserve = janas_mem_total() / 5;
+        if (reserve < ((uint64_t)2 << 30))
+            reserve = (uint64_t)2 << 30;
+    }
+    /* the KV cache's numbers: the caller's or JANAS_KV's, else the
+       family's (kv_plain) - and where the memory would not hold every
+       expert beside an eight-bit cache, values at four bits (K8V4): what
+       it saves goes to the experts, which the disk would serve otherwise */
+    int kv_mode = kv_plain(arch, sizeof(arch), p.kv_mode);
+    mem_need(&j, p.n_ctx, p.mtp_path != NULL, pic_block, kv_mode, &e);
+    if (rc == 0 && kv_mode == JANAS_KV_8 && p.cache_bytes == 0 &&
+        janas_kv_mode_parse(getenv("JANAS_KV")) < 0 &&
+        p.kv_mode == JANAS_KV_AUTO &&
+        janas_kv_mode_fits(JANAS_KV_K8V4, e.kv_len) &&
+        (!e.len_swa || janas_kv_mode_fits(JANAS_KV_K8V4, e.len_swa)) &&
+        janas_mem_available() < mem_fixed(&e, &p) + reserve + e.experts) {
+        kv_mode = JANAS_KV_K8V4;
+        mem_need(&j, p.n_ctx, p.mtp_path != NULL, pic_block, kv_mode, &e);
+        fprintf(stderr, "janas: KV cache k8v4 (values at four bits): the "
+                        "memory does not hold every expert beside an "
+                        "eight-bit cache\n");
+    }
     janas_jns_close(&j);
     if (rc != 0) {
         janas_api_template_close(llm);
@@ -735,14 +789,6 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
     /* the expert cache takes the free memory, less what the rest needs and
        a fifth of the machine's memory left free: the computer stays usable
        for other programs (a tighter margin pushed the desktop into swap) */
-    /* what is left to other programs: the caller's say, or a fifth of the
-       memory and at least 2 GiB */
-    uint64_t reserve = p.reserve_bytes;
-    if (reserve == 0) {
-        reserve = janas_mem_total() / 5;
-        if (reserve < ((uint64_t)2 << 30))
-            reserve = (uint64_t)2 << 30;
-    }
     uint64_t cache = p.cache_bytes;
     int no_npu = 0;
     if (cache == 0) {
@@ -876,6 +922,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         .ple_ram = table_ram,
         .min_block = pic_block,
         .no_mtp = p.no_mtp,
+        .kv_mode = kv_mode,
         .iq_fast = iq_fast};
     llm->path = strdup(path);
     llm->m = janas_llm_model_load(path, &mo, err, sizeof(err));
@@ -895,6 +942,8 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         dmo.iq_fast = 0;
         dmo.warm = 0;
         dmo.use_gpu = 0;
+        /* the caller's mode, or the draft family's own */
+        dmo.kv_mode = p.kv_mode;
         dmo.shared_compute = janas_llm_model_compute(llm->m);
         llm->draft = janas_llm_model_load(p.draft_path, &dmo, err, sizeof(err));
         if (!llm->draft) {
@@ -1025,7 +1074,10 @@ int32_t janas_llm_estimate(const char *path, const struct janas_llm_params *pp,
     /* a vision encoder beside it whose pictures attend both ways: the
        prefill block holds a picture whole */
     uint32_t pic_block = janas_api_picture_block(path);
-    mem_need(&j, p.n_ctx, p.mtp_path != NULL, pic_block, &e);
+    char arch[32] = "";
+    janas_jns_meta_str(&j, "general.architecture", arch, sizeof(arch));
+    mem_need(&j, p.n_ctx, p.mtp_path != NULL, pic_block,
+             kv_plain(arch, sizeof(arch), p.kv_mode), &e);
     janas_jns_close(&j);
     if (fixed)
         *fixed = mem_fixed(&e, &p);
@@ -1048,6 +1100,21 @@ int32_t janas_llm_memory(const janas_llm *llm, uint64_t *resident,
     if (kv)
         *kv = k;
     return 0;
+}
+
+int32_t janas_llm_kv_mode(const janas_llm *llm)
+{
+    return llm && llm->m ? janas_llm_model_kv_mode(llm->m) : -1;
+}
+
+const char *janas_llm_kv_name(int32_t mode)
+{
+    return janas_kv_mode_name(mode);
+}
+
+int32_t janas_llm_kv_parse(const char *name)
+{
+    return janas_kv_mode_parse(name);
 }
 
 void janas_llm_close(janas_llm *llm)
@@ -1254,14 +1321,17 @@ int32_t janas_llm_describe(const janas_llm *llm, char *buf, int32_t cap,
                  janas_llm_model_attn_scores_auto(llm->m) ? " (long context)"
                                                           : "");
     snprintf(w->desc, sizeof(w->desc),
-             "%s (%s), context %u tokens, expert cache %.1f GiB, up to %d "
-             "compute threads, %s kernels%s, drafts %s%s%s%s",
+             "%s (%s), context %u tokens (KV cache %s), expert cache %.1f "
+             "GiB, up to %d compute threads, %s kernels%s, drafts %s%s%s%s",
              llm->name[0] ? llm->name : "model", llm->arch, llm->n_ctx,
+             janas_kv_mode_name(janas_llm_model_kv_mode(llm->m)),
              (double)llm->cache_bytes / (1 << 30), llm->n_compute,
              janas_q4k_kernel_name(), gpu,
-             llm->draft     ? "from a second model"
-             : llm->has_mtp ? "from the MTP block"
-                            : "from the conversation",
+             llm->draft ? "from a second model"
+             : llm->has_mtp
+                 ? (janas_llm_model_is_eagle(llm->m) ? "from the EAGLE-3 head"
+                                                     : "from the MTP block")
+                 : "from the conversation",
              llm->bits, attn, llm->warm);
     return janas_api_copy_out(llm->desc, strlen(llm->desc), buf, cap, len);
 }

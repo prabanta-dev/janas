@@ -178,8 +178,34 @@ yyjson_mut_val *out_calls(yyjson_mut_doc *d, const struct srv_choice *c,
 
 /* The choices to return: all of them, or the best n_keep of each prompt's
    best_of by their mean log-probability. Into order[]; how many. */
+/* janas_check's verdict on a reply */
+static void check_out(yyjson_mut_doc *d, yyjson_mut_val *c,
+                      const struct srv_choice *ch)
+{
+    static const char *const state[] = {"not_run", "running", "passed",
+                                        "failed", "stopped"};
+    yyjson_mut_val *o = yyjson_mut_obj_add_obj(d, c, "janas_check");
+    int s = ch->check >= 0 && ch->check <= SRV_CHECK_STOPPED ? ch->check : 0;
+    yyjson_mut_obj_add_str(d, o, "status", state[s]);
+    if (ch->check_detail)
+        yyjson_mut_obj_add_strcpy(d, o, "detail", ch->check_detail);
+}
+
+/* janas_check: the replies that passed first, in their order */
+static int passed_first(const struct srv_job *j, int *order, int count)
+{
+    int w = 0;
+    for (int pass = 1; pass >= 0; pass--)
+        for (int i = 0; i < count; i++)
+            if ((j->ch[i].check == SRV_CHECK_PASSED) == pass)
+                order[w++] = i;
+    return w;
+}
+
 static int pick(const struct srv_job *j, int *order)
 {
+    if (j->check_json && j->n_keep >= j->n_choices)
+        return passed_first(j, order, j->n_choices);
     int groups = j->kind == JOB_TEXT && j->n_prompts > 0 ? j->n_prompts : 1;
     int per = j->n_choices / groups, keep = j->n_keep / groups, w = 0;
     if (keep >= per) { /* no best_of: all of them, in their order */
@@ -280,6 +306,8 @@ char *out_whole(struct out *o, size_t *n)
         else
             text_choice(d, c, o, ch, &j->prompts[order[i] / per]);
         yyjson_mut_obj_add_str(d, c, "finish_reason", out_finish(ch));
+        if (j->check_json)
+            check_out(d, c, ch);
     }
     out_usage(d, root, j);
     if (o->store && o->metadata) {

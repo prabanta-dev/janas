@@ -70,6 +70,9 @@ struct out_tensor {
 
 static struct out_tensor outs[64];
 static int n_outs;
+/* the slots of the file: the main model's experts, or (set) this many - an
+   EAGLE-3 head's dense feed-forward the one slot (hf2jns_eagle3) */
+static uint32_t mtp_n_slots;
 
 /* ---- a GGUF holding the block as its last one ---- */
 
@@ -148,9 +151,9 @@ static void mtp_split_fused(struct out_tensor *o, const char *arch,
 /* The block's tensors into outs (the experts' apart), the slot's shape into
    ly, from the n parts of a GGUF (path[0] the first); the main model's
    architecture, experts and width must be the GGUF's. */
-static void mtp_gguf_collect(const struct janas_jns *main_j,
-                             const char *const *path, int n,
-                             struct janas_jns_layer *ly)
+__attribute__((unused)) static void
+mtp_gguf_collect(const struct janas_jns *main_j, const char *const *path, int n,
+                 struct janas_jns_layer *ly)
 {
     char err[256], key[128], name[128];
     if (n < 1 || n > MTP_MAX_PARTS)
@@ -260,15 +263,15 @@ static void mtp_gguf_collect(const struct janas_jns *main_j,
 }
 
 /* expert e's slot from the GGUF's three tensors */
-static void mtp_gguf_slot(const struct janas_jns_layer *ly, uint32_t e,
-                          uint8_t *slot)
+__attribute__((unused)) static void
+mtp_gguf_slot(const struct janas_jns_layer *ly, uint32_t e, uint8_t *slot)
 {
     for (int p = 0; p < 3; p++)
         mtp_read(mtp_exp_part[p], mtp_exp[p]->offset + e * ly->m[p].bytes,
                  slot + ly->m[p].offset, ly->m[p].bytes, "an expert");
 }
 
-static void mtp_gguf_close(void)
+__attribute__((unused)) static void mtp_gguf_close(void)
 {
     for (int i = 0; i < mtp_n_parts; i++) {
         close(mtp_parts[i].fd);
@@ -286,7 +289,8 @@ mtp_write(const struct janas_jns *main_j, const struct janas_jns_layer *ly,
           void (*slot_of)(const struct janas_jns_layer *, uint32_t, uint8_t *),
           const char *out_path)
 {
-    const uint32_t n_exp = (uint32_t)main_j->h.n_expert;
+    const uint32_t n_exp =
+        mtp_n_slots ? mtp_n_slots : (uint32_t)main_j->h.n_expert;
     /* layout, as tools/gguf2jns.c */
     uint64_t A = JANAS_JNS_ALIGN, layer_table = A;
     uint64_t expert_table = layer_table + sizeof(struct janas_jns_layer);
@@ -367,7 +371,7 @@ mtp_write(const struct janas_jns *main_j, const struct janas_jns_layer *ly,
     memcpy(h.arch, main_j->h.arch, sizeof(h.arch));
     h.n_layer = 1;
     h.n_expert = n_exp;
-    h.n_expert_used = main_j->h.n_expert_used;
+    h.n_expert_used = mtp_n_slots ? 1 : main_j->h.n_expert_used;
     h.d_model = main_j->h.d_model;
     h.layer_table_offset = layer_table;
     h.expert_table_offset = expert_table;

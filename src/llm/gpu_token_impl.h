@@ -11,6 +11,7 @@
 
 #include "gpu_impl.h"
 #include "gpu_token.h"
+#include "kv_format.h"
 
 #if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
 
@@ -204,12 +205,18 @@ _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
    (gpu_token_rec.c) */
 int janas_gt_q16_on(uint32_t hd);
 /* attn_decode.comp's constant 2: its G query heads, 256 with q at
-   sixteen bits, 512 with the cache's numbers at sixteen bits - fixed when
-   the pipeline is made, so the eight-bit way has neither's code nor its
-   shared memory */
-static inline uint32_t janas_gt_att_kind(uint32_t g, uint32_t hd, int kv16)
+   sixteen bits, 512 with the cache's numbers at sixteen bits (1024 more
+   for half floats, 2048 for bfloat16), 4096 with values of four bits
+   (kv_format.h Q4R) - fixed when the pipeline is made, so the eight-bit
+   way has none of their code nor their shared memory */
+static inline uint32_t janas_gt_att_kind(uint32_t g, uint32_t hd, int kt,
+                                         int vt)
 {
-    return g | (!kv16 && janas_gt_q16_on(hd) ? 256u : 0u) | (kv16 ? 512u : 0u);
+    int wide = janas_kv_wide(kt);
+    return g | (!wide && janas_gt_q16_on(hd) ? 256u : 0u) | (wide ? 512u : 0u) |
+           (kt == JANAS_KVT_F16 ? 1024u : 0u) |
+           (kt == JANAS_KVT_BF16 ? 2048u : 0u) |
+           (vt == JANAS_KVT_Q4R ? 4096u : 0u);
 }
 static inline uint32_t janas_gt_att_g(uint32_t gt, uint32_t hd)
 {

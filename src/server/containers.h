@@ -41,6 +41,9 @@ int srv_container_for(struct srv *s, yyjson_val *spec, char *id, size_t cap,
 int srv_container_run(struct srv *s, const char *id, const char *code,
                       struct srv_cell *out);
 
+/* A container and its files gone, as DELETE /containers/{id} does. */
+void srv_container_remove(const char *cid);
+
 /* A file of the Files API copied into a running container: 0, or -1 with
    the reason. */
 int srv_container_add_file(struct srv *s, const char *cid, const char *fid,

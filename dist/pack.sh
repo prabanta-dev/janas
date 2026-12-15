@@ -38,7 +38,7 @@ rm -rf "$PACKAGE" "$DIAG"
 P="$PACKAGE/janas"
 mkdir -p "$P/services" "$P/lib" "$P/include/janas" "$P/docs"
 progs=(janas-chat janas-server janas-get janas-setup janas-bench janas-mcp brebus
-    gguf2jns jns_planes hf2jns_mtp hf2jns_ds4 hf2jns_vision hf2jns_whisper
+    gguf2jns jns_planes hf2jns_mtp hf2jns_eagle3 hf2jns_ds4 hf2jns_vision hf2jns_whisper
     silero2jns wespeaker2jns jns_check vkcheck gpu_check
     janas-perf bench_run bench_report)
 # Brebus served to the users of the system: its setuid helper and its PAM

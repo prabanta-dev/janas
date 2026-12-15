@@ -280,3 +280,51 @@ int32_t janas_llm_chat_kept(const janas_llm_chat *c, int32_t *n,
         *bytes = c->kept_bytes;
     return JANAS_LLM_OK;
 }
+
+int32_t janas_llm_chat_hold_input(janas_llm_chat *c)
+{
+    if (!c || !c->replying || c->stats.stage != JANAS_LLM_STAGE_INPUT)
+        return janas_api_fail(JANAS_LLM_EINVAL, "no prompt being read");
+    c->hold_input = 1;
+    return JANAS_LLM_OK;
+}
+
+/*
+ * What src has computed, into dst's sequence: the copy the conversations
+ * kept are made of (janas_llm_session_save), put in place at once. On a
+ * model with a recurrent state the prompt src kept when it read it is
+ * taken where src has gone past it: from there dst can still read the
+ * prompt's last token.
+ */
+int32_t janas_llm_chat_copy(janas_llm_chat *dst, janas_llm_chat *src)
+{
+    if (!dst || !src || dst == src || dst->llm != src->llm)
+        return janas_api_fail(JANAS_LLM_EINVAL, "two chats of one model");
+    const int32_t *h;
+    uint32_t hn = janas_llm_session_tokens(src->s, &h);
+    uint32_t src_kv = janas_llm_session_computed(src->s);
+    const struct janas_llm_saved *use = NULL;
+    uint32_t use_kv = 0;
+    if (janas_llm_model_recurrent(src->llm->m))
+        for (int32_t i = 0; i < src->n_kept; i++) {
+            const int32_t *t;
+            uint32_t n_kv,
+                n = janas_llm_saved_tokens(src->kept[i].sv, &t, &n_kv);
+            if (n <= hn && n_kv > use_kv && n_kv < src_kv &&
+                memcmp(t, h, n * sizeof(*t)) == 0) {
+                use = src->kept[i].sv;
+                use_kv = n_kv;
+            }
+        }
+    struct janas_llm_saved *sv = NULL;
+    if (!use) {
+        sv = janas_llm_session_save(src->s);
+        if (!sv)
+            return janas_api_fail(JANAS_LLM_EFAIL, "nothing computed to copy");
+        use = sv;
+    }
+    int r = janas_llm_session_restore(dst->s, use);
+    janas_llm_saved_free(sv);
+    return r == 0 ? JANAS_LLM_OK
+                  : janas_api_fail(JANAS_LLM_EFAIL, "the copy did not fit");
+}

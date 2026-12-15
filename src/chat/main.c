@@ -384,6 +384,12 @@ static void usage(void)
         "                   to sixteen bits with an exact integer sum,\n"
         "                   twice as fast for an error of 3e-5\n"
         "                   (default: fast above 16384 tokens of context)\n"
+        "  --kv <auto|8|16|k8v4|fp16|bf16>\n"
+        "                   the numbers of the KV cache: 8 or 16 bits with\n"
+        "                   a scale, k8v4 (values at four bits, 22%% less\n"
+        "                   memory), half floats as llama.cpp, bfloat16 as\n"
+        "                   the model's reference (default: auto, 16 for\n"
+        "                   Gemma 4, k8v4 where memory is short, else 8)\n"
         "  --no-preload     do not fill the expert cache at start with\n"
         "                   the experts used most on this machine\n"
         "  --no-recap       when the context fills, forget the oldest\n"
@@ -1285,6 +1291,7 @@ static const char *const OPTIONS[] = {"--no-spec",
                                       "--reserve",
                                       "--bits",
                                       "--attention",
+                                      "--kv",
                                       "--system",
                                       "--mcp-config",
                                       "--progress",
@@ -1422,6 +1429,8 @@ static int take_options(int n, char **w, struct chat_opts *o, char *why,
     static const char *const ON_OFF[] = {"off", "on"};
     static const char *const MODES[] = {"auto", "eco", "max"};
     static const char *const ATTN[] = {"auto", "exact", "fast"};
+    /* in the order of JANAS_LLM_KV_* */
+    static const char *const KV[] = {"auto", "8", "16", "k8v4", "fp16", "bf16"};
     static const char *const BITS[] = {"2", "4", "6"};
     static const char *const HEAD[] = {"4", "6"};
     static const char *const PROFILES[] = {"quality", "fast"};
@@ -1586,6 +1595,10 @@ static int take_options(int n, char **w, struct chat_opts *o, char *why,
             o->mp->attn_scores = k == 1   ? JANAS_LLM_ATTN_EXACT
                                  : k == 2 ? JANAS_LLM_ATTN_FAST
                                           : JANAS_LLM_ATTN_AUTO;
+        } else if (strcmp(a, "--kv") == 0) {
+            if ((k = opt_choice(a, v, KV, 6, why, why_len)) < 0)
+                return -1;
+            o->mp->kv_mode = k;
         } else if (strcmp(a, "--system") == 0)
             *o->system_arg = v;
         else if (strcmp(a, "--mcp-config") == 0)
@@ -1923,6 +1936,8 @@ static void conf_write(const char *path, const struct chat_opts *o)
         fprintf(f, "--attention exact\n");
     else if (m->attn_scores == JANAS_LLM_ATTN_FAST)
         fprintf(f, "--attention fast\n");
+    if (m->kv_mode != JANAS_LLM_KV_AUTO)
+        fprintf(f, "--kv %s\n", janas_llm_kv_name(m->kv_mode));
     fprintf(f, "--mode %s\n",
             m->mode == JANAS_LLM_MODE_ECO   ? "eco"
             : m->mode == JANAS_LLM_MODE_MAX ? "max"
@@ -3004,10 +3019,12 @@ int main(int argc, char **argv)
                         was.expert_bits != mp.expert_bits ||
                         was.head_bits != mp.head_bits ||
                         was.attn_scores != mp.attn_scores ||
+                        was.kv_mode != mp.kv_mode ||
                         was.mtp_path != mp.mtp_path)
                         term_printf(&term,
-                                    "context, cache, bits, attention and the "
-                                    "MTP block are read at the next start\n");
+                                    "context, cache, bits, attention, the KV "
+                                    "cache and the MTP block are read at the "
+                                    "next start\n");
                 }
             } else if (strcmp(msg, "/gpu") == 0) {
                 int want = on_off(arg, gpu);

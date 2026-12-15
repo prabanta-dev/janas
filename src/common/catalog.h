@@ -19,9 +19,12 @@ enum janas_model_extra {
     JANAS_EXTRA_GGUF,   /* a GGUF of its own (Gemma 4's assistant), gguf2jns */
     JANAS_EXTRA_HF2JNS, /* the block of the original checkpoint, hf2jns_mtp
                            hf: */
-    JANAS_EXTRA_BLOCK   /* a GGUF of the block alone (unsloth's of
+    JANAS_EXTRA_BLOCK,  /* a GGUF of the block alone (unsloth's of
                            Qwen3.8-Flash-Next), perhaps from another
                            repository, copied by hf2jns_mtp */
+    JANAS_EXTRA_EAGLE3  /* an EAGLE-3 head: extra_repo's config.json
+                           (extra_cfg_sha) and safetensors (extra_src),
+                           converted by hf2jns_eagle3 */
 };
 
 struct janas_model_entry {
@@ -48,6 +51,7 @@ struct janas_model_entry {
     const char *extra_src_sha; /* of that GGUF (JANAS_EXTRA_GGUF, _BLOCK) */
     const char *extra_out;
     const char *extra_sha;
+    const char *extra_cfg_sha; /* JANAS_EXTRA_EAGLE3: of its config.json */
     int ram_gb;        /* the smallest machine it is meant for */
     int panels;        /* 1: converted with gguf2jns --panels (PTQ1_0's
                           products as PTQ1_P) */

@@ -1043,6 +1043,14 @@
     "Janas catalog": "Catálogo Janas",
     "Description": "Descrição",
     "Recommended RAM": "RAM recomendada",
-    "Suited to this computer": "Adequado para este computador"
+    "Suited to this computer": "Adequado para este computador",
+    "How exactly it keeps the chat in mind": "Com que precisão ele guarda a conversa na memória",
+    "chosen by Janas: 8 bits, the values at 4 where memory is short, 16 for Gemma 4": "escolhido pelo Janas: 8 bits, os valores a 4 quando falta memória, 16 para o Gemma 4",
+    "8 bits": "8 bits",
+    "16 bits: the most exact, twice the memory": "16 bits: o mais exato, o dobro de memória",
+    "keys at 8 bits, values at 4: less memory": "chaves a 8 bits, valores a 4: menos memória",
+    "half floats (fp16), as llama.cpp keeps them": "meio ponto flutuante (fp16), como o llama.cpp guarda",
+    "bfloat16 (bf16), as the model's makers keep them": "bfloat16 (bf16), como os criadores do modelo guardam",
+    "What it has read of the chat is kept as numbers (the KV cache): fewer bits leave more memory to the model and to longer chats, more bits keep them closer to the model's own arithmetic.": "O que ele leu da conversa é guardado como números (o cache KV): menos bits deixam mais memória para o modelo e para conversas mais longas, mais bits os mantêm mais perto da aritmética do próprio modelo."
   }
 }

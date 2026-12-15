@@ -32,6 +32,7 @@
 #include "common/aligned.h"
 #include "common/pool.h"
 #include "jmath.h"
+#include "kv_format.h"
 #include "vmath.h"
 
 #include "model_impl.h"
@@ -122,12 +123,7 @@ int janas_m_qsa_load(struct janas_llm_model *m, char *err, size_t err_len)
        them, the pooled keys of every block, a block's queries and keys */
     size_t B = m->blk, ctx = m->n_ctx, nbk = (ctx + ratio - 1) / ratio;
     /* on whole pages: the GPU's whole token imports them (model_gpu.c) */
-    m->ix_raw = janas_aligned_alloc(
-        4096, ((size_t)m->n_attn * ctx * dim * sizeof(uint16_t) + 4095) &
-                  ~(size_t)4095);
-    m->ix_pool = janas_aligned_alloc(
-        4096,
-        ((size_t)m->n_attn * nbk * dim * sizeof(float) + 4095) & ~(size_t)4095);
+    int own = janas_m_qsa_seq_alloc(m, &m->seq0);
     /* the bf16 products' (janas_gpu_dense_mm: a prompt's blocks) */
     m->ix_qs = janas_m_out_alloc(m, B * heads * dim * sizeof(float));
     m->ix_kb = janas_m_out_alloc(m, B * dim * sizeof(float));
@@ -140,19 +136,42 @@ int janas_m_qsa_load(struct janas_llm_model *m, char *err, size_t err_len)
     m->ix_sum = malloc(m->n_head * sizeof(double));
     m->ix_part = malloc((top + ratio + QSA_SPAN_LOAD - 1) / QSA_SPAN_LOAD *
                         m->n_head * m->head_dim * sizeof(float));
-    if (!m->ix_raw || !m->ix_pool || !m->ix_qs || !m->ix_kb || !m->ix_xb ||
-        !m->ix_score || !m->ix_sel || !m->ix_pos || !m->ix_sc || !m->ix_sum ||
-        !m->ix_part) {
+    if (own != 0 || !m->ix_qs || !m->ix_kb || !m->ix_xb || !m->ix_score ||
+        !m->ix_sel || !m->ix_pos || !m->ix_sc || !m->ix_sum || !m->ix_part) {
         snprintf(err, err_len, "out of memory for the sparse attention");
         return -1;
     }
     return 0;
 }
 
+int janas_m_qsa_seq_alloc(struct janas_llm_model *m, struct janas_seq *s)
+{
+    if (!m->ix_heads)
+        return 0;
+    size_t ctx = m->n_ctx, d = m->ix_dim,
+           nbk = (ctx + m->ix_ratio - 1) / m->ix_ratio;
+    /* on whole pages: the GPU's whole token imports the model's own
+       (model_gpu.c) */
+    s->ix_raw = janas_aligned_alloc(
+        4096, ((size_t)m->n_attn * ctx * d * sizeof(uint16_t) + 4095) &
+                  ~(size_t)4095);
+    s->ix_pool = janas_aligned_alloc(
+        4096,
+        ((size_t)m->n_attn * nbk * d * sizeof(float) + 4095) & ~(size_t)4095);
+    return s->ix_raw && s->ix_pool ? 0 : -1;
+}
+
+void janas_m_qsa_seq_free(struct janas_seq *s)
+{
+    janas_aligned_free(s->ix_raw);
+    janas_aligned_free(s->ix_pool);
+    s->ix_raw = NULL;
+    s->ix_pool = NULL;
+}
+
 void janas_m_qsa_free(struct janas_llm_model *m)
 {
-    janas_aligned_free(m->ix_raw);
-    janas_aligned_free(m->ix_pool);
+    janas_m_qsa_seq_free(&m->seq0);
     janas_aligned_free(m->ix_qs);
     janas_aligned_free(m->ix_kb);
     janas_aligned_free(m->ix_xb);
@@ -199,14 +218,14 @@ void janas_m_qsa_rope(const struct janas_llm_model *m, float *out,
 
 /* block b of slot sl pooled: the mean of its raw keys, normalized, turned
    for its first position */
-static void pool_block(struct janas_llm_model *m, const struct layer *ly,
-                       uint32_t b)
+static void pool_block(struct janas_llm_model *m, struct janas_seq *sq,
+                       const struct layer *ly, uint32_t b)
 {
     uint32_t d = m->ix_dim, r = m->ix_ratio;
     size_t nbk = (m->n_ctx + r - 1) / r;
     const uint16_t *raw =
-        m->ix_raw + ((size_t)ly->slot * m->n_ctx + (size_t)b * r) * d;
-    float *out = m->ix_pool + ((size_t)ly->slot * nbk + b) * d;
+        sq->ix_raw + ((size_t)ly->slot * m->n_ctx + (size_t)b * r) * d;
+    float *out = sq->ix_pool + ((size_t)ly->slot * nbk + b) * d;
     for (uint32_t i = 0; i < d; i++) {
         float s = 0.0f;
         for (uint32_t k = 0; k < r; k++)
@@ -222,7 +241,7 @@ void janas_m_qsa_restore(struct janas_llm_model *m, uint32_t n)
     for (uint32_t l = 0; m->ix_heads && l < m->n_layer; l++)
         if (m->layers[l].ix_q)
             for (uint32_t b = 0; (b + 1) * m->ix_ratio <= n; b++)
-                pool_block(m, &m->layers[l], b);
+                pool_block(m, m->cur, &m->layers[l], b);
 }
 
 /* The context moved along: the raw keys after keep + drop come down drop
@@ -238,11 +257,11 @@ void janas_m_qsa_shift(struct janas_llm_model *m, uint32_t keep, uint32_t drop,
         const struct layer *ly = &m->layers[l];
         if (!ly->ix_q)
             continue;
-        uint16_t *raw = m->ix_raw + (size_t)ly->slot * m->n_ctx * d;
+        uint16_t *raw = m->cur->ix_raw + (size_t)ly->slot * m->n_ctx * d;
         memmove(raw + (size_t)keep * d, raw + (size_t)(keep + drop) * d,
                 (size_t)(n - keep) * d * sizeof(uint16_t));
         for (uint32_t b = keep / r; (b + 1) * r <= n; b++)
-            pool_block(m, ly, b);
+            pool_block(m, m->cur, ly, b);
     }
 }
 
@@ -345,6 +364,7 @@ struct qsa_query {
     float *sc;   /* n_head x n_pos: the scores, then the weights */
     float *part; /* the pieces' rows (q_worker, q_run) */
     double *sum; /* each head's sum of weights */
+    const struct janas_seq *sq; /* the sequence whose keys and values */
 };
 
 #if defined(__x86_64__)
@@ -393,16 +413,26 @@ QSA_AVX2 static void muladd_avx2(float *o, float w, const float *x, uint32_t n)
 #endif
 
 /* numbers e0 .. e0 + n of position p's keys (v 0) or values (v 1) of group
-   g, as floats */
+   g, as floats (without the row's scale; four-bit values left turned, their
+   sum turned back in qsa_unturn) */
 static void kv_row(const struct qsa_query *t, int v, uint32_t g, uint32_t p,
                    uint32_t e0, uint32_t n, float *d)
 {
     const struct janas_llm_model *m = t->m;
     const struct layer *ly = t->ly;
-    size_t at = ((size_t)g * m->kv_cap[ly->slot] + p) * ly->hd + e0;
-    const int8_t *base =
-        (v ? m->cur->vcache : m->cur->kcache) + m->kv_off[ly->slot];
-    if (m->kv16) {
+    int type = v ? m->vt : m->kt;
+    size_t r = (size_t)g * m->kv_cap[ly->slot] + p;
+    const int8_t *base = v ? t->sq->vcache + m->vv_off[ly->slot]
+                           : t->sq->kcache + m->kv_off[ly->slot];
+    if (type != JANAS_KVT_I8 && type != JANAS_KVT_I16) {
+        float row[512];
+        janas_kv_get_raw(type, base + r * janas_kv_row_bytes(type, ly->hd),
+                         1.0f, ly->hd, row);
+        memcpy(d, row + e0, n * sizeof(float));
+        return;
+    }
+    size_t at = r * ly->hd + e0;
+    if (type == JANAS_KVT_I16) {
         const int16_t *s = (const int16_t *)(const void *)base + at;
 #if defined(__x86_64__)
         if (qsa_avx2()) {
@@ -446,7 +476,7 @@ static void q_scores(struct qsa_query *t, uint32_t g, uint32_t i0, uint32_t i1,
     uint32_t hd = ly->hd, rep = m->n_head / ly->n_kv;
     float scale = 1.0f / sqrtf((float)hd);
     const float *ks =
-        m->cur->kscale + m->ks_off[ly->slot] + (size_t)g * m->kv_cap[ly->slot];
+        t->sq->kscale + m->ks_off[ly->slot] + (size_t)g * m->kv_cap[ly->slot];
     for (uint32_t i = i0; i < i1; i++) {
         uint32_t p = t->pos[i];
         kv_row(t, 0, g, p, 0, hd, kf);
@@ -481,7 +511,7 @@ static void q_softmax(struct qsa_query *t, uint32_t h)
        (|v| < 2^15): left out, with its slow products */
     const struct layer *ly = t->ly;
     const float *vs =
-        t->m->cur->vscale + t->m->ks_off[ly->slot] +
+        t->sq->vscale + t->m->ks_off[ly->slot] +
         (size_t)(h / (t->m->n_head / ly->n_kv)) * t->m->kv_cap[ly->slot];
     for (uint32_t i = 0; i < t->n_pos; i++) {
         float w = (float)(sc[i] / sum) * vs[t->pos[i]];
@@ -525,6 +555,8 @@ static void q_merge(struct qsa_query *t, uint32_t h, uint32_t nch,
     for (uint32_t c = 0; c < nch; c++, pc += stride)
         for (uint32_t e = 0; e < hd; e++)
             out[e] += pc[e];
+    if (t->m->vt == JANAS_KVT_Q4R) /* four-bit values: turned back */
+        janas_kv_unturn(out, hd);
 }
 
 #define QSA_SPAN 128 /* positions of a piece */
@@ -581,6 +613,9 @@ static void q_run(struct qsa_query *t)
             for (size_t e = 0; e < (size_t)rep * hd; e++)
                 out[e] += t->part[e];
         }
+    if (t->m->vt == JANAS_KVT_Q4R) /* four-bit values: turned back */
+        for (uint32_t h = 0; h < t->m->n_head; h++)
+            janas_kv_unturn(t->out + (size_t)h * hd, hd);
 }
 
 /*
@@ -604,7 +639,7 @@ static void q_run(struct qsa_query *t)
  */
 static int qsa_k16(const struct janas_llm_model *m)
 {
-    return !m->kv16 && janas_attn_k16();
+    return m->kt == JANAS_KVT_I8 && m->vt == JANAS_KVT_I8 && janas_attn_k16();
 }
 
 static int qsa_int16_at(const struct janas_llm_model *m, uint32_t pos)
@@ -641,8 +676,8 @@ static void q_run16(struct qsa_query *t, int16_t *qi, float *qs, float *wb)
         janas_attn_q16(t->q + (size_t)h * hd, hd, qi + (size_t)h * hd, &qs[h]);
     for (uint32_t g = 0; g < nkv; g++) {
         size_t row = (size_t)g * m->kv_cap[ly->slot];
-        const int8_t *K = m->cur->kcache + m->kv_off[ly->slot] + row * hd;
-        const float *ks = m->cur->kscale + m->ks_off[ly->slot] + row;
+        const int8_t *K = t->sq->kcache + m->kv_off[ly->slot] + row * hd;
+        const float *ks = t->sq->kscale + m->ks_off[ly->slot] + row;
         for (uint32_t i = 0, j; i < np; i = j) {
             j = run_end(t, i, np);
             uint32_t p0 = t->pos[i];
@@ -668,7 +703,7 @@ static void q_run16(struct qsa_query *t, int16_t *qi, float *qs, float *wb)
         q_softmax(t, h);
     memset(t->out, 0, (size_t)nh * hd * sizeof(float));
     for (uint32_t g = 0; g < nkv; g++) {
-        const int8_t *V = m->cur->vcache + m->kv_off[ly->slot] +
+        const int8_t *V = t->sq->vcache + m->vv_off[ly->slot] +
                           (size_t)g * m->kv_cap[ly->slot] * hd;
         for (uint32_t i = 0, j; i < np; i = j) {
             j = run_end(t, i, JANAS_ATTN_K16_ROWS);
@@ -721,7 +756,8 @@ struct q_block {
     struct janas_llm_model *m;
     const struct layer *ly;
     const float *pool;
-    uint32_t n, pos0;
+    const struct janas_seq *sq;
+    uint32_t r0, n, pos0; /* rows r0 .. r0 + n - 1, positions pos0 on */
 };
 
 static void q_block_worker(void *arg, int tid, int n_threads)
@@ -733,8 +769,8 @@ static void q_block_worker(void *arg, int tid, int n_threads)
     struct janas_qsa_scr *s = &m->ix_scr[tid];
     uint32_t r = m->ix_ratio, keep = m->ix_top / r, nh = m->ix_heads,
              d = m->ix_dim, qd = m->n_head * a->ly->hd;
-    for (uint32_t j = (uint32_t)tid; j < a->n; j += (uint32_t)n_threads) {
-        uint32_t p = a->pos0 + j, blocks = (p + 1) / r;
+    for (uint32_t i = (uint32_t)tid; i < a->n; i += (uint32_t)n_threads) {
+        uint32_t j = a->r0 + i, p = a->pos0 + i, blocks = (p + 1) / r;
         if (blocks <= keep)
             continue; /* every position: the dense attention stands */
         const float *q = m->ix_qs + (size_t)j * nh * d;
@@ -746,7 +782,8 @@ static void q_block_worker(void *arg, int tid, int n_threads)
                               .pos = s->pos,
                               .sc = s->sc,
                               .part = s->part,
-                              .sum = s->sum};
+                              .sum = s->sum,
+                              .sq = a->sq};
         t.n_pos = q_positions(m, p, s->score, s->tmp, s->pos);
         if (s->qi && qsa_int16_at(m, p))
             q_run16(&t, s->qi, s->qs, s->wb);
@@ -818,44 +855,39 @@ void janas_m_qsa_keys(struct janas_llm_model *m, const struct layer *ly,
         return;
     uint32_t dm = m->d_model, d = m->ix_dim, r = m->ix_ratio;
     janas_m_bf16_product(m, data(m, ly->ix_k), xb, m->ix_kb, d, dm, n, 1.0f);
-    uint16_t *raw = m->ix_raw + (size_t)ly->slot * m->n_ctx * d;
+    uint16_t *raw = m->cur->ix_raw + (size_t)ly->slot * m->n_ctx * d;
     for (uint32_t j = 0; j < n; j++)
         for (uint32_t i = 0; i < d; i++)
             raw[(size_t)(pos0 + j) * d + i] =
                 janas_fp32_to_fp16(m->ix_kb[(size_t)j * d + i]);
     for (uint32_t b = pos0 / r; (b + 1) * r <= pos0 + n; b++)
-        pool_block(m, ly, b);
+        pool_block(m, m->cur, ly, b);
 }
 
-void janas_m_qsa(struct janas_llm_model *m, const struct layer *ly, uint32_t n,
-                 uint32_t pos0)
+/* the sparse attention of a piece: rows r0 .. r0 + n - 1 of the block,
+   positions pos0 on, of sequence sq; its keys and queries made already */
+static void qsa_piece(struct janas_llm_model *m, const struct layer *ly,
+                      struct janas_seq *sq, uint32_t r0, uint32_t n,
+                      uint32_t pos0)
 {
-    if (!m->ix_heads || !ly->ix_q)
-        return;
-    uint32_t dm = m->d_model, d = m->ix_dim, r = m->ix_ratio, nh = m->ix_heads;
+    uint32_t d = m->ix_dim, r = m->ix_ratio, nh = m->ix_heads;
     size_t nbk = (m->n_ctx + r - 1) / r;
-    /* the indexer's keys and queries from the layer's input, at bf16 */
-    for (size_t i = 0; i < (size_t)n * dm; i++)
-        m->ix_xb[i] = janas_m_round_bf16(m->xn[i]);
-    janas_m_bf16_product(m, data(m, ly->ix_k), m->ix_xb, m->ix_kb, d, dm, n,
-                         1.0f);
-    janas_m_bf16_product(m, data(m, ly->ix_q), m->ix_xb, m->ix_qs, nh * d, dm,
-                         n, 1.0f);
-    uint16_t *raw = m->ix_raw + (size_t)ly->slot * m->n_ctx * d;
-    for (uint32_t j = 0; j < n; j++) {
-        for (uint32_t i = 0; i < d; i++)
-            raw[(size_t)(pos0 + j) * d + i] =
-                janas_fp32_to_fp16(m->ix_kb[(size_t)j * d + i]);
+    uint16_t *raw = sq->ix_raw + (size_t)ly->slot * m->n_ctx * d;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t j = r0 + i;
+        for (uint32_t k = 0; k < d; k++)
+            raw[(size_t)(pos0 + i) * d + k] =
+                janas_fp32_to_fp16(m->ix_kb[(size_t)j * d + k]);
         for (uint32_t h = 0; h < nh; h++) {
             float *q = m->ix_qs + ((size_t)j * nh + h) * d;
             rms_norm(q, q, f32(m, ly->ix_qn), d, m->eps);
-            rope_at(m, q, pos0 + j);
+            rope_at(m, q, pos0 + i);
         }
     }
     /* the blocks this call completed, or wrote again */
     for (uint32_t b = pos0 / r; (b + 1) * r <= pos0 + n; b++)
-        pool_block(m, ly, b);
-    const float *pool = m->ix_pool + (size_t)ly->slot * nbk * d;
+        pool_block(m, sq, ly, b);
+    const float *pool = sq->ix_pool + (size_t)ly->slot * nbk * d;
     uint32_t keep = m->ix_top / r, qd = m->n_head * ly->hd;
     if (pos0 + n <= (keep + 1) * r - 1)
         return; /* no token past its budget */
@@ -864,13 +896,18 @@ void janas_m_qsa(struct janas_llm_model *m, const struct layer *ly, uint32_t n,
        over the heads only: past its budget a block of Qwen4-35B-A3B
        cost 34 ms a token instead of 16) */
     if (n > 1 && q_scratch(m) == 0) {
-        struct q_block qb = {
-            .m = m, .ly = ly, .pool = pool, .n = n, .pos0 = pos0};
+        struct q_block qb = {.m = m,
+                             .ly = ly,
+                             .pool = pool,
+                             .sq = sq,
+                             .r0 = r0,
+                             .n = n,
+                             .pos0 = pos0};
         janas_pool_run(m->compute, q_block_worker, &qb);
         return;
     }
-    for (uint32_t j = 0; j < n; j++) {
-        uint32_t p = pos0 + j, blocks = (p + 1) / r;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t j = r0 + i, p = pos0 + i, blocks = (p + 1) / r;
         if (blocks <= keep)
             continue; /* every position: the dense attention stands */
         struct score_job sj = {.m = m,
@@ -884,7 +921,8 @@ void janas_m_qsa(struct janas_llm_model *m, const struct layer *ly, uint32_t n,
                               .out = m->att + (size_t)j * qd,
                               .pos = m->ix_pos,
                               .sc = m->ix_sc,
-                              .sum = m->ix_sum};
+                              .sum = m->ix_sum,
+                              .sq = sq};
         t.n_pos = q_positions(m, p, m->ix_score, (float *)(void *)m->ix_sel,
                               m->ix_pos);
         /* on all the threads: the scores and the values by pieces of
@@ -898,4 +936,29 @@ void janas_m_qsa(struct janas_llm_model *m, const struct layer *ly, uint32_t n,
             janas_pool_run(m->compute, q_worker, &qp);
         }
     }
+}
+
+void janas_m_qsa(struct janas_llm_model *m, const struct layer *ly, uint32_t n,
+                 uint32_t pos0)
+{
+    if (!m->ix_heads || !ly->ix_q)
+        return;
+    uint32_t dm = m->d_model, d = m->ix_dim, nh = m->ix_heads;
+    /* the indexer's keys and queries from the layer's input, at bf16, for
+       every row of the pass */
+    for (size_t i = 0; i < (size_t)n * dm; i++)
+        m->ix_xb[i] = janas_m_round_bf16(m->xn[i]);
+    janas_m_bf16_product(m, data(m, ly->ix_k), m->ix_xb, m->ix_kb, d, dm, n,
+                         1.0f);
+    janas_m_bf16_product(m, data(m, ly->ix_q), m->ix_xb, m->ix_qs, nh * d, dm,
+                         n, 1.0f);
+    /* then each piece on its own sequence's keys (janas_llm_model_forward_
+       parts); one on m->cur otherwise */
+    if (janas_m_on_cur(m)) {
+        qsa_piece(m, ly, m->cur, 0, n, pos0);
+        return;
+    }
+    for (uint32_t i = 0; i < m->n_parts; i++)
+        qsa_piece(m, ly, m->parts[i].seq, m->part_row0[i], m->parts[i].n,
+                  m->parts[i].pos0);
 }

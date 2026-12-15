@@ -18,6 +18,7 @@
 
 #include "common/sysinfo.h"
 #include "jmath.h"
+#include "kv_format.h"
 #include "quant.h"
 #include "tuner.h"
 #include "vmath.h"
@@ -44,7 +45,9 @@ struct janas_attn {
     int scores;           /* JANAS_ATTN_FLOAT or JANAS_ATTN_INT16, resolved */
     int scores_auto;      /* 1: the engine chose it */
     float scale;          /* of the scores: 1 / sqrt(head_dim) unless set */
-    int kv16;             /* keys and values of sixteen bits, not eight */
+    int kt, vt;           /* the rows' formats (kv_format.h), keys' and
+                             values': I8 unless set */
+    size_t krow, vrow;    /* and their bytes */
     int ring;             /* position p in row p mod n_ctx (with a window) */
     uint32_t window;      /* a token sees the last window positions; 0: all */
     const uint32_t *last; /* the next call's last position a token sees
@@ -192,29 +195,68 @@ static void att_values_i16_ref(const int32_t *const *wp, const float *wsc,
         }
 }
 
-/* The same over keys and values of sixteen bits. */
-static void att_scores_f32_ref16(const float *const *q, const int16_t *K,
+/* The same over rows of sixteen bits a number: integers (with the row's
+   scale), half floats or bfloat16 (kind, kv_format.h). */
+static inline float wide_at(const uint16_t *r, size_t i, int kind)
+{
+    if (kind == JANAS_KVT_F16)
+        return janas_kv_h2f(r[i]);
+    if (kind == JANAS_KVT_BF16)
+        return janas_kv_bf2f(r[i]);
+    return (float)(int16_t)r[i];
+}
+
+static void att_scores_f32_ref16(const float *const *q, const uint16_t *K,
                                  const float *ks, uint32_t nt, uint32_t hd,
-                                 float scale, float *const *sc, int ns)
+                                 float scale, float *const *sc, int ns,
+                                 int kind)
 {
     for (uint32_t t = 0; t < nt; t++)
         for (int s = 0; s < ns; s++) {
             float sum = 0.0f;
             for (uint32_t i = 0; i < hd; i++)
-                sum += q[s][i] * (float)K[(size_t)t * hd + i];
+                sum += q[s][i] * wide_at(K, (size_t)t * hd + i, kind);
             sc[s][t] = sum * scale * ks[t];
         }
 }
 
-static void att_values_ref16(const float *const *w, const int16_t *V,
+static void att_values_ref16(const float *const *w, const uint16_t *V,
                              uint32_t nt, uint32_t hd, float *const *out,
-                             int ns)
+                             int ns, int kind)
 {
     for (int s = 0; s < ns; s++)
         for (uint32_t i = 0; i < hd; i++) {
             float acc = 0.0f;
             for (uint32_t t = 0; t < nt; t++)
-                acc += w[s][t] * (float)V[(size_t)t * hd + i];
+                acc += w[s][t] * wide_at(V, (size_t)t * hd + i, kind);
+            out[s][i] = acc;
+        }
+}
+
+/*
+ * Values of four bits (Q4R, kv_format.h): each row's groups of 32 at their
+ * half-float scales. The rows are left turned: the sum is turned back once,
+ * when the partials are merged (merge_one).
+ */
+static inline float q4_at(const uint8_t *r, uint32_t hd, uint32_t i)
+{
+    uint32_t g = i / JANAS_KV_Q4_GROUP, k = i % JANAS_KV_Q4_GROUP;
+    uint16_t h;
+    memcpy(&h, r + hd / 2 + 2 * g, 2);
+    uint8_t b = r[g * (JANAS_KV_Q4_GROUP / 2) + k % (JANAS_KV_Q4_GROUP / 2)];
+    int q = k < JANAS_KV_Q4_GROUP / 2 ? b & 15 : b >> 4;
+    return (float)(q - 8) * janas_kv_h2f(h);
+}
+
+static void att_values_ref_q4(const float *const *w, const uint8_t *V,
+                              size_t vrow, uint32_t nt, uint32_t hd,
+                              float *const *out, int ns)
+{
+    for (int s = 0; s < ns; s++)
+        for (uint32_t i = 0; i < hd; i++) {
+            float acc = 0.0f;
+            for (uint32_t t = 0; t < nt; t++)
+                acc += w[s][t] * q4_at(V + (size_t)t * vrow, hd, i);
             out[s][i] = acc;
         }
 }
@@ -472,13 +514,26 @@ static AVX2 void att_values_avx2(const float *const *w, const int8_t *V,
  * read as int16; the scores always over the float query, since an integer
  * sum of sixteen-bit products would not fit in 32 bits.
  */
+/* eight numbers of a sixteen-bit row as floats (kind: kv_format.h) */
+static inline AVX2 __attribute__((always_inline)) __m256
+wide8(const uint16_t *p, const int kind)
+{
+    __m128i x = _mm_loadu_si128((const __m128i *)p);
+    if (kind == JANAS_KVT_F16)
+        return _mm256_cvtph_ps(x);
+    if (kind == JANAS_KVT_BF16)
+        return _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(x), 16));
+    return _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(x));
+}
+
 static inline AVX2 __attribute__((always_inline)) void
-f32_body16(const float *const *q, const int16_t *K, const float *ks,
+f32_body16(const float *const *q, const uint16_t *K, const float *ks,
            uint32_t nt, uint32_t hd, float scale, float *const *sc,
-           const int16_t *pf, const int ns)
+           const uint16_t *pf, const int ns, const int kind)
 {
     for (uint32_t t = 0; t < nt; t++) {
-        const int16_t *k = K + (size_t)t * hd;
+        const uint16_t *k = K + (size_t)t * hd;
         if (pf)
             for (uint32_t i = 0; i < hd; i += 32)
                 _mm_prefetch((const char *)(pf + (size_t)t * hd + i),
@@ -487,8 +542,7 @@ f32_body16(const float *const *q, const int16_t *K, const float *ks,
         _Pragma("GCC unroll 8") for (int s = 0; s < ns; s++) acc[s] =
             _mm256_setzero_ps();
         for (uint32_t i = 0; i < hd; i += 8) {
-            __m256 kv = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
-                _mm_loadu_si128((const __m128i *)(k + i))));
+            __m256 kv = wide8(k + i, kind);
             _Pragma("GCC unroll 8") for (int s = 0; s < ns; s++) acc[s] =
                 _mm256_fmadd_ps(_mm256_loadu_ps(q[s] + i), kv, acc[s]);
         }
@@ -503,38 +557,52 @@ f32_body16(const float *const *q, const int16_t *K, const float *ks,
     }
 }
 
-static AVX2 void att_scores_f32_avx2_16(const float *const *q, const int16_t *K,
-                                        const float *ks, uint32_t nt,
-                                        uint32_t hd, float scale,
-                                        float *const *sc, const int16_t *pf,
-                                        int ns)
+#define BY_NS(call, ...)                                                       \
+    switch (ns) {                                                              \
+    case 8:                                                                    \
+        call(__VA_ARGS__, 8, KIND);                                            \
+        break;                                                                 \
+    case 4:                                                                    \
+        call(__VA_ARGS__, 4, KIND);                                            \
+        break;                                                                 \
+    case 2:                                                                    \
+        call(__VA_ARGS__, 2, KIND);                                            \
+        break;                                                                 \
+    default:                                                                   \
+        call(__VA_ARGS__, 1, KIND);                                            \
+    }
+
+static AVX2 void att_scores_f32_avx2_16(const float *const *q,
+                                        const uint16_t *K, const float *ks,
+                                        uint32_t nt, uint32_t hd, float scale,
+                                        float *const *sc, const uint16_t *pf,
+                                        int ns, int kind)
 {
-    switch (ns) {
-    case 8:
-        f32_body16(q, K, ks, nt, hd, scale, sc, pf, 8);
-        break;
-    case 4:
-        f32_body16(q, K, ks, nt, hd, scale, sc, pf, 4);
-        break;
-    case 2:
-        f32_body16(q, K, ks, nt, hd, scale, sc, pf, 2);
-        break;
-    default:
-        f32_body16(q, K, ks, nt, hd, scale, sc, pf, 1);
+    if (kind == JANAS_KVT_F16) {
+#define KIND JANAS_KVT_F16
+        BY_NS(f32_body16, q, K, ks, nt, hd, scale, sc, pf)
+#undef KIND
+    } else if (kind == JANAS_KVT_BF16) {
+#define KIND JANAS_KVT_BF16
+        BY_NS(f32_body16, q, K, ks, nt, hd, scale, sc, pf)
+#undef KIND
+    } else {
+#define KIND JANAS_KVT_I16
+        BY_NS(f32_body16, q, K, ks, nt, hd, scale, sc, pf)
+#undef KIND
     }
 }
 
 static inline AVX2 __attribute__((always_inline)) void
-values_body16(const float *const *w, const int16_t *V, uint32_t nt, uint32_t hd,
-              float *const *out, const int ns)
+values_body16(const float *const *w, const uint16_t *V, uint32_t nt,
+              uint32_t hd, float *const *out, const int ns, const int kind)
 {
     for (uint32_t i = 0; i < hd; i += 8) {
         __m256 acc[8];
         _Pragma("GCC unroll 8") for (int s = 0; s < ns; s++) acc[s] =
             _mm256_setzero_ps();
         for (uint32_t t = 0; t < nt; t++) {
-            __m256 v = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(
-                _mm_loadu_si128((const __m128i *)(V + (size_t)t * hd + i))));
+            __m256 v = wide8(V + (size_t)t * hd + i, kind);
             _Pragma("GCC unroll 8") for (int s = 0; s < ns; s++) acc[s] =
                 _mm256_fmadd_ps(_mm256_broadcast_ss(w[s] + t), v, acc[s]);
         }
@@ -543,24 +611,72 @@ values_body16(const float *const *w, const int16_t *V, uint32_t nt, uint32_t hd,
     }
 }
 
-static AVX2 void att_values_avx2_16(const float *const *w, const int16_t *V,
+static AVX2 void att_values_avx2_16(const float *const *w, const uint16_t *V,
                                     uint32_t nt, uint32_t hd, float *const *out,
-                                    int ns)
+                                    int ns, int kind)
 {
-    switch (ns) {
-    case 8:
-        values_body16(w, V, nt, hd, out, 8);
-        break;
-    case 4:
-        values_body16(w, V, nt, hd, out, 4);
-        break;
-    case 2:
-        values_body16(w, V, nt, hd, out, 2);
-        break;
-    default:
-        values_body16(w, V, nt, hd, out, 1);
+    if (kind == JANAS_KVT_F16) {
+#define KIND JANAS_KVT_F16
+        BY_NS(values_body16, w, V, nt, hd, out)
+#undef KIND
+    } else if (kind == JANAS_KVT_BF16) {
+#define KIND JANAS_KVT_BF16
+        BY_NS(values_body16, w, V, nt, hd, out)
+#undef KIND
+    } else {
+#define KIND JANAS_KVT_I16
+        BY_NS(values_body16, w, V, nt, hd, out)
+#undef KIND
     }
 }
+
+/*
+ * Values of four bits: for each slice of eight of a row's numbers, its
+ * bytes (eight, the low or the high halves: kv_format.h's order) and the
+ * group's scale; the slots' weights as the eight-bit way.
+ */
+static inline AVX2 __attribute__((always_inline)) void
+values_body_q4(const float *const *w, const uint8_t *V, size_t vrow,
+               uint32_t nt, uint32_t hd, float *const *out, const int ns,
+               const int kind)
+{
+    (void)kind;
+    const __m256i lo4 = _mm256_set1_epi32(15), eight = _mm256_set1_epi32(8);
+    for (uint32_t i = 0; i < hd; i += 8) {
+        uint32_t g = i / JANAS_KV_Q4_GROUP, k = i % JANAS_KV_Q4_GROUP;
+        uint32_t bo = g * (JANAS_KV_Q4_GROUP / 2) + k % (JANAS_KV_Q4_GROUP / 2);
+        int hi = k >= JANAS_KV_Q4_GROUP / 2;
+        const uint8_t *sp = V + hd / 2 + 2 * g;
+        __m256 acc[8];
+        _Pragma("GCC unroll 8") for (int s = 0; s < ns; s++) acc[s] =
+            _mm256_setzero_ps();
+        for (uint32_t t = 0; t < nt; t++) {
+            const uint8_t *r = V + (size_t)t * vrow;
+            __m256i b = _mm256_cvtepu8_epi32(
+                _mm_loadl_epi64((const __m128i *)(r + bo)));
+            b = hi ? _mm256_srli_epi32(b, 4) : _mm256_and_si256(b, lo4);
+            uint16_t h;
+            memcpy(&h, sp + (size_t)t * vrow, 2);
+            __m256 v =
+                _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(b, eight)),
+                              _mm256_set1_ps(_cvtsh_ss(h)));
+            _Pragma("GCC unroll 8") for (int s = 0; s < ns; s++) acc[s] =
+                _mm256_fmadd_ps(_mm256_broadcast_ss(w[s] + t), v, acc[s]);
+        }
+        _Pragma("GCC unroll 8") for (int s = 0; s < ns; s++)
+            _mm256_storeu_ps(out[s] + i, acc[s]);
+    }
+}
+
+static AVX2 void att_values_avx2_q4(const float *const *w, const uint8_t *V,
+                                    size_t vrow, uint32_t nt, uint32_t hd,
+                                    float *const *out, int ns)
+{
+#define KIND 0
+    BY_NS(values_body_q4, w, V, vrow, nt, hd, out)
+#undef KIND
+}
+#undef BY_NS
 #endif
 
 /*
@@ -646,14 +762,14 @@ static void attn_item(struct attn_job *a, uint32_t it, float *sc, int avx,
     if (t1 > last_seen(a, a->n - 1) + 1)
         t1 = last_seen(a, a->n - 1) + 1;
     uint32_t nt = t1 - t0;
-    /* sixteen-bit weights for the values too (att_wquant_ref) */
-    const int fastv = A->scores == JANAS_ATTN_INT16 && !A->kv16;
-    /* rows of one or two bytes a number; in a ring, the chunk's rows
-       are contiguous all the same (n_ctx is a multiple of a chunk) */
+    /* sixteen-bit weights for eight-bit values too (att_wquant_ref) */
+    const int fastv = A->scores == JANAS_ATTN_INT16 && A->vt == JANAS_KVT_I8;
+    const int wk = janas_kv_wide(A->kt), wv = janas_kv_wide(A->vt);
+    /* rows of krow and vrow bytes; in a ring, the chunk's rows are
+       contiguous all the same (n_ctx is a multiple of a chunk) */
     size_t r0 = (size_t)kvh * A->n_ctx + (A->ring ? t0 % A->n_ctx : t0);
-    size_t row0 = (r0 * hd) << A->kv16;
-    const int8_t *K = a->k + row0;
-    const int8_t *V = a->v + row0;
+    const int8_t *K = a->k + r0 * A->krow;
+    const int8_t *V = a->v + r0 * A->vrow;
     const float *ks = a->ks + r0;
     const float *vs = a->vs + r0;
     /* token j sees positions up to pos0 + j (or last[j], never less and
@@ -679,7 +795,7 @@ static void attn_item(struct attn_job *a, uint32_t it, float *sc, int avx,
         const int16_t *qi[8];
         const float *qf[8];
         float qsc[8], *srow[8];
-        int fast = A->scores == JANAS_ATTN_INT16 && !A->kv16;
+        int fast = A->scores == JANAS_ATTN_INT16 && A->kt == JANAS_KVT_I8;
         for (uint32_t s = 0; s < step; s++) {
             uint32_t sl = s0 + s, j = jlo + sl / gs, g = g0 + sl % gs;
             size_t h = (size_t)j * A->n_head + kvh * group + g;
@@ -691,18 +807,20 @@ static void attn_item(struct attn_job *a, uint32_t it, float *sc, int avx,
             }
             srow[s] = sc + (size_t)sl * ATT_CHUNK;
         }
-        const int8_t *pf = s0 ? NULL : V;
-        (void)pf; /* read ahead by the x86 kernels only */
-        if (A->kv16) {
+        /* the values read ahead with the first slots' keys, where the two
+           rows are alike (the x86 kernels only) */
+        const int8_t *pf = s0 || A->krow != A->vrow ? NULL : V;
+        (void)pf;
+        if (wk) {
 #if defined(__x86_64__)
             if (avx)
-                att_scores_f32_avx2_16(qf, (const int16_t *)K, ks, nt, hd,
-                                       scale, srow, (const int16_t *)pf,
-                                       (int)step);
+                att_scores_f32_avx2_16(
+                    qf, (const uint16_t *)(const void *)K, ks, nt, hd, scale,
+                    srow, (const uint16_t *)(const void *)pf, (int)step, A->kt);
             else
 #endif
-                att_scores_f32_ref16(qf, (const int16_t *)K, ks, nt, hd, scale,
-                                     srow, (int)step);
+                att_scores_f32_ref16(qf, (const uint16_t *)(const void *)K, ks,
+                                     nt, hd, scale, srow, (int)step, A->kt);
         } else if (fast) {
 #if defined(__x86_64__)
             if (vnni == 2)
@@ -795,15 +913,21 @@ static void attn_item(struct attn_job *a, uint32_t it, float *sc, int avx,
                 att_values_i16_ref(wp, wsc, V, nt, hd, out, (int)step);
             continue;
         }
+        const uint16_t *V16 = (const uint16_t *)(const void *)V;
+        const uint8_t *V4 = (const uint8_t *)V;
 #if defined(__x86_64__)
-        if (avx && A->kv16)
-            att_values_avx2_16(w, (const int16_t *)V, nt, hd, out, (int)step);
+        if (avx && A->vt == JANAS_KVT_Q4R)
+            att_values_avx2_q4(w, V4, A->vrow, nt, hd, out, (int)step);
+        else if (avx && wv)
+            att_values_avx2_16(w, V16, nt, hd, out, (int)step, A->vt);
         else if (avx)
             att_values_avx2(w, V, nt, hd, out, (int)step);
         else
 #endif
-            if (A->kv16)
-            att_values_ref16(w, (const int16_t *)V, nt, hd, out, (int)step);
+            if (A->vt == JANAS_KVT_Q4R)
+            att_values_ref_q4(w, V4, A->vrow, nt, hd, out, (int)step);
+        else if (wv)
+            att_values_ref16(w, V16, nt, hd, out, (int)step, A->vt);
         else
             att_values_ref(w, V, nt, hd, out, (int)step);
     }
@@ -982,6 +1106,9 @@ static void merge_one(struct attn_job *a, uint32_t j, uint32_t h)
     float inv = 1.0f / sum;
     for (uint32_t i = 0; i < hd; i++)
         out[i] *= inv;
+    /* four-bit values were added turned: the sum turned back */
+    if (A->vt == JANAS_KVT_Q4R)
+        janas_kv_unturn(out, hd);
 }
 
 /* Merge of the partials, item = (token j, query head h). */
@@ -1085,6 +1212,8 @@ struct janas_attn *janas_attn_create(uint32_t n_head, uint32_t n_head_kv,
     A->n_threads = n_threads;
     A->scores = scores_choice(scores, head_dim, n_ctx, &A->scores_auto);
     A->scale = 1.0f / sqrtf((float)head_dim);
+    A->kt = A->vt = JANAS_KVT_I8;
+    A->krow = A->vrow = head_dim;
     A->part = malloc(janas_attn_part_bytes(n_head, n_head_kv, head_dim, n_ctx));
     A->scr = malloc((size_t)n_threads * (JANAS_ATTN_MAX_BLOCK * group + 2) *
                     ATT_CHUNK * sizeof(float));
@@ -1133,16 +1262,19 @@ void janas_attn_set_ring(struct janas_attn *a, int on)
     a->ring = on != 0;
 }
 
-void janas_attn_set_kv16(struct janas_attn *a, int on)
+void janas_attn_set_kv(struct janas_attn *a, int kt, int vt)
 {
-    a->kv16 = on != 0;
-    if (a->kv16 && a->scores == JANAS_ATTN_INT16)
-        a->scores = JANAS_ATTN_FLOAT; /* no integer path over 16-bit keys */
+    a->kt = kt;
+    a->vt = vt;
+    a->krow = janas_kv_row_bytes(kt, a->hd);
+    a->vrow = janas_kv_row_bytes(vt, a->hd);
+    if (kt != JANAS_KVT_I8 && a->scores == JANAS_ATTN_INT16)
+        a->scores = JANAS_ATTN_FLOAT; /* the integer path is eight-bit keys' */
 }
 
 int janas_attn_int16_at(const struct janas_attn *a, uint32_t pos, uint32_t n)
 {
-    if (!a || a->kv16 || !a->qi)
+    if (!a || a->kt != JANAS_KVT_I8 || !a->qi)
         return 0;
     if (a->scores_auto && a->calibrated)
         return pos >= a->from16[n > 1];
@@ -1208,6 +1340,12 @@ static void calib_key(const struct janas_attn *A, char *key, size_t len)
             *c = '_';
     snprintf(key, len, "%s|%d|%u/%u/%u|%u|%u", cpu, A->n_threads, A->n_head,
              A->n_kv, A->hd, A->window, A->n_ctx);
+    /* values of another format time otherwise (keys other than eight bits
+       have no choice to make) */
+    if (A->vt != JANAS_KVT_I8) {
+        size_t l = strlen(key);
+        snprintf(key + l, len - l, "|v%d", A->vt);
+    }
 }
 
 static int calib_load(struct janas_attn *A, const char *key)
@@ -1297,6 +1435,13 @@ static void attn_calibrate(struct janas_attn *A, struct janas_pool *pool)
     }
     for (size_t i = 0; i < cells; i++)
         ks[i] = vs[i] = 0.01f;
+    /* four-bit values: their groups' scales sane numbers */
+    if (A->vt == JANAS_KVT_Q4R) {
+        uint16_t h = janas_kv_f2h(0.01f);
+        for (size_t i = 0; i < cells; i++)
+            for (uint32_t g = 0; g < A->hd / JANAS_KV_Q4_GROUP; g++)
+                memcpy((uint8_t *)v + i * A->vrow + A->hd / 2 + 2 * g, &h, 2);
+    }
     for (size_t i = 0; i < qn; i++) {
         r = r * 1103515245u + 12345u;
         q[i] = (float)((int)(r >> 16) % 2001 - 1000) / 500.0f;
@@ -1336,7 +1481,7 @@ void janas_attn_run(struct janas_attn *A, struct janas_pool *pool,
                     float *out)
 {
     /* the engine's choice: measured once (attn_calibrate) */
-    if (A->scores_auto && A->qi && !A->kv16) {
+    if (A->scores_auto && A->qi && A->kt == JANAS_KVT_I8) {
         if (!A->calibrated)
             attn_calibrate(A, pool);
         A->scores =
@@ -1407,7 +1552,7 @@ static void run_way(struct janas_attn *A, struct janas_pool *pool,
         if (skip_stat)
             atexit(skip_report);
     }
-    if (A->scores == JANAS_ATTN_INT16 && !A->kv16)
+    if (A->scores == JANAS_ATTN_INT16 && A->kt == JANAS_KVT_I8)
         janas_pool_run(pool, quant_worker, &job);
     janas_pool_run(pool, attn_worker, &job);
     if (!job.fuse)

@@ -65,6 +65,11 @@ struct janas_llm_options {
                         overrides) */
     uint32_t min_block; /* the prefill block at least this (a picture whose
                            tokens attend both ways goes in one pass) */
+    int kv_mode;        /* the KV cache's numbers, kv_format.h JANAS_KV_*: AUTO
+                           takes sixteen-bit integers where the model's family
+                           wants them (Gemma 4), eight bits elsewhere
+                           (janas_llm_open makes the choice that weighs the
+                           memory); environment JANAS_KV overrides */
     int no_mtp;         /* 1: no MTP block, not even the one inside the file */
     int iq_fast;        /* experts in the types with a grid made over for
                            the CPU where they are used (model_iqt.c): 1 IQ1_M,
@@ -84,6 +89,8 @@ uint64_t janas_iqt_slot_grow(const struct janas_jns *j, uint32_t n_layer,
                              int level);
 /* the level at which this model's experts are made over, 0 none */
 int janas_llm_model_iqt(const struct janas_llm_model *m);
+/* the mode of its KV cache (kv_format.h JANAS_KV_*, resolved: never AUTO) */
+int janas_llm_model_kv_mode(const struct janas_llm_model *m);
 
 struct janas_llm_model *janas_llm_model_load(const char *path,
                                              const struct janas_llm_options *o,
@@ -412,6 +419,8 @@ int janas_llm_model_decode(struct janas_llm_model *m, int32_t token,
  * guesses are chained.
  */
 int janas_llm_model_has_mtp(const struct janas_llm_model *m);
+/* whether those drafts come from an EAGLE-3 head (model_eagle.c) */
+int janas_llm_model_is_eagle(const struct janas_llm_model *m);
 
 /*
  * The tokens the model may give from now on, n of them (n 0: all of them

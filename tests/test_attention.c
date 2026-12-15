@@ -30,6 +30,16 @@
 
 #include "common/pool.h"
 #include "llm/attention.h"
+#include "llm/kv_format.h"
+
+#if defined(__x86_64__)
+#include <immintrin.h>
+/* the processor's own half, rounded to nearest even */
+__attribute__((target("f16c"))) static uint16_t f16c_h(float f)
+{
+    return (uint16_t)_cvtss_sh(f, 0);
+}
+#endif
 #include "llm/quant.h"
 
 static int failures;
@@ -257,7 +267,7 @@ static void run16(struct janas_pool *pool, uint32_t n_head, uint32_t n_kv,
     struct janas_attn *a =
         janas_attn_create(n_head, n_kv, hd, n_ctx, janas_pool_size(pool),
                           JANAS_ATTN_INT16); /* the cache forces FLOAT */
-    janas_attn_set_kv16(a, 1);
+    janas_attn_set_kv(a, JANAS_KVT_I16, JANAS_KVT_I16);
     janas_attn_set_window(a, window);
     janas_attn_set_scale(a, 0.02f);
     size_t qd = (size_t)n_head * hd, kv = (size_t)n_kv * n_ctx * hd;
@@ -337,6 +347,192 @@ static void run16(struct janas_pool *pool, uint32_t n_head, uint32_t n_kv,
     janas_attn_destroy(a);
 }
 
+/*
+ * The formats of kv_format.h: rows written by janas_kv_put from random
+ * floats, the attention against a double-precision softmax over the same
+ * rows read back by janas_kv_get (four-bit values turned back), and blocks
+ * against token-by-token calls, bit for bit. Not fed to the checksum.
+ */
+static void run_fmt(struct janas_pool *pool, uint32_t n_head, uint32_t n_kv,
+                    uint32_t hd, uint32_t n_ctx, uint32_t pos0, uint32_t n,
+                    uint32_t window, int kt, int vt, int scores)
+{
+    struct janas_attn *a = janas_attn_create(n_head, n_kv, hd, n_ctx,
+                                             janas_pool_size(pool), scores);
+    janas_attn_set_kv(a, kt, vt);
+    janas_attn_set_window(a, window);
+    janas_attn_set_scale(a, 0.02f);
+    size_t kr = janas_kv_row_bytes(kt, hd), vr = janas_kv_row_bytes(vt, hd);
+    size_t rows = (size_t)n_kv * n_ctx, qd = (size_t)n_head * hd;
+    uint8_t *K = malloc(rows * kr), *V = malloc(rows * vr);
+    float *ks = malloc(rows * sizeof(float)),
+          *vs = malloc(rows * sizeof(float));
+    /* the rows as the attention will see them, in float */
+    float *Kf = malloc(rows * hd * sizeof(float)),
+          *Vf = malloc(rows * hd * sizeof(float));
+    float *q = malloc(n * qd * sizeof(float)), *blk = malloc(n * qd * 4),
+          *one = malloc(qd * 4), row[512];
+    for (size_t r = 0; r < rows; r++) {
+        for (uint32_t i = 0; i < hd; i++)
+            row[i] = rndf(-1.5f, 1.5f);
+        ks[r] = janas_kv_put(kt, row, hd, K + r * kr, NULL);
+        janas_kv_get(kt, K + r * kr, ks[r], hd, Kf + r * hd);
+        for (uint32_t i = 0; i < hd; i++)
+            row[i] = rndf(-1.0f, 1.0f);
+        vs[r] = janas_kv_put(vt, row, hd, V + r * vr, NULL);
+        janas_kv_get(vt, V + r * vr, vs[r], hd, Vf + r * hd);
+    }
+    for (size_t i = 0; i < n * qd; i++)
+        q[i] = rndf(-3, 3);
+    janas_attn_run(a, pool, q, (const int8_t *)K, ks, (const int8_t *)V, vs, n,
+                   pos0, blk);
+    double worst = 0;
+    int same = 1;
+    uint32_t group = n_head / n_kv;
+    for (uint32_t j = 0; j < n; j++) {
+        janas_attn_run(a, pool, q + j * qd, (const int8_t *)K, ks,
+                       (const int8_t *)V, vs, 1, pos0 + j, one);
+        if (memcmp(one, blk + j * qd, qd * sizeof(float)) != 0)
+            same = 0;
+        uint32_t p = pos0 + j,
+                 lo = window && p + 1 > window ? p + 1 - window : 0;
+        for (uint32_t h = 0; h < n_head; h++) {
+            size_t base = (size_t)(h / group) * n_ctx * hd;
+            const float *qh = q + j * qd + (size_t)h * hd;
+            double mx = -INFINITY, sum = 0, *sc = malloc((p + 1) * 8);
+            double out[512] = {0};
+            for (uint32_t t = lo; t <= p; t++) {
+                double d = 0;
+                for (uint32_t i = 0; i < hd; i++)
+                    d += (double)qh[i] * Kf[base + (size_t)t * hd + i];
+                sc[t] = d * 0.02;
+                mx = sc[t] > mx ? sc[t] : mx;
+            }
+            for (uint32_t t = lo; t <= p; t++) {
+                double w = exp(sc[t] - mx);
+                sum += w;
+                for (uint32_t i = 0; i < hd; i++)
+                    out[i] += w * Vf[base + (size_t)t * hd + i];
+            }
+            for (uint32_t i = 0; i < hd; i++) {
+                double e =
+                    fabs(out[i] / sum - blk[j * qd + (size_t)h * hd + i]);
+                worst = e > worst ? e : worst;
+            }
+            free(sc);
+        }
+    }
+    /* float scores: the threshold of the exact path, a little more where
+       four-bit values are turned back after the sum; the sixteen-bit query
+       of eight-bit keys: the fast path's */
+    double lim = janas_attn_scores_mode(a) == JANAS_ATTN_INT16 ? 1e-3
+                 : vt == JANAS_KVT_Q4R                         ? 3e-5
+                                                               : 1e-5;
+    CHECK(same, "kv %d/%d, window %u, pos0 %u, n %u: block differs", kt, vt,
+          window, pos0, n);
+    CHECK(worst < lim, "kv %d/%d, window %u, pos0 %u, n %u: error %g", kt, vt,
+          window, pos0, n, worst);
+    printf("heads %2u/%u dim %3u, positions %4u..%4u, kv %d/%d, window %4u: "
+           "error %.2e, blocks %s\n",
+           n_head, n_kv, hd, pos0, pos0 + n - 1, kt, vt, window, worst,
+           same ? "bit-identical" : "DIFFER");
+    janas_attn_destroy(a);
+    free(K);
+    free(V);
+    free(ks);
+    free(vs);
+    free(Kf);
+    free(Vf);
+    free(q);
+    free(blk);
+    free(one);
+}
+
+/* The conversions of kv_format.c: halves against F16C (every float of a
+   wide sweep, and the edges), bfloat16 against its rule, and four-bit rows
+   within half a step of their group. */
+static void fmt_unit(void)
+{
+    int bad_h = 0, bad_b = 0;
+    static const float edge[] = {
+        0.0f,    -0.0f,    65504.0f, 65519.0f, 65520.0f, 1e9f,      -1e9f,
+        6.1e-5f, 5.96e-8f, 2.98e-8f, 2.99e-8f, 1.0f / 3, 1.000488f, 1.0004883f};
+    for (size_t i = 0; i < sizeof edge / sizeof edge[0]; i++) {
+        float f = edge[i];
+        uint16_t h = janas_kv_f2h(f);
+        if (fabsf(f) >= 65504.0f) {
+            if (h != (f < 0 ? 0xfbffu : 0x7bffu)) /* held at the largest */
+                bad_h++;
+            continue;
+        }
+#if defined(__x86_64__)
+        if (__builtin_cpu_supports("f16c") && h != f16c_h(f))
+            bad_h++;
+#endif
+        /* a normal half within its precision (below 6.1e-5 the halves
+           are subnormal, steps of 6e-8: 2.99e-8 becomes 5.96e-8, rightly) */
+        if (fabsf(f) >= 6.104e-5f &&
+            fabsf(janas_kv_h2f(h) - f) > fabsf(f) * 1e-3f)
+            bad_h++;
+    }
+    uint32_t x = 12345;
+    for (int i = 0; i < 2000000; i++) {
+        x = x * 1664525u + 1013904223u;
+        float f;
+        uint32_t bits = (x & 0x80000000u) | (0x33000000u + x % 0x14800000u);
+        memcpy(&f, &bits, 4);
+        uint16_t h = janas_kv_f2h(f);
+#if defined(__x86_64__)
+        if (__builtin_cpu_supports("f16c")) {
+            uint16_t r = f16c_h(f);
+            if (fabsf(f) < 65504.0f && r != h)
+                bad_h++;
+        }
+#endif
+        uint16_t b = janas_kv_f2bf(f);
+        float bf = janas_kv_bf2f(b);
+        /* the nearest of the two bfloat16 around f, ties to even */
+        uint32_t lo = bits & 0xffff0000u, hi = lo + 0x10000u;
+        float flo, fhi;
+        memcpy(&flo, &lo, 4);
+        memcpy(&fhi, &hi, 4);
+        double dl = fabs((double)f - flo), dh = fabs((double)fhi - f);
+        float want = dl < dh   ? flo
+                     : dh < dl ? fhi
+                               : ((lo >> 16) & 1 ? fhi : flo);
+        if (bf != want)
+            bad_b++;
+    }
+    CHECK(!bad_h, "half conversions: %d wrong", bad_h);
+    CHECK(!bad_b, "bfloat16 conversions: %d wrong", bad_b);
+    /* four bits: each number back within half a step of its group, after
+       the turn there and back */
+    float row[256], back[256];
+    double worst = 0;
+    for (int r = 0; r < 200; r++) {
+        for (int i = 0; i < 256; i++)
+            row[i] = rndf(-2.0f, 2.0f) * (i % 37 == 0 ? 8.0f : 1.0f);
+        uint8_t buf[256];
+        float s = janas_kv_put(JANAS_KVT_Q4R, row, 256, buf, NULL);
+        janas_kv_get(JANAS_KVT_Q4R, buf, s, 256, back);
+        double e2 = 0, n2 = 0;
+        for (int i = 0; i < 256; i++) {
+            e2 += (double)(back[i] - row[i]) * (back[i] - row[i]);
+            n2 += (double)row[i] * row[i];
+        }
+        double rel = sqrt(e2 / n2);
+        worst = rel > worst ? rel : worst;
+    }
+    /* sixteen levels over a group's range: some 10% of a row's size */
+    CHECK(worst < 0.15, "four-bit rows: relative error %g", worst);
+    CHECK(janas_kv_row_bytes(JANAS_KVT_Q4R, 128) == 72 &&
+              janas_kv_row_bytes(JANAS_KVT_Q4R, 64) == 40 &&
+              janas_kv_row_bytes(JANAS_KVT_Q4R, 256) == 144,
+          "four-bit rows' bytes");
+    printf("formats: halves %s, bfloat16 %s, four-bit rows %.3f of a row\n",
+           bad_h ? "WRONG" : "exact", bad_b ? "WRONG" : "exact", worst);
+}
+
 int main(void)
 {
     /* a test that deadlocks must fail, not hold the suite for ever */
@@ -358,6 +554,20 @@ int main(void)
     run_both(pool, 200, 100, 230, 290); /* across a call and a chunk */
     run_both(pool, 0, 64, 0, 64);       /* the whole call */
     run_both(pool, 500, 200, 510, 690); /* over three calls */
+    fmt_unit();
+    static const int kinds[][2] = {{JANAS_KVT_F16, JANAS_KVT_F16},
+                                   {JANAS_KVT_BF16, JANAS_KVT_BF16},
+                                   {JANAS_KVT_I8, JANAS_KVT_Q4R}};
+    for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++)
+        for (int i = 0; i < 2; i++) {
+            int sc = i ? JANAS_ATTN_INT16 : JANAS_ATTN_FLOAT;
+            int kt = kinds[k][0], vt = kinds[k][1];
+            run_fmt(pool, 16, 2, 256, 1024, 0, 64, 0, kt, vt, sc);
+            run_fmt(pool, 16, 2, 256, 1024, 250, 17, 0, kt, vt, sc);
+            run_fmt(pool, 32, 4, 128, 1024, 300, 64, 0, kt, vt, sc);
+            run_fmt(pool, 16, 8, 256, 2048, 700, 64, 256, kt, vt, sc);
+            run_fmt(pool, 16, 1, 512, 1024, 250, 17, 0, kt, vt, sc);
+        }
     janas_pool_destroy(pool);
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);

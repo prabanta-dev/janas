@@ -54,6 +54,14 @@ const JANAS_LLM_ATTN_AUTO  = 0
 const JANAS_LLM_ATTN_EXACT = 1
 const JANAS_LLM_ATTN_FAST  = 2
 
+'' the KV cache's numbers (janas_llm_params.kv_mode)
+const JANAS_LLM_KV_AUTO = 0
+const JANAS_LLM_KV_8    = 1
+const JANAS_LLM_KV_16   = 2
+const JANAS_LLM_KV_K8V4 = 3
+const JANAS_LLM_KV_FP16 = 4
+const JANAS_LLM_KV_BF16 = 5
+
 type janas_llm as any       '' an open model
 type janas_llm_chat as any  '' a conversation
 
@@ -75,6 +83,8 @@ type janas_llm_params
                               '' choice); expert_bits and head_bits win
     no_mtp      as long      '' 1: no multi-token prediction, not even the
                               '' block inside the model's file
+    kv_mode     as long      '' JANAS_LLM_KV_*: the KV cache's numbers
+                              '' (0: the engine chooses)
 end type
 
 type janas_llm_chat_params
@@ -235,6 +245,11 @@ declare function janas_llm_memory(byval llm as const janas_llm ptr, _
                                   byval resident as ulongint ptr, _
                                   byval cache as ulongint ptr, _
                                   byval kv as ulongint ptr) as long
+'' The mode of an open model's KV cache (JANAS_LLM_KV_*, never AUTO), -1
+'' without a model; a mode's name, and the mode of a name (-1: none).
+declare function janas_llm_kv_mode(byval llm as const janas_llm ptr) as long
+declare function janas_llm_kv_name(byval mode as long) as const zstring ptr
+declare function janas_llm_kv_parse(byval name_ as const zstring ptr) as long
 '' The model's multi-token prediction file beside it (see llm.h), its path
 '' in out (cap bytes); JANAS_LLM_EOPEN when there is none, JANAS_LLM_EMODEL
 '' when a file beside it was not taken (janas_llm_last_error says why).
@@ -370,6 +385,9 @@ declare function janas_llm_chat_create_parallel(byval llm as janas_llm ptr, _
                                                 byval out as janas_llm_chat ptr ptr) as long
 declare function janas_llm_chats_step(byval chats as janas_llm_chat ptr ptr, _
                                       byval n as long) as long
+declare function janas_llm_chat_hold_input(byval c as janas_llm_chat ptr) as long
+declare function janas_llm_chat_copy(byval dst as janas_llm_chat ptr, _
+                                     byval src as janas_llm_chat ptr) as long
 declare function janas_llm_chat_set_params(byval c as janas_llm_chat ptr, _
                                            byval p as const janas_llm_chat_params ptr) as long
 declare function janas_llm_chat_system(byval c as janas_llm_chat ptr, _

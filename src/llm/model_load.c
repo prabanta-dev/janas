@@ -26,6 +26,7 @@
 #include "common/pool.h"
 #include "common/sysinfo.h"
 #include "deltanet.h"
+#include "kv_format.h"
 #include "tuner.h"
 #include "gpu.h"
 #include "matvec.h"
@@ -643,11 +644,18 @@ static int load_mtp(struct janas_llm_model *m, const char *path, char *err,
     }
     m->mtp_open = 1;
     const struct janas_jns_header *h = &m->mtp_j.h;
-    if (strncmp(h->arch, m->j.h.arch, sizeof(h->arch)) != 0 ||
-        h->n_layer != 1 || h->n_expert != m->n_expert ||
-        h->n_expert_used != m->k || h->d_model != m->d_model ||
-        m->mtp_j.layers[0].m[JANAS_JNS_GATE].rows != m->d_ff ||
-        m->mtp_j.layers[0].m[JANAS_JNS_DOWN].rows != m->d_model) {
+    /* an EAGLE-3 head (tools/hf2jns_eagle3): one layer of its own kind,
+       its feed-forward the one slot, read at load (model_eagle.c) */
+    int eagle = janas_m_eagle_is(&m->mtp_j);
+    if (eagle && strncmp(h->arch, m->j.h.arch, sizeof(h->arch)) != 0) {
+        snprintf(err, err_len, "%s: an EAGLE-3 head of another model", path);
+        return -1;
+    }
+    if (!eagle && (strncmp(h->arch, m->j.h.arch, sizeof(h->arch)) != 0 ||
+                   h->n_layer != 1 || h->n_expert != m->n_expert ||
+                   h->n_expert_used != m->k || h->d_model != m->d_model ||
+                   m->mtp_j.layers[0].m[JANAS_JNS_GATE].rows != m->d_ff ||
+                   m->mtp_j.layers[0].m[JANAS_JNS_DOWN].rows != m->d_model)) {
         snprintf(err, err_len, "%s: not an MTP block of this model", path);
         return -1;
     }
@@ -660,6 +668,16 @@ static int load_mtp(struct janas_llm_model *m, const char *path, char *err,
                         h->resident_offset) != 0) {
         snprintf(err, err_len, "cannot read the MTP block");
         return -1;
+    }
+    if (eagle) {
+        m->mtp = 1;
+        m->mtp_own_cache = 0;
+        if (janas_m_eagle_load(m, err, err_len) != 0) {
+            if (!err[0])
+                snprintf(err, err_len, "out of memory for the EAGLE-3 head");
+            return -1;
+        }
+        return 0;
     }
     uint32_t dm = m->d_model;
     m->mtp = m->mtp_own_cache = 1;
@@ -1187,12 +1205,6 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
         m->rope_freqs = rf ? f32(m, rf) : NULL;
     }
-    /* the KV cache, slot after slot, each with its own geometry, at eight
-       bits a number or sixteen */
-    {
-        const char *kv = getenv("JANAS_KV");
-        m->kv16 = kv ? atoi(kv) == 16 : m->a->kv16;
-    }
     m->blk = janas_llm_prefill_block(&m->j, o ? o->min_block : 0);
     /* the sliding-window layers keep a ring of positions, not the whole
        context: the window and a prefill block (JANAS_SWA_RING=0 keeps
@@ -1209,11 +1221,12 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->kv_ring = calloc(n_slots + 1, 1);
     m->kv_swa = calloc(n_slots + 1, 1);
     m->kv_off = malloc((n_slots + 1) * sizeof(size_t));
+    m->vv_off = malloc((n_slots + 1) * sizeof(size_t));
     m->ks_off = malloc((n_slots + 1) * sizeof(size_t));
     m->kv_hd = calloc(n_slots + 1, sizeof(uint32_t));
     m->kv_heads = calloc(n_slots + 1, sizeof(uint32_t));
-    if (!m->kv_off || !m->ks_off || !m->kv_hd || !m->kv_heads || !m->kv_cap ||
-        !m->kv_ring || !m->kv_swa) {
+    if (!m->kv_off || !m->vv_off || !m->ks_off || !m->kv_hd || !m->kv_heads ||
+        !m->kv_cap || !m->kv_ring || !m->kv_swa) {
         snprintf(err, err_len, "out of memory");
         goto fail;
     }
@@ -1228,25 +1241,71 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         m->kv_ring[ly->slot] = ly->swa && ring_cap;
         m->kv_cap[ly->slot] = m->kv_ring[ly->slot] ? ring_cap : m->n_ctx;
     }
-    size_t kv_len = 0, ks_len = 0;
+    /* the cache's numbers (kv_format.h): the caller's mode or JANAS_KV,
+       else sixteen-bit integers where the family wants them (Gemma 4) and
+       eight bits elsewhere */
+    {
+        int mode = o ? o->kv_mode : JANAS_KV_AUTO;
+        const char *e = getenv("JANAS_KV");
+        int em = janas_kv_mode_parse(e);
+        if (e && em < 0)
+            fprintf(stderr,
+                    "janas: JANAS_KV=%s is not a mode (auto, 8, 16, k8v4, "
+                    "fp16, bf16)\n",
+                    e);
+        else if (em >= 0)
+            mode = em;
+        if ((m->a->ds4 || m->a->ink) && mode != JANAS_KV_AUTO)
+            fprintf(stderr,
+                    "janas: KV cache %s not used: this model keeps a state "
+                    "of its own format\n",
+                    janas_kv_mode_name(mode));
+        if (m->a->ds4 || m->a->ink || mode == JANAS_KV_AUTO)
+            mode = m->a->kv16 ? JANAS_KV_16 : JANAS_KV_8;
+        for (uint32_t s = 0; s < n_slots; s++)
+            if (m->kv_hd[s] && !janas_kv_mode_fits(mode, m->kv_hd[s])) {
+                fprintf(stderr,
+                        "janas: KV cache k8v4 wants heads of a power of two "
+                        "numbers, 32 at least; this model's have %u: eight "
+                        "bits instead\n",
+                        m->kv_hd[s]);
+                mode = JANAS_KV_8;
+                break;
+            }
+        if (m->a->kv16 && (mode == JANAS_KV_8 || mode == JANAS_KV_K8V4))
+            fprintf(stderr,
+                    "janas: KV cache %s on a model that reads best at 16 "
+                    "(its scores are not scaled down: at eight bits llama.cpp "
+                    "agrees with its own f16 cache at 169 of 200 tokens)\n",
+                    janas_kv_mode_name(mode));
+        m->kv_mode = mode;
+        m->kt = janas_kv_ktype(mode);
+        m->vt = janas_kv_vtype(mode);
+    }
+    size_t kv_len = 0, vv_len = 0, ks_len = 0;
     for (uint32_t s = 0; s < n_slots; s++) {
+        size_t rows = (size_t)m->kv_cap[s] * m->kv_heads[s];
         m->kv_off[s] = kv_len;
+        m->vv_off[s] = vv_len;
         m->ks_off[s] = ks_len;
-        kv_len += ((size_t)m->kv_cap[s] * m->kv_heads[s] * m->kv_hd[s])
-                  << m->kv16;
-        ks_len += (size_t)m->kv_cap[s] * m->kv_heads[s];
+        kv_len += rows * janas_kv_row_bytes(m->kt, m->kv_hd[s]);
+        vv_len += rows * janas_kv_row_bytes(m->vt, m->kv_hd[s]);
+        ks_len += rows;
     }
     m->kv_off[n_slots] = kv_len;
+    m->vv_off[n_slots] = vv_len;
     m->ks_off[n_slots] = ks_len;
     /* whole pages: an integrated GPU imports them for the token it runs
        (gpu_token.h) */
     size_t kvb = (kv_len + 4095) / 4096 * 4096,
+           vvb = (vv_len + 4095) / 4096 * 4096,
            ksb = (ks_len * sizeof(float) + 4095) / 4096 * 4096;
     m->cur->kcache = janas_aligned_alloc(4096, kvb ? kvb : 4096);
-    m->cur->vcache = janas_aligned_alloc(4096, kvb ? kvb : 4096);
+    m->cur->vcache = janas_aligned_alloc(4096, vvb ? vvb : 4096);
     m->cur->kscale = janas_aligned_alloc(4096, ksb ? ksb : 4096);
     m->cur->vscale = janas_aligned_alloc(4096, ksb ? ksb : 4096);
     m->kv_bytes = kvb;
+    m->vv_bytes = vvb;
     m->ks_bytes = ksb;
     /* a pair's rows: the experts', or a wider shared feed-forward's;
        LookAtMyQuant's gate and up written together (model_ffn.c) */
@@ -1498,7 +1557,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->attn = janas_attn_create(m->n_head, m->n_head_kv, m->head_dim, m->n_ctx,
                                 janas_pool_size(m->compute), o->attn_scores);
     if (m->attn)
-        janas_attn_set_kv16(m->attn, m->kv16);
+        janas_attn_set_kv(m->attn, m->kt, m->vt);
     if (m->attn && m->a->swa) {
         /* Gemma 4: the q and k norms scale the scores; the sliding-window
            layers have an attention of their own */
@@ -1508,7 +1567,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             janas_pool_size(m->compute), o->attn_scores);
         if (m->attn_swa) {
             janas_attn_set_ring(m->attn_swa, ring_cap != 0);
-            janas_attn_set_kv16(m->attn_swa, m->kv16);
+            janas_attn_set_kv(m->attn_swa, m->kt, m->vt);
             janas_attn_set_scale(m->attn_swa, 1.0f);
             janas_attn_set_window(m->attn_swa, m->window);
         }
@@ -1638,8 +1697,10 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                 ? janas_expert_cache_create(&m->mtp_j, mtp_budget, m->exp_level,
                                             m->io, err, err_len)
                 : m->cache;
+        /* an EAGLE-3 head has a draft vocabulary of its own */
         if (!m->hid || !m->mtp_hid || !m->cat || !m->catq || !m->mtp_cache ||
-            init_draft_head(m, dvocab) != 0)
+            (m->eg ? janas_m_eagle_buffers(m) != 0
+                   : init_draft_head(m, dvocab) != 0))
             goto fail;
     }
     /* weights in a rotated basis (prism.hadamard, the ternary Bonsai):
@@ -1899,6 +1960,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     for (size_t i = 0; i < sizeof(al) / sizeof(al[0]); i++)
         janas_aligned_free(al[i]);
     free(m->kv_off);
+    free(m->vv_off);
     free(m->ks_off);
     free(m->kv_cap);
     free(m->kv_ring);
@@ -1937,6 +1999,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     if (m->mtp_open)
         janas_jns_close(&m->mtp_j);
     janas_aligned_free(m->mtp_res);
+    janas_m_eagle_free(m);
     free(m->hid);
     free(m->mtp_hid);
     free(m->cat);

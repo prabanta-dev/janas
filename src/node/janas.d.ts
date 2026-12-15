@@ -70,6 +70,8 @@ export interface OpenOptions {
     attention?: "auto" | "exact" | "fast";
     /** The lowest quality the engine may choose to be faster where memory is short: "low" (default) the experts at four bits and the light ones not in memory left out, "medium" four bits only, "high" nothing lowered. expertBits and headBits win over it. */
     quality?: "low" | "medium" | "high";
+    /** The numbers of the KV cache: "auto" (default: 16 for Gemma 4, "k8v4" where the memory does not hold every expert, else 8), "8" and "16" (integers with a scale), "k8v4" (values at four bits, 22% less memory), "fp16" (half floats, as llama.cpp), "bf16" (bfloat16, as the model's reference). */
+    kv?: "auto" | "8" | "16" | "k8v4" | "fp16" | "bf16";
 }
 
 /** An open model. */

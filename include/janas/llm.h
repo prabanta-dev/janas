@@ -142,7 +142,31 @@ struct janas_llm_params {
        is then left alone too. 0: mtp_path's block, or the file's own
        (default) */
     int32_t no_mtp;
+    /*
+     * The numbers of the KV cache, JANAS_LLM_KV_*. AUTO (default): the
+     * engine's choice - sixteen-bit integers for Gemma 4, whose unscaled
+     * scores feel an eight-bit key; eight bits for the others, or K8V4 where
+     * the memory would not hold every expert beside an eight-bit cache. The
+     * others are for whoever knows what they want: 8 and 16 (integers with a
+     * scale per position and KV head), K8V4 (keys at eight bits, values at
+     * four in groups of 32 after a fixed turn of the row: 22% fewer bytes
+     * than 8, an error some 1.5 times its own), FP16 (half floats, as
+     * llama.cpp keeps it: numbers past 65504 held there, and said), BF16
+     * (bfloat16, as a model's PyTorch reference keeps it). A model whose
+     * cache has a format of its own (DeepSeek-V4) keeps it and says so; K8V4
+     * wants heads of a power of two numbers, 32 at least, and is 8 where
+     * they are not (said too). The environment variable JANAS_KV (auto, 8,
+     * 16, k8v4, fp16, bf16) overrides.
+     */
+    int32_t kv_mode;
 };
+
+#define JANAS_LLM_KV_AUTO 0
+#define JANAS_LLM_KV_8 1
+#define JANAS_LLM_KV_16 2
+#define JANAS_LLM_KV_K8V4 3
+#define JANAS_LLM_KV_FP16 4
+#define JANAS_LLM_KV_BF16 5
 
 /*
  * How the attention scores are computed. EXACT reads the query as it is and
@@ -190,14 +214,22 @@ JANAS_LLM_API int32_t janas_llm_estimate(const char *path,
    filled as the context grows). Either pointer may be NULL. */
 JANAS_LLM_API int32_t janas_llm_memory(const janas_llm *llm, uint64_t *resident,
                                        uint64_t *cache, uint64_t *kv);
+/* The mode of an open model's KV cache (JANAS_LLM_KV_*, never AUTO: what
+   the engine chose), or -1 without a model. */
+JANAS_LLM_API int32_t janas_llm_kv_mode(const janas_llm *llm);
+/* A mode's name ("auto", "8", "16", "k8v4", "fp16", "bf16"), and the mode
+   of a name ("f16" too), -1 for none. */
+JANAS_LLM_API const char *janas_llm_kv_name(int32_t mode);
+JANAS_LLM_API int32_t janas_llm_kv_parse(const char *name);
 
 /*
  * The model's multi-token prediction file, looked for beside it: a .jns in
  * the same directory named for the model - the file the catalog names for
  * a model of the catalog, else the model's file name without ".jns" (or
- * without its quantization too) followed by "-mtp" - that fits the model
- * by its header and metadata - Gemma 4's assistant, or an MTP block made
- * by hf2jns_mtp - the one sharing the longest start with the model's name
+ * without its quantization too) followed by "-mtp" or "-eagle3" - that
+ * fits the model by its header and metadata - Gemma 4's assistant, an MTP
+ * block made by hf2jns_mtp or an EAGLE-3 head made by hf2jns_eagle3 - the
+ * one sharing the longest start with the model's name
  * if several do. None for a model with its own MTP layer inside its file.
  * Writes its path (at most cap bytes, NUL-terminated) for
  * janas_llm_params.mtp_path; the model is not opened. JANAS_LLM_EOPEN when
@@ -532,8 +564,8 @@ JANAS_LLM_API void janas_llm_chat_destroy(janas_llm_chat *c);
  * it runs one by itself. The replies are those each would write alone (no
  * drafts in such steps, and a chat that went through them drafts no more
  * from its MTP block until it starts again). janas_llm_parallel_ok: 1 when
- * the model takes several conversations (not Qwen3.8-Flash-Next yet, nor
- * in Nucleus mode). JANAS_LLM_EMODEL otherwise.
+ * the model takes several conversations (not DeepSeek-V4 nor Inkling yet,
+ * nor in Nucleus mode). JANAS_LLM_EMODEL otherwise.
  */
 JANAS_LLM_API int32_t janas_llm_parallel_ok(const janas_llm *llm);
 /* The memory a parallel chat takes, in bytes: its keys and values for the
@@ -543,6 +575,23 @@ JANAS_LLM_API int32_t janas_llm_chat_create_parallel(
     janas_llm *llm, const struct janas_llm_chat_params *p,
     janas_llm_chat **out);
 JANAS_LLM_API int32_t janas_llm_chats_step(janas_llm_chat **chats, int32_t n);
+
+/*
+ * Several replies to one prompt, the prompt read once. After
+ * janas_llm_chat_hold_input, the janas_llm_chat_next that finishes reading
+ * the chat's prompt returns there, before the reply's first token (OK,
+ * nothing written): the prompt is then all computed but its last token.
+ * janas_llm_chat_copy gives dst - a parallel chat, or the model's - what
+ * src has computed of its conversation, as if dst had read it itself; a
+ * load of the same prompt on dst then reads only its last token, and the
+ * two replies go on apart (each with its own seed). A copy taken while
+ * src's reply is already under way may cost dst its prompt again on a
+ * model with a recurrent state, which cannot go back into it. Both on the
+ * same model, neither of them in the middle of a reply's step.
+ */
+JANAS_LLM_API int32_t janas_llm_chat_hold_input(janas_llm_chat *c);
+JANAS_LLM_API int32_t janas_llm_chat_copy(janas_llm_chat *dst,
+                                          janas_llm_chat *src);
 
 /* New parameters, from the next reply on. */
 JANAS_LLM_API int32_t janas_llm_chat_set_params(

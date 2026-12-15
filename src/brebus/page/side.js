@@ -678,7 +678,22 @@ function wavBlob(parts, n, rate) {
 /* the carets that say "a menu here"; the engine's monitor by the speaker */
 for (const c of document.querySelectorAll(".caret")) c.innerHTML = icon("down");
 $("#monbtn").innerHTML = icon("pulse");
-$("#monbtn").onclick = () => window.open("/monitor", "_blank", "noopener");
+$("#monbtn").onclick = openMonitor;
+
+/* the engine's monitor in one window only: asked again, the one open comes
+   to the front. Brebus's window on Linux does it itself (it knows its
+   windows); a browser, and the other systems' windows, by the page's hold
+   on the window it opened. */
+let monitorWin = null;
+function openMonitor(e) {
+  if (e) e.preventDefault();
+  const linuxWindow = inWindow && /Linux/.test(navigator.userAgent);
+  if (!linuxWindow && monitorWin && !monitorWin.closed) {
+    monitorWin.focus();
+    return;
+  }
+  monitorWin = window.open("/monitor", "_blank");
+}
 
 /* ---- the context's details, under the pointer: shown while the pointer
    is on the ring or on them ---- */

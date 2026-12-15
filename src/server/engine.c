@@ -10,12 +10,16 @@
  * clients taking turns, or a client's requests on the side (titles, tags),
  * do not have each other's conversations read again. A request for
  * several replies (n, best_of) runs them one after the other on the same
- * prompt, which is then read once where the model can go back over it.
+ * prompt, which is then read once where the model can go back over it;
+ * with several places (--parallel) its replies spread over the free ones
+ * and are written together, the prompt read once by the first and copied
+ * to the others (janas_llm_chat_copy).
  */
 #include "common/pool.h"
 #include "common/sysinfo.h"
 #include "server.h"
 #include "llm/nucleus.h"
+#include "check.h"
 #include "fim.h"
 
 #include <stdio.h>
@@ -36,6 +40,10 @@ struct slot {
     int32_t seen;
     struct timespec t0;
     int begun; /* its job set up and its first reply begun */
+    /* several replies to one prompt: this place reads the prompt for the
+       places waiting on it (lead), or waits for the place it names to have
+       read it (wait_on + 1; 0: not waiting) */
+    int lead, wait_on;
 };
 
 struct srv_engine {
@@ -91,6 +99,7 @@ struct srv_job *srv_job_new(void)
     janas_llm_chat_params_default(&j->p);
     j->parallel = 1;
     j->refs = 1;
+    j->won = -1;
     return j;
 }
 
@@ -120,6 +129,7 @@ static void choice_free(struct srv_choice *c)
         free(c->lp[i].top);
     }
     free(c->lp);
+    free(c->check_detail);
 }
 
 void srv_job_release(struct srv_job *j)
@@ -153,6 +163,7 @@ void srv_job_release(struct srv_job *j)
         free(j->stop[i]);
     free(j->tools);
     free(j->schema);
+    free(j->check_json);
     free(j->kwargs);
     free(j->tmpl);
     free(j->bias_id);
@@ -535,7 +546,12 @@ static int one_piece(struct srv_engine *e, struct slot *s)
                 ch->by_stop = 1;
         }
     }
-    int quit = stopped(j) || ch->by_stop || bad || rc == JANAS_LLM_DONE;
+    /* janas_check: another reply has passed, this one is not needed */
+    int beaten = j->won >= 0 && j->won != s->k && rc != JANAS_LLM_DONE;
+    if (beaten && ch->check == SRV_CHECK_NONE)
+        ch->check = SRV_CHECK_STOPPED;
+    int quit =
+        stopped(j) || ch->by_stop || bad || beaten || rc == JANAS_LLM_DONE;
     pthread_cond_broadcast(&j->cv);
     pthread_mutex_unlock(&j->mu);
     if (bad) {
@@ -593,8 +609,13 @@ static int32_t one_end(struct srv_engine *e, struct slot *s)
     j->completion_tokens += st.output_tokens;
     j->reasoning_tokens += ch->reasoning_tokens;
     ch->done = 1;
+    int check = j->check_json && ch->check == SRV_CHECK_NONE &&
+                (rc == JANAS_LLM_OK || rc == JANAS_LLM_DONE) && !j->cancel &&
+                ch->finish != JANAS_LLM_FINISH_ERROR;
     pthread_cond_broadcast(&j->cv);
     pthread_mutex_unlock(&j->mu);
+    if (check)
+        srv_check_start(j, k);
     return rc == JANAS_LLM_DONE ? JANAS_LLM_OK : rc;
 }
 
@@ -720,7 +741,7 @@ static void run(struct srv_engine *e, struct srv_job *j)
     for (; rc == JANAS_LLM_OK && k < j->n_choices; k++) {
         pthread_mutex_lock(&j->mu);
         j->cur = k;
-        int cancel = stopped(j);
+        int cancel = stopped(j) || j->won >= 0;
         pthread_mutex_unlock(&j->mu);
         if (cancel)
             break;
@@ -736,7 +757,8 @@ static void run(struct srv_engine *e, struct srv_job *j)
     for (int i = 0; i < j->n_choices; i++)
         j->ch[i].done = 1; /* the ones not run, on error or cancel */
     int cancelled = j->cancel;
-    j->done = 1;
+    j->engine_over = 1;
+    j->done = !j->checks_running; /* else the last check ends it */
     pthread_cond_broadcast(&j->cv);
     pthread_mutex_unlock(&j->mu);
     if (e->verbose) {
@@ -781,7 +803,8 @@ static void job_end(struct srv_engine *e, struct srv_job *j, int32_t rc, int k)
     for (int i = 0; i < j->n_choices; i++)
         j->ch[i].done = 1;
     int cancelled = j->cancel;
-    j->done = 1;
+    j->engine_over = 1;
+    j->done = !j->checks_running; /* else the last check ends it */
     pthread_cond_broadcast(&j->cv);
     pthread_mutex_unlock(&j->mu);
     if (e->verbose)
@@ -806,23 +829,57 @@ static int slot_job(const struct srv_job *j)
     return 1;
 }
 
-/* The next choice of the job in s, or its end. 1 when s goes on. */
-static int slot_next(struct srv_engine *e, struct slot *s, int slot)
+/* A job whose replies can spread over several places: chat or text of one
+   prompt, more than one reply, not filled in the middle */
+static int spreads(const struct srv_job *j)
+{
+    return j->n_choices > 1 && !j->suffix &&
+           (j->kind == JOB_CHAT || j->n_prompts == 1);
+}
+
+/* s has begun a reply of its job: when more of its replies are to come,
+   it stops once its prompt is read, for places that are free to copy it */
+static void maybe_lead(struct slot *s)
+{
+    s->lead = s->rc == JANAS_LLM_OK && spreads(s->j) &&
+              s->j->next_k < s->j->n_choices &&
+              janas_llm_chat_hold_input(s->c) == JANAS_LLM_OK;
+}
+
+/* The next choice of its job, k, begun on s */
+static void begin_choice(struct srv_engine *e, struct slot *s, int k)
 {
     struct srv_job *j = s->j;
-    int32_t rc = one_end(e, s);
-    int k = s->k + 1;
     pthread_mutex_lock(&j->mu);
-    int cancel = stopped(j);
-    if (k < j->n_choices && rc == JANAS_LLM_OK && !cancel)
-        j->cur = k;
+    j->cur = k;
     pthread_mutex_unlock(&j->mu);
-    if (k < j->n_choices && rc == JANAS_LLM_OK && !cancel) {
-        s->k = k;
-        one_begin(e, s);
+    s->k = k;
+    one_begin(e, s);
+}
+
+/* The reply in sl[slot] over: the next choice of its job, or the place
+   free - the job ends with the last of its places. 1 when the place goes
+   on. */
+static int slot_next(struct srv_engine *e, struct slot *sl, int slot)
+{
+    struct slot *s = &sl[slot];
+    struct srv_job *j = s->j;
+    int32_t rc = one_end(e, s);
+    pthread_mutex_lock(&j->mu);
+    int cancel = stopped(j) || j->won >= 0;
+    pthread_mutex_unlock(&j->mu);
+    if (rc != JANAS_LLM_OK) {
+        if (j->end_rc == JANAS_LLM_OK)
+            j->end_rc = rc;
+        j->next_k = j->n_choices; /* no more of them */
+    }
+    if (!cancel && j->next_k < j->n_choices) {
+        begin_choice(e, s, j->next_k++);
+        maybe_lead(s);
         return 1;
     }
-    job_end(e, j, rc, k);
+    if (--j->n_writing == 0)
+        job_end(e, j, j->end_rc, j->next_k);
     pthread_mutex_lock(&e->mu);
     e->in_slot[slot] = NULL;
     pthread_mutex_unlock(&e->mu);
@@ -929,6 +986,45 @@ void srv_engine_calibrate_keep(struct srv_engine *e)
     pthread_mutex_unlock(&e->mu);
 }
 
+/* The places waiting for a prompt: those whose lead has read it begin
+   from a copy of it, reading only its last token; those whose lead is no
+   longer reading it for them (its reply ended early, or failed) read it
+   themselves. */
+static void start_waiting(struct srv_engine *e, struct slot *sl)
+{
+    for (int l = 0; l < e->n_slots; l++) {
+        if (!sl[l].j || !sl[l].lead)
+            continue;
+        struct janas_llm_chat_stats st = {.size = sizeof st};
+        if (janas_llm_chat_stats(sl[l].c, &st) == JANAS_LLM_OK &&
+            st.stage == JANAS_LLM_STAGE_INPUT)
+            continue;
+        sl[l].lead = 0;
+        for (int i = 0; i < e->n_slots; i++)
+            if (sl[i].wait_on == l + 1 && sl[i].j == sl[l].j &&
+                janas_llm_chat_copy(sl[i].c, sl[l].c) != JANAS_LLM_OK &&
+                e->verbose)
+                fprintf(stderr,
+                        "janas-server: a reply reads the prompt "
+                        "again: %s\n",
+                        janas_llm_last_error());
+    }
+    for (int i = 0; i < e->n_slots; i++) {
+        struct slot *s = &sl[i];
+        if (!s->wait_on)
+            continue;
+        struct slot *l = &sl[s->wait_on - 1];
+        if (l->j == s->j && l->lead)
+            continue; /* still reading it */
+        s->wait_on = 0;
+        s->rc = setup(s->c, s->j);
+        if (s->rc == JANAS_LLM_OK)
+            begin_choice(e, s, s->k);
+        if (s->rc != JANAS_LLM_OK && !slot_next(e, sl, i))
+            *s = (struct slot){0};
+    }
+}
+
 static void slots_main(struct srv_engine *e)
 {
     struct slot sl[MAX_SLOTS] = {{0}};
@@ -982,7 +1078,35 @@ static void slots_main(struct srv_engine *e)
             e->in_slot[free_at] = j;
             sl[free_at] = (struct slot){
                 .j = j, .k = 0, .c = free_at ? e->par[free_at] : e->chat};
+            j->next_k = 1;
+            j->n_writing = 1;
+            j->end_rc = JANAS_LLM_OK;
             busy++;
+        }
+        /* places still free take the replies to come of a prompt being
+           read, to write them beside it once it is read; not place 0,
+           whose chat holds the conversations kept */
+        for (int i = 1; i < e->n_slots && !solo; i++) {
+            if (sl[i].j)
+                continue;
+            int lead = -1;
+            for (int l = 0; l < e->n_slots && lead < 0; l++)
+                if (sl[l].j && sl[l].lead &&
+                    sl[l].j->next_k < sl[l].j->n_choices)
+                    lead = l;
+            if (lead < 0)
+                break;
+            if (!e->par[i] && janas_llm_chat_create_parallel(
+                                  e->llm, NULL, &e->par[i]) != JANAS_LLM_OK)
+                break;
+            struct srv_job *j = sl[lead].j;
+            e->in_slot[i] = j;
+            sl[i] = (struct slot){.j = j,
+                                  .k = j->next_k++,
+                                  .c = e->par[i],
+                                  .begun = 1,
+                                  .wait_on = lead + 1};
+            j->n_writing++;
         }
         number_queue(e);
         pthread_mutex_unlock(&e->mu);
@@ -1011,8 +1135,10 @@ static void slots_main(struct srv_engine *e)
             int skip = stopped(j);
             pthread_mutex_unlock(&j->mu);
             s->rc = skip ? JANAS_LLM_EFAIL : setup(s->c, j);
-            if (s->rc == JANAS_LLM_OK)
+            if (s->rc == JANAS_LLM_OK) {
                 one_begin(e, s);
+                maybe_lead(s);
+            }
             if (s->rc != JANAS_LLM_OK) {
                 job_end(e, j, skip ? JANAS_LLM_OK : s->rc, 0);
                 pthread_mutex_lock(&e->mu);
@@ -1025,17 +1151,18 @@ static void slots_main(struct srv_engine *e)
         janas_llm_chat *act[MAX_SLOTS];
         int na = 0;
         for (int i = 0; i < e->n_slots; i++)
-            if (sl[i].j && sl[i].rc == JANAS_LLM_OK)
+            if (sl[i].j && !sl[i].wait_on && sl[i].rc == JANAS_LLM_OK)
                 act[na++] = sl[i].c;
         if (na > 1)
             janas_llm_chats_step(act, na); /* failed: each runs alone */
         for (int i = 0; i < e->n_slots; i++) {
             struct slot *s = &sl[i];
-            if (!s->j)
+            if (!s->j || s->wait_on)
                 continue;
-            if (!one_piece(e, s) && !slot_next(e, s, i))
+            if (!one_piece(e, s) && !slot_next(e, sl, i))
                 *s = (struct slot){0};
         }
+        start_waiting(e, sl);
     }
     /* the server stops: the replies under way end as they are */
     for (int i = 0; i < e->n_slots; i++)
@@ -1355,6 +1482,16 @@ static void cancel_job(struct srv_job *j)
     cancel_job_why(j, "the server is stopping");
 }
 
+/* 1 when place i is the first that holds its job: a job writing several
+   replies at once holds several. Under e->mu. */
+static int first_place(const struct srv_engine *e, int i)
+{
+    for (int k = 0; k < i; k++)
+        if (e->in_slot[k] == e->in_slot[i])
+            return 0;
+    return 1;
+}
+
 int srv_engine_cancel_all(struct srv_engine *e)
 {
     if (!e)
@@ -1366,7 +1503,8 @@ int srv_engine_cancel_all(struct srv_engine *e)
     if (e->running && !e->running->low)
         cancel_job_why(e->running, why), n++;
     for (int i = 0; i < e->n_slots; i++)
-        if (e->in_slot[i] && !e->in_slot[i]->low && e->in_slot[i] != e->running)
+        if (e->in_slot[i] && !e->in_slot[i]->low &&
+            e->in_slot[i] != e->running && first_place(e, i))
             cancel_job_why(e->in_slot[i], why), n++;
     for (struct srv_job *j = e->head; j; j = j->next)
         if (!j->low)
@@ -1472,7 +1610,7 @@ int srv_engine_queued(struct srv_engine *e)
     pthread_mutex_lock(&e->mu);
     int n = (int)e->queued + (e->running ? 1 : 0);
     for (int i = 0; i < e->n_slots; i++)
-        n += e->in_slot[i] != NULL;
+        n += e->in_slot[i] != NULL && first_place(e, i);
     pthread_mutex_unlock(&e->mu);
     return n;
 }

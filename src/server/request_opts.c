@@ -5,6 +5,7 @@
  * /completions: sampling, stop strings, the number of replies, and what
  * only chat has - tools, the form of the answer, log-probabilities.
  */
+#include "check.h"
 #include "request.h"
 
 #include <stddef.h>
@@ -464,6 +465,10 @@ int srv_read_params(struct srv_perr *e, struct srv_parsed *pr, yyjson_val *root,
         if (got)
             gen = (int)x;
     }
+    char cwhy[160];
+    if (srv_check_read(yyjson_obj_get(root, "janas_check"), j, cwhy,
+                       sizeof cwhy) != 0)
+        return srv_pfail(pr, BAD("invalid_value", "%s", cwhy));
     if (read_bias(e, pr, yyjson_obj_get(root, "logit_bias"), j) != 0 ||
         read_stop(e, pr, yyjson_obj_get(root, "stop"), j) != 0 ||
         read_store(e, pr, root) != 0)

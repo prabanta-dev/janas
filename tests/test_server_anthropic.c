@@ -17,6 +17,33 @@
 #include "server/engine.c"
 #include "server/fim.c"
 #include "server/images.c"
+#include "server/check.c"
+
+/* check.c runs code in the cage of containers.c: not linked here */
+void srv_cell_free(struct srv_cell *c)
+{
+    (void)c;
+}
+
+int srv_container_for(struct srv *s, yyjson_val *spec, char *id, size_t cap,
+                      const char **why)
+{
+    (void)s, (void)spec, (void)id, (void)cap;
+    *why = "no containers here";
+    return -1;
+}
+
+int srv_container_run(struct srv *s, const char *id, const char *code,
+                      struct srv_cell *out)
+{
+    (void)s, (void)id, (void)code, (void)out;
+    return -1;
+}
+
+void srv_container_remove(const char *cid)
+{
+    (void)cid;
+}
 
 /* images.c reads files from the store: none here */
 int srv_files_get(struct srv_files *f, const char *id, struct srv_file *out)

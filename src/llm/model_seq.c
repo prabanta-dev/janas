@@ -17,9 +17,10 @@ int janas_llm_model_parts_ok(const struct janas_llm_model *m)
     /* attention - Gemma 4's sliding windows and rings too, and its
        per-layer inputs, which are the tokens' - and the recurrent layers,
        Gated DeltaNet (Qwen3-Next, Qwen3.5 and 3.6) and Mamba-2
-       (Nemotron-H), each piece on its own sequence: not yet qwen4exp's
-       streams and sparse attention, nor DeepSeek-V4's */
-    return !m->hc_n && !m->ix_heads && !m->a->ds4 && !m->a->ink;
+       (Nemotron-H), each piece on its own sequence; qwen4exp's streams
+       (each piece's rows), n-gram rings and sparse attention's keys (each
+       sequence's own); not yet DeepSeek-V4's nor Inkling's */
+    return !m->a->ds4 && !m->a->ink;
 }
 
 void janas_llm_model_set_seq(struct janas_llm_model *m, struct janas_seq *s)
@@ -29,7 +30,8 @@ void janas_llm_model_set_seq(struct janas_llm_model *m, struct janas_seq *s)
 
 size_t janas_llm_model_seq_bytes(const struct janas_llm_model *m)
 {
-    size_t b = 2 * (m->kv_bytes ? m->kv_bytes : 4096) +
+    size_t b = (m->kv_bytes ? m->kv_bytes : 4096) +
+               (m->vv_bytes ? m->vv_bytes : 4096) +
                2 * (m->ks_bytes ? m->ks_bytes : 4096);
     if (m->a->rec)
         b += 2 * (size_t)m->n_rec * m->ssm_per * sizeof(uint16_t) +
@@ -37,6 +39,13 @@ size_t janas_llm_model_seq_bytes(const struct janas_llm_model *m)
                  sizeof(float) +
              (size_t)m->n_rec * JANAS_LLM_MAX_BLOCK *
                  (m->conv_ch + 2 * (size_t)m->n_vh) * sizeof(float);
+    if (m->hc_n && m->ng_layer < m->n_layer) /* qwen4exp's rings */
+        b += (size_t)m->ng_cap *
+             (sizeof(int32_t) + (size_t)m->hc_n * m->d_model * sizeof(float));
+    if (m->ix_heads) /* and its sparse attention's keys */
+        b += (size_t)m->n_attn * m->n_ctx * m->ix_dim * sizeof(uint16_t) +
+             (size_t)m->n_attn * ((m->n_ctx + m->ix_ratio - 1) / m->ix_ratio) *
+                 m->ix_dim * sizeof(float);
     return b;
 }
 
@@ -51,9 +60,10 @@ struct janas_seq *janas_llm_model_seq_new(struct janas_llm_model *m)
     if (!s)
         return NULL;
     size_t kvb = m->kv_bytes ? m->kv_bytes : 4096,
+           vvb = m->vv_bytes ? m->vv_bytes : 4096,
            ksb = m->ks_bytes ? m->ks_bytes : 4096;
     s->kcache = janas_aligned_alloc(4096, kvb);
-    s->vcache = janas_aligned_alloc(4096, kvb);
+    s->vcache = janas_aligned_alloc(4096, vvb);
     s->kscale = janas_aligned_alloc(4096, ksb);
     s->vscale = janas_aligned_alloc(4096, ksb);
     if (!s->kcache || !s->vcache || !s->kscale || !s->vscale) {
@@ -83,6 +93,11 @@ struct janas_seq *janas_llm_model_seq_new(struct janas_llm_model *m)
         memset(s->ssm_buf, 0, sb);
         memset(s->conv_buf, 0, cb);
     }
+    /* qwen4exp's n-gram rings and sparse attention's keys */
+    if (janas_m_hc_seq_alloc(m, s) != 0 || janas_m_qsa_seq_alloc(m, s) != 0) {
+        janas_llm_model_seq_free(m, s);
+        return NULL;
+    }
     s->base_pos = UINT32_MAX;
     return s;
 }
@@ -107,5 +122,7 @@ void janas_llm_model_seq_free(struct janas_llm_model *m, struct janas_seq *s)
     janas_aligned_free(s->log_mixed);
     janas_aligned_free(s->log_beta);
     janas_aligned_free(s->log_decay);
+    janas_m_hc_seq_free(s);
+    janas_m_qsa_seq_free(s);
     free(s);
 }

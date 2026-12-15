@@ -6,14 +6,16 @@
  *
  * A file is taken by its name and by what its header says. The name: for a
  * model of the catalog the prediction file the catalog names for it, for
- * any other the model's own stem followed by "-mtp" (qwen3.5-2b-q4km.jns:
- * qwen3.5-2b-q4km-mtp*.jns or qwen3.5-2b-mtp*.jns, the stem with or
- * without its quantization). The header: Gemma 4's assistant
- * (gemma4-assistant) whose output is as wide as the model and whose
- * vocabulary is the model's, or an MTP block (tools/hf2jns_mtp) of the
+ * any other the model's own stem followed by "-mtp" or "-eagle3"
+ * (qwen3.5-2b-q4km.jns: qwen3.5-2b-q4km-mtp*.jns or qwen3.5-2b-mtp*.jns,
+ * the stem with or without its quantization). The header: Gemma 4's
+ * assistant (gemma4-assistant) whose output is as wide as the model and
+ * whose vocabulary is the model's, an MTP block (tools/hf2jns_mtp) of the
  * model's architecture, one layer, as wide, with as many experts and as
- * many a token, and the model's hyperparameters in its metadata (which
- * hf2jns_mtp copies from the model it was made for). A file that fits by
+ * many a token, or an EAGLE-3 head (tools/hf2jns_eagle3) of its
+ * architecture, one layer, as wide; both with the model's hyperparameters
+ * in their metadata (which the converters copy from the model they were
+ * made for). A file that fits by
  * its header alone may be another model's: issue #84 had a fine-tune of
  * Qwen3.6-35B-A3B take the block of another fine-tune beside it, the two
  * alike in every shape. A model with its own block inside its file takes
@@ -116,7 +118,10 @@ static int fits(const struct janas_jns *j, const struct model_shape *m,
                  m->arch);
         return 0;
     }
-    if (h->n_layer != 1 || !janas_jns_tensor(j, "mtp.eh_proj.weight")) {
+    /* an EAGLE-3 head: one layer of its own, no experts */
+    int eagle = janas_jns_tensor(j, "eagle3.fc.weight") != NULL;
+    if (h->n_layer != 1 ||
+        (!eagle && !janas_jns_tensor(j, "mtp.eh_proj.weight"))) {
         snprintf(why, len, "not an MTP block (%u layers)",
                  (unsigned)h->n_layer);
         return 0;
@@ -126,7 +131,8 @@ static int fits(const struct janas_jns *j, const struct model_shape *m,
                  (unsigned)m->d_model);
         return 0;
     }
-    if (h->n_expert != m->n_expert || h->n_expert_used != m->n_expert_used) {
+    if (!eagle &&
+        (h->n_expert != m->n_expert || h->n_expert_used != m->n_expert_used)) {
         snprintf(why, len, "%u experts, %u a token; the model %u, %u",
                  (unsigned)h->n_expert, (unsigned)h->n_expert_used,
                  (unsigned)m->n_expert, (unsigned)m->n_expert_used);
@@ -171,12 +177,17 @@ static int quant_segment(const char *s, size_t n)
 }
 
 /* whether name (a file's, ".jns" off) is the stem's n bytes with "-mtp"
-   after them, then nothing more or a separator */
+   or "-eagle3" after them, then nothing more or a separator */
 static int stem_mtp(const char *name, const char *stem, size_t n)
 {
-    if (strncasecmp(name, stem, n) != 0 || strncasecmp(name + n, "-mtp", 4))
+    if (strncasecmp(name, stem, n) != 0)
         return 0;
-    char c = name[n + 4];
+    size_t k = !strncasecmp(name + n, "-mtp", 4)      ? 4
+               : !strncasecmp(name + n, "-eagle3", 7) ? 7
+                                                      : 0;
+    if (!k)
+        return 0;
+    char c = name[n + k];
     return c == 0 || c == '-' || c == '_' || c == '.';
 }
 

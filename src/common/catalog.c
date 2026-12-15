@@ -26,7 +26,7 @@
 
 const struct janas_model_entry janas_catalog[] = {
     {.name = "qwen3-0.6b",
-     .what = "Qwen3-0.6B, dense - also the draft of Qwen3-4B",
+     .what = "Qwen3-0.6B, dense - also the draft of Qwen3-4B imatrix",
      .repo = "unsloth/Qwen3-0.6B-GGUF",
      .parts = {"Qwen3-0.6B-Q4_K_M.gguf"},
      .part_sha =
@@ -48,13 +48,27 @@ const struct janas_model_entry janas_catalog[] = {
      .gguf_gb = 2.5,
      .out = "qwen3-4b-q4km.jns",
      .jns_repo = "prabanta-dev/Qwen3-4B-JNS",
-     .jns_gb = 2.50,
+     .jns_gb = 2.63,
      .flat_sha =
          "e8ed44bdd3c612ce3ec1204a4b9db671115efab4a2ada384c70cf6492d430291",
      .jns_sha =
          "1cbd8ebfdf14aee05777f5278e655382f040cdedc21d282e93806fc8cf279fc5",
+     /* its drafts from AngelSlim's EAGLE-3 head (Tencent, Apache 2.0,
+        revision fd331e59), converted by hf2jns_eagle3 on 15 December 2026:
+        against Qwen3-0.6B drafting, at temperature 0, 1.30-1.41x against
+        1.19-1.23x on the CPU in English and code (1.09x against 1.11x in
+        Italian), 1.06-1.25x against 0.83-0.87x on the integrated GPU */
+     .extra = JANAS_EXTRA_EAGLE3,
+     .extra_src = "model.safetensors",
+     .extra_repo = "AngelSlim/Qwen3-4B_eagle3",
+     .extra_src_sha =
+         "58ac5bbfdd71047ebaa5d5535b895c2af37004eb820ca2dda55bd7666658853e",
+     .extra_cfg_sha =
+         "1fc560b1fe78e79cd31255da282651f7802bb41a8dc42c7c79e7333f036c5195",
+     .extra_out = "qwen3-4b-q4km-eagle3.jns",
+     .extra_sha =
+         "c5133fa8cd115bee2d046bf568bd80153c8ce43ff76e9a97575c33c2e2045f87",
      .ram_gb = 8,
-     .draft = "qwen3-0.6b",
      .fast = "--head 4 --attention fast"},
     /* the same weights types and size from bartowski, quantized with an
        importance matrix: against Qwen's own Q8_0 (400 tokens, most likely
