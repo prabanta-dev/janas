@@ -475,11 +475,21 @@ static void flac_bad_frames(void)
    computed a sine and two Bessel series */
 static void resample_coprime(void)
 {
+    /* against 384000, whose one phase is a table of the same taps: the
+       time of the machine it runs on, not a number of seconds (a slower
+       runner took 0.7 s) */
     double t0 = now_s(), rms;
+    resampled(384000, 16000, 1000, &rms);
+    double ref = now_s() - t0;
+    t0 = now_s();
     double e = resampled(383999, 16000, 1000, &rms);
     double t = now_s() - t0;
+    if (getenv("JANAS_TEST_VERBOSE"))
+        printf("resampling: %.3f s against %.3f s\n", t, ref);
     CHECK(e < 2e-3, "383999 -> 16000, 1 kHz: off by %g", e);
-    CHECK(t < 0.6, "383999 -> 16000, one second: %.1f s", t);
+    CHECK(t < 4 * ref + 0.05,
+          "383999 -> 16000, one second: %.2f s, against %.2f s at 384000", t,
+          ref);
 }
 
 /* a known speaker's recording: whole when short, its first 32 s when

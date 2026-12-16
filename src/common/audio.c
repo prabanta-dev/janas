@@ -261,9 +261,10 @@ int audio_rs_init(struct audio_rs *r, uint32_t from, uint32_t to, uint64_t n)
     if ((size_t)r->L * (size_t)r->taps <= ((size_t)1 << 22))
         r->table = malloc(sizeof(float) * r->L * (size_t)r->taps);
     else {
-        /* 4096 phases apart by 1/4096 of a sample: the kernel's error
+        /* 256 phases apart by 1/256 of a sample (a table of 1.6 MB at the
+           highest rates, read in cache): the kernel's error
            between two, read linearly, is far below its 90 dB */
-        r->qph = 4096;
+        r->qph = 256;
         r->table = malloc(sizeof(float) * (r->qph + 1) * (size_t)r->taps);
         if (!r->table)
             return -1;
