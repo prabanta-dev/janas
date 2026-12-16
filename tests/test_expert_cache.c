@@ -612,6 +612,40 @@ static void check_split(const char *path, struct janas_pool *io)
     janas_jns_close(&j);
 }
 
+/* A read that fails (the file cut short under the cache) leaves no slot
+   that a later request takes as ready: with the file whole again the
+   expert is read again, and its bytes are its own (review of 15 Dec 2026:
+   the slot stayed mapped with old or partial weights). */
+static void check_failed_read(const char *path, struct janas_pool *io)
+{
+    struct janas_jns j;
+    char err[256];
+    if (janas_jns_open(path, &j, err, sizeof(err)) != 0) {
+        CHECK(0, "open: %s", err);
+        return;
+    }
+    struct janas_expert_cache *c = janas_expert_cache_create(
+        &j, (uint64_t)SLOTS * SLOT, 3, io, err, sizeof(err));
+    CHECK(c != NULL, "create: %s", err);
+    uint32_t layer = N_LAYER - 1, e = N_EXPERT - 1;
+    uint64_t at = janas_jns_expert_offset(&j, layer, e);
+    const uint8_t *slot = NULL;
+    static uint8_t expect[SLOT];
+    if (c && truncate(path, (off_t)at) == 0) {
+        CHECK(janas_expert_cache_fetch(c, layer, &e, 1, &slot) != 0,
+              "a read past the file's end did not fail");
+        CHECK(write_file(path, 0) == 0, "file not written again");
+        slot = NULL;
+        CHECK(janas_expert_cache_fetch(c, layer, &e, 1, &slot) == 0 && slot,
+              "the expert not read again once the file is whole");
+        fill_slot(expect, layer, e);
+        CHECK(slot && memcmp(slot, expect, SLOT) == 0,
+              "after a failed read: the slot's bytes are not the expert's");
+    }
+    janas_expert_cache_destroy(c);
+    janas_jns_close(&j);
+}
+
 static void run(const char *path, const char *split_path, const char *how)
 {
     rng = 0x9E3779B97F4A7C15ull;
@@ -789,6 +823,13 @@ int main(void)
     unsetenv("JANAS_URING_BATCH");
     setenv("JANAS_URING", "0", 1);
     run(path, split, "thread pool");
+    {
+        struct janas_pool *io = janas_pool_create(3, NULL);
+        check_failed_read(path, io); /* by the thread pool */
+        unsetenv("JANAS_URING");
+        check_failed_read(path, io); /* and by io_uring where there is one */
+        janas_pool_destroy(io);
+    }
     unlink(path);
     unlink(split);
     printf("test_expert_cache: %s\n", failures ? "FAILED" : "ok");

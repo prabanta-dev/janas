@@ -5,11 +5,14 @@
  * of its own (window.c), or in the browser where there cannot be one,
  * until the window is closed or Ctrl+C.
  */
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef _WIN32
@@ -308,6 +311,20 @@ static int serve_setup(struct brebus *b, const char *cert, const char *key)
     return 0;
 }
 
+/* the page's key into path, readable by this user alone */
+static int write_key(const char *path, const char *key)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+#ifndef _WIN32
+    (void)fchmod(fd, 0600); /* a file there before, of other modes */
+#endif
+    int ok = write(fd, key, 64) == 64;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
 int main(int argc, char **argv)
 {
     janas_sandbox_main(argc, argv); /* a cage for python.c being built */
@@ -417,7 +434,24 @@ int main(int argc, char **argv)
                  home ? home : ".");
     janas_path_slashes(b.data_dir);
     janas_mkdirs(b.data_dir);
+#ifndef _WIN32
+    /* its data the user's alone: settings (the servers' key), chats,
+       logins, the users' folders - made 0755, readable by every user of
+       the machine whose home is not closed (review of 15 Dec 2026) */
+    chmod(b.data_dir, 0700);
+#endif
     brebus_place_dir(b.data_dir); /* the window's place, kept there */
+    /* on this computer: the key its page is opened with (brebus.h) */
+    if (!b.serve && !b.child) {
+        uint8_t r[32];
+        if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) {
+            fprintf(stderr, "brebus: no random bytes for the page's key\n");
+            return 1;
+        }
+        for (int i = 0; i < 32; i++)
+            snprintf(b.desk_key + 2 * i, 3, "%02x", r[i]);
+        brebus_desk_key_set(b.desk_key);
+    }
     pthread_mutex_init(&b.mu, NULL);
     brebus_users_load(&b);
     if (add_user)
@@ -494,27 +528,57 @@ int main(int argc, char **argv)
         return 1;
     } else if (!b.serve && !b.mhd) {
         /* a Brebus there already (started at login, or from the menu
-           before): its window onto it, this one ends with it */
-        char url0[64];
+           before): its window onto it, this one ends with it - with its
+           key, which it left in desk.key */
+        char url0[64], kp[4200];
+        /* this user's own listener, or nothing is opened onto it nor sent
+           the key: another user's program on the port showed its page as
+           Brebus's, and was given the key (review of 15 Dec 2026) */
+        if (!brebus_port_mine(b.port)) {
+            fprintf(stderr,
+                    "brebus: port %u is taken by a program of another "
+                    "user: not opened (--port picks another)\n",
+                    b.port);
+            return 1;
+        }
         snprintf(url0, sizeof url0, "http://127.0.0.1:%u/", b.port);
+        snprintf(kp, sizeof kp, "%s/desk.key", b.data_dir);
+        b.desk_key[0] = 0;
+        FILE *kf = fopen(kp, "r");
+        if (kf) {
+            if (!fgets(b.desk_key, sizeof b.desk_key, kf))
+                b.desk_key[0] = 0;
+            fclose(kf);
+        }
+        brebus_desk_key_set(b.desk_key);
         struct janas_url u;
         struct janas_http h;
-        char e2[160], probe[96];
+        char e2[160], probe[96], kh[96], kurl[160];
         snprintf(probe, sizeof probe, "%sbrebus/workspace", url0);
+        snprintf(kh, sizeof kh, "X-Brebus-Key: %s", b.desk_key);
+        snprintf(kurl, sizeof kurl, "%s?key=%s", url0, b.desk_key);
+        const char *hk[] = {kh};
         int there = janas_url_parse(probe, &u, e2, sizeof e2) == 0 &&
-                    janas_http_request(&h, &u, "GET", NULL, 0, NULL, 0, 2000,
-                                       NULL, e2, sizeof e2) == 0;
+                    janas_http_request(&h, &u, "GET", hk, b.desk_key[0] ? 1 : 0,
+                                       NULL, 0, 2000, NULL, e2, sizeof e2) == 0;
         if (there) {
             there = h.head.status == 200;
             janas_http_close(&h);
         }
         if (there && open) {
             if (browser || brebus_window(url0, &quit, why, sizeof why) != 0)
-                janas_open_url(url0);
+                janas_open_url(b.desk_key[0] ? kurl : url0);
             return 0;
         }
         fprintf(stderr, "brebus: %s\n", why);
         return 1;
+    }
+    /* the key for a second start's window: this user's alone */
+    if (!b.serve && !b.child) {
+        char kp[4200];
+        snprintf(kp, sizeof kp, "%s/desk.key", b.data_dir);
+        if (write_key(kp, b.desk_key) != 0)
+            fprintf(stderr, "brebus: %s not written\n", kp);
     }
     if (!b.child)
         brebus_server_adopt(&b); /* a server of before, still there */
@@ -557,7 +621,9 @@ int main(int argc, char **argv)
     else if (open) {
         if (!browser)
             fprintf(stderr, "brebus: %s; in the browser instead\n", why);
-        janas_open_url(url);
+        char kurl[200];
+        snprintf(kurl, sizeof kurl, "%s?key=%s", url, b.desk_key);
+        janas_open_url(b.desk_key[0] ? kurl : url);
     }
     while (!quit)
         sleep(1);

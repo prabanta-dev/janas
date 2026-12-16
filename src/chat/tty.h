@@ -24,6 +24,11 @@ int tty_size(int *rows, int *cols);
    or back to how it was. 0 or -1. */
 int tty_raw(int on);
 
+/* From a signal's handler (async-signal-safe): the terminal as it was
+   before raw mode, the scroll region and the main screen back, the cursor
+   shown (review of 15 Dec 2026: a SIGTERM left the shell without echo) */
+void tty_restore_now(void);
+
 /* Waits up to ms (-1: as long as it takes) for a byte of input: 1 when
    there is one, 0 when none came, -1 with errno EINTR when a signal came
    or the window changed size (Windows: tty_on_resize is called first). */

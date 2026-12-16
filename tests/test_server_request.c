@@ -516,9 +516,56 @@ static void checks(void)
     }
 }
 
+/* A picture part with a "text" field of its own: the text was not
+   counted but was copied, past the message's buffer (15 Dec 2026) */
+static void picture_text(void)
+{
+    static char body[8192];
+    char pad[4001];
+    memset(pad, 'x', sizeof pad - 1);
+    pad[sizeof pad - 1] = 0;
+    snprintf(body, sizeof body,
+             "{\"model\":\"x\",\"messages\":[{\"role\":\"user\","
+             "\"content\":[{\"type\":\"text\",\"text\":\"a\"},"
+             "{\"type\":\"image_url\",\"image_url\":{\"url\":"
+             "\"data:image/png;base64,AA\"},\"text\":\"%s\"},"
+             "{\"type\":\"text\",\"text\":\"b\"}]}]}",
+             pad);
+    struct srv_job *j = NULL;
+    const char *err = parse(body, 1, &j);
+    CHECK(!err, "a picture with a text field refused: %s", err);
+    if (!j)
+        return;
+    CHECK(j->n_msg == 1 && !strcmp(j->msg[0].text, "ab"),
+          "a picture's text field taken as the message's: %zu bytes",
+          j->n_msg ? strlen(j->msg[0].text) : 0);
+    srv_job_release(j);
+}
+
+/* A request of nested brackets: refused by the reader (at most 256
+   levels), not walked by recursive functions until the stack ends */
+static void deep(void)
+{
+    size_t depth = 200000;
+    char *body = malloc(2 * depth + 64);
+    if (!body)
+        return;
+    size_t w = (size_t)sprintf(body, "{\"messages\":");
+    for (size_t i = 0; i < depth; i++)
+        body[w++] = '[';
+    for (size_t i = 0; i < depth; i++)
+        body[w++] = ']';
+    body[w++] = '}';
+    body[w] = 0;
+    CHECK(parse(body, 1, NULL) != NULL, "200000 nested arrays accepted");
+    free(body);
+}
+
 int main(void)
 {
     valid();
+    picture_text();
+    deep();
     invalid();
     mangled();
     indent();

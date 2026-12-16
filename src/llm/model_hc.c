@@ -148,7 +148,10 @@ int janas_m_hc_load(struct janas_llm_model *m, char *err, size_t err_len)
     m->ng_layer = m->n_layer;
     if (meta_u32(m, "hyper_connection.count", &m->hc_n) ||
         meta_u32(m, "hyper_connection.low_rank", &m->hc_rank) || m->hc_n < 2 ||
-        m->hc_n > 16 || m->hc_rank == 0) {
+        m->hc_n > 16 || m->hc_rank == 0 ||
+        /* the low rank's inputs are quantized into hc_q, made for the
+           streams' width: a wider rank wrote past it */
+        m->hc_rank > m->hc_n * dm) {
         snprintf(err, err_len, "hyper-connections: inconsistent counts");
         return -1;
     }
@@ -170,8 +173,10 @@ int janas_m_hc_load(struct janas_llm_model *m, char *err, size_t err_len)
         meta_u32(m, "ple.conv_kernel", &m->ng_kernel) ||
         meta_u32(m, "embedding_length_per_layer_input", &m->ng_dim) ||
         m->ng_len < 2 || m->ng_len > JANAS_NG_MAX_LEN || m->ng_per == 0 ||
-        (m->ng_len - 1) * m->ng_per > JANAS_NG_MAX_HEADS || m->ng_kernel == 0 ||
-        m->ng_kernel > 8 || (m->ng_len - 1) * m->ng_per * m->ng_dim != dm) {
+        /* in 64 bits: 0x80000001 heads wrapped to 2 and passed */
+        (uint64_t)(m->ng_len - 1) * m->ng_per > JANAS_NG_MAX_HEADS ||
+        m->ng_kernel == 0 || m->ng_kernel > 8 ||
+        (uint64_t)(m->ng_len - 1) * m->ng_per * m->ng_dim != dm) {
         snprintf(err, err_len, "n-gram embeddings: inconsistent sizes");
         return -1;
     }

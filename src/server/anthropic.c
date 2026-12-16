@@ -149,10 +149,7 @@ static unsigned err_status(const struct srv_job *j)
 static int reply_whole(struct srv_req *r, struct an_out *o)
 {
     struct srv_job *j = o->j;
-    pthread_mutex_lock(&j->mu);
-    while (!j->done)
-        pthread_cond_wait(&j->cv, &j->mu);
-    pthread_mutex_unlock(&j->mu);
+    srv_job_wait_done(r, j); /* the job stopped if the client leaves */
     if (failed(j))
         return an_error(r, err_status(j),
                         err_status(j) == 400 ? "invalid_request_error"
@@ -532,10 +529,7 @@ int srv_anthropic_count(struct srv_req *r)
         srv_job_release(j);
         return an_error(r, 529, "overloaded_error", "The server is busy.");
     }
-    pthread_mutex_lock(&j->mu);
-    while (!j->done)
-        pthread_cond_wait(&j->cv, &j->mu);
-    pthread_mutex_unlock(&j->mu);
+    srv_job_wait_done(r, j); /* the job stopped if the client leaves */
     if (j->err != JANAS_LLM_OK) {
         ret = an_error(r, err_status(j), "invalid_request_error", "%s",
                        j->errmsg[0] ? j->errmsg : "the count failed");

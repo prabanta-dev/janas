@@ -114,10 +114,7 @@ int srv_embeddings_create(struct srv_req *r)
         return srv_reply_error(r, 429, "rate_limit_exceeded", NULL,
                                "The server is busy. Try again shortly.");
     }
-    pthread_mutex_lock(&j->mu);
-    while (!j->done)
-        pthread_cond_wait(&j->cv, &j->mu);
-    pthread_mutex_unlock(&j->mu);
+    srv_job_wait_done(r, j); /* the job stopped if the client leaves */
     if (j->err != JANAS_LLM_OK) {
         int ret =
             srv_reply_error(r, j->err == JANAS_LLM_EFULL ? 400 : 500,

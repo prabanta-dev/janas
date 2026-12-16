@@ -44,4 +44,10 @@ int janas_oauth_finish(const char *state, const char *code, char *name,
 /* The tokens of name forgotten (signed out): 0, or -1 when there were none. */
 int janas_oauth_forget(const char *name);
 
+/* 1 when url, named by the MCP server at server (its metadata, its
+   authorization server, their endpoints), may be reached only on the
+   Internet: a remote server's word does not point this client at this
+   computer or its network. A server on this computer names local ones. */
+int janas_oauth_public_only(const char *server, const char *url);
+
 #endif

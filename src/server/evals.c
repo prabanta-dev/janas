@@ -62,6 +62,20 @@ static int reply_text(struct srv_req *r, char *json)
     return srv_reply_json(r, 200, json, json ? strlen(json) : 0);
 }
 
+/* Whether a run's document says it is in status st: its own "status",
+   read as JSON - a "status" anywhere in the client's data matched as
+   text, and a finished run was taken up again for ever (review of 15 Dec
+   2026) */
+static int run_status_is(const char *json, const char *st)
+{
+    yyjson_doc *d = json ? yyjson_read(json, strlen(json), 0) : NULL;
+    const char *s =
+        yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(d), "status"));
+    int is = s && !strcmp(s, st);
+    yyjson_doc_free(d);
+    return is;
+}
+
 static char *store_get(const char *kind, const char *id, char **aux)
 {
     char *j = NULL;
@@ -471,7 +485,9 @@ static char *rows_of(yyjson_val *ds, char *why, size_t wl)
         }
         janas_buf_put(&b, "]", 2);
         free(t);
-        if (b.oom || !yyjson_read(b.p, b.n - 1, 0)) {
+        yyjson_doc *ok = b.oom ? NULL : yyjson_read(b.p, b.n - 1, 0);
+        yyjson_doc_free(ok); /* read to be checked, and let go */
+        if (!ok) {
             janas_buf_free(&b);
             snprintf(why, wl, "the source's file is not JSON lines");
             return NULL;
@@ -545,7 +561,9 @@ static void run_one(const char *run_id)
         pthread_mutex_unlock(&mu);
         /* a cancel saved meanwhile */
         char *now = store_get(RUN, run_id, NULL);
-        int cancelled = now && strstr(now, "\"status\":\"canceled\"");
+        /* or deleted: a run gone ran on for every row (review of 15 Dec
+           2026) */
+        int cancelled = !now || run_status_is(now, "canceled");
         free(now);
         if (stop || cancelled)
             break;
@@ -691,7 +709,7 @@ static void run_one(const char *run_id)
         snprintf(nx, sizeof nx, "%zu", i + 1);
         pthread_mutex_lock(&mu);
         char *cur = store_get(RUN, run_id, NULL);
-        int was_cancelled = cur && strstr(cur, "\"status\":\"canceled\"");
+        int was_cancelled = cur && run_status_is(cur, "canceled");
         free(cur);
         if (was_cancelled) {
             yyjson_mut_obj_remove_key(o, "status");
@@ -704,7 +722,7 @@ static void run_one(const char *run_id)
     }
     pthread_mutex_lock(&mu);
     char *cur = store_get(RUN, run_id, NULL);
-    int was_cancelled = cur && strstr(cur, "\"status\":\"canceled\"");
+    int was_cancelled = cur && run_status_is(cur, "canceled");
     free(cur);
     if (!stopping && !was_cancelled) {
         yyjson_mut_obj_remove_key(o, "status");
@@ -728,8 +746,8 @@ static int next_run(char *id, size_t cap)
     int found = 0;
     for (size_t i = 0; i < n && !found; i++) {
         char *t = store_get(RUN, ids[i], NULL);
-        if (t && (strstr(t, "\"status\":\"queued\"") ||
-                  strstr(t, "\"status\":\"in_progress\""))) {
+        if (t &&
+            (run_status_is(t, "queued") || run_status_is(t, "in_progress"))) {
             snprintf(id, cap, "%s", ids[i]);
             found = 1;
         }

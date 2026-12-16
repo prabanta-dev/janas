@@ -21,6 +21,7 @@ int main(void)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "janas/mcp.h"
@@ -107,6 +108,10 @@ int main(int argc, char **argv)
            "except OSError:\n"
            "    print('no network')\n"
            "sys.exit(3 if len(sys.argv) > 2 else 0)\n");
+    /* a script that closes its outputs and stays: waited for its time
+       alone (review of 15 Dec 2026: for ever, the service with it) */
+    snprintf(p, sizeof p, "%s/sk/hello/scripts/stay.py", root);
+    put(p, "import os, time\nos.close(1)\nos.close(2)\ntime.sleep(600)\n");
     snprintf(p, sizeof p, "%s/secret.txt", root);
     put(p, "secret\n");
     char link[1600];
@@ -119,9 +124,10 @@ int main(int argc, char **argv)
 
     const char *av[] = {exe, "--dir", d};
     /* the cache XDG_CACHE_HOME names, not one of the caller's */
-    const char *env[] = {cfg, cache, "JANAS_CACHE_DIR="};
+    const char *env[] = {cfg, cache,
+                         "JANAS_CACHE_DIR=", "JANAS_SKILL_SECONDS=10"};
     janas_mcp *m = NULL;
-    if (janas_mcp_open_command("skills", 3, av, 3, env, 20, &m) !=
+    if (janas_mcp_open_command("skills", 3, av, 4, env, 30, &m) !=
         JANAS_MCP_OK) {
         printf("FAIL: %s not started: %s\n", exe, janas_mcp_last_error());
         rm_rf(root);
@@ -176,6 +182,16 @@ int main(int argc, char **argv)
         r = call(m, "skill_run",
                  "{\"name\": \"hello\", \"script\": \"leak.txt\"}");
         CHECK(r == 1, "a link run: %d %s", r, text);
+        time_t t0 = time(NULL);
+        r = call(m, "skill_run",
+                 "{\"name\": \"hello\", \"script\": \"scripts/stay.py\"}");
+        long took = (long)(time(NULL) - t0);
+        CHECK(took < 25 && r != 0,
+              "a script that closed its outputs: %ld s, "
+              "%d %s",
+              took, r, text);
+        r = call(m, "skills_list", "{}");
+        CHECK(r == 0, "the service after it: %d %s", r, text);
     }
     janas_mcp_close(m);
     rm_rf(root);

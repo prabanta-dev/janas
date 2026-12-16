@@ -571,12 +571,20 @@ static int plan_resident(struct janas_gg *g, int cut, uint64_t llama_heads,
         if (llama_heads && nl > 14 &&
             (!strcmp(name + nl - 14, ".attn_q.weight") ||
              !strcmp(name + nl - 14, ".attn_k.weight"))) {
-            t->unperm =
-                (uint32_t)(name[nl - 8] == 'q' ? llama_heads : llama_kv);
+            uint64_t heads = name[nl - 8] == 'q' ? llama_heads : llama_kv;
+            /* a count of 0 divided by zero here, one of 2^31 wrapped */
+            if (heads == 0 || heads > 65536)
+                return failf(err, len, "%s: a head count of %llu", name,
+                             (unsigned long long)heads);
+            t->unperm = (uint32_t)heads;
             if (t->t->n_dims != 2 || t->t->dims[1] % (2 * t->unperm) ||
                 t->t->bytes % t->t->dims[1])
                 return failf(err, len, "%s: unexpected shape", name);
             t->kind = K_UNPERM;
+            /* its rows put back in order as they are: the rewrites below
+               (MXFP4, BF16 to Q8_0) took its kind, and the rows stayed in
+               llama.cpp's order, the attention wrong without a word */
+            continue;
         }
         if (panels && t->t->type == JANAS_PTQ1_0 && t->t->n_dims == 2 &&
             t->t->dims[1] % 8 == 0 && strcmp(name, "token_embd.weight") &&

@@ -103,6 +103,11 @@ const char JANAS_PY_DRIVER[] =
     "                    'images': figs}).encode()\n"
     "    _o.write(str(len(r)).encode() + bytes([10]) + r)\n";
 
+/* the longest answer read (the driver's are 200000 characters, as UTF-8
+   up to four bytes each), and the error stream's bytes kept */
+#define PY_ANSWER_MAX (4L << 20)
+#define PY_RAW_MAX (64 << 10)
+
 char *janas_py_exchange(struct janas_sandbox *sb, const char *code, int seconds,
                         struct janas_buf *raw, char *why, size_t n)
 {
@@ -123,6 +128,15 @@ char *janas_py_exchange(struct janas_sandbox *sb, const char *code, int seconds,
             char *nl = out.n ? memchr(out.p, '\n', out.n) : NULL;
             if (nl) {
                 want = strtol(out.p, NULL, 10);
+                /* the driver cuts at 200000 characters: a length past
+                   PY_ANSWER_MAX is the code's, not the driver's */
+                if (want < 0 || want > PY_ANSWER_MAX) {
+                    snprintf(why, n,
+                             "The code wrote over the session's own answers; "
+                             "the Python session started over.");
+                    janas_buf_free(&out);
+                    return NULL;
+                }
                 size_t skip = (size_t)(nl - out.p) + 1;
                 memmove(out.p, out.p + skip, out.n - skip);
                 out.n -= skip;
@@ -174,10 +188,25 @@ char *janas_py_exchange(struct janas_sandbox *sb, const char *code, int seconds,
                 }
                 continue;
             }
-            if (i)
+            if (i) {
+                /* its error stream: the last 64 KiB kept (the host grew by
+                   what the code wrote, review of 15 Dec 2026) */
                 janas_buf_put(raw, buf, (size_t)got);
-            else
+                if (raw->n > PY_RAW_MAX) {
+                    size_t drop = raw->n - PY_RAW_MAX / 2;
+                    memmove(raw->p, raw->p + drop, raw->n - drop);
+                    raw->n -= drop;
+                }
+            } else {
                 janas_buf_put(&out, buf, (size_t)got);
+                if (out.n > PY_ANSWER_MAX + 64) {
+                    snprintf(why, n,
+                             "The code wrote more than the session answers; "
+                             "the Python session started over.");
+                    janas_buf_free(&out);
+                    return NULL;
+                }
+            }
         }
     }
     janas_buf_free(&out);

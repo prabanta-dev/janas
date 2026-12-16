@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -44,9 +45,18 @@ static int keep_copy(const struct fl_roots *r, const char *path, char *out,
                      size_t cap)
 {
     out[0] = 0;
-    int in = open(path, O_RDONLY | O_CLOEXEC);
+#ifdef O_NONBLOCK
+    int in = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#else
+    int in = open(path, O_RDONLY);
+#endif
     if (in < 0)
         return errno == ENOENT ? 0 : -1;
+    struct stat ist;
+    if (fstat(in, &ist) != 0 || !S_ISREG(ist.st_mode)) {
+        close(in); /* a FIFO, a device: not a file to keep or write */
+        return -1;
+    }
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
@@ -66,17 +76,29 @@ static int keep_copy(const struct fl_roots *r, const char *path, char *out,
                 rel[k++] = *c;
         rel[k] = 0;
     }
-    if ((size_t)snprintf(out, cap, "%s/.local/share/janas/files-backup/%s/%s",
-                         r->home, stamp, rel) >= cap) {
-        close(in);
-        return -1;
+    /* a new file each time: a second write in the same second replaced
+       the first's copy, the user's original, with the first write's text
+       (review of 15 Dec 2026); the second gets "-2" after the stamp */
+    int o = -1;
+    for (int t = 1; t <= 1000 && o < 0; t++) {
+        char sfx[16] = "";
+        if (t > 1)
+            snprintf(sfx, sizeof sfx, "-%d", t);
+        if ((size_t)snprintf(out, cap,
+                             "%s/.local/share/janas/files-backup/%s%s/%s",
+                             r->home, stamp, sfx, rel) >= cap) {
+            close(in);
+            return -1;
+        }
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof dir, "%s", out);
+        *strrchr(dir, '/') = 0;
+        if (make_dirs(dir) != 0)
+            break;
+        o = open(out, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (o < 0 && errno != EEXIST)
+            break;
     }
-    char dir[PATH_MAX];
-    snprintf(dir, sizeof dir, "%s", out);
-    *strrchr(dir, '/') = 0;
-    int o = make_dirs(dir) == 0
-                ? open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
-                : -1;
     char buf[65536];
     ssize_t k;
     int bad = o < 0;
@@ -230,7 +252,14 @@ int fl_tool_edit(const struct fl_roots *r, const struct janas_json *args,
     if (fl_resolve_write(r, in, 1, path, sizeof path, why, sizeof why))
         return fl_fail(b, "%s.", why);
     fl_short(r, path, s, sizeof s);
-    FILE *f = fopen(path, "rb");
+#ifdef O_NONBLOCK
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#else
+    int fd = open(path, O_RDONLY);
+#endif
+    FILE *f = fd >= 0 ? fdopen(fd, "rb") : NULL;
+    if (!f && fd >= 0)
+        close(fd);
     struct stat st;
     if (!f || fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size > WRITE_MAX) {
@@ -267,6 +296,14 @@ int fl_tool_edit(const struct fl_roots *r, const struct janas_json *args,
                                "(spaces and line ends count): read the file "
                                "again.",
                                s);
+    }
+    /* the result within what is written at most, known before it is
+       built: 16 M replacements of a byte by a MiB asked for 16 TiB
+       (review of 15 Dec 2026) */
+    if (rn > on && (uint64_t)count * (rn - on) + n > WRITE_MAX) {
+        free(p);
+        return fl_fail(b, "The result would be more than %d MiB.",
+                       WRITE_MAX >> 20);
     }
     struct janas_buf o = {0};
     const char *a = p;

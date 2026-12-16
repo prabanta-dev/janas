@@ -1482,8 +1482,16 @@ void janas_attn_run(struct janas_attn *A, struct janas_pool *pool,
 {
     /* the engine's choice: measured once (attn_calibrate) */
     if (A->scores_auto && A->qi && A->kt == JANAS_KVT_I8) {
-        if (!A->calibrated)
+        if (!A->calibrated) {
+            /* the caller's last positions (janas_attn_set_last) are this
+               call's: the measures on made-up rows took them, and the
+               call itself then ran causal (a picture's tokens of Gemma 4
+               at the first start, review of 15 Dec 2026) */
+            const uint32_t *last = A->last;
+            A->last = NULL;
             attn_calibrate(A, pool);
+            A->last = last;
+        }
         A->scores =
             pos0 >= A->from16[n > 1] ? JANAS_ATTN_INT16 : JANAS_ATTN_FLOAT;
     }

@@ -28,6 +28,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "common/catalog.h"
 #include "common/pool.h"
 #include "llm/attention.h"
 #include "llm/kv_format.h"
@@ -179,11 +180,13 @@ static void run(struct janas_pool *pool, uint32_t n_head, uint32_t n_kv,
  * each token sees. Not fed to the checksum.
  */
 static void run_both(struct janas_pool *pool, uint32_t pos0, uint32_t n,
-                     uint32_t pic, uint32_t pic_end)
+                     uint32_t pic, uint32_t pic_end, int scores)
 {
-    uint32_t n_head = 16, n_kv = 2, hd = 128, n_ctx = 1024;
-    struct janas_attn *a = janas_attn_create(
-        n_head, n_kv, hd, n_ctx, janas_pool_size(pool), JANAS_ATTN_FLOAT);
+    /* the engine's choice measures from 1024 positions: room past them */
+    uint32_t n_head = 16, n_kv = 2, hd = 128,
+             n_ctx = scores == JANAS_ATTN_AUTO ? 4096 : 1024;
+    struct janas_attn *a = janas_attn_create(n_head, n_kv, hd, n_ctx,
+                                             janas_pool_size(pool), scores);
     size_t qd = (size_t)n_head * hd, kv = (size_t)n_kv * n_ctx * hd;
     size_t nsc = (size_t)n_kv * n_ctx;
     int8_t *K = malloc(kv), *V = malloc(kv);
@@ -551,9 +554,27 @@ int main(void)
     run16(pool, 16, 8, 256, 2048, 700, 64, 256); /* a window of 256 */
     run16(pool, 16, 1, 512, 1024, 250, 17, 0);   /* Gemma 4's full layers */
     run16(pool, 16, 8, 256, 2048, 1030, 5, 1024);
-    run_both(pool, 200, 100, 230, 290); /* across a call and a chunk */
-    run_both(pool, 0, 64, 0, 64);       /* the whole call */
-    run_both(pool, 500, 200, 510, 690); /* over three calls */
+    run_both(pool, 200, 100, 230, 290, JANAS_ATTN_FLOAT); /* across a call
+                                                             and a chunk */
+    run_both(pool, 0, 64, 0, 64, JANAS_ATTN_FLOAT);       /* the whole call */
+    run_both(pool, 500, 200, 510, 690, JANAS_ATTN_FLOAT); /* over three */
+    /* the engine's choice, measured at its first call in a cache folder
+       of its own: that call's span still both ways (the measures took the
+       caller's last positions before 16 Dec 2026) */
+    {
+        char cd[512];
+        const char *home = getenv("HOME");
+        snprintf(cd, sizeof cd, "%s/tmp/janas-test-attn-%d", home ? home : ".",
+                 (int)getpid());
+        janas_mkdirs(cd);
+        setenv("JANAS_CACHE_DIR", cd, 1);
+        run_both(pool, 0, 64, 0, 64, JANAS_ATTN_AUTO);
+        char f[600];
+        snprintf(f, sizeof f, "%s/attn.txt", cd);
+        remove(f);
+        remove(cd);
+        unsetenv("JANAS_CACHE_DIR");
+    }
     fmt_unit();
     static const int kinds[][2] = {{JANAS_KVT_F16, JANAS_KVT_F16},
                                    {JANAS_KVT_BF16, JANAS_KVT_BF16},

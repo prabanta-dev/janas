@@ -360,6 +360,15 @@ static pid_t parent_want;
 static void *parent_watch(void *arg)
 {
     (void)arg;
+    /* made before janas_stop_prepare blocks the stop's signals: it would
+       take the SIGTERM it sends, or Brebus's own, with the default action,
+       and the server ended without its orderly stop (the conversations
+       kept, the store) */
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGINT);
+    sigaddset(&s, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &s, NULL);
     while (getppid() == parent_want)
         sleep(1);
     kill(getpid(), SIGTERM);

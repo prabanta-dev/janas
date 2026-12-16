@@ -40,9 +40,17 @@ int jinja_fail(struct jrun *r, int line, const char *fmt, ...)
 static struct jscope *scope_new(struct jrun *r, struct jscope *up)
 {
     struct jscope *s = ja_alloc(&r->ar, sizeof *s);
-    if (s)
+    if (s) {
         s->up = up;
-    return s;
+        return s;
+    }
+    /* the memory's limit reached: the template fails, and an empty scope
+       (that cannot grow, the arena being full) stands in for this one, as
+       its callers do not look for NULL */
+    jinja_fail(r, 0, "out of memory");
+    static _Thread_local struct jscope none;
+    none = (struct jscope){.up = up};
+    return &none;
 }
 
 static int scope_set(struct jrun *r, struct jscope *s, struct jstr k,
@@ -84,7 +92,9 @@ static void emit(struct jrun *r, struct jstr s)
 {
     if (!s.n || r->failed)
         return;
-    if (r->out->n + s.n > MAX_OUT) {
+    /* the captures that hold this one count too: 200 nested captures of
+       64 MiB each were 12.8 GB */
+    if (r->held + r->out->n + s.n > MAX_OUT) {
         jinja_fail(r, 0, "the template wrote more than %u bytes",
                    (unsigned)MAX_OUT);
         return;
@@ -261,9 +271,11 @@ static struct jval capture(struct jrun *r, struct jscope *sc,
 {
     struct janas_buf out = {0}, marks = {0};
     struct janas_buf *o = r->out, *m = r->marks;
+    r->held += o->n;
     r->out = &out, r->marks = &marks;
     run_body(r, sc, body, n);
     r->out = o, r->marks = m;
+    r->held -= o->n;
     struct jstr s = {.p = "", .n = 0};
     if (!r->failed && out.n) {
         char *p = ja_alloc(&r->ar, out.n + 1);

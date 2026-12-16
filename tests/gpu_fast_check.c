@@ -7,8 +7,9 @@
  * inside a group of 256 among them (qwen4exp's 640), and experts in the
  * 256-block types of iqk_mmid.comp (Q2_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
  * IQ1_S, IQ1_M, IQ3_S, IQ4_XS) and of q5k_mmid.comp (Q5_K), and the Q4_K and
- * Q6_K tiles (q4k_mmq.comp, q6k_mmq.comp; with JANAS_GPU_TILES_EXACT=1 their
- * _exact variants, which must give the CPU's bits), against the CPU. They round
+ * Q6_K tiles (their _exact variants, the default, which must give the CPU's
+ * bits; with JANAS_GPU_TILES_EXACT=0 q4k_mmq.comp and q6k_mmq.comp), against
+ * the CPU. They round
  * group by group, so not bit for bit: each output within 1e-4 of the largest of
  * its product, and the GPU seen at work (outputs that differ in their last
  * bits). Skips (exit 0) when no GPU is usable.
@@ -174,7 +175,7 @@ int main(void)
     }
     int bad = 0, runs = 0;
     const char *ex = getenv("JANAS_GPU_TILES_EXACT");
-    int exact = ex && atoi(ex) > 0;
+    int exact = !ex || atoi(ex) != 0; /* the engine's default */
     double worst_all = 0;
     for (size_t ti = 0; ti < sizeof(types) / sizeof(*types); ti++)
         for (size_t s = 0; s < sizeof(shapes) / sizeof(*shapes); s++)
@@ -216,8 +217,8 @@ int main(void)
                 runs++;
                 if (e > worst_all)
                     worst_all = e;
-                /* JANAS_GPU_TILES_EXACT=1: Q4_K's and Q6_K's tiles the
-                   CPU's bits (their _exact shaders) */
+                /* Q4_K's and Q6_K's tiles the CPU's bits (their _exact
+                   shaders), unless JANAS_GPU_TILES_EXACT=0 */
                 if (exact && (type == JANAS_Q4_K || type == JANAS_Q6_K)) {
                     if (diff != 0) {
                         printf("%s %zux%zu nv %zu: exact, yet %zu of %zu "

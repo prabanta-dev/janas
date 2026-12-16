@@ -163,6 +163,33 @@ int main(void)
               out.p, CASES[i].want);
     }
 
+    /* hostile templates (a request may send one): they fail, or give
+       Python's answer, without reading past a list, trapping, recursing
+       until the stack ends or running without end (15 Dec 2026) */
+    CHECK(render("{{ [1,2,3][1::9223372036854775807] }}", DATA, &out, &marks,
+                 err, sizeof err) == 0 &&
+              out.n == 3 && !memcmp(out.p, "[2]", 3),
+          "a slice of step 2^63-1: '%.*s'", (int)out.n, out.p);
+    static const char *const hostile[] = {
+        "{% set ns = namespace() %}{% set ns.a = ns %}{{ ns }}",
+        "{% set ns = namespace() %}{% set ns.a = ns %}{{ ns|tojson }}",
+        "{% set ns = namespace() %}{% set ns.a = ns %}{{ ns == ns }}x"
+        "{{ undefinedfn() }}",
+        "{% set ns = namespace(x=[]) %}{% for i in range(300) %}"
+        "{% set ns.x = [ns.x] %}{% endfor %}{{ ns.x }}",
+        "{{ ('-9223372036854775808'|int) // -1 }}",
+        "{{ ('-9223372036854775808'|int) % -1 }}x{{ undefinedfn() }}",
+        "{{ range(-1, 9223372036854775807) }}",
+        "{{ range(-9223372036854775807, 9223372036854775807, -1)|length }}"
+        "{{ undefinedfn() }}",
+        "{{ ('x' * 100000) * 100000 }}",
+        "{{ 'a'|indent(2000000000) }}",
+        "{{ [1]|tojson(indent=2000000000) }}",
+    };
+    for (size_t i = 0; i < sizeof hostile / sizeof *hostile; i++)
+        CHECK(render(hostile[i], DATA, &out, &marks, err, sizeof err) != 0,
+              "hostile template %zu accepted: '%.80s'", i, out.p);
+
     /* the marks: the conversation's bytes, wherever they went */
     static const char conv[] =
         "{\"vars\": {\"tag\": \"<|im_start|>\"}, \"data\": {\"messages\": "

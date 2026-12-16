@@ -1724,6 +1724,9 @@ int janas_audio_adts(const uint8_t *d, size_t n, struct audio_out *ao,
             break;
         if (fl > n - at)
             fl = n - at; /* the last frame cut short */
+        if (fl < hl)
+            break; /* cut inside its header: its blocks' positions are past
+                      the file */
         /* the blocks: after one header, each with its CRC when there are
            several and they are protected */
         size_t start = at + 7 + (crc && blocks == 1 ? 2 : 0);

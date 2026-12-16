@@ -201,7 +201,10 @@ static int cb_setup(struct cb *c, struct vbr *b)
         return -1;
     c->dim = (int)vb(b, 16);
     c->entries = (int)vb(b, 24);
-    if (!c->dim || !c->entries || c->entries > (1 << 24))
+    /* at most 32767 entries (the 10-bit table keeps their numbers in
+       16 bits): 24 bits of them cost 16 MB of lengths and 128 MB of codes
+       a book, from a dozen bytes of header (review of 15 Dec 2026) */
+    if (!c->dim || !c->entries || c->entries > 32767)
         return -1;
     c->len = calloc((size_t)c->entries, 1);
     if (!c->len)
@@ -353,6 +356,11 @@ static int floor_setup(struct vorbis *v, struct floor_t *f, struct vbr *b)
             f->sorted[j] = f->sorted[j - 1];
             f->sorted[j - 1] = t;
         }
+    /* every X its own (the specification asks it): two equal divided by
+       zero drawing the line between them */
+    for (int i = 1; i < f->values; i++)
+        if (f->x[f->sorted[i]] == f->x[f->sorted[i - 1]])
+            return -1;
     for (int i = 2; i < f->values; i++) {
         int lo = 0, hi = 1;
         for (int j = 0; j < i; j++) {
@@ -823,7 +831,9 @@ int janas_vorbis_stream(const struct ogg_packets *o, struct audio_out *ao,
              (uint32_t)id[15] << 24;
     v.bs[0] = 1 << (id[28] & 15);
     v.bs[1] = 1 << (id[28] >> 4);
-    if (!v.ch || !v.rate || v.bs[0] < 64 || v.bs[1] > 8192 ||
+    /* at most 8 channels (7.1): 255 of blocks of 8192 made a packet of 33
+       bytes 255 transforms, and a file hours of a core */
+    if (!v.ch || v.ch > 8 || !v.rate || v.bs[0] < 64 || v.bs[1] > 8192 ||
         v.bs[0] > v.bs[1] || !(id[29] & 1)) {
         snprintf(why, wn, "a Vorbis stream of sizes out of range");
         return -1;

@@ -261,8 +261,8 @@ static struct janas_llm_state *save(struct janas_llm_model *m, uint32_t n,
     /* DeepSeek-V4's state (model_ds4.c) is not saved yet */
     if (n > m->n_ctx || m->a->ds4 || m->a->ink)
         return NULL;
-    janas_m_gtok_host(m, 0); /* what the GPU made newer, read here */
-    if (!janas_llm_model_rewind_ok(m, n))
+    /* what the GPU made newer, read here: none saved without it */
+    if (janas_m_gtok_host(m, 0) != 0 || !janas_llm_model_rewind_ok(m, n))
         return NULL;
     int nbuf = 0;
     if (m->a->rec) {
@@ -354,7 +354,7 @@ struct janas_llm_state *janas_llm_model_checkpoint(struct janas_llm_model *m,
 int janas_llm_model_state_load(struct janas_llm_model *m,
                                const struct janas_llm_state *st)
 {
-    janas_m_gtok_host(m, 1); /* the state written here */
+    (void)janas_m_gtok_host(m, 1); /* the state written here, all of it */
     /* the rows copied do not depend on the context opened, only on its
        being long enough */
     if (st->n > m->n_ctx || st->n_slots != m->n_attn + (m->mtp ? 1u : 0u) ||
@@ -364,6 +364,10 @@ int janas_llm_model_state_load(struct janas_llm_model *m,
         return -1;
     copy_kv(m, (struct janas_llm_state *)st, 0);
     m->cur->ring_hi = st->n;
+    /* the rings got the last window alone: a rewind whose window reaches
+       below it was taken, and read zero rows as positions (review of 15
+       Dec 2026) */
+    m->cur->ring_lo = st->n > m->window ? st->n - m->window : 0;
     if (st->nbuf == 1) {
         /* into the base, standing at n with nothing logged: the next call
            starts from it */

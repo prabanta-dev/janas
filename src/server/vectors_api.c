@@ -833,7 +833,14 @@ int srv_vs_search(struct srv_req *r)
     long max = mx ? (long)yyjson_get_sint(mx) : 10;
     double thr = th ? yyjson_get_num(th) : 0;
     const char *why = NULL;
-    if (!nq)
+    /* a query is words to find, not a document: 30 MiB of distinct words
+       kept a core for hours on BM25 (review of 15 Dec 2026) */
+    for (int i = 0; i < nq && !why; i++)
+        if (strlen(qs[i]) > 4096)
+            why = "'query' is at most 4096 bytes.";
+    if (why)
+        ;
+    else if (!nq)
         why = "'query' is a string or a list of them.";
     else if (mx && (!yyjson_is_int(mx) || max < 1 || max > 50))
         why = "'max_num_results' is from 1 to 50.";

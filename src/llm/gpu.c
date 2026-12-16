@@ -615,13 +615,17 @@ int janas_g_copy_asked(void)
     return on;
 }
 
-/* JANAS_GPU_TILES_EXACT=1: the fast prompt's Q4_K and Q6_K tiles summed
-   as the CPU sums, a block at a time (q4k_mmq.comp, q6k_mmq.comp EXACT:
-   their _exact variants, which build.sh compiles), being measured */
+/* The fast prompt's Q4_K and Q6_K tiles summed as the CPU sums, a block
+   at a time (q4k_mmq_exact.comp, q6k_mmq_exact.comp): the CPU's bits, so a
+   prompt read on the GPU or on the CPU gives the same reply. The default
+   since 15 Dec 2026, when they took the fast tiles' time on the
+   development laptop's integrated Arc (1145 ms a pass of Qwen3-4B's prompt
+   against 1132); JANAS_GPU_TILES_EXACT=0 takes the tiles that round group
+   by group (q4k_mmq.comp, q6k_mmq.comp) */
 static int tiles_exact(void)
 {
     const char *e = getenv("JANAS_GPU_TILES_EXACT");
-    return e && atoi(e) > 0;
+    return !e || atoi(e) != 0;
 }
 
 /* An NVIDIA card through CUDA's driver (hip 0) or an AMD one through HIP

@@ -18,6 +18,7 @@
 #include <time.h>
 
 #include "llm/jinja_int.h"
+#include "common/cnum.h"
 
 /* ---- constructors */
 struct jval jv_undef(void)
@@ -77,10 +78,18 @@ struct sb {
     int any;
 };
 
+/* one string at most, as the output (jinja_eval.c MAX_OUT): a template's
+   ('x' * 100000) * 100000 asked for 10 GB of text and as much of marks */
+#define SB_MAX (64u << 20)
+
 static void sb_grow(struct sb *b, size_t more)
 {
     if (b->n + more <= b->cap)
         return;
+    if (more > SB_MAX || b->n + more > SB_MAX) {
+        jinja_fail(b->r, 0, "a string of more than %u MiB", SB_MAX >> 20);
+        return;
+    }
     size_t cap = b->cap ? b->cap : 64;
     while (cap < b->n + more)
         cap *= 2;
@@ -230,19 +239,19 @@ static void float_repr(double f, char *o, size_t len)
         return;
     }
     for (int p = 1; p <= 17; p++) {
-        snprintf(o, len, "%.*g", p, f);
-        if (strtod(o, NULL) == f)
+        janas_snprintf_c(o, len, "%.*g", p, f);
+        if (janas_strtod(o, NULL) == f)
             break;
     }
     /* Python: 1e+16 and up, 1e-05 and down, in exponents; else digits */
     char *e = strchr(o, 'e');
     double a = fabs(f);
     if (!e && a >= 1e16) {
-        snprintf(o, len, "%.16e", f);
+        janas_snprintf_c(o, len, "%.16e", f);
         for (int p = 0; p <= 16; p++) {
             char t[64];
-            snprintf(t, sizeof t, "%.*e", p, f);
-            if (strtod(t, NULL) == f) {
+            janas_snprintf_c(t, sizeof t, "%.*e", p, f);
+            if (janas_strtod(t, NULL) == f) {
                 snprintf(o, len, "%s", t);
                 break;
             }
@@ -252,8 +261,8 @@ static void float_repr(double f, char *o, size_t len)
         /* C chose an exponent Python would not: digits */
         for (int p = 0; p <= 20; p++) {
             char t[64];
-            snprintf(t, sizeof t, "%.*f", p, f);
-            if (strtod(t, NULL) == f) {
+            janas_snprintf_c(t, sizeof t, "%.*f", p, f);
+            if (janas_strtod(t, NULL) == f) {
                 snprintf(o, len, "%s", t);
                 break;
             }
@@ -302,9 +311,18 @@ static void repr_str(struct sb *b, struct jstr s)
     sb_put(b, &q, 1, NULL, 0);
 }
 
-static void to_text(struct sb *b, const struct jval *v, int repr)
+/* lists and dicts nested at most this deep when printed, compared or
+   written as JSON: a namespace can hold itself ({% set ns.a = ns %}), and
+   the walks below recursed until the stack ended */
+#define JV_MAX_DEPTH 128
+
+static void to_text(struct sb *b, const struct jval *v, int repr, int depth)
 {
     char num[64];
+    if (depth > JV_MAX_DEPTH) {
+        jinja_fail(b->r, 0, "a value nested more than %d deep", JV_MAX_DEPTH);
+        return;
+    }
     switch (v->t) {
     case J_UNDEF:
         break;
@@ -333,7 +351,7 @@ static void to_text(struct sb *b, const struct jval *v, int repr)
         for (size_t i = 0; i < v->u.l->n; i++) {
             if (i)
                 sb_lit(b, ", ");
-            to_text(b, &v->u.l->v[i], 1);
+            to_text(b, &v->u.l->v[i], 1, depth + 1);
         }
         sb_lit(b, "]");
         break;
@@ -344,7 +362,7 @@ static void to_text(struct sb *b, const struct jval *v, int repr)
                 sb_lit(b, ", ");
             repr_str(b, v->u.d->k[i]);
             sb_lit(b, ": ");
-            to_text(b, &v->u.d->v[i], 1);
+            to_text(b, &v->u.d->v[i], 1, depth + 1);
         }
         sb_lit(b, "}");
         break;
@@ -358,7 +376,7 @@ struct jstr jv_tostr(struct jrun *r, const struct jval *v)
     if (v->t == J_STR)
         return v->u.s;
     struct sb b = {.r = r};
-    to_text(&b, v, 0);
+    to_text(&b, v, 0, 0);
     return sb_done(&b);
 }
 
@@ -409,6 +427,10 @@ static void json_val(struct sb *b, const struct jval *v, const struct jopts *o,
 {
     int indent = o->indent;
     char num[64];
+    if (level > JV_MAX_DEPTH) {
+        jinja_fail(b->r, 0, "a value nested more than %d deep", JV_MAX_DEPTH);
+        return;
+    }
     switch (v->t) {
     case J_NONE:
     case J_UNDEF:
@@ -508,6 +530,12 @@ static struct jstr tojson_with(struct jrun *r, const struct jval *v,
                                const struct jval *ind, const struct jval *sep,
                                const struct jval *sort)
 {
+    /* at most 256 spaces a level: an indent of 2e9 wrote spaces past every
+       budget (and indent * level overflowed) */
+    if (ind && ind->t == J_INT && (ind->u.i > 256 || ind->u.i < -1)) {
+        jinja_fail(r, 0, "tojson: an indent of more than 256");
+        return (struct jstr){.p = "", .n = 0};
+    }
     int indent = ind && ind->t == J_INT ? (int)ind->u.i : -1;
     struct jopts o = {
         .indent = indent,
@@ -541,9 +569,11 @@ static int str_cmp(struct jstr a, struct jstr b)
     return c ? c : a.n < b.n ? -1 : a.n > b.n;
 }
 
-int jv_equal(const struct jval *a, const struct jval *b)
+static int equal_at(const struct jval *a, const struct jval *b, int depth)
 {
     double x, y;
+    if (depth > JV_MAX_DEPTH)
+        return 0; /* a value holding itself: not equal, and no end */
     if (numeric(a, &x) && numeric(b, &y)) {
         if (a->t == J_INT && b->t == J_INT)
             return a->u.i == b->u.i;
@@ -561,7 +591,7 @@ int jv_equal(const struct jval *a, const struct jval *b)
         if (a->u.l->n != b->u.l->n)
             return 0;
         for (size_t i = 0; i < a->u.l->n; i++)
-            if (!jv_equal(&a->u.l->v[i], &b->u.l->v[i]))
+            if (!equal_at(&a->u.l->v[i], &b->u.l->v[i], depth + 1))
                 return 0;
         return 1;
     case J_DICT:
@@ -570,7 +600,7 @@ int jv_equal(const struct jval *a, const struct jval *b)
         for (size_t i = 0; i < a->u.d->n; i++) {
             const struct jval *o =
                 jv_dict_get(b, a->u.d->k[i].p, a->u.d->k[i].n);
-            if (!o || !jv_equal(&a->u.d->v[i], o))
+            if (!o || !equal_at(&a->u.d->v[i], o, depth + 1))
                 return 0;
         }
         return 1;
@@ -579,6 +609,11 @@ int jv_equal(const struct jval *a, const struct jval *b)
     default:
         return 0;
     }
+}
+
+int jv_equal(const struct jval *a, const struct jval *b)
+{
+    return equal_at(a, b, 0);
 }
 
 int jv_compare(const struct jval *a, const struct jval *b)
@@ -709,7 +744,7 @@ struct jval jv_from_json(struct jrun *r, const struct janas_json *j, int mark)
             if (!*end && v != LLONG_MAX && v != LLONG_MIN)
                 return jv_int(v);
         }
-        return jv_float(strtod(t, NULL));
+        return jv_float(janas_strtod(t, NULL));
     }
     case JANAS_JSON_STRING:
         return jv_str(js_make(r, j->s, j->n, mark));
@@ -964,8 +999,13 @@ struct jval jv_slice(struct jrun *r, const struct jval *obj,
     }
     if (obj->t == J_LIST) {
         struct jval l = jv_list_new(r, 0);
-        for (int64_t i = lo; step > 0 ? i < hi : i > hi; i += step)
+        /* i += step stopped before it wraps: a step of 2^63 - 1 made it
+           negative, below hi, and v[-1] was read */
+        for (int64_t i = lo; step > 0 ? i < hi : i > hi;) {
             jv_list_add(r, &l, obj->u.l->v[i]);
+            if (__builtin_add_overflow(i, step, &i))
+                break;
+        }
         return l;
     }
     struct jstr s = obj->u.s;
@@ -1097,7 +1137,14 @@ struct jval jv_binary(struct jrun *r, int op, const struct jval *a,
             if (y == 0)
                 break;
             if (ints) {
-                int64_t p = as_int(a), q = as_int(b), d = p / q, m = p % q;
+                int64_t p = as_int(a), q = as_int(b);
+                /* INT64_MIN // -1 traps on x86: -p wraps as Python's
+                   integers would not, and the template fails */
+                if (q == -1 && p == INT64_MIN) {
+                    jinja_fail(r, line, "an integer out of range");
+                    return jv_undef();
+                }
+                int64_t d = p / q, m = p % q;
                 if (m && ((m < 0) != (q < 0)))
                     d--, m += q;
                 return jv_int(op == OP_FLOORDIV ? d : m);
@@ -1410,6 +1457,13 @@ static const struct jval *kwarg(const struct jstr *kw, const struct jval *kwv,
     return NULL;
 }
 
+static _Thread_local int64_t jinja_now;
+
+void janas_jinja_set_now(int64_t t)
+{
+    jinja_now = t;
+}
+
 struct jval jinja_call(struct jrun *r, const struct jval *fn,
                        const struct jval *args, size_t n, const struct jstr *kw,
                        const struct jval *kwv, size_t nkw, int line)
@@ -1429,13 +1483,18 @@ struct jval jinja_call(struct jrun *r, const struct jval *fn,
             lo = as_int(&args[0]), hi = as_int(&args[1]);
         if (n >= 3)
             st = as_int(&args[2]);
-        if (!st || (hi - lo) / st > 1000000) {
+        /* the count in 128 bits: hi - lo wrapped, passed the limit, and
+           the loop ran for 9e18 steps; INT64_MIN / -1 trapped */
+        if (!st || ((__int128)hi - lo) / st > 1000000) {
             jinja_fail(r, line, "range: too many, or a step of 0");
             return jv_undef();
         }
         struct jval l = jv_list_new(r, 0);
-        for (int64_t i = lo; st > 0 ? i < hi : i > hi; i += st)
+        for (int64_t i = lo; (st > 0 ? i < hi : i > hi) && !r->failed;) {
             jv_list_add(r, &l, jv_int(i));
+            if (__builtin_add_overflow(i, st, &i))
+                break;
+        }
         return l;
     }
     case F_NAMESPACE:
@@ -1462,16 +1521,21 @@ struct jval jinja_call(struct jrun *r, const struct jval *fn,
             char fmt[256];
             memcpy(fmt, f.p, f.n);
             fmt[f.n] = 0;
-            time_t now = time(NULL);
+            /* the caller's moment (janas_jinja_set_now), the same for
+               every render of a turn: a second passing between two of
+               them made them differ (review of 15 Dec 2026) */
+            time_t now = jinja_now ? (time_t)jinja_now : time(NULL);
             struct tm tm;
 #ifdef _WIN32
-            localtime_s(&tm, &now);
+            int ok = localtime_s(&tm, &now) == 0;
 #else
-            localtime_r(&now, &tm);
+            int ok = localtime_r(&now, &tm) != NULL;
 #endif
-            strftime(out, sizeof out, fmt, &tm);
+            if (!ok || strftime(out, sizeof out, fmt, &tm) == 0)
+                out[0] = 0;
         }
-        return jv_str(js_make(r, out, strlen(out), 0));
+        /* text, never read for the model's special tokens */
+        return jv_str(js_make(r, out, strlen(out), 1));
     }
     }
     if (!self)
@@ -1666,7 +1730,8 @@ int jinja_test(struct jrun *r, struct jstr name, const struct jval *v,
     }
     if (js_eq(name, "divisibleby")) {
         int64_t d = a ? as_int(a) : 0;
-        return d && v->t == J_INT && v->u.i % d == 0;
+        /* x % -1 traps for INT64_MIN: every integer divides by -1 */
+        return d && v->t == J_INT && (d == -1 || v->u.i % d == 0);
     }
     if (js_eq(name, "lower") || js_eq(name, "upper")) {
         if (v->t != J_STR)
@@ -1880,6 +1945,9 @@ struct jval jinja_filter(struct jrun *r, struct jstr name, const struct jval *v,
         struct jval keyed = jv_list_new(r, cnt);
         for (size_t i = 0; i < cnt; i++)
             jv_list_add(r, &keyed, items.u.l->v[i]);
+        /* the memory's limit reached: the list is shorter, or has none */
+        if (r->failed || keyed.u.l->n != cnt)
+            return jv_undef();
         struct jval *e = keyed.u.l->v;
         int nocase = !(cs && jv_truthy(cs)), rev = rv && jv_truthy(rv);
         size_t which = key.p[0] == '1';
@@ -2020,7 +2088,7 @@ struct jval jinja_filter(struct jrun *r, struct jstr name, const struct jval *v,
             memcpy(t, v->u.s.p, k);
             t[k] = 0;
             char *end;
-            double x = strtod(t, &end);
+            double x = janas_strtod(t, &end);
             if (end != t)
                 return fl ? jv_float(x) : jv_int((int64_t)x);
         }
@@ -2068,7 +2136,12 @@ struct jval jinja_filter(struct jrun *r, struct jstr name, const struct jval *v,
         return best;
     }
     if (js_eq(name, "indent")) {
-        int w = a0 ? (int)as_int(a0) : 4;
+        int64_t w64 = a0 ? as_int(a0) : 4;
+        if (w64 > 256) {
+            jinja_fail(r, line, "indent: a width of more than 256");
+            return jv_undef();
+        }
+        int w = (int)w64;
         const struct jval *f = n > 1 ? &args[1] : kwarg(kw, kwv, nkw, "first");
         const struct jval *bl = n > 2 ? &args[2] : kwarg(kw, kwv, nkw, "blank");
         struct jstr s = jv_tostr(r, v);

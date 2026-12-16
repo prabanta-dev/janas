@@ -19,6 +19,8 @@ int main(void)
 }
 #else
 #include <ftw.h>
+#include <sys/types.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -349,6 +351,81 @@ static void workspace(void)
     roots = keep;
 }
 
+/* ---- review of 15 Dec 2026 ---- */
+
+static void hung(int sig)
+{
+    (void)sig;
+    printf("test_files: a tool waited on a FIFO\n");
+    fflush(stdout);
+    _exit(1);
+}
+
+static void review(void)
+{
+    char path[PATH_MAX + 64];
+    /* a FIFO read, searched, written over: refused or passed, at once */
+    CHECK(mkfifo(P("%s/proj/pipe", home), 0600) == 0, "mkfifo");
+    signal(SIGALRM, hung);
+    alarm(20);
+    call("files_read", "{\"path\": \"pipe\"}");
+    CHECK(is_error == 1, "a FIFO read: %s", text);
+    call("files_search", "{\"path\": \".\", \"text\": \"twice\"}");
+    CHECK(!is_error, "a search past a FIFO: %s", text);
+    call("files_write",
+         "{\"path\": \"pipe\", \"content\": \"x\", \"overwrite\": true}");
+    alarm(0);
+    unlink(P("%s/proj/pipe", home));
+    /* two overwrites in a second: two copies, the original in the first */
+    put_file(P("%s/proj/twice.txt", home), "original\n", 0);
+    call("files_write", "{\"path\": \"twice.txt\", \"content\": \"one\\n\", "
+                        "\"overwrite\": true}");
+    static char first[sizeof text];
+    snprintf(first, sizeof first, "%s", text);
+    call("files_write", "{\"path\": \"twice.txt\", \"content\": \"two\\n\", "
+                        "\"overwrite\": true}");
+    CHECK(!is_error && strcmp(first, text) != 0,
+          "the second copy where the first was: %s", text);
+    const char *kept = strstr(first, "kept in ~/");
+    char kp[2 * PATH_MAX + 16];
+    snprintf(kp, sizeof kp, "%s/%s", home, kept ? kept + 10 : "-");
+    size_t kn = strlen(kp);
+    if (kn && kp[kn - 1] == '.')
+        kp[kn - 1] = 0;
+    char *old = slurp(kp);
+    CHECK(old && !strcmp(old, "original\n"), "the original lost: %s",
+          old ? old : "(none)");
+    /* an edit whose result would pass the largest file written */
+    static char big[1 << 20];
+    memset(big, 'a', sizeof big - 1);
+    put_file(P("%s/proj/big.txt", home), big, 0);
+    call("files_edit",
+         "{\"path\": \"big.txt\", \"old_text\": \"a\", "
+         "\"new_text\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"all\": true}");
+    CHECK(is_error == 1 && strstr(text, "more than"), "an edit of 100 MiB: %s",
+          text);
+    /* what runs code at the next login or git command: not written */
+    mkdir(P("%s/proj/.git", home), 0755);
+    mkdir(P("%s/proj/.git/hooks", home), 0755);
+    static const char *const startup[] = {
+        "{\"path\": \".git/config\", \"content\": \"x\"}",
+        "{\"path\": \".git/hooks/pre-commit\", \"content\": \"x\"}",
+        "{\"path\": \"~/.bashrc\", \"content\": \"x\"}",
+        "{\"path\": \"~/.config/autostart/x.desktop\", \"content\": \"x\"}",
+    };
+    for (size_t i = 0; i < sizeof startup / sizeof startup[0]; i++) {
+        call("files_write", startup[i]);
+        CHECK(is_error == 1, "write %s not refused: %s", startup[i], text);
+    }
+    CHECK(!slurp(P("%s/proj/.git/config", home)), ".git/config written");
+    /* tokens the private list missed */
+    put_file(P("%s/.claude.json", home), "{}\n", 0);
+    call("files_read", "{\"path\": \"~/.claude.json\"}");
+    CHECK(is_error == 1, "~/.claude.json read: %s", text);
+}
+
 int main(void)
 {
     const char *h = getenv("HOME");
@@ -376,6 +453,7 @@ int main(void)
     writes();
     listed();
     workspace();
+    review();
     nftw(base, rm_one, 16, FTW_DEPTH | FTW_PHYS);
     if (failures) {
         printf("test_files: %d failures\n", failures);

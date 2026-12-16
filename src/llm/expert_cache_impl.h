@@ -162,6 +162,10 @@ struct janas_expert_cache {
 
     struct janas_ec_read *jobs;
     size_t n_jobs;
+    /* the slots the request under way reads: given back when its reads
+       fail, never left mapped as ready with old or partial weights */
+    int32_t *req_new;
+    size_t n_req_new;
     atomic_size_t next_job;
     atomic_int io_error;
 
@@ -246,5 +250,7 @@ uint8_t *janas_ec_slot_addr(const struct janas_expert_cache *c, int32_t s);
 int janas_ec_read_jobs(struct janas_expert_cache *c);
 /* Synchronous reads, from the caller, the time counted as waited. */
 int janas_ec_run_jobs(struct janas_expert_cache *c);
+/* slot s given back: its key no longer found in the cache */
+void janas_ec_drop_slot(struct janas_expert_cache *c, int32_t s);
 
 #endif

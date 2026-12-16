@@ -674,6 +674,12 @@ static void reap_locked(struct brebus *b, int i)
 
 void brebus_server_status(struct brebus *b, struct janas_buf *out)
 {
+    brebus_server_status_for(b, out, 0);
+}
+
+void brebus_server_status_for(struct brebus *b, struct janas_buf *out,
+                              int child)
+{
     pthread_mutex_lock(&b->mu);
     for (int i = 0; i < BREBUS_LOADED; i++)
         reap_locked(b, i);
@@ -711,7 +717,7 @@ void brebus_server_status(struct brebus *b, struct janas_buf *out)
             snprintf(lan_url, sizeof lan_url, "%s://%s:%u/v1", sch, ip,
                      b->srv[i].port);
         janas_buf_puts(out, ", \"lan_url\": ");
-        str(out, lan_url);
+        str(out, child ? "" : lan_url);
         janas_buf_printf(out, ", \"idle\": %ld}",
                          (long)(time(NULL) - b->srv[i].used));
     }
@@ -719,8 +725,12 @@ void brebus_server_status(struct brebus *b, struct janas_buf *out)
     janas_buf_printf(out, ", \"https\": %s, \"fingerprint\": ",
                      on && b->srv_tls ? "true" : "false");
     str(out, on && b->srv_tls ? b->srv_fp : "");
+    /* a user's own Brebus (child) is not given the key: with it the user
+       reached the models' servers past the routes a user may take - the
+       files, stored replies and conversations of every user (review of
+       15 Dec 2026) */
     janas_buf_puts(out, ", \"api_key\": ");
-    str(out, on ? b->srv_key : "");
+    str(out, on && !child ? b->srv_key : "");
     janas_buf_puts(out, ", \"last\": ");
     str(out, on ? "" : b->srv_last);
     janas_buf_puts(out, ", \"error\": ");

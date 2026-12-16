@@ -13,6 +13,7 @@
 #include "common/mhd_tls.h"
 
 #include <microhttpd.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -716,4 +717,43 @@ void srv_http_stop(struct srv *s)
         MHD_stop_daemon(s->mhd);
     }
     s->mhd = NULL;
+}
+
+/* 1 when the client of conn has closed its connection: the socket read
+   without taking anything says its end */
+static int client_gone(struct MHD_Connection *conn)
+{
+#ifdef _WIN32
+    (void)conn;
+    return 0;
+#else
+    const union MHD_ConnectionInfo *ci =
+        conn ? MHD_get_connection_info(conn, MHD_CONNECTION_INFO_CONNECTION_FD)
+             : NULL;
+    if (!ci)
+        return 0;
+    char b;
+    ssize_t n = recv(ci->connect_fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 ||
+           (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+#endif
+}
+
+void srv_job_wait_done(struct srv_req *r, struct srv_job *j)
+{
+    pthread_mutex_lock(&j->mu);
+    while (!j->done) {
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        t.tv_nsec += 250000000L;
+        if (t.tv_nsec >= 1000000000L)
+            t.tv_sec++, t.tv_nsec -= 1000000000L;
+        pthread_cond_timedwait(&j->cv, &j->mu, &t);
+        /* a client that left waits for nothing: the engine stops its job
+           (it went on to the end, and sixteen left behind filled the
+           queue; review of 15 Dec 2026) */
+        if (!j->done && !j->cancel && r && client_gone(r->conn))
+            j->cancel = 1;
+    }
+    pthread_mutex_unlock(&j->mu);
 }

@@ -56,9 +56,16 @@ static int node_addon(char *out, size_t cap)
     return access(out, R_OK) == 0;
 }
 
+/* Set by a test whose node loads none of Janas's code (only JavaScript):
+   node then runs without the sanitizer's runtime, which there would check
+   nothing of Janas and only see V8's own threads, not instrumented. */
+static int node_bare;
+
 /* the sanitizer's runtime mapped in this process, if any */
 static int node_preload(char *out, size_t cap)
 {
+    if (node_bare)
+        return 0;
     FILE *f = fopen("/proc/self/maps", "r");
     char line[4608];
     int found = 0;

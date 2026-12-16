@@ -9,6 +9,16 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Brebus</title>
 <script>
+/* the key the page was opened with is in its cookie now: out of the
+   address, its history and what is copied from it */
+(function () {
+  var q = new URLSearchParams(location.search);
+  if (q.has("key")) {
+    q.delete("key");
+    var s = q.toString().replace(/=(?=&|$)/g, "");
+    history.replaceState(null, "", location.pathname + (s ? "?" + s : "") + location.hash);
+  }
+})();
 /* the theme before anything is drawn (theme.js keeps it): auto follows
    the system, light and dark are the user's */
 (function () {

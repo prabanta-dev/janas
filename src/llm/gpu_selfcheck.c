@@ -214,7 +214,11 @@ static int load(struct janas_gpu *g, const char *key, int *flags)
     flags[0] = row;
     flags[1] = mvd;
     flags[2] = mv;
-    for (int i = 0; i < n_off; i++)
+    /* the file's types beside those turned off already, within the array
+       (a file of the cache's folder wrote past it, over n_off) */
+    for (int i = 0; i < n_off && g->n_off < (int)(sizeof g->off_types /
+                                                  sizeof *g->off_types);
+         i++)
         g->off_types[g->n_off++] = off[i];
     return 1;
 }

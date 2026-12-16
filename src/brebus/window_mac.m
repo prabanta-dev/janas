@@ -359,7 +359,8 @@ int brebus_window(const char *url, volatile sig_atomic_t *quit, char *why,
                 [langs addObject:s];
         }
         NSString *start =
-            [NSString stringWithFormat:@"%s?window&lang=%@", url,
+            [NSString stringWithFormat:@"%s?window&key=%s&lang=%@", url,
+                                       brebus_desk_key(),
                                        [langs componentsJoinedByString:@","]];
         [main_view loadRequest:[NSURLRequest
                                    requestWithURL:[NSURL URLWithString:start]]];

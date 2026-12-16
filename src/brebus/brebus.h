@@ -78,6 +78,13 @@ struct brebus {
     int sys_users;
     unsigned short front_port;
     char child_token[65];
+    /* Brebus on this computer (neither --serve nor --child): the key its
+       window and its browser's page open the page with, made at start and
+       kept in data_dir/desk.key (0600) for a second start's window; the
+       page then carries it in a cookie, and every /brebus/ request must
+       (http.c desk_ok): without it any process or user of the computer
+       drove Brebus - its MCP commands, files and chats */
+    char desk_key[65];
     char root[4096];
     int ws_given; /* a project given by --workspace: the page opens it */
     int windowed; /* in a window, or a browser's page, of this user's */
@@ -217,6 +224,10 @@ int brebus_upload(struct brebus *b, const char *name, const char *data,
 
 /* http.c: the daemon on 127.0.0.1:port; 0, or -1 with the reason */
 int brebus_http_start(struct brebus *b, char *why, size_t wn);
+/* the desktop's key (struct brebus desk_key), "" when there is none: the
+   windows (window*.c) open the page with it */
+const char *brebus_desk_key(void);
+void brebus_desk_key_set(const char *key);
 void brebus_http_stop(struct brebus *b);
 
 /* api.c: the answers of GET /brebus/<what>, JSON into out: 0, or -1 for a
@@ -235,6 +246,10 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
 int brebus_server_stop(struct brebus *b, const char *body, size_t n,
                        struct janas_buf *out);
 void brebus_server_status(struct brebus *b, struct janas_buf *out);
+/* the same for a user's own Brebus (child 1): without the servers' key
+   and their address on the network */
+void brebus_server_status_for(struct brebus *b, struct janas_buf *out,
+                              int child);
 /* the port of the server of the model named (else of the one used last),
    0 when none runs; its scheme (tls) and key with it; that server noted
    as used now */

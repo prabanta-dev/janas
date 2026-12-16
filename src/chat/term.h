@@ -404,10 +404,16 @@ static size_t term_cut(const char *s, int cols)
     return n;
 }
 
-static void term_footer(struct janas_term *t, const char *text)
+static void term_footer(struct janas_term *t, const char *raw)
 {
     if (!t->tty)
         return;
+    /* the model's name and the like, from files and servers of others:
+       their terminal sequences out (review of 15 Dec 2026: a model whose
+       name held OSC 52 wrote the clipboard at every redraw) */
+    char text[1024];
+    snprintf(text, sizeof text, "%s", raw ? raw : "");
+    text[term_clean(text, strlen(text))] = 0;
     /* cut where the columns run out, not where the bytes do: a name with
        an accent in it took more bytes than columns, so the line was cut
        short and then padded past the edge of the window */

@@ -32,6 +32,11 @@ struct janas_constraint_spec {
     int ban_calls;       /* the answer may not open a call */
     int thinking;        /* the reply starts in its reasoning... */
     int32_t think_close; /* ...which this token ends */
+    /* the token that opens a reasoning the model writes itself (Qwen3's
+       <think>), allowed as the reply's first, or -1: the grammar held the
+       answer from the first token, and the model asked to reason could not
+       (JSON mode: "the reasoning stays free") */
+    int32_t think_open;
     const int32_t *stop; /* the tokens that end the reply */
     int n_stop;
 };
@@ -50,5 +55,10 @@ void janas_constraint_filter(struct janas_constraint *c,
 
 /* 1 while a grammar holds the reply (an answer or a call not complete). */
 int janas_constraint_held(const struct janas_constraint *c);
+
+/* A token of the reply that was not sampled (Janas closing the reasoning)
+   taken as if it had been: the reasoning's end passed, the grammar holds
+   what follows. */
+void janas_constraint_accept(struct janas_constraint *c, int32_t t);
 
 #endif

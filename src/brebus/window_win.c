@@ -487,11 +487,12 @@ int brebus_window(const char *url, volatile sig_atomic_t *quit, char *why,
                         (int)(sizeof own / sizeof *own));
     /* "?window": the page knows it is the window's, its zoom its own;
        lang= the system's languages, which the page speaks */
-    static WCHAR start[300];
+    static WCHAR start[400];
     char langs[160];
     brebus_sys_langs(langs, sizeof langs);
-    _snwprintf(start, sizeof start / sizeof *start, L"%ls?window&lang=%hs", own,
-               langs);
+    /* key=: the page's key (brebus.h desk_key), which its cookie keeps */
+    _snwprintf(start, sizeof start / sizeof *start,
+               L"%ls?window&key=%hs&lang=%hs", own, brebus_desk_key(), langs);
     start[sizeof start / sizeof *start - 1] = 0;
     start_url = start;
     stop = quit;

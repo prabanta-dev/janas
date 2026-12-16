@@ -16,5 +16,9 @@ int janas_path_under(const char *path, const char *root);
    folders and files of the home below, or anything below them, or a part
    of it named as a private file is (.env, *.pem, id_rsa...). */
 int janas_private_path(const char *home, const char *path);
+/* 1 when a tool must not write path: a file or folder that runs code at the
+   next login, shell, session or git command (startup files, autostart,
+   units, a repository's .git) */
+int janas_startup_path(const char *home, const char *path);
 
 #endif

@@ -24,11 +24,14 @@
 #include "audio_clips.h"
 #include "common/audio.h"
 #include "common/audio_aac.h"
+#include "common/audio_ogg.h"
+#include "llm/api_speech.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures;
 
@@ -382,6 +385,123 @@ static void resampling(void)
     CHECK(rms < 1e-3, "44100 -> 16000, 10 kHz: left at %g", rms);
 }
 
+/* ---- processor time on hostile sound (review of 15 Dec 2026) ---- */
+
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+struct bwm {
+    uint8_t *p;
+    size_t n, bit;
+};
+
+static void put_bits(struct bwm *w, uint32_t v, int k)
+{
+    for (int i = k - 1; i >= 0; i--) {
+        if (w->bit % 8 == 0)
+            w->p[w->n++] = 0;
+        if ((v >> i) & 1)
+            w->p[w->n - 1] |= (uint8_t)(0x80 >> (w->bit % 8));
+        w->bit++;
+    }
+}
+
+static uint8_t crc8(const uint8_t *p, size_t n)
+{
+    uint8_t c = 0;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (uint8_t)(c & 0x80 ? (c << 1) ^ 0x07 : c << 1);
+    }
+    return c;
+}
+
+/* FLAC: frames of 32768 samples, LPC of order 32, residuals of 0 bits,
+   each with a good CRC-8 and a wrong CRC-16: each decoded whole, then
+   thrown away, and the next tried a byte on */
+static void flac_bad_frames(void)
+{
+    size_t frames = 20000;
+    uint8_t *f = calloc(1, 42 + frames * 128);
+    if (!f)
+        exit(1);
+    memcpy(f, "fLaC", 4);
+    struct bwm w = {.p = f, .n = 4, .bit = 32};
+    put_bits(&w, 0x80, 8); /* the last block, STREAMINFO */
+    put_bits(&w, 34, 24);
+    put_bits(&w, 32768, 16), put_bits(&w, 32768, 16);
+    put_bits(&w, 0, 24), put_bits(&w, 0, 24);
+    put_bits(&w, 16000, 20), put_bits(&w, 0, 3), put_bits(&w, 15, 5);
+    put_bits(&w, 0, 32), put_bits(&w, 0, 4);
+    for (int i = 0; i < 16; i++)
+        put_bits(&w, 0, 8);
+    for (size_t k = 0; k < frames; k++) {
+        size_t h = w.n;
+        put_bits(&w, 0xFFF8, 16);
+        put_bits(&w, 7, 4), put_bits(&w, 0, 4); /* 16-bit size; STREAMINFO */
+        put_bits(&w, 0, 4), put_bits(&w, 4, 3), put_bits(&w, 0, 1);
+        put_bits(&w, 0, 8);      /* frame 0 */
+        put_bits(&w, 32767, 16); /* the size less one */
+        put_bits(&w, crc8(f + h, w.n - h), 8);
+        put_bits(&w, 0, 1), put_bits(&w, 0x20 | 31, 6), put_bits(&w, 0, 1);
+        for (int i = 0; i < 32; i++)
+            put_bits(&w, 0, 16);                /* warm-up */
+        put_bits(&w, 0, 4), put_bits(&w, 0, 5); /* precision 1, shift 0 */
+        for (int i = 0; i < 32; i++)
+            put_bits(&w, 0, 1);
+        put_bits(&w, 0, 2), put_bits(&w, 0, 4);  /* Rice, one partition */
+        put_bits(&w, 15, 4), put_bits(&w, 0, 5); /* escaped: 0 bits */
+        while (w.bit % 8)
+            put_bits(&w, 0, 1);
+        put_bits(&w, 0xDEAD, 16); /* a wrong CRC-16 */
+    }
+    struct janas_audio a = {0};
+    char why[200];
+    double t0 = now_s();
+    janas_audio_decode(f, w.n, &a, why, sizeof why);
+    double t = now_s() - t0;
+    janas_audio_free(&a);
+    free(f);
+    CHECK(t < 2, "FLAC, %zu frames of a wrong CRC-16 (%zu KB): %.1f s", frames,
+          w.n / 1024, t);
+}
+
+/* a rate coprime with 16000 whose phases do not fit a table: each tap
+   computed a sine and two Bessel series */
+static void resample_coprime(void)
+{
+    double t0 = now_s(), rms;
+    double e = resampled(383999, 16000, 1000, &rms);
+    double t = now_s() - t0;
+    CHECK(e < 2e-3, "383999 -> 16000, 1 kHz: off by %g", e);
+    CHECK(t < 0.6, "383999 -> 16000, one second: %.1f s", t);
+}
+
+/* a known speaker's recording: whole when short, its first 32 s when
+   long (each was decoded whole, up to four hours) */
+static void speaker_refs(void)
+{
+    char why[200] = "";
+    struct janas_audio a = {0};
+    struct buf b = wav(1, 16, 1, 16000, 5 * 16000, 0, 0, 0);
+    CHECK(janas_speech_decode_ref(b.p, b.n, &a, why, sizeof why) == 0 &&
+              a.n == 5 * 16000 && a.rate == 16000,
+          "a reference of 5 s: %zu samples (%s)", a.n, why);
+    janas_audio_free(&a);
+    free(b.p);
+    b = wav(1, 16, 1, 8000, (size_t)8000 * 1700, 0, 0, 0);
+    CHECK(janas_speech_decode_ref(b.p, b.n, &a, why, sizeof why) == 0 &&
+              a.n == (size_t)8000 * 32 && a.rate == 8000,
+          "a reference of 1700 s: %zu samples kept (%s)", a.n, why);
+    janas_audio_free(&a);
+    free(b.p);
+}
+
 static unsigned long long rng = 0x9e3779b97f4a7c15ULL;
 
 static unsigned next(void)
@@ -392,8 +512,253 @@ static unsigned next(void)
     return (unsigned)(rng >> 32);
 }
 
+/* ---- hostile files (review of 15 Dec 2026): each refused, or read
+   within its bounds (the sanitizer builds watch the reads), where the
+   decoder crashed, read megabytes past a buffer or took gigabytes ---- */
+
+static int h_rate(void *u, uint32_t r)
+{
+    (void)u, (void)r;
+    return 0;
+}
+static int h_put(void *u, const float *x, size_t n)
+{
+    (void)x;
+    *(size_t *)u += n;
+    return 0;
+}
+
+/* bits written least significant first, as Vorbis reads them */
+struct bw {
+    uint8_t p[2048];
+    size_t bit;
+};
+static void bw(struct bw *b, uint32_t v, int n)
+{
+    for (int i = 0; i < n; i++, b->bit++)
+        if (v >> i & 1)
+            b->p[b->bit / 8] |= (uint8_t)(1u << (b->bit % 8));
+}
+
+/* a Vorbis setup of one codebook of entries entries (all of length 1 when
+   there are two), one floor 1 whose third X is x2 (the first two are 0 and
+   16), one residue, one mapping, one mode */
+static size_t vorbis_setup(uint8_t *out, int entries, int x2)
+{
+    struct bw b = {.bit = 56};
+    memcpy(b.p, "\x05vorbis", 7);
+    bw(&b, 0, 8);                  /* one codebook */
+    bw(&b, 0x564342, 24);          /* its sync */
+    bw(&b, 1, 16);                 /* dim 1 */
+    bw(&b, (uint32_t)entries, 24); /* entries */
+    bw(&b, 0, 1);                  /* not ordered */
+    bw(&b, 0, 1);                  /* not sparse */
+    for (int e = 0; e < entries && e < 2; e++)
+        bw(&b, 0, 5);            /* length 1 */
+    bw(&b, 0, 4);                /* no lookup */
+    bw(&b, 0, 6), bw(&b, 0, 16); /* one time, 0 */
+    bw(&b, 0, 6);                /* one floor */
+    bw(&b, 1, 16), bw(&b, 1, 5); /* type 1, one partition */
+    bw(&b, 0, 4);                /* of class 0 */
+    bw(&b, 0, 3), bw(&b, 0, 2);  /* class 0: one value, no subclasses */
+    bw(&b, 1, 8);                /* its book: 0 */
+    bw(&b, 0, 2), bw(&b, 4, 4);  /* mult 1, X of 4 bits: x[1] 16 */
+    bw(&b, (uint32_t)x2, 4);     /* the partition's X */
+    bw(&b, 0, 6);                /* one residue */
+    bw(&b, 0, 16), bw(&b, 0, 24), bw(&b, 0, 24), bw(&b, 0, 24);
+    bw(&b, 0, 6), bw(&b, 0, 8), bw(&b, 0, 3), bw(&b, 0, 1);
+    bw(&b, 0, 6); /* one mapping */
+    bw(&b, 0, 16), bw(&b, 0, 1), bw(&b, 0, 1), bw(&b, 0, 2);
+    bw(&b, 0, 8), bw(&b, 0, 8), bw(&b, 0, 8);
+    bw(&b, 0, 6); /* one mode */
+    bw(&b, 0, 1), bw(&b, 0, 16), bw(&b, 0, 16), bw(&b, 0, 8);
+    bw(&b, 1, 1); /* framing */
+    size_t n = (b.bit + 7) / 8;
+    memcpy(out, b.p, n);
+    return n;
+}
+
+/* Vorbis's headers with that setup, channels ch; rc and why */
+static int vorbis_try(int ch, int entries, int x2, char *why, size_t wn)
+{
+    uint8_t id[30] = {1, 'v', 'o', 'r', 'b', 'i', 's'};
+    id[11] = (uint8_t)ch;
+    id[12] = 0x80, id[13] = 0x3E; /* 16000 Hz */
+    id[28] = 8 | 11 << 4;         /* blocks of 256 and 2048 */
+    id[29] = 1;
+    static const uint8_t comment[] = {3, 'v', 'o', 'r', 'b', 'i', 's', 0,
+                                      0, 0,   0,   0,   0,   0,   0,   1};
+    uint8_t setup[2048];
+    size_t sn = vorbis_setup(setup, entries, x2);
+    struct ogg_packets o = {.codec = 1, .pre_skip = -1};
+    ogg_add_packet(&o, id, sizeof id, -1);
+    ogg_add_packet(&o, comment, sizeof comment, -1);
+    ogg_add_packet(&o, setup, sn, -1);
+    size_t got = 0;
+    struct janas_audio_sink sk = {h_rate, h_put, &got};
+    struct audio_out ao = {.sink = &sk, .total = UINT64_MAX};
+    int rc = janas_vorbis_stream(&o, &ao, why, wn);
+    ogg_packets_free(&o);
+    return rc;
+}
+
+/* an OpusHead of family fam, ch channels, streams and coupled, map; then
+   the packets of the Opus clip c: rc, samples in *got */
+static int opus_try(int fam, int ch, int streams, int coupled,
+                    const uint8_t *map, size_t *got, char *why, size_t wn)
+{
+    struct ogg_packets clip = {0};
+    if (ogg_read(CLIP7, sizeof CLIP7, &clip, why, wn) != 0)
+        return -2;
+    uint8_t head[64] = {'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1};
+    head[9] = (uint8_t)ch;
+    memcpy(head + 10, clip.data + clip.off[0] + 10, 8); /* skip, rate, gain */
+    head[18] = (uint8_t)fam;
+    size_t hn = 19;
+    if (fam) {
+        head[19] = (uint8_t)streams, head[20] = (uint8_t)coupled;
+        memcpy(head + 21, map, (size_t)ch);
+        hn = 21 + (size_t)ch;
+    }
+    struct ogg_packets o = {.codec = 2, .pre_skip = -1};
+    ogg_add_packet(&o, head, hn, -1);
+    for (size_t i = 1; i < clip.count; i++)
+        ogg_add_packet(&o, clip.data + clip.off[i], clip.len[i],
+                       clip.granule ? clip.granule[i] : -1);
+    *got = 0;
+    struct janas_audio_sink sk = {h_rate, h_put, got};
+    struct audio_out ao = {.sink = &sk, .total = UINT64_MAX};
+    int rc = janas_opus_stream(&o, &ao, why, wn);
+    ogg_packets_free(&o);
+    ogg_packets_free(&clip);
+    return rc;
+}
+
+/* an EBML element: id (its bytes as written), an 8-byte size, the body */
+static void ebml(struct buf *b, uint32_t id, const void *body, size_t n)
+{
+    uint8_t h[12];
+    int k = 0;
+    for (int s = 24; s >= 0; s -= 8)
+        if (id >> s || k)
+            h[k++] = (uint8_t)(id >> s);
+    h[k++] = 0x01;
+    for (int s = 48; s >= 0; s -= 8)
+        h[k++] = (uint8_t)((uint64_t)n >> s);
+    put(b, h, (size_t)k);
+    put(b, body, n);
+}
+
+static void hostile(void)
+{
+    char why[200];
+    /* Vorbis: the setup that reads, then equal X values, a book of more
+       entries than are taken, more channels than taken */
+    int rc = vorbis_try(1, 2, 5, why, sizeof why);
+    CHECK(rc == 0 || !strstr(why, "setup"),
+          "a Vorbis setup that reads refused: %s", why);
+    rc = vorbis_try(1, 2, 0, why, sizeof why);
+    CHECK(rc != 0 && strstr(why, "setup"),
+          "a Vorbis floor of two equal X values taken (%d: %s)", rc, why);
+    rc = vorbis_try(1, 40000, 5, why, sizeof why);
+    CHECK(rc != 0 && strstr(why, "setup"),
+          "a Vorbis codebook of 40000 entries taken (%d: %s)", rc, why);
+    rc = vorbis_try(9, 2, 5, why, sizeof why);
+    CHECK(rc != 0, "a Vorbis stream of 9 channels taken");
+    /* Opus: a mapping of family 1 as the clip's, then one naming a stream
+       the file has not, then 9 streams */
+    size_t got = 0;
+    uint8_t map[16] = {0};
+    rc = opus_try(1, 1, 1, 0, map, &got, why, sizeof why);
+    CHECK(rc == 0 && got > 0, "an Opus mapping of family 1 refused: %s", why);
+    map[0] = 254;
+    rc = opus_try(1, 1, 1, 0, map, &got, why, sizeof why);
+    CHECK(rc != 0 && strstr(why, "mapping"),
+          "an Opus mapping naming stream 254 of 1 taken (%d: %s)", rc, why);
+    for (int c = 0; c < 9; c++)
+        map[c] = (uint8_t)c;
+    rc = opus_try(255, 9, 9, 0, map, &got, why, sizeof why);
+    CHECK(rc != 0, "an Opus stream of 9 streams taken");
+    /* ADTS: the clip, then a header of protected blocks cut at its 7
+       bytes, its length saying 100: their positions are past the file */
+    {
+        size_t n = sizeof CLIP12 + 7;
+        uint8_t *d = malloc(n);
+        if (d) {
+            memcpy(d, CLIP12, sizeof CLIP12);
+            uint8_t *h = d + sizeof CLIP12;
+            h[0] = 0xFF, h[1] = 0xF0, h[2] = CLIP12[2];
+            h[3] = (uint8_t)((CLIP12[3] & 0xFC) | (100 >> 11 & 3));
+            h[4] = (uint8_t)(100 >> 3 & 0xFF);
+            h[5] = (uint8_t)((100 & 7) << 5 | 0x1F);
+            h[6] = 0xFC | 3; /* 4 blocks */
+            struct janas_audio a;
+            if (janas_audio_decode(d, n, &a, why, sizeof why) == 0)
+                janas_audio_free(&a);
+            free(d);
+        }
+    }
+    /* Matroska: blocks of 255 empty laced frames, then one of sound: the
+       empty ones take nothing, the sound is read */
+    {
+        struct buf track = {0}, audio = {0}, tracks = {0}, cl = {0}, seg = {0},
+                   file = {0};
+        static const uint8_t one = 1, two = 2, bits = 16;
+        static const uint8_t rate[4] = {0x45, 0xFA, 0, 0}; /* 8000.0f */
+        ebml(&audio, 0xB5, rate, 4);
+        ebml(&audio, 0x9F, &one, 1);
+        ebml(&audio, 0x6264, &bits, 1);
+        ebml(&track, 0xD7, &one, 1);
+        ebml(&track, 0x83, &two, 1);
+        ebml(&track, 0x86, "A_PCM/INT/LIT", 13);
+        ebml(&track, 0xE1, audio.p, audio.n);
+        ebml(&tracks, 0xAE, track.p, track.n);
+        static const uint8_t zero = 0;
+        ebml(&cl, 0xE7, &zero, 1);
+        static const uint8_t laced[5] = {0x81, 0, 0, 0x04, 254};
+        for (int i = 0; i < 2000; i++)
+            ebml(&cl, 0xA3, laced, sizeof laced);
+        uint8_t blk[4 + 160] = {0x81, 0, 0, 0x80};
+        for (int i = 0; i < 80; i++)
+            blk[4 + 2 * i] = (uint8_t)i;
+        ebml(&cl, 0xA3, blk, sizeof blk);
+        ebml(&seg, 0x1654AE6B, tracks.p, tracks.n);
+        ebml(&seg, 0x1F43B675, cl.p, cl.n);
+        ebml(&file, 0x1A45DFA3, "\x42\x82\x88matroska", 11);
+        ebml(&file, 0x18538067, seg.p, seg.n);
+        struct janas_audio a;
+        rc = janas_audio_decode(file.p, file.n, &a, why, sizeof why);
+        CHECK(rc == 0 && a.n == 80,
+              "a Matroska file of empty laced frames and 80 samples: %d, %s",
+              rc, rc ? why : "");
+        if (rc == 0)
+            janas_audio_free(&a);
+        free(track.p), free(audio.p), free(tracks.p), free(cl.p);
+        free(seg.p), free(file.p);
+    }
+    /* the sink: rates from 8 kHz, four hours at most */
+    {
+        size_t n = 0;
+        float x[16] = {0};
+        struct janas_audio_sink sk = {h_rate, h_put, &n};
+        struct audio_out o = {.sink = &sk, .rate = 4000, .total = UINT64_MAX};
+        CHECK(audio_put(&o, x, 16, why, sizeof why) != 0,
+              "a sound of 4 kHz taken");
+        o = (struct audio_out){.sink = &sk, .rate = 8000, .total = UINT64_MAX};
+        CHECK(audio_put(&o, x, 16, why, sizeof why) == 0,
+              "a sound of 8 kHz refused: %s", why);
+        o.got = (uint64_t)8000 * 3600 * 4 - 10;
+        CHECK(audio_put(&o, x, 16, why, sizeof why) != 0,
+              "a sound past four hours taken");
+    }
+}
+
 int main(void)
 {
+    hostile();
+    flac_bad_frames();
+    resample_coprime();
+    speaker_refs();
     kinds();
     configs();
     formats();

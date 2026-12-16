@@ -110,6 +110,9 @@ void janas_sampler_destroy(struct janas_sampler *s);
 
 /* The temperature alone, the random sequence going on; the previous one */
 float janas_sampler_temperature(struct janas_sampler *s, float t);
+/* Where the random sequence is (to put it back after drawing aside). */
+uint64_t janas_sampler_rng(const struct janas_sampler *s);
+void janas_sampler_set_rng(struct janas_sampler *s, uint64_t rng);
 /* New settings; the random sequence restarts from seed. */
 void janas_sampler_set(struct janas_sampler *s,
                        const struct janas_sample_params *p, uint64_t seed);

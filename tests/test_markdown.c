@@ -22,6 +22,7 @@ int main(void)
 {
     char node[4096], out[1 << 16];
     (void)node_addon; /* the module's: not needed here */
+    node_bare = 1;    /* JavaScript only: no sanitizer in node */
     if (!node_find(node, sizeof(node))) {
         printf("test_markdown: skipped, no node in the PATH\n");
         return 0;

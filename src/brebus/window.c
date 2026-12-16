@@ -518,9 +518,11 @@ int brebus_window(const char *url, volatile sig_atomic_t *quit, char *why,
     w.gtk_container_add(win, view);
     /* "?window": the page knows it is the window's, its zoom its own;
        lang= the system's languages, which the page speaks */
-    char start[400], langs[160];
+    char start[480], langs[160];
     brebus_sys_langs(langs, sizeof langs);
-    snprintf(start, sizeof start, "%s?window&lang=%s", url, langs);
+    /* key=: the page's key (brebus.h desk_key), which its cookie keeps */
+    snprintf(start, sizeof start, "%s?window&key=%s&lang=%s", url,
+             brebus_desk_key(), langs);
     w.webkit_web_view_load_uri(view, start);
     /* where it was when it closed, or maximized the first time (on Wayland
        the compositor places it: only the size and the maximized state

@@ -201,6 +201,15 @@ int fl_resolve_write(const struct fl_roots *r, const char *in, int must_exist,
 {
     if (fl_resolve(r, in, must_exist, out, cap, why, why_len) != 0)
         return -1;
+    if (janas_startup_path(r->home, out)) {
+        char s[PATH_MAX];
+        fl_short(r, out, s, sizeof s);
+        snprintf(why, why_len,
+                 "%s runs code at the next login, shell or git command: "
+                 "these tools do not write it",
+                 s);
+        return -1;
+    }
     for (int i = 0; i < r->n_write; i++)
         if (under(out, r->root[i]))
             return 0;

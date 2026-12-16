@@ -1,0 +1,8 @@
+# ThreadSanitizer suppressions for the tests (build.sh tsan test).
+# libmicrohttpd stops its polling thread with a volatile flag and then
+# wakes it through its inter-thread channel: the flag's read in MHD_select
+# races its write in MHD_stop_daemon by design, and the wake-up orders
+# them. Third-party code, seen when janas-server stops on SIGTERM
+# (test_server_parent).
+race:MHD_select
+race:MHD_stop_daemon

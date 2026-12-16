@@ -126,8 +126,24 @@ static int fail(struct janas_buf *out, const char *why)
     return -1;
 }
 
+static int start_locked(struct brebus *b, const char *body, size_t n,
+                        struct janas_buf *out);
+
+/* One start at a time: two at once chose the same free place, and the
+   second joined the first's reader holding the lock the reader needs -
+   every download's state then waited for ever (review of 15 Dec 2026) */
 int brebus_get_start(struct brebus *b, const char *body, size_t n,
                      struct janas_buf *out)
+{
+    static pthread_mutex_t start_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&start_mu);
+    int rc = start_locked(b, body, n, out);
+    pthread_mutex_unlock(&start_mu);
+    return rc;
+}
+
+static int start_locked(struct brebus *b, const char *body, size_t n,
+                        struct janas_buf *out)
 {
     char err[256];
     struct janas_json_doc *d =
@@ -194,11 +210,16 @@ int brebus_get_start(struct brebus *b, const char *body, size_t n,
         janas_json_free(d);
         return fail(out, why);
     }
+    /* the place's last reader joined without its lock, which it takes to
+       write what janas-get says */
     pthread_mutex_lock(&g->mu);
-    if (g->joinable) {
-        pthread_join(g->th, NULL);
-        g->joinable = 0;
-    }
+    int join = g->joinable;
+    pthread_t old = g->th;
+    g->joinable = 0;
+    pthread_mutex_unlock(&g->mu);
+    if (join)
+        pthread_join(old, NULL);
+    pthread_mutex_lock(&g->mu);
     char exe[4200];
     snprintf(exe, sizeof exe, "%s/janas-get%s", b->bin_dir, b->suffix);
     const char *argv[] = {exe,

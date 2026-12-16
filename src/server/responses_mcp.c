@@ -1145,6 +1145,17 @@ int resp_mcp_round(struct resp *x)
         struct server *s = owner(x->mcp, k->name, &tool);
         if (!s)
             continue;
+        /* a tool the request did not allow is not called, whatever the
+           model wrote: the filter chose only the list it was shown
+           (review of 15 Dec 2026) */
+        if (!takes(&s->allowed, s->m, tool)) {
+            char t[400];
+            snprintf(t, sizeof t,
+                     "Error: %.200s is not among the tools allowed on %.100s.",
+                     tool, s->label);
+            texts[i] = strdup(t);
+            continue;
+        }
         if (needs_approval(s, tool)) {
             yyjson_mut_val *it = yyjson_mut_arr_add_obj(d, arr);
             char id[48];

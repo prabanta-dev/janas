@@ -144,10 +144,7 @@ static int classify(struct srv_req *r, const char *text, size_t n, int *flag,
         snprintf(err, el, "the server is busy");
         goto out;
     }
-    pthread_mutex_lock(&j->mu);
-    while (!j->done)
-        pthread_cond_wait(&j->cv, &j->mu);
-    pthread_mutex_unlock(&j->mu);
+    srv_job_wait_done(r, j); /* the job stopped if the client leaves */
     if (j->err != JANAS_LLM_OK)
         snprintf(err, el, "%s", j->errmsg);
     else if (scores(&j->ch[0], flag, score) != 0)

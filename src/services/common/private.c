@@ -57,6 +57,31 @@ static const char *const PRIVATE[] = {
     ".lesshst",
     ".local/share/fish/fish_history",
     ".local/share/recently-used.xbel",
+    /* tokens the list missed (review of 15 Dec 2026) */
+    ".config/git/credentials",
+    ".gitconfig", /* URLs with tokens, [credential] */
+    ".cache/huggingface/token",
+    ".huggingface/token",
+    ".config/rclone",
+    ".vault-token",
+    ".terraform.d/credentials.tfrc.json",
+    ".config/op",
+    ".config/sops",
+    ".config/glab-cli",
+    ".local/share/kwalletd",
+    ".config/Bitwarden",
+    ".config/Bitwarden CLI",
+    ".config/Signal",
+    ".config/1Password",
+    ".claude.json",
+    ".claude",
+    ".codex",
+    ".config/github-copilot",
+    ".wg",
+    /* Janas's own: conversations, their approvals, the files' backups,
+       the services' logs */
+    ".local/share/janas",
+    ".cache/janas",
 #ifdef _WIN32
     /* the applications' data: browsers' profiles, keys, credentials */
     "AppData",
@@ -73,8 +98,73 @@ static const char *const PRIVATE_NAMES[] = {
     "id_ecdsa*", "id_dsa*",
     "*.kdbx",    "*.keystore",
     "*.jks",     "credentials.json",
-    "secrets.*",
+    "secrets.*", "*.ovpn",
 };
+
+/*
+ * Never written by a tool, though they may be read: what runs code at the
+ * next login, shell, desktop session or git command (review of 15 Dec
+ * 2026: one approved write to ~/.bashrc was code run as the user).
+ */
+static const char *const STARTUP[] = {
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
+    ".cshrc",
+    ".tcshrc",
+    ".kshrc",
+    ".mkshrc",
+    ".inputrc",
+    ".xprofile",
+    ".xinitrc",
+    ".xsession",
+    ".xsessionrc",
+    ".pam_environment",
+    ".config/fish",
+    ".config/autostart",
+    ".config/systemd",
+    ".config/environment.d",
+    ".config/plasma-workspace",
+    ".config/git",
+    ".local/share/applications",
+    ".local/bin",
+    ".vimrc",
+    ".config/nvim",
+    ".emacs",
+    ".emacs.d",
+    ".ssh",
+};
+
+int janas_startup_path(const char *home, const char *path)
+{
+    size_t hn = strlen(home);
+    if (janas_path_under(path, home) && strlen(path) > hn) {
+        const char *rel = path + hn + (path[hn] == '/');
+        for (size_t i = 0; i < sizeof STARTUP / sizeof STARTUP[0]; i++) {
+            size_t n = strlen(STARTUP[i]);
+            if (!same_n(rel, STARTUP[i], n) && (!rel[n] || rel[n] == '/'))
+                return 1;
+        }
+    }
+    /* a repository's insides: its config and hooks run at git's next
+       command */
+    for (const char *s = path; *s;) {
+        while (*s == '/')
+            s++;
+        size_t n = strcspn(s, "/");
+        if (n == 4 && !same_n(s, ".git", 4) && s[n] == '/')
+            return 1;
+        s += n;
+    }
+    return 0;
+}
 
 int janas_path_under(const char *path, const char *root)
 {

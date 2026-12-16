@@ -129,12 +129,17 @@ static int content_text(struct srv_perr *e, struct srv_parsed *pr,
     char *t = malloc(total + 1);
     if (!t)
         return -1;
+    /* the same parts as counted above: a picture part's own "text" field
+       was not counted, and copied it wrote past the buffer (the client
+       chose its bytes and length) */
     size_t w = 0;
     yyjson_arr_foreach(c, idx, max, part)
     {
-        yyjson_val *tx =
-            srv_part_text(part, yyjson_get_str(yyjson_obj_get(part, "type")));
-        if (!tx)
+        const char *type = yyjson_get_str(yyjson_obj_get(part, "type"));
+        if (!type || (strcmp(type, "text") && strcmp(type, "refusal")))
+            continue;
+        yyjson_val *tx = srv_part_text(part, type);
+        if (!tx || yyjson_get_len(tx) > total - w)
             continue;
         memcpy(t + w, yyjson_get_str(tx), yyjson_get_len(tx));
         w += yyjson_get_len(tx);

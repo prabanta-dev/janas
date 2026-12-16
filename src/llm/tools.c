@@ -6,10 +6,57 @@
  * word: a model reads its tools best in the form it was trained on.
  */
 #include "tools.h"
+#include "common/cnum.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/*
+ * Text that is data, not the format's markup: the system message, the
+ * tools' names and descriptions, a call's arguments, a tool's answer, the
+ * assistant's words. Where there is no template (the C formats), the
+ * prompt is built as text and janas_api_add_markup turns <tool_call>,
+ * </think>, Gemma's <|"|> and the like into their tokens: written in a
+ * tool's answer or a web page, they closed the answer and opened a call
+ * (review of 15 Dec 2026). Data goes between two characters of Unicode's
+ * private area, U+E000 and U+E001, which add_markup reads as "plain
+ * text" and drops; any of them in the data itself is dropped first.
+ */
+#define PLAIN_OPEN "\xEE\x80\x80"
+#define PLAIN_CLOSE "\xEE\x80\x81"
+
+void janas_tools_plain(struct janas_buf *out, const char *s, size_t n)
+{
+    janas_buf_puts(out, PLAIN_OPEN);
+    size_t from = 0;
+    for (size_t i = 0; i < n; i++)
+        if (i + 3 <= n && (unsigned char)s[i] == 0xEE &&
+            (unsigned char)s[i + 1] == 0x80 &&
+            ((unsigned char)s[i + 2] == 0x80 ||
+             (unsigned char)s[i + 2] == 0x81)) {
+            janas_buf_put(out, s + from, i - from);
+            i += 2;
+            from = i + 1;
+        }
+    janas_buf_put(out, s + from, n - from);
+    janas_buf_puts(out, PLAIN_CLOSE);
+}
+
+static void plain(struct janas_buf *out, const char *s, size_t n)
+{
+    janas_tools_plain(out, s, n);
+}
+
+/* a JSON value written as data */
+static void plain_json(struct janas_buf *out, const struct janas_json *v)
+{
+    struct janas_buf t = {0};
+    janas_json_write(&t, v);
+    plain(out, t.p ? t.p : "", t.n);
+    out->oom |= t.oom;
+    janas_buf_free(&t);
+}
 
 struct janas_toolset {
     struct janas_json_doc *doc;
@@ -171,9 +218,9 @@ static const char *trim(const char *s, size_t *n)
 static void put_value(struct janas_buf *out, const struct janas_json *v)
 {
     if (v->type == JANAS_JSON_STRING)
-        janas_buf_put(out, v->s, v->n);
+        plain(out, v->s, v->n);
     else
-        janas_json_write(out, v);
+        plain_json(out, v);
 }
 
 /* The keys of an object other than those named, as <key>value</key>. */
@@ -190,11 +237,11 @@ static void extra_keys(struct janas_buf *out, const struct janas_json *obj,
         if (skip)
             continue;
         janas_buf_puts(out, "\n<");
-        janas_buf_put(out, k->key, k->key_n);
+        plain(out, k->key, k->key_n);
         janas_buf_puts(out, ">");
         put_value(out, k);
         janas_buf_puts(out, "</");
-        janas_buf_put(out, k->key, k->key_n);
+        plain(out, k->key, k->key_n);
         janas_buf_puts(out, ">");
     }
 }
@@ -240,7 +287,7 @@ static void ink_json(struct janas_buf *out, const struct janas_json *v,
         return;
     }
     if (v->type != JANAS_JSON_OBJECT) {
-        janas_json_write(out, v);
+        plain_json(out, v);
         return;
     }
     const struct janas_json *k[256];
@@ -254,7 +301,7 @@ static void ink_json(struct janas_buf *out, const struct janas_json *v,
         if (deep)
             ink_json(out, k[i], 1);
         else
-            janas_json_write(out, k[i]);
+            plain_json(out, k[i]);
     }
     janas_buf_puts(out, "}");
 }
@@ -322,7 +369,7 @@ static void g_arg(struct janas_buf *out, const struct janas_json *v, int ek)
         break;
     case JANAS_JSON_STRING:
         janas_buf_puts(out, GQ);
-        janas_buf_put(out, v->s, v->n);
+        plain(out, v->s, v->n);
         janas_buf_puts(out, GQ);
         break;
     case JANAS_JSON_OBJECT: {
@@ -334,7 +381,7 @@ static void g_arg(struct janas_buf *out, const struct janas_json *v, int ek)
                 janas_buf_puts(out, ",");
             if (ek)
                 janas_buf_puts(out, GQ);
-            janas_buf_put(out, k[i]->key, k[i]->key_n);
+            plain(out, k[i]->key, k[i]->key_n);
             if (ek)
                 janas_buf_puts(out, GQ);
             janas_buf_puts(out, ":");
@@ -353,17 +400,21 @@ static void g_arg(struct janas_buf *out, const struct janas_json *v, int ek)
         janas_buf_puts(out, "]");
         break;
     default:
-        janas_buf_put(out, v->s, v->n);
+        plain(out, v->s, v->n);
     }
 }
 
 /* A JSON string upper-cased, as Jinja's "| upper". */
 static void g_upper(struct janas_buf *out, const struct janas_json *v)
 {
+    struct janas_buf t = {0};
     for (size_t i = 0; v && v->type == JANAS_JSON_STRING && i < v->n; i++) {
         char c = v->s[i];
-        janas_buf_put(out, &(char){c >= 'a' && c <= 'z' ? c - 32 : c}, 1);
+        janas_buf_put(&t, &(char){c >= 'a' && c <= 'z' ? c - 32 : c}, 1);
     }
+    plain(out, t.p ? t.p : "", t.n);
+    out->oom |= t.oom;
+    janas_buf_free(&t);
 }
 
 static int g_type_is(const struct janas_json *v, const char *up)
@@ -379,8 +430,12 @@ static void g_required(struct janas_buf *out, const struct janas_json *req)
 {
     janas_buf_puts(out, "required:[");
     for (const struct janas_json *e = req ? req->child : NULL; e; e = e->next) {
+        /* names alone: an array's item has no text (its s NULL, its n a
+           count) and was copied from NULL (review of 15 Dec 2026) */
+        if (e->type != JANAS_JSON_STRING)
+            continue;
         janas_buf_puts(out, GQ);
-        janas_buf_put(out, e->s, e->n);
+        plain(out, e->s, e->n);
         janas_buf_puts(out, GQ);
         if (e->next)
             janas_buf_puts(out, ",");
@@ -408,13 +463,13 @@ static void g_params(struct janas_buf *out, const struct janas_json *props,
         if (!first)
             janas_buf_puts(out, ",");
         first = 0;
-        janas_buf_put(out, v->key, v->key_n);
+        plain(out, v->key, v->key_n);
         janas_buf_puts(out, ":{");
         int comma = 0;
         const struct janas_json *d = janas_json_get(v, "description");
         if (d && d->type == JANAS_JSON_STRING && d->n) {
             janas_buf_puts(out, "description:" GQ);
-            janas_buf_put(out, d->s, d->n);
+            plain(out, d->s, d->n);
             janas_buf_puts(out, GQ);
             comma = 1;
         }
@@ -464,7 +519,7 @@ static void g_params(struct janas_buf *out, const struct janas_json *props,
                         janas_buf_puts(out, "]");
                     }
                 } else {
-                    janas_buf_put(out, iv->key, iv->key_n);
+                    plain(out, iv->key, iv->key_n);
                     janas_buf_puts(out, ":");
                     g_arg(out, iv, 1);
                 }
@@ -505,10 +560,10 @@ static void g_function(struct janas_buf *out, const struct janas_json *f)
     const struct janas_json *pa = janas_json_get(f, "parameters");
     janas_buf_puts(out, "declaration:");
     if (nm)
-        janas_buf_put(out, nm->s, nm->n);
+        plain(out, nm->s, nm->n);
     janas_buf_puts(out, "{description:" GQ);
     if (ds && ds->type == JANAS_JSON_STRING)
-        janas_buf_put(out, ds->s, ds->n);
+        plain(out, ds->s, ds->n);
     janas_buf_puts(out, GQ);
     if (pa && pa->type == JANAS_JSON_OBJECT && pa->n) {
         janas_buf_puts(out, ",parameters:{");
@@ -537,15 +592,55 @@ void janas_tools_gemma_response(struct janas_buf *out, const char *name,
 {
     /* a message's content is text, JSON or not: the template quotes it */
     janas_buf_puts(out, "response:");
-    janas_buf_put(out, name, name_n);
+    plain(out, name, name_n);
     janas_buf_puts(out, "{value:" GQ);
-    janas_buf_put(out, text, n);
+    plain(out, text, n);
     janas_buf_puts(out, GQ "}<tool_response|>");
 }
 
-/* Gemma's notation to JSON, one value from *p; 0, or -1 when it is not. */
-static int g_to_json(const char **p, const char *end, struct janas_buf *out)
+/* Whether b[0 .. n) is a number as JSON writes one: what strtod reads
+   whole (inf, nan, 0x1A, .5, 1.) went into the arguments as it was, and
+   they were no JSON (review of 15 Dec 2026). */
+static int json_number(const char *b, size_t n)
 {
+    size_t i = 0;
+    if (i < n && b[i] == '-')
+        i++;
+    if (i < n && b[i] == '0')
+        i++;
+    else if (i < n && b[i] >= '1' && b[i] <= '9')
+        while (i < n && b[i] >= '0' && b[i] <= '9')
+            i++;
+    else
+        return 0;
+    if (i < n && b[i] == '.') {
+        size_t d = ++i;
+        while (i < n && b[i] >= '0' && b[i] <= '9')
+            i++;
+        if (i == d)
+            return 0;
+    }
+    if (i < n && (b[i] == 'e' || b[i] == 'E')) {
+        i++;
+        if (i < n && (b[i] == '+' || b[i] == '-'))
+            i++;
+        size_t d = i;
+        while (i < n && b[i] >= '0' && b[i] <= '9')
+            i++;
+        if (i == d)
+            return 0;
+    }
+    return i == n;
+}
+
+/* Gemma's notation to JSON, one value from *p; 0, or -1 when it is not. */
+static int g_to_json(const char **p, const char *end, struct janas_buf *out,
+                     int depth)
+{
+    /* nested at most 64 deep: a model looping on "[" inside a call
+       recursed past the stack when the call closed */
+    if (depth > 64)
+        return -1;
     const char *s = *p;
     size_t ql = strlen(GQ);
     while (s < end && (*s == ' ' || *s == '\n'))
@@ -598,7 +693,7 @@ static int g_to_json(const char **p, const char *end, struct janas_buf *out)
                 janas_buf_puts(out, ":");
                 s++;
             }
-            if (g_to_json(&s, end, out))
+            if (g_to_json(&s, end, out, depth + 1))
                 return -1;
         }
         janas_buf_put(out, &close, 1);
@@ -614,15 +709,8 @@ static int g_to_json(const char **p, const char *end, struct janas_buf *out)
     if (!n)
         return -1;
     int bare = (n == 4 && (!memcmp(b, "true", 4) || !memcmp(b, "null", 4))) ||
-               (n == 5 && !memcmp(b, "false", 5));
-    char *x = NULL;
-    char tmp[64];
-    if (!bare && n < sizeof(tmp)) {
-        memcpy(tmp, b, n);
-        tmp[n] = 0;
-        strtod(tmp, &x);
-    }
-    if (bare || (x && *x == 0))
+               (n == 5 && !memcmp(b, "false", 5)) || json_number(b, n);
+    if (bare)
         janas_buf_put(out, b, n);
     else /* a bare word: taken as a string */
         janas_json_write_str(out, b, n);
@@ -637,13 +725,13 @@ static void coder_function(struct janas_buf *out, const struct janas_json *f)
     const struct janas_json *desc = janas_json_get(f, "description");
     const struct janas_json *params = janas_json_get(f, "parameters");
     janas_buf_puts(out, "\n<function>\n<name>");
-    janas_buf_put(out, name->s, name->n);
+    plain(out, name->s, name->n);
     janas_buf_puts(out, "</name>");
     if (desc && desc->type == JANAS_JSON_STRING) {
         size_t n = desc->n;
         const char *d = trim(desc->s, &n);
         janas_buf_puts(out, "\n<description>");
-        janas_buf_put(out, d, n);
+        plain(out, d, n);
         janas_buf_puts(out, "</description>");
     }
     janas_buf_puts(out, "\n<parameters>");
@@ -651,7 +739,7 @@ static void coder_function(struct janas_buf *out, const struct janas_json *f)
     if (props && props->type == JANAS_JSON_OBJECT)
         for (const struct janas_json *p = props->child; p; p = p->next) {
             janas_buf_puts(out, "\n<parameter>\n<name>");
-            janas_buf_put(out, p->key, p->key_n);
+            plain(out, p->key, p->key_n);
             janas_buf_puts(out, "</name>");
             const struct janas_json *ty = janas_json_get(p, "type");
             if (ty) {
@@ -664,7 +752,7 @@ static void coder_function(struct janas_buf *out, const struct janas_json *f)
                 size_t n = pd->n;
                 const char *d = trim(pd->s, &n);
                 janas_buf_puts(out, "\n<description>");
-                janas_buf_put(out, d, n);
+                plain(out, d, n);
                 janas_buf_puts(out, "</description>");
             }
             extra_keys(
@@ -687,7 +775,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
     switch (d) {
     case JANAS_TOOLS_JSON:
         if (sys) {
-            janas_buf_put(out, sys, sys_n);
+            plain(out, sys, sys_n);
             janas_buf_puts(out, "\n\n");
         }
         janas_buf_puts(out, "# Tools\n\nYou may call one or more functions to "
@@ -696,7 +784,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
                             "XML tags:\n<tools>");
         for (uint32_t i = 0; i < t->n; i++) {
             janas_buf_puts(out, "\n");
-            janas_json_write(out, t->item[i]);
+            plain_json(out, t->item[i]);
         }
         janas_buf_puts(out, "\n</tools>\n\nFor each function call, return a "
                             "json object with function name and arguments "
@@ -709,7 +797,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
                             "functions:\n\n<tools>");
         for (uint32_t i = 0; i < t->n; i++) {
             janas_buf_puts(out, "\n");
-            janas_json_write(out, t->item[i]);
+            plain_json(out, t->item[i]);
         }
         janas_buf_puts(out, "\n</tools>");
         janas_buf_puts(out, XML_FORMAT);
@@ -717,7 +805,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
         const char *s = sys ? trim(sys, &n) : NULL;
         if (s && n) {
             janas_buf_puts(out, "\n\n");
-            janas_buf_put(out, s, n);
+            plain(out, s, n);
         }
         break;
     }
@@ -725,7 +813,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
         size_t n = sys_n;
         const char *s = sys ? trim(sys, &n) : NULL;
         if (s && n)
-            janas_buf_put(out, s, n);
+            plain(out, s, n);
         for (uint32_t i = 0; i < t->n; i++) {
             janas_buf_puts(out, "<|tool>");
             g_function(out, t->fn[i]);
@@ -735,7 +823,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
     }
     case JANAS_TOOLS_XML_CODER:
         if (sys)
-            janas_buf_put(out, sys, sys_n);
+            plain(out, sys, sys_n);
         else
             janas_buf_puts(out, "You are Qwen, a helpful AI assistant that "
                                 "can interact with a computer to solve "
@@ -762,12 +850,12 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
                 janas_buf_puts(out, ",");
             janas_buf_puts(out, "{\"description\":");
             if (d && d->type == JANAS_JSON_STRING)
-                janas_json_write(out, d);
+                plain_json(out, d);
             else
                 janas_buf_puts(out, "\"\"");
             janas_buf_puts(out, ",\"name\":");
             if (nm)
-                janas_json_write(out, nm);
+                plain_json(out, nm);
             else
                 janas_buf_puts(out, "\"\"");
             janas_buf_puts(out, ",\"parameters\":");
@@ -777,7 +865,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
                 janas_buf_puts(out, "{}");
             janas_buf_puts(out, ",\"type\":");
             if (ty && ty->type == JANAS_JSON_STRING && ty->n)
-                janas_json_write(out, ty);
+                plain_json(out, ty);
             else
                 janas_buf_puts(out, "\"function\"");
             janas_buf_puts(out, "}");
@@ -787,18 +875,18 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
     case JANAS_TOOLS_DSML:
         /* encoding_dsv4.py's render_tools after the system message */
         if (sys)
-            janas_buf_put(out, sys, sys_n);
+            plain(out, sys, sys_n);
         janas_buf_puts(out, DSML_TOOLS_HEAD);
         for (uint32_t i = 0; i < t->n; i++) {
             if (i)
                 janas_buf_puts(out, "\n");
-            janas_json_write(out, t->fn[i]);
+            plain_json(out, t->fn[i]);
         }
         janas_buf_puts(out, DSML_TOOLS_TAIL);
         break;
     case JANAS_TOOLS_NONE:
         if (sys)
-            janas_buf_put(out, sys, sys_n);
+            plain(out, sys, sys_n);
         break;
     }
 }
@@ -856,7 +944,7 @@ static void xml_params(struct janas_buf *out, const char *args, size_t n)
     if (o && o->type == JANAS_JSON_OBJECT)
         for (const struct janas_json *k = o->child; k; k = k->next) {
             janas_buf_puts(out, "<parameter=");
-            janas_buf_put(out, k->key, k->key_n);
+            plain(out, k->key, k->key_n);
             janas_buf_puts(out, ">\n");
             put_value(out, k);
             janas_buf_puts(out, "\n</parameter>\n");
@@ -873,7 +961,7 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
     if (d == JANAS_TOOLS_GEMMA) { /* the calls first, then the text */
         for (size_t i = 0; i < n_calls; i++) {
             janas_buf_puts(out, "<|tool_call>call:");
-            janas_buf_put(out, calls[i].name, calls[i].name_n);
+            plain(out, calls[i].name, calls[i].name_n);
             struct janas_json_doc *doc =
                 janas_json_parse(calls[i].args, calls[i].args_n, NULL, 0);
             const struct janas_json *r = janas_json_root(doc);
@@ -884,7 +972,7 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
             for (size_t x = 0; x < m; x++) {
                 if (x)
                     janas_buf_puts(out, ",");
-                janas_buf_put(out, k[x]->key, k[x]->key_n);
+                plain(out, k[x]->key, k[x]->key_n);
                 janas_buf_puts(out, ":");
                 g_arg(out, k[x], 0);
             }
@@ -892,12 +980,12 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
             janas_json_free(doc);
         }
         if (content)
-            janas_buf_put(out, content, n);
+            plain(out, content, n);
         return;
     }
     if (d == JANAS_TOOLS_DSML) { /* the text, then the block of calls */
         if (content)
-            janas_buf_put(out, content, n);
+            plain(out, content, n);
         if (!n_calls)
             return;
         janas_buf_puts(out, "\n\n<" DSML "tool_calls>\n");
@@ -905,7 +993,7 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
             if (i)
                 janas_buf_puts(out, "\n");
             janas_buf_puts(out, "<" DSML "invoke name=\"");
-            janas_buf_put(out, calls[i].name, calls[i].name_n);
+            plain(out, calls[i].name, calls[i].name_n);
             janas_buf_puts(out, "\">\n");
             struct janas_json_doc *doc =
                 janas_json_parse(calls[i].args, calls[i].args_n, NULL, 0);
@@ -919,13 +1007,13 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
                     janas_buf_puts(out, "\n");
                 first = 0;
                 janas_buf_puts(out, "<" DSML "parameter name=\"");
-                janas_buf_put(out, k->key, k->key_n);
+                plain(out, k->key, k->key_n);
                 janas_buf_puts(out, str ? "\" string=\"true\">"
                                         : "\" string=\"false\">");
                 if (str)
-                    janas_buf_put(out, k->s, k->n);
+                    plain(out, k->s, k->n);
                 else
-                    janas_json_write(out, k);
+                    plain_json(out, k);
                 janas_buf_puts(out, "</" DSML "parameter>");
             }
             janas_json_free(doc);
@@ -937,11 +1025,11 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
     if (d == JANAS_TOOLS_XML_CODER) {
         if (tn) {
             janas_buf_puts(out, "\n");
-            janas_buf_put(out, tc, tn);
+            plain(out, tc, tn);
             janas_buf_puts(out, "\n");
         }
     } else if (content) {
-        janas_buf_put(out, content, n);
+        plain(out, content, n);
     }
     for (size_t i = 0; i < n_calls; i++) {
         const struct janas_tool_call *c = &calls[i];
@@ -949,9 +1037,9 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
             if (i > 0 || n > 0)
                 janas_buf_puts(out, "\n");
             janas_buf_puts(out, "<tool_call>\n{\"name\": \"");
-            janas_buf_put(out, c->name, c->name_n);
+            plain(out, c->name, c->name_n);
             janas_buf_puts(out, "\", \"arguments\": ");
-            janas_buf_put(out, c->args, c->args_n);
+            plain(out, c->args, c->args_n);
             janas_buf_puts(out, "}\n</tool_call>");
             continue;
         }
@@ -960,7 +1048,7 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
                                    : "<tool_call>\n<function=");
         else
             janas_buf_puts(out, "\n<tool_call>\n<function=");
-        janas_buf_put(out, c->name, c->name_n);
+        plain(out, c->name, c->name_n);
         janas_buf_puts(out, ">\n");
         xml_params(out, c->args, c->args_n);
         janas_buf_puts(out, "</function>\n</tool_call>");
@@ -1020,8 +1108,12 @@ static int parse_xml(const struct janas_toolset *t, const char *s, size_t n,
     const char *gt = memchr(f, '>', (size_t)(end - f));
     if (!gt)
         return -1;
-    janas_buf_put(name, f, (size_t)(gt - f));
     int fi = janas_toolset_find(t, f, (size_t)(gt - f));
+    /* a function the request did not offer is no call of its (without a
+       list - a raw prompt - any name) */
+    if (fi < 0 && t && t->n)
+        return -1;
+    janas_buf_put(name, f, (size_t)(gt - f));
     const struct janas_json *fn = fi >= 0 ? t->fn[fi] : NULL;
     janas_buf_puts(args, "{");
     int first = 1;
@@ -1141,7 +1233,7 @@ int janas_tools_parse(enum janas_tool_dialect d, const struct janas_toolset *t,
         if (s == end || janas_toolset_find(t, nm, (size_t)(s - nm)) < 0)
             return -1;
         janas_buf_put(name, nm, (size_t)(s - nm));
-        return g_to_json(&s, end, args);
+        return g_to_json(&s, end, args, 0);
     }
     if (d != JANAS_TOOLS_JSON && d != JANAS_TOOLS_INK)
         return parse_xml(t, body, n, name, args);
@@ -1151,16 +1243,27 @@ int janas_tools_parse(enum janas_tool_dialect d, const struct janas_toolset *t,
     const struct janas_json *ar =
         janas_json_get(root, d == JANAS_TOOLS_INK ? "args" : "arguments");
     int rc = -1;
-    if (nm && nm->type == JANAS_JSON_STRING) {
+    /* the name among the functions offered, the arguments one JSON object
+       (a string of them read as JSON): neither was checked, and a
+       function never offered, or arguments of no JSON, reached the caller
+       as a call (review of 15 Dec 2026) */
+    struct janas_json_doc *sd =
+        ar && ar->type == JANAS_JSON_STRING /* arguments as a string */
+            ? janas_json_parse(ar->s, ar->n, NULL, 0)
+            : NULL;
+    if (sd)
+        ar = janas_json_root(sd);
+    if (nm && nm->type == JANAS_JSON_STRING &&
+        (!t || !t->n || janas_toolset_find(t, nm->s, nm->n) >= 0) &&
+        (!ar || ar->type == JANAS_JSON_OBJECT)) {
         janas_buf_put(name, nm->s, nm->n);
-        if (ar && ar->type == JANAS_JSON_STRING) /* arguments as a string */
-            janas_buf_put(args, ar->s, ar->n);
-        else if (ar)
+        if (ar)
             janas_json_write(args, ar);
         else
             janas_buf_puts(args, "{}");
         rc = 0;
     }
+    janas_json_free(sd);
     janas_json_free(doc);
     return rc;
 }

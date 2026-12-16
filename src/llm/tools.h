@@ -69,6 +69,9 @@ int janas_toolset_find(const struct janas_toolset *t, const char *name,
 
 /* The system message's content when there are tools: sys (NULL for none)
    with the tools, as the dialect's template writes them. */
+/* Text that is data, not markup, put into out between U+E000 and U+E001
+   (any of those in it dropped): janas_api_add_markup leaves it text */
+void janas_tools_plain(struct janas_buf *out, const char *s, size_t n);
 void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
                         const struct janas_toolset *t, const char *sys,
                         size_t sys_n);

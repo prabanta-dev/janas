@@ -68,9 +68,16 @@ static int put(const char *path, const char *body, size_t n)
         return -1;
     char tmp[4300];
     snprintf(tmp, sizeof tmp, "%s.new", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f)
+    /* the user's alone: settings.json holds the servers' key, the chats
+       what was said (0644 under the usual umask before) */
+    remove(tmp); /* not a link or a file of other modes left there */
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    if (!f) {
+        if (fd >= 0)
+            close(fd);
         return -1;
+    }
     int bad = fwrite(body, 1, n, f) != n;
     bad |= fclose(f) != 0;
     if (bad || rename(tmp, path) != 0) {

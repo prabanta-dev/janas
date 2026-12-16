@@ -167,7 +167,9 @@ static size_t tex_arg(const char *s, size_t n, size_t *start, size_t *len)
             j++;
         }
         *start = i + 1;
-        *len = (j - 1) - (i + 1);
+        /* a group never closed (a formula ending with "{") is the rest:
+           its closing brace counted, its length was (size_t)-1 */
+        *len = depth ? j - (i + 1) : (j - 1) - (i + 1);
         return j;
     }
     if (s[i] == '\\') {

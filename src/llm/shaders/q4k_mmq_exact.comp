@@ -9,16 +9,26 @@
 // minimum applied in float. NOT bit for bit with the CPU: the sums are
 // rounded group by group, not exactly per block; on the development
 // laptop's GPU 1.5 times the exact product's speed on a prompt's block.
-// EXACT (constant 2): a whole block of 8 groups staged per barrier, its
-// integer sums (scales times the groups' dots, minimums times the
-// activations' sums) then two float accumulators, as q4k_matvec.comp and
-// the CPU (src/llm/quant_dotn.h): bit for bit with it.
+// EXACT: a block's integer sums (scales times the groups' dots, minimums
+// times the activations' sums), then two float accumulators, as
+// q4k_matvec.comp and the CPU (src/llm/quant_dotn.h): bit for bit with it.
+// Staged as the fast tiles are, 4 groups a barrier, the weights of a row
+// kept in registers across the vectors; the integer sums carried in
+// registers over the block's two halves and poured into the accumulators
+// at its end. Staging the whole block at once, with every output reading
+// its weights again from shared memory, read a prompt at 135 tokens/s
+// against the fast tiles' 176 (14 Nov 2026). The block's minimums read
+// one by one from shared memory at its end (90 loads an invocation) and
+// every row's header staged by one lane in four of all the threads cost
+// 13% of a pass of Qwen3-4B's prompt on the integrated Arc (1484-1509 ms
+// against 1321-1333); as packed bytes, staged once a block, the pass takes
+// 1322-1331 ms, the fast tiles' time (15 Dec 2026).
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
-layout(local_size_x = 128) in;
+layout(local_size_x = 256) in; /* 16 outputs an invocation */
 layout(constant_id = 0) const uint NV = 8; // unused: the table's constants
 layout(constant_id = 1) const uint SG = 8;
 /* this file is the _exact variant of q4k_mmq.comp, which holds the tiles
@@ -27,11 +37,14 @@ layout(constant_id = 1) const uint SG = 8;
    not (Qwen3-4B's prompt read at 135 tok/s instead of 176 on the
    development laptop's GPU; 14 Nov 2026). JANAS_GPU_TILES_EXACT=1 takes
    this one (gpu.c). */
-const uint EXACT = 1u;
 
-const uint BM = 64u, BN = 64u, BK = 32u, KS = EXACT != 0u ? 8u : 4u;
-const uint WM = 32u, WN = 32u, TM = 2u, TN = 2u, WARP = 32u;
-const uint WNITER = (WM * WN) / (WARP * TM * TN); // 8
+const uint BM = 64u, BN = 64u, BK = 32u, KS = 4u; // 8 groups a block: 2 halves
+/* 64 rows by 64 vectors as the fast tiles, by 256 invocations: 16
+   outputs each, their sums kept in registers without spilling (by 128,
+   or in tiles of 64 by 32, Qwen3-4B's prompt went at 51 and 88 tokens/s
+   against the fast tiles' 145-151; 15 Dec 2026) */
+const uint WM = 32u, WN = 16u, TM = 2u, TN = 2u, WARP = 32u;
+const uint WNITER = (WM * WN) / (WARP * TM * TN); // 4
 const uint WSUBN = WN / WNITER;                    // 4
 const uint WB = 9u, XB = 20u; // uvec4 a block: weights, activations
 
@@ -43,12 +56,21 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F 
 // y: row r of vector v at y[v * ys + r]
 layout(push_constant) uniform P { uvec2 w, x, y; uint rows, nb, nv, xs, ys; } p;
 
-/* a group: nibbles 2 by 2, d*sc and dmin*m (EXACT: d and dmin, sc, m) */
-struct ACache { uint qs[4]; vec2 dm; int sc, mn; };
-/* a group: quants, d8 and d8 * their sum (EXACT: their sum alone) */
-struct BCache { int qs[8]; vec2 ds; int bs; };
+/* a group: nibbles 2 by 2 and its scale (an integer, exact in float) */
+struct ACache { uint qs[4]; float fsc; };
+/* a group: the vector's quants */
+struct BCache { int qs[8]; };
 shared ACache sa[BM * KS];
 shared BCache sb[BN * KS];
+/* once a block, for its end: each row's 8 minimums as bytes (groups 0-3,
+   4-7), d and dmin; each vector's 8 sums of activations split into bytes,
+   s = 128 hi + lo (lo 0..127, hi -32..31: 32 x 127 = 4064), and its d. Its
+   minimums' integer is then 4 packed dots an output instead of 8 products
+   read from shared memory one by one (90 loads an invocation a block, 18
+   now): the CPU's summ, at most 8 x 63 x 4064 = 2.05M (quant.c) */
+shared uvec4 srow[BM];
+shared ivec4 scol[BN];
+shared float sd8[BN];
 
 void main()
 {
@@ -60,17 +82,24 @@ void main()
     uint warp = id / WARP, tiw = id % WARP;
     uint tiwr = tiw % (WM / TM), tiwc = tiw / (WM / TM);
     uint warp_r = warp % (BM / WM), warp_c = warp / (BM / WM);
-    float sums[WNITER * TN * TM];
-    [[unroll]] for (uint i = 0; i < WNITER * TN * TM; i++) sums[i] = 0.0;
-    precise float sums2[EXACT != 0u ? 2u * WNITER * TN * TM : 1u];
+    precise float sums2[2u * WNITER * TN * TM];
     [[unroll]] for (uint i = 0; i < sums2.length(); i++) sums2[i] = 0.0;
+    /* the first half's sum (fa), kept through the second: the two added
+       once, both exact integers below 2^24, round as the CPU's float(isum)
+       of their exact sum does - the same float, with no integers */
+    precise float fa[WNITER * TN * TM];
+    /* half a block's scales times dots, in float: integers of at most
+       4 x 32 x 15 x 127 x 63 = 15.4M, below 2^24, so every sum exact - the
+       CPU's integer, without the GPU's 32-bit integer products */
+    precise float fh[WNITER * TN * TM];
     uint ngroups = p.nb * 8u;
     for (uint g0 = 0; g0 < ngroups; g0 += KS) {
+        bool first = g0 % 8u == 0u; /* the block's first half */
         // weights: 4 invocations a row, each one word of the row's group
         // (2 x 4 nibbles), for 2 rows and 4 groups
         {
             uint iqs = id % 4u, rl = id / 4u;
-            [[unroll]] for (uint l = 0; l < BM; l += 32u) {
+            [[unroll]] for (uint l = 0; l < BM; l += 64u) {
                 uint r = min(r0 + rl + l, p.rows - 1u);
                 // groups k and k + 1 are the low and high nibbles of the same
                 // words: read once for both (they were read once each)
@@ -82,28 +111,29 @@ void main()
                     sa[k * BM + rl + l].qs[iqs] = (w0 & 0x0f0f0f0fu) | ((w1 & 0x0f0f0f0fu) << 4);
                     sa[(k + 1u) * BM + rl + l].qs[iqs] =
                         ((w0 >> 4) & 0x0f0f0f0fu) | (((w1 >> 4) & 0x0f0f0f0fu) << 4);
-                    if (iqs == 0u) {
-                        uvec4 hd = W4.v[blk];
-                        vec2 dd = unpackHalf2x16(hd.x);
-                        [[unroll]] for (uint h = 0; h < 2u; h++) {
-                            uint jh = j + h, jj = jh % 4u;
-                            int sc = jh < 4u ? int(bitfieldExtract(hd.y, int(8u * jj), 6))
-                                             : int(bitfieldExtract(hd.w, int(8u * jj), 4) |
-                                                   (bitfieldExtract(hd.y, int(8u * jj + 6u), 2) << 4));
-                            int mn = jh < 4u ? int(bitfieldExtract(hd.z, int(8u * jj), 6))
-                                             : int(bitfieldExtract(hd.w, int(8u * jj + 4u), 4) |
-                                                   (bitfieldExtract(hd.z, int(8u * jj + 6u), 2) << 4));
-                            sa[(k + h) * BM + rl + l].dm =
-                                EXACT != 0u ? dd : vec2(dd.x * float(sc), dd.y * float(mn));
-                            sa[(k + h) * BM + rl + l].sc = sc;
-                            sa[(k + h) * BM + rl + l].mn = mn;
-                        }
-                    }
                 }
             }
         }
+        // the rows' headers: one invocation a row, the first 64 (whole
+        // threads of the GPU, not one lane in four of all of them)
+        if (id < BM) {
+            uint r = min(r0 + id, p.rows - 1u);
+            uvec4 hd = W4.v[(r * p.nb + g0 / 8u) * WB];
+            uint scA = hd.y & 0x3f3f3f3fu;
+            uint scB = (hd.w & 0x0f0f0f0fu) | ((hd.y >> 2) & 0x30303030u);
+            [[unroll]] for (uint k = 0; k < KS; k++) {
+                uint j = g0 % 8u + k;
+                sa[k * BM + id].fsc = float(((j < 4u ? scA : scB) >> (8u * (j % 4u))) & 63u);
+            }
+            if (first) {
+                uint mnA = hd.z & 0x3f3f3f3fu;
+                uint mnB = ((hd.w >> 4) & 0x0f0f0f0fu) | ((hd.z >> 2) & 0x30303030u);
+                vec2 dd = unpackHalf2x16(hd.x);
+                srow[id] = uvec4(mnA, mnB, floatBitsToUint(dd.x), floatBitsToUint(dd.y));
+            }
+        }
         // activations: 2 invocations a vector, each half a group's quants
-        {
+        if (id < 2u * BN) {
             uint iqs = id % 2u, c = id / 2u;
             uint v = min(v0 + c, p.nv - 1u);
             [[unroll]] for (uint k = 0; k < KS; k++) {
@@ -114,48 +144,30 @@ void main()
                 sb[k * BN + c].qs[4u * iqs + 1u] = int(q.y);
                 sb[k * BN + c].qs[4u * iqs + 2u] = int(q.z);
                 sb[k * BN + c].qs[4u * iqs + 3u] = int(q.w);
-                if (iqs == 0u) {
-                    float d8 = uintBitsToFloat(X.v[xo + 18u].x);
-                    uvec4 bs = X.v[xo + 16u + j / 4u];
-                    uint bw = j % 4u == 0u ? bs.x : j % 4u == 1u ? bs.y : j % 4u == 2u ? bs.z : bs.w;
-                    int s = bitfieldExtract(int(bw), 0, 16) + bitfieldExtract(int(bw), 16, 16);
-                    sb[k * BN + c].ds = vec2(d8, d8 * float(s));
-                    sb[k * BN + c].bs = s;
-                }
             }
+        } else if (first && id < 3u * BN) {
+            /* the block's sums of activations and d, by invocations that
+               stage nothing else */
+            uint c = id - 2u * BN;
+            uint v = min(v0 + c, p.nv - 1u);
+            uint xo = (v * p.xs + g0 / 8u) * XB;
+            ivec4 b0 = ivec4(X.v[xo + 16u]), b1 = ivec4(X.v[xo + 17u]);
+            ivec4 s0 = bitfieldExtract(b0, 0, 16) + bitfieldExtract(b0, 16, 16);
+            ivec4 s1 = bitfieldExtract(b1, 0, 16) + bitfieldExtract(b1, 16, 16);
+            ivec4 l0 = s0 & 127, l1 = s1 & 127, h0 = s0 >> 7, h1 = s1 >> 7;
+            /* 4 signed bytes in a word, x in the lowest */
+            ivec4 sh = ivec4(0, 8, 16, 24);
+            ivec4 pk = ivec4(0);
+            [[unroll]] for (uint i = 0; i < 4u; i++)
+                pk += ivec4(l0[i] & 255, l1[i] & 255, h0[i] & 255, h1[i] & 255) << sh[i];
+            scol[c] = pk;
+            sd8[c] = uintBitsToFloat(X.v[xo + 18u].x);
         }
         barrier();
-        if (EXACT != 0u) {
-            /* the block's integer sums, then its share of the two
-               accumulators: sums[2 i] + sums[2 i + 1] the minimums' */
-            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
-                [[unroll]] for (uint cc = 0; cc < TN; cc++) {
-                    uint col = warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
-                    [[unroll]] for (uint cr = 0; cr < TM; cr++) {
-                        uint rl = warp_r * WM + tiwr * TM + cr;
-                        int isum = 0, imin = 0;
-                        for (uint k = 0; k < 8u; k++) {
-                            ACache ca = sa[k * BM + rl];
-                            BCache cb = sb[k * BN + col];
-                            int q = 0;
-                            [[unroll]] for (uint i = 0; i < 8u; i++)
-                                q += dotPacked4x8EXT(int((ca.qs[i / 2u] >> ((i % 2u) * 4u)) & 0x0f0f0f0fu),
-                                                     cb.qs[i]);
-                            isum += q * ca.sc;
-                            imin += ca.mn * cb.bs;
-                        }
-                        vec2 dd = sa[rl].dm;
-                        float d8 = sb[col].ds.x;
-                        uint o = 2u * ((wsic * TN + cc) * TM + cr);
-                        precise float ds = dd.x * d8, dm = dd.y * d8;
-                        sums2[o] = fma(ds, float(isum), sums2[o]);
-                        sums2[o + 1u] = fma(dm, float(imin), sums2[o + 1u]);
-                    }
-                }
-            barrier();
-            continue;
-        }
-        for (uint k = 0; k < KS; k++) {
+        /* the half block's integer sums into the block's, the weights of a
+           row read once for all the vectors */
+        [[unroll]] for (uint i = 0; i < fh.length(); i++) fh[i] = 0.0;
+        [[unroll]] for (uint k = 0; k < KS; k++) {
             ACache ca[TM];
             [[unroll]] for (uint cr = 0; cr < TM; cr++)
                 ca[cr] = sa[k * BM + warp_r * WM + tiwr * TM + cr];
@@ -167,8 +179,35 @@ void main()
                         [[unroll]] for (uint i = 0; i < 8u; i++)
                             q += dotPacked4x8EXT(int((ca[cr].qs[i / 2u] >> ((i % 2u) * 4u)) & 0x0f0f0f0fu),
                                                  cb.qs[i]);
-                        sums[(wsic * TN + cc) * TM + cr] +=
-                            cb.ds.x * ca[cr].dm.x * float(q) - ca[cr].dm.y * cb.ds.y;
+                        uint o = (wsic * TN + cc) * TM + cr;
+                        fh[o] = fma(float(q), ca[cr].fsc, fh[o]);
+                    }
+                }
+        }
+        if (first)
+            [[unroll]] for (uint i = 0; i < fh.length(); i++) fa[i] = fh[i];
+        /* the block's end: its share of the two accumulators, as the CPU
+           adds it (sums2[2 o] - sums2[2 o + 1] at the end); srow, scol and
+           sd8 were written before the first half's barrier and are written
+           again only after the barrier below */
+        else {
+            uvec4 rw[TM];
+            [[unroll]] for (uint cr = 0; cr < TM; cr++) rw[cr] = srow[warp_r * WM + tiwr * TM + cr];
+            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
+                [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                    uint col = warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
+                    ivec4 cw = scol[col];
+                    float d8 = sd8[col];
+                    [[unroll]] for (uint cr = 0; cr < TM; cr++) {
+                        uint o = (wsic * TN + cc) * TM + cr;
+                        int mA = int(rw[cr].x), mB = int(rw[cr].y);
+                        int imin = dotPacked4x8EXT(mA, cw.x) + dotPacked4x8EXT(mB, cw.y) +
+                                   128 * (dotPacked4x8EXT(mA, cw.z) + dotPacked4x8EXT(mB, cw.w));
+                        precise float ds = uintBitsToFloat(rw[cr].z) * d8;
+                        precise float dm = uintBitsToFloat(rw[cr].w) * d8;
+                        precise float isum = fa[o] + fh[o];
+                        sums2[2u * o] = fma(ds, isum, sums2[2u * o]);
+                        sums2[2u * o + 1u] = fma(dm, float(imin), sums2[2u * o + 1u]);
                     }
                 }
         }
@@ -181,7 +220,6 @@ void main()
                 uint v = v0 + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
                 uint o = (wsic * TN + cc) * TM + cr;
                 if (row < p.rows && v < p.nv)
-                    Y.v[v * p.ys + row] =
-                        EXACT != 0u ? sums2[2u * o] - sums2[2u * o + 1u] : sums[o];
+                    Y.v[v * p.ys + row] = sums2[2u * o] - sums2[2u * o + 1u];
             }
 }

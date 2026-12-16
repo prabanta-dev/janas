@@ -78,7 +78,9 @@ static const char *const commands[] = {
 /* a line /audio says, on the terminal */
 static void say_line(void *user, const char *line)
 {
-    term_printf(user, "%s\n", line);
+    char *s = term_cleaned(line); /* Whisper's words */
+    term_printf(user, "%s\n", s ? s : "");
+    free(s);
 }
 
 static void on_sigwinch(int sig)
@@ -845,6 +847,7 @@ static void prep_say(const char *colour, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(text, sizeof(text), fmt, ap);
     va_end(ap);
+    text[term_clean(text, strlen(text))] = 0; /* names from others' files */
     if (term.tty) /* a blank line after it: the prompt is not glued to it */
         term_printf(&term, "%s%s%s\n\n", colour, text, T_RESET(&term));
     else
@@ -1112,6 +1115,7 @@ static void show_history(janas_llm_chat *c, int markdown)
     char title[256] = "";
     int32_t tl;
     janas_llm_chat_title(c, title, sizeof title, &tl);
+    title[term_clean(title, strlen(title))] = 0; /* an imported file's */
     term_gap(&term);
     term_printf(&term, "%staken up: %s%s%s\n", T_DIM(&term), title,
                 from ? " (the last messages; /export writes them all)" : "",
@@ -1122,6 +1126,8 @@ static void show_history(janas_llm_chat *c, int markdown)
         char *calls = chat_message_dup(c, i, JANAS_LLM_MESSAGE_CALLS, NULL);
         term_gap(&term);
         if (role == JANAS_LLM_ROLE_USER) {
+            if (text)
+                text[term_clean(text, strlen(text))] = 0;
             term_printf(&term, "%s\u203a %s%s\n", T_USER(&term),
                         text ? text : "", T_RESET(&term));
         } else if (role == JANAS_LLM_ROLE_TOOL) {
@@ -1157,6 +1163,16 @@ static void show_history(janas_llm_chat *c, int markdown)
 
 /* Reads one message (lines joined while they end with a backslash).
    Returns its length, or -1 at the end of the input. */
+#ifndef _WIN32
+/* A signal that ends the chat: the terminal back, then the signal's own
+   end (SA_RESETHAND) */
+static void on_fatal(int sig)
+{
+    tty_restore_now();
+    raise(sig);
+}
+#endif
+
 static long read_message(char **buf, size_t *cap, int tty)
 {
     size_t n = 0;
@@ -1210,7 +1226,9 @@ static long read_message(char **buf, size_t *cap, int tty)
             line[--l] = '\n';
         else
             line[l] = 0;
-        if (n + (size_t)l + 1 > *cap) {
+        /* the line, its line end when it goes on, and the NUL: one byte
+           was written past the buffer (review of 15 Dec 2026) */
+        if (n + (size_t)l + 2 > *cap) {
             *cap = 2 * (n + (size_t)l) + 256;
             char *t = realloc(*buf, *cap);
             if (!t) {
@@ -2106,6 +2124,9 @@ static void mcp_list(void)
         int32_t len;
         janas_mcp_info(mcpc_server(i), info, sizeof(info), &len);
         janas_mcp_tool_names(mcpc_server(i), names, sizeof(names), &len);
+        /* a server's own words: no terminal sequences from it */
+        info[term_clean(info, strlen(info))] = 0;
+        names[term_clean(names, strlen(names))] = 0;
         term_printf(&term, "%s%s%s%s\n%s%s", T_BOLD(&term), mcpc_name(i),
                     T_RESET(&term),
                     mcpc_is_own(i) ? " - a service of Janas: its tools run "
@@ -2890,6 +2911,13 @@ int main(int argc, char **argv)
     struct sigaction sw = {.sa_handler = on_sigwinch};
     sigemptyset(&sw.sa_mask); /* no SA_RESTART: the editor redraws itself */
     sigaction(SIGWINCH, &sw, NULL);
+    /* any other end: the terminal given back first */
+    struct sigaction se = {.sa_handler = on_fatal, .sa_flags = SA_RESETHAND};
+    sigemptyset(&se.sa_mask);
+    static const int ends[] = {SIGTERM, SIGHUP, SIGQUIT, SIGSEGV,
+                               SIGABRT, SIGBUS, SIGFPE};
+    for (size_t i = 0; i < sizeof ends / sizeof *ends; i++)
+        sigaction(ends[i], &se, NULL);
     (void)on_resize;
 #endif
 

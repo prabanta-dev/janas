@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "llm/jinja_int.h"
+#include "common/cnum.h"
 
 /* ---- arenas */
 struct jblock {
@@ -424,13 +425,19 @@ static int lex(struct parser *p, size_t a, size_t b)
                     num[m++] = s[q];
             num[m] = 0;
             if (fl)
-                t->t = T_FLOAT, t->f = strtod(num, NULL);
+                t->t = T_FLOAT, t->f = janas_strtod(num, NULL);
             else
                 t->t = T_INT, t->i = strtoll(num, NULL, 10);
             i = k;
         } else if (c == '\'' || c == '"') {
+            /* room for this string only, found first (it was the rest of
+               the tag for every string: a tag of 250,000 short strings
+               asked for about 125 GB); unescaped it is no longer */
+            size_t end = i + 1;
+            while (end < b && s[end] != c)
+                end += s[end] == '\\' && end + 1 < b ? 2 : 1;
             size_t k = i + 1;
-            char *o = ja_alloc(&p->t->ar, b - i + 1);
+            char *o = ja_alloc(&p->t->ar, end - i + 1);
             if (!o) {
                 perr(p, "out of memory");
                 return -1;

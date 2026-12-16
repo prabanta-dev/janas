@@ -105,8 +105,9 @@ static int load_ssm_params(struct janas_llm_model *m)
         meta_u32(m, "ssm.inner_size", &m->d_inner))
         return -1;
     if (m->d_conv < 2 || m->d_conv > MAX_CONV || m->ds % SSM_ROWS ||
-        m->ds > MAX_SSM_DIM || m->n_kh == 0 || m->n_vh % m->n_kh ||
-        m->d_inner != m->n_vh * m->ds || m->d_inner % JANAS_QK)
+        m->ds > MAX_SSM_DIM || m->n_kh == 0 || m->n_kh > 4096 ||
+        m->n_vh > 4096 || m->n_vh % m->n_kh ||
+        m->d_inner != (uint64_t)m->n_vh * m->ds || m->d_inner % JANAS_QK)
         return -1;
     m->conv_ch = 2 * m->n_kh * m->ds + m->d_inner;
     m->qkvz_dim = 2 * m->n_kh * m->ds + 2 * m->d_inner;
@@ -632,6 +633,29 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
     return 0;
 }
 
+/* An MTP block's experts: every matrix the shape the model's buffers are
+   made for, as the model's own layers (the gate's and the down's rows
+   alone were asked: an up of ten times the rows, its bytes consistent,
+   wrote past m->up at the first draft), and none of LookAtMyQuant's,
+   whose blobs only the model's own layers have checked */
+static int mtp_experts_ok(const struct janas_llm_model *m,
+                          const struct janas_jns_layer *ly)
+{
+    const struct janas_jns_matrix *gt = &ly->m[JANAS_JNS_GATE],
+                                  *up = &ly->m[JANAS_JNS_UP],
+                                  *dn = &ly->m[JANAS_JNS_DOWN];
+    for (int p = 0; p < 3; p++)
+        if (ly->m[p].type == JANAS_LAMQ ||
+            (ly->m[p].type &&
+             !janas_qtype_row_bytes((int)ly->m[p].type, ly->m[p].cols)))
+            return 0;
+    int by_neuron = dn->type == JANAS_Q6_K_PN;
+    return gt->type != 0 && gt->rows == m->d_ff && gt->cols == m->d_model &&
+           up->type != 0 && up->rows == m->d_ff && up->cols == m->d_model &&
+           (by_neuron ? dn->rows == m->d_ff && dn->cols == m->d_model
+                      : dn->rows == m->d_model && dn->cols == m->d_ff);
+}
+
 /* The MTP block: a one-layer JNS file converted by tools/hf2jns_mtp. */
 static int load_mtp(struct janas_llm_model *m, const char *path, char *err,
                     size_t err_len)
@@ -654,10 +678,21 @@ static int load_mtp(struct janas_llm_model *m, const char *path, char *err,
     if (!eagle && (strncmp(h->arch, m->j.h.arch, sizeof(h->arch)) != 0 ||
                    h->n_layer != 1 || h->n_expert != m->n_expert ||
                    h->n_expert_used != m->k || h->d_model != m->d_model ||
-                   m->mtp_j.layers[0].m[JANAS_JNS_GATE].rows != m->d_ff ||
-                   m->mtp_j.layers[0].m[JANAS_JNS_DOWN].rows != m->d_model)) {
+                   (m->n_expert && !mtp_experts_ok(m, &m->mtp_j.layers[0])))) {
         snprintf(err, err_len, "%s: not an MTP block of this model", path);
         return -1;
+    }
+    /* its resident tensors: none of LookAtMyQuant's (lamq_all_ok checks
+       the model's file alone) */
+    for (uint64_t i = 0; i < h->n_tensor; i++) {
+        uint32_t ty = m->mtp_j.tensors[i].type;
+        if (ty == JANAS_LAMQ || ty == JANAS_LAMQ_TABLE) {
+            snprintf(err, err_len,
+                     "%s: a LookAtMyQuant tensor in a draft "
+                     "file",
+                     path);
+            return -1;
+        }
     }
     m->mtp_res = janas_aligned_alloc(4096, h->resident_bytes);
     if (!m->mtp_res) {
@@ -740,6 +775,10 @@ static int load_mtp_internal(struct janas_llm_model *m, char *err,
     m->mtp_layer.slot = m->n_attn;
     if (load_layer(m, &m->j, l, &m->mtp_layer, err, err_len) != 0)
         return -1;
+    if (m->n_expert && !mtp_experts_ok(m, &m->j.layers[l])) {
+        snprintf(err, err_len, "the MTP block's expert shapes differ");
+        return -1;
+    }
 #define NEXTN(field, suffix, kind, d0, d1)                                     \
     snprintf(name, sizeof(name), "blk.%u.nextn." suffix, l);                   \
     if (!(m->field = need(&m->j, name, kind, d0, d1, err, err_len)))           \
@@ -785,6 +824,75 @@ void janas_m_head_row(const uint8_t *src, size_t row_bytes, int panels,
         janas_ptq1_p_row(src, cols, t, dst);
     else
         memcpy(dst, src + (size_t)t * row_bytes, row_bytes);
+}
+
+/* Every LookAtMyQuant blob of the file against its own parts and against
+   the directory: the resident ones (any model's: a tensor of type 220 in
+   one that is not LookAtMyQuant's went to the products unchecked) whole,
+   and each expert's gate, up and down headers read from the file, inside
+   the expert's own bytes - the products take the header's rows and
+   columns, the buffers the directory's. */
+static int lamq_all_ok(struct janas_llm_model *m, char *err, size_t err_len)
+{
+    const struct janas_jns *j = &m->j;
+    for (uint64_t i = 0; i < j->h.n_tensor; i++) {
+        const struct janas_jns_tensor *t = &j->tensors[i];
+        if (t->type == JANAS_LAMQ) {
+            const struct janas_lamq_hdr *b =
+                janas_lamq_check(data(m, t), t->bytes);
+            if (!b || t->n_dims < 2 || b->cols != t->dims[0] ||
+                b->rows != t->dims[1]) {
+                snprintf(err, err_len, "tensor %s: a broken blob", t->name);
+                return -1;
+            }
+        } else if (t->type == JANAS_LAMQ_TABLE &&
+                   !janas_lamq_table_check(data(m, t), t->bytes)) {
+            snprintf(err, err_len, "tensor %s: a broken table", t->name);
+            return -1;
+        }
+    }
+    for (uint32_t l = 0; l < j->h.n_layer && j->h.n_expert; l++) {
+        const struct janas_jns_layer *ly = &j->layers[l];
+        int lamq = 0;
+        for (int p = 0; p < 3; p++)
+            lamq |= ly->m[p].type == JANAS_LAMQ;
+        if (!lamq)
+            continue;
+        int fused = ly->m[JANAS_JNS_GATE].type == JANAS_LAMQ &&
+                    ly->m[JANAS_JNS_UP].type == 0;
+        for (uint32_t e = 0; e < j->h.n_expert; e++) {
+            uint64_t off = janas_jns_expert_offset(j, l, e);
+            if (!off)
+                continue; /* absent */
+            uint64_t bytes = janas_jns_expert_bytes(j, l, e, 3), next = 0;
+            for (int p = 0; p < 3; p++) {
+                const struct janas_jns_matrix *mx = &ly->m[p];
+                if (mx->type == 0)
+                    continue;
+                uint64_t at = p == JANAS_JNS_DOWN && fused ? next : mx->offset;
+                if (mx->type != JANAS_LAMQ) {
+                    if (at > bytes || mx->bytes > bytes - at)
+                        goto bad;
+                    continue;
+                }
+                _Alignas(64) struct janas_lamq_hdr h;
+                if (at > bytes || bytes - at < sizeof h ||
+                    janas_jns_pread(j, &h, sizeof h, off + at) != 0)
+                    goto bad;
+                if (!janas_lamq_check_head(&h, bytes - at) ||
+                    h.rows != mx->rows || h.cols != mx->cols)
+                    goto bad;
+                /* a fused gate-up's down: after it, on the next 256 bytes */
+                next = at + (h.total_bytes + 255) / 256 * 256;
+            }
+            continue;
+        bad:
+            snprintf(err, err_len,
+                     "layer %u expert %u: a broken LookAtMyQuant blob", l, e);
+            return -1;
+        }
+    }
+    return 0;
 }
 
 int janas_m_init_draft_head(struct janas_llm_model *m, const uint8_t *src,
@@ -896,6 +1004,14 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         snprintf(err, err_len, "missing or inconsistent hyperparameters");
         goto fail;
     }
+    /* bounds on what the buffers are sized from: n_head * head_dim is
+       taken in 32 bits, and 8388609 heads of 512 wrapped to 512 - a query
+       buffer of one head, written for all of them */
+    if (m->n_head == 0 || m->n_head > 4096 || m->n_head_kv > m->n_head ||
+        m->head_dim > 1024 || m->d_model > 65536 || m->d_ff > (1u << 20)) {
+        snprintf(err, err_len, "hyperparameters out of range");
+        goto fail;
+    }
     if (meta_u32(m, "rope.dimension_count", &m->n_rot) != 0 || m->a->ink)
         m->n_rot = m->head_dim; /* Inkling: no RoPE, the tables unused */
     if (m->a->ds4 && janas_m_ds4_params(m) != 0) {
@@ -960,6 +1076,18 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         int narrow = r % JANAS_QK != 0;
         /* every matrix the shape the buffers are made for: the file says
            the shapes, and only the gate's rows were asked before */
+        /* and of a type the products have a row for: a dense GGUF in BF16
+           kept its feed-forward in BF16 and divided by zero at the first
+           prompt (janas_qtype_row_bytes 0) */
+        if (!janas_qtype_row_bytes((int)gt->type, gt->cols) ||
+            (up->type && !janas_qtype_row_bytes((int)up->type, up->cols)) ||
+            (!by_neuron && !janas_qtype_row_bytes((int)dn->type, dn->cols))) {
+            snprintf(err, err_len,
+                     "layer %u: expert matrices of a type the engine has no "
+                     "product for",
+                     l);
+            goto fail;
+        }
         if (gt->type == 0 || r == 0 || (r != m->d_ff && m->n_expert > 1) ||
             gt->cols != m->d_model || up->rows != r || up->cols != m->d_model ||
             (narrow &&
@@ -1088,8 +1216,15 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     if (!m->output)
         goto fail;
     m->n_vocab = (uint32_t)m->output->dims[1];
-    if (m->tok_embd->dims[1] != m->n_vocab) {
+    if (m->output->n_dims < 2 || m->output->dims[1] > UINT32_MAX ||
+        m->n_vocab < 2 || m->tok_embd->dims[1] != m->n_vocab) {
         snprintf(err, err_len, "embedding and output vocabularies differ");
+        goto fail;
+    }
+    /* Gemma 4's per-layer table: a row for every token (read by the
+       token's id; fewer rows read past the tensor) */
+    if (m->ple_tok && m->ple_tok->dims[1] < m->n_vocab) {
+        snprintf(err, err_len, "per-layer embeddings: fewer rows than tokens");
         goto fail;
     }
     /* Inkling's head padded past its vocabulary: its rows alone */
@@ -1742,6 +1877,12 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             }
         }
     }
+    /* every LookAtMyQuant blob of the file checked against its own parts
+       and against the directory's rows and columns, whatever the model:
+       the products trust its header, and a blob of more rows than the
+       directory says wrote past their outputs (review of 15 Dec 2026) */
+    if (lamq_all_ok(m, err, err_len) != 0)
+        goto fail;
     /* LookAtMyQuant's blobs checked (before the GPU imports the resident
        region: the codes given back must not stay pinned by it), and its dense
        matrices and head decoded into Q8_0 for their products (lamq_fast.c;
@@ -2324,6 +2465,10 @@ uint32_t janas_llm_prefill_block(const struct janas_jns *j, uint32_t at_least)
     long v = pb ? atol(pb) : fast ? 512 : 256;
     if (v < (long)at_least)
         v = (long)at_least;
+    /* even: the NPU's whole layers run a block in two halves, and an odd
+       one wrote a row past each half's buffers and lost its last token
+       (review of 15 Dec 2026) */
+    v += v & 1;
     return v < JANAS_LLM_MAX_BLOCK ? JANAS_LLM_MAX_BLOCK
            : v > 4096              ? 4096
                                    : (uint32_t)v;

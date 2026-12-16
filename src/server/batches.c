@@ -244,6 +244,9 @@ static int save(const struct batch *b, int fresh)
 
 static int load(const char *id, struct batch *b)
 {
+    /* empty first: a batch gone from the store left the caller's stack
+       garbage, freed by batch_free (review of 15 Dec 2026) */
+    memset(b, 0, sizeof *b);
     char *json = NULL, *aux = NULL;
     int rc = srv_store_get(server->store, KIND, id, &json, &aux) == 0 && json
                  ? batch_read(json, aux, b)
@@ -339,6 +342,16 @@ static void add_error(yyjson_mut_doc *d, yyjson_mut_val *arr, const char *code,
 
 /* Every line a request to the batch's endpoint with its own custom_id: the
    errors as a JSON array text (NULL: none). */
+/* the order of the lines by their custom_id, then by line (qsort's) */
+static char **sort_ids;
+
+static int by_id(const void *a, const void *b)
+{
+    long x = *(const long *)a, y = *(const long *)b;
+    int c = strcmp(sort_ids[x], sort_ids[y]);
+    return c ? c : (x > y) - (x < y);
+}
+
 static char *validate(const struct batch *b, char *text, const long *starts,
                       long n)
 {
@@ -346,9 +359,14 @@ static char *validate(const struct batch *b, char *text, const long *starts,
     yyjson_mut_val *arr = yyjson_mut_arr(d);
     int count = 0;
     char **ids = calloc((size_t)(n ? n : 1), sizeof(char *));
-    if (n > MAX_LINES)
+    /* past the limit, no line read: each was compared with every one
+       before it, 4.5e12 comparisons for a file of 3 million lines (review
+       of 15 Dec 2026) */
+    if (n > MAX_LINES) {
         add_error(d, arr, "too_many_requests",
                   "A batch holds at most 50,000 requests.", 0, &count);
+        n = 0;
+    }
     for (long i = 0; ids && i < n && count <= MAX_ERRORS; i++) {
         const char *line = text + starts[i];
         yyjson_doc *ld = yyjson_read(line, strlen(line), 0);
@@ -372,17 +390,25 @@ static char *validate(const struct batch *b, char *text, const long *starts,
         else if (!yyjson_is_obj(yyjson_obj_get(o, "body")))
             add_error(d, arr, "invalid_request",
                       "The body of a request is a JSON object.", i + 1, &count);
-        else {
-            for (long k = 0; k < i; k++)
-                if (ids[k] && !strcmp(ids[k], cid)) {
-                    add_error(d, arr, "duplicate_custom_id",
-                              "The custom_id is used twice.", i + 1, &count);
-                    break;
-                }
+        else
             ids[i] = strdup(cid);
-        }
         yyjson_doc_free(ld);
     }
+    /* the same custom_id twice: found sorted, each second one said */
+    long *ord = ids ? malloc(sizeof(long) * (size_t)(n ? n : 1)) : NULL;
+    long m = 0;
+    for (long i = 0; ord && i < n; i++)
+        if (ids[i])
+            ord[m++] = i;
+    if (ord) {
+        sort_ids = ids;
+        qsort(ord, (size_t)m, sizeof *ord, by_id);
+        for (long k = 1; k < m && count <= MAX_ERRORS; k++)
+            if (!strcmp(ids[ord[k]], ids[ord[k - 1]]))
+                add_error(d, arr, "duplicate_custom_id",
+                          "The custom_id is used twice.", ord[k] + 1, &count);
+    }
+    free(ord);
     for (long i = 0; ids && i < n; i++)
         free(ids[i]);
     free(ids);
@@ -547,7 +573,7 @@ static void finalize(struct batch *b, int status)
 
 static int status_of(const char *id)
 {
-    struct batch b;
+    struct batch b = {0};
     int s = load(id, &b) == 0 ? b.status : -1;
     batch_free(&b);
     return s;
@@ -555,7 +581,7 @@ static int status_of(const char *id)
 
 static void run_batch(const char *id)
 {
-    struct batch b;
+    struct batch b = {0};
     if (load(id, &b) != 0)
         return;
     char *text = NULL, why[200];
@@ -790,7 +816,7 @@ int srv_batches_create(struct srv_req *r)
 
 int srv_batches_get(struct srv_req *r)
 {
-    struct batch b;
+    struct batch b = {0};
     if (load(r->param[0], &b) != 0)
         return no_batch(r);
     int ret = reply_batch(r, &b);
@@ -800,7 +826,7 @@ int srv_batches_get(struct srv_req *r)
 
 int srv_batches_cancel(struct srv_req *r)
 {
-    struct batch b;
+    struct batch b = {0};
     if (load(r->param[0], &b) != 0)
         return no_batch(r);
     if (b.status == VALIDATING || b.status == IN_PROGRESS) {
@@ -851,7 +877,7 @@ int srv_batches_list(struct srv_req *r)
             more = 1;
             break;
         }
-        struct batch b;
+        struct batch b = {0};
         if (load(ids[k], &b) != 0)
             continue;
         char *json = batch_json(&b, NULL);

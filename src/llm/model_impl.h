@@ -144,8 +144,10 @@ struct janas_seq {
      */
     int8_t *kcache, *vcache;
     float *kscale, *vscale; /* one per position and KV head */
-    /* one past the last position written (Gemma 4's rings) */
-    uint32_t ring_hi;
+    /* one past the last position written (Gemma 4's rings), and the first
+       the rings hold for sure: a state loaded brings its last window alone,
+       a shift what it could move; below ring_lo no window is served */
+    uint32_t ring_hi, ring_lo;
     /*
      * Recurrent state in two buffers, a base and a tip, so that rolling back
      * costs no memory traffic. Each holds, per DeltaNet layer, the state
@@ -482,6 +484,9 @@ struct janas_llm_model {
     uint8_t *vs_w;
     int32_t *vs_ids;
     uint32_t vs_n;
+    /* the session whose vocabulary vs_* holds (a chat's own, not the
+       model's: janas_llm_session_vocab); NULL: none, or the model's */
+    const void *vs_owner;
     float *vs_y; /* their logits, vs_cap vectors */
     uint32_t vs_cap;
     float *big, *qgate, *ba, *mixed, *conv_out, *beta, *decay;
@@ -864,7 +869,9 @@ void janas_m_apply_candidate(struct janas_llm_model *m, int cand, uint32_t nv);
 #define JANAS_GT_SAME 0
 #define JANAS_GT_DEV 1
 #define JANAS_GT_HOST 2
-void janas_m_gtok_host(struct janas_llm_model *m, int write);
+/* 0, or -1 when the card's newer state could not be read back (the host's
+   is then no conversation's: the pass must fail) */
+int janas_m_gtok_host(struct janas_llm_model *m, int write);
 /* Whether the whole token is asked of the GPU (JANAS_GPU_TOKEN=1). */
 int janas_m_gpu_token_asked(void);
 /* model_npu.c: the NPU for the products of blocks (JANAS_NPU=1), opened

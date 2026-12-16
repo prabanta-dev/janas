@@ -32,14 +32,73 @@ void janas_speech_turns_free(janas_llm_speech *s)
     s->n_turns = 0;
 }
 
+/* the start of a long recording: its first REF_SECONDS, at its own rate */
+#define REF_SECONDS 32
+struct ref_head {
+    float *x;
+    size_t n, most;
+    uint32_t rate;
+};
+
+static int head_rate(void *u, uint32_t rate)
+{
+    struct ref_head *h = u;
+    free(h->x); /* a rate given again: the sound starts again */
+    h->n = 0;
+    h->rate = rate;
+    h->most = (size_t)rate * REF_SECONDS;
+    h->x = malloc(sizeof(float) * (h->most ? h->most : 1));
+    return h->x ? 0 : 1;
+}
+
+static int head_put(void *u, const float *x, size_t n)
+{
+    struct ref_head *h = u;
+    size_t k = n < h->most - h->n ? n : h->most - h->n;
+    memcpy(h->x + h->n, x, k * sizeof(float));
+    h->n += k;
+    return h->n == h->most; /* enough: stop */
+}
+
+/*
+ * A known speaker's recording, decoded: whole when it is short (as before),
+ * else its first REF_SECONDS - 30 s of it are used, and each of up to 8
+ * references was decoded whole within the four hours a sound may last
+ * (2.8 GB each, review of 15 Dec 2026). 0, or -1 with why.
+ */
+int janas_speech_decode_ref(const void *data, size_t n, struct janas_audio *a,
+                            char *why, size_t wn)
+{
+    int rc = janas_audio_decode_max(data, n, a, (size_t)384000 * REF_SECONDS,
+                                    why, wn);
+    if (rc != 1)
+        return rc;
+    struct ref_head h = {0};
+    struct janas_audio_sink sk = {
+        .rate = head_rate, .put = head_put, .user = &h};
+    struct janas_audio_info info;
+    janas_audio_decode_sink(data, n, &sk, &info, why, wn);
+    if (!h.x || !h.n) {
+        free(h.x);
+        if (!why[0])
+            snprintf(why, wn, "out of memory");
+        return -1;
+    }
+    memset(a, 0, sizeof *a);
+    a->pcm = h.x;
+    a->n = h.n;
+    a->rate = h.rate;
+    return 0;
+}
+
 /* a known speaker's recording embedded: 0, or -1 with why */
 static int embed_ref(janas_llm_speech *s, const void *data, int64_t n,
                      float *emb, char *err, size_t err_len)
 {
     struct janas_audio a;
-    char why[256];
+    char why[256] = "";
     if (!data || n <= 0 ||
-        janas_audio_decode(data, (size_t)n, &a, why, sizeof why) != 0) {
+        janas_speech_decode_ref(data, (size_t)n, &a, why, sizeof why)) {
         snprintf(err, err_len, "a known speaker's recording: %s",
                  data && n > 0 ? why : "none given");
         return -1;
@@ -138,8 +197,8 @@ int janas_speech_diarize(janas_llm_speech *s,
         n_regions = 1;
         if (s->vad) {
             float *probs = NULL;
-            long np = janas_vad_probs_read(s->vad, n, 1.0f, snd->get,
-                                           snd->user, &probs, err, err_len);
+            long np = janas_vad_probs_read(s->vad, n, 1.0f, snd->get, snd->user,
+                                           &probs, err, err_len);
             if (np < 0 || snd->rewind(snd->user, err, err_len) != 0) {
                 free(probs);
                 return -1;

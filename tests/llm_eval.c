@@ -6,7 +6,7 @@
  *
  * Usage: llm_eval <model.jns> <tokens.int32> [reference.logits]
  *                 [cache_MiB] [compute_cpus] [io_cpus] [block=B] [reject=R]
- *                 [dump=F] [bdump=F]
+ *                 [dump=F] [bdump=F] [upto=N]
  * With block=B the tokens are also run in blocks of B (the prefill path) and
  * the logits compared with the token-by-token ones: they must be identical.
  * With reject=R (R < B) each block but the last keeps only its first B - R
@@ -14,7 +14,9 @@
  * chain of drafts are rejected: a recurrent model then replays the kept
  * tokens of its log on the state before the block.
  * With dump=F the logits are written to F in the reference format; with
- * bdump=F (and block=B) those of the blocks.
+ * bdump=F (and block=B) those of the blocks. upto=N compares the first N
+ * positions in blocks (256 by default: every row is kept, 0.6 MB a position
+ * for a vocabulary of 152k).
  * Reports, per position, whether the most likely token agrees, the largest and
  * mean absolute logit difference, and the time per token.
  */
@@ -152,6 +154,7 @@ int main(int argc, char **argv)
            n, dt, dt / n * 1e3, t2 / (n - n / 2) * 1e3, (n - n / 2) / t2,
            100.0 * st.hits / (st.requests ? st.requests : 1));
     int block = 0, reject = 0;
+    size_t upto = 256;
     FILE *bdump = NULL;
     for (int i = 7; i < argc; i++) {
         if (strncmp(argv[i], "block=", 6) == 0)
@@ -163,6 +166,8 @@ int main(int argc, char **argv)
         }
         if (strncmp(argv[i], "reject=", 7) == 0)
             reject = atoi(argv[i] + 7);
+        if (strncmp(argv[i], "upto=", 5) == 0 && atol(argv[i] + 5) > 0)
+            upto = (size_t)atol(argv[i] + 5);
     }
     if (reject < 0 || (block > 0 && reject >= block)) {
         fprintf(stderr, "reject=R wants 0 <= R < B\n");
@@ -170,7 +175,7 @@ int main(int argc, char **argv)
     }
     if (block > 0) {
         /* token by token, keeping every logit row, then the same in blocks */
-        size_t nn = n < 256 ? n : 256;
+        size_t nn = n < upto ? n : upto;
         float *seq = malloc(nn * nv * sizeof(float));
         float *blk = malloc((size_t)block * nv * sizeof(float));
         for (size_t p = 0; p < nn; p++)

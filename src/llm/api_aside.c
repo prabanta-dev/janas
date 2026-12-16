@@ -50,6 +50,10 @@ int32_t janas_llm_chat_aside(janas_llm_chat *c, const char *system,
     /* what building a message changes, kept to be put back */
     int thinking = c->p.thinking, in_think = c->in_think, in_turn = c->in_turn,
         chan = c->chan_label;
+    /* and the random sequence: the conversation's next draw is the one it
+       would have been without the aside (the chat's options set again
+       below restarted it from the seed: review of 15 Dec 2026) */
+    uint64_t rng = janas_llm_session_rng(c->s, NULL);
     c->p.thinking = 0; /* no reasoning: an answer, at once */
     c->in_turn = 0;
     c->n_ids = c->n_text = 0;
@@ -138,6 +142,7 @@ int32_t janas_llm_chat_aside(janas_llm_chat *c, const char *system,
     c->n_ids = c->n_text = 0;
     if (janas_api_options(c, &o) == JANAS_LLM_OK)
         janas_llm_session_set_options(c->s, &o);
+    janas_llm_session_rng(c->s, &rng);
     if (rc == JANAS_LLM_OK && out.oom)
         rc = janas_api_fail(JANAS_LLM_ENOMEM, "out of memory");
     if (rc == JANAS_LLM_OK)

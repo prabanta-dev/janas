@@ -18,7 +18,11 @@ int audio_put(struct audio_out *o, const float *x, size_t n, char *why,
     if (!o->told) {
         /* the rates of sound people record: 1 Hz would make a second of
            a file hours of resampling, 1 MHz the same the other way */
-        if (o->rate < 1000 || o->rate > 384000) {
+        /* from 8 kHz, the telephone's: the memory's budget counts the
+           samples as decoded, and resampled up to the model's 16 kHz from
+           1 kHz they were 16 times as many (a FLAC of 130 KB asked for 44
+           GB) */
+        if (o->rate < 8000 || o->rate > 384000) {
             snprintf(why, wn, "a sample rate of %u Hz, not taken", o->rate);
             return -1;
         }
@@ -30,6 +34,13 @@ int audio_put(struct audio_out *o, const float *x, size_t n, char *why,
     }
     if (!n)
         return 0;
+    /* four hours of sound at most, whatever the codec makes of a byte (a
+       7-byte ADTS header is 1024 samples, an Opus packet of 2 bytes 5760):
+       25 MB of them were hundreds of hours to decode */
+    if (o->got + n > (uint64_t)o->rate * 3600 * 4) {
+        snprintf(why, wn, "a sound of more than four hours");
+        return -1;
+    }
     if (o->sink->put(o->sink->user, x, n) != 0) {
         snprintf(why, wn, "stopped");
         return -1;
@@ -249,6 +260,21 @@ int audio_rs_init(struct audio_rs *r, uint32_t from, uint32_t to, uint64_t n)
     r->taps = (int)ceil(2 * r->hw) + 1;
     if ((size_t)r->L * (size_t)r->taps <= ((size_t)1 << 22))
         r->table = malloc(sizeof(float) * r->L * (size_t)r->taps);
+    else {
+        /* 4096 phases apart by 1/4096 of a sample: the kernel's error
+           between two, read linearly, is far below its 90 dB */
+        r->qph = 4096;
+        r->table = malloc(sizeof(float) * (r->qph + 1) * (size_t)r->taps);
+        if (!r->table)
+            return -1;
+        for (uint32_t q = 0; q <= r->qph; q++)
+            for (int t = 0; t < r->taps; t++) {
+                long k = t - r->taps / 2;
+                r->table[(size_t)q * r->taps + t] =
+                    (float)kernel((double)k - (double)q / r->qph, r->fc, r->hw);
+            }
+        return 0;
+    }
     if (r->table)
         for (uint32_t p = 0; p < r->L; p++) {
             double frac = (double)((uint64_t)p * r->M % r->L) / r->L;
@@ -279,6 +305,21 @@ float audio_rs_out(const struct audio_rs *r, uint64_t i, const float *x,
     long base = (long)(num / r->L);
     uint32_t p = (uint32_t)(i % r->L);
     double frac = (double)(num % r->L) / r->L, s = 0;
+    if (r->qph) {
+        double at = frac * r->qph;
+        uint32_t q = (uint32_t)at;
+        if (q >= r->qph)
+            q = r->qph - 1;
+        double w = at - q;
+        const float *h0 = r->table + (size_t)q * r->taps, *h1 = h0 + r->taps;
+        for (int t = 0; t < r->taps; t++) {
+            long k = base + t - r->taps / 2;
+            if (k < 0 || (uint64_t)k >= r->n)
+                continue;
+            s += ((1 - w) * h0[t] + w * h1[t]) * x[k - x0];
+        }
+        return (float)s;
+    }
     for (int t = 0; t < r->taps; t++) {
         long k = base + t - r->taps / 2;
         if (k < 0 || (uint64_t)k >= r->n)

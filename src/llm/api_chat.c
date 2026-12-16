@@ -213,6 +213,7 @@ void janas_llm_chat_destroy(janas_llm_chat *c)
         free(c->memo[i].ids);
     }
     free(c->rtext);
+    free(c->pend);
     janas_api_pics_free(c->pics, c->n_pics);
     free(c->idpics);
     free(c->media_done);
@@ -272,6 +273,14 @@ int32_t janas_llm_chat_reset(janas_llm_chat *c)
 /* Message building: plain text accumulates, a special token flushes it. */
 int janas_api_add_text(janas_llm_chat *c, const char *s, size_t n)
 {
+    /* the marks of plain text (janas_tools_plain, U+E000 and U+E001) are
+       no text: dropped, wherever they come from */
+    for (size_t i = 0; i + 3 <= n; i++)
+        if ((unsigned char)s[i] == 0xEE && (unsigned char)s[i + 1] == 0x80 &&
+            ((unsigned char)s[i + 2] == 0x80 ||
+             (unsigned char)s[i + 2] == 0x81))
+            return janas_api_add_text(c, s, i) ||
+                   janas_api_add_text(c, s + i + 3, n - i - 3);
     if (c->n_text + n > c->cap_text) {
         size_t cap = 2 * (c->n_text + n) + 256;
         char *t = realloc(c->text, cap);
@@ -525,6 +534,26 @@ int janas_api_add_markup(janas_llm_chat *c, const char *s, size_t n)
                 janas_api_add_special(c, llm->call_open))
                 return -1;
             i += 8;
+            from = i + 1;
+            continue;
+        }
+        /* data between U+E000 and U+E001 (janas_tools_plain): text, its
+           look-alikes of markup too */
+        if (n - i >= 3 && (unsigned char)s[i] == 0xEE &&
+            (unsigned char)s[i + 1] == 0x80 &&
+            (unsigned char)s[i + 2] == 0x80) {
+            if (janas_api_add_text(c, s + from, i - from))
+                return -1;
+            size_t e = i + 3;
+            while (e + 3 <= n && !((unsigned char)s[e] == 0xEE &&
+                                   (unsigned char)s[e + 1] == 0x80 &&
+                                   (unsigned char)s[e + 2] == 0x81))
+                e++;
+            if (e + 3 > n)
+                e = n;
+            if (janas_api_add_text(c, s + i + 3, e - (i + 3)))
+                return -1;
+            i = e + 3 <= n ? e + 2 : n - 1;
             from = i + 1;
             continue;
         }
@@ -976,7 +1005,16 @@ void janas_api_memo_key(struct janas_buf *b, const char *text, size_t n,
         janas_buf_put(b, "\x1e", 1);
         janas_buf_put(b, calls[i].name, calls[i].name_n);
         janas_buf_put(b, "\x1f", 1);
-        janas_buf_put(b, calls[i].args, calls[i].args_n);
+        /* the arguments as janas_llm_chat_add_call keeps them, written
+           again: the model's own spacing is not the client's */
+        char e[80];
+        struct janas_json_doc *d =
+            janas_json_parse(calls[i].args, calls[i].args_n, e, sizeof e);
+        if (d && janas_json_root(d)->type == JANAS_JSON_OBJECT)
+            janas_json_write(b, janas_json_root(d));
+        else
+            janas_buf_put(b, calls[i].args, calls[i].args_n);
+        janas_json_free(d);
     }
 }
 
@@ -1019,6 +1057,8 @@ void janas_api_memo_store(janas_llm_chat *c)
                        .ids = ids,
                        .n = n,
                        .closed = c->closed};
+    /* the conversation it answered: every message loaded before it */
+    janas_api_msgs_digest(c, c->n_msgs, m->ctx);
     c->memo_next =
         (c->memo_next + 1) % (int)(sizeof(c->memo) / sizeof(c->memo[0]));
 }

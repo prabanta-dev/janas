@@ -79,10 +79,16 @@ static void *warmer_main(void *arg)
                 &c->cls[janas_ec_key_class(c, key)];
             if (c->where[key] != NONE || cl->filled >= (size_t)cl->n)
                 continue;
-            c->request++; /* every insertion is its own request */
+            /* a filling's insertion is no request's: its slot stamped 0,
+               which no request has. Counted as requests (c->request++),
+               they made the slots a request was still to use unprotected
+               against the reads ahead that followed (review of 15 Dec
+               2026) */
             got_layer[loaded] = key / c->j->h.n_expert;
             got[loaded] =
                 janas_ec_load(c, got_layer[loaded], key % c->j->h.n_expert);
+            if (got[loaded] != NONE)
+                c->stamp[got[loaded]] = 0;
             loaded++;
         }
         uint64_t before = c->st.bytes_read;
@@ -102,6 +108,10 @@ static void *warmer_main(void *arg)
         atomic_fetch_add(&c->warm_done, loaded);
         if (loaded)
             atomic_store(&c->warm_last_ns, (uint64_t)(janas_ec_now() * 1e9));
+        /* the reads failed: the slots they filled are given back, not
+           left mapped with old or partial weights */
+        for (uint64_t k = 0; rc != 0 && k < loaded; k++)
+            janas_ec_drop_slot(c, got[k]);
         pthread_mutex_unlock(&c->api_lock);
         if (rc != 0)
             break;
@@ -242,6 +252,11 @@ int janas_expert_cache_warm(struct janas_expert_cache *c,
     }
     if (rc == 0)
         rc = janas_ec_run_jobs(c);
+    /* a read failed: which slots it filled is not known here, so none is
+       kept (each read again when asked) rather than any with old or
+       partial weights */
+    for (size_t s = 0; rc != 0 && s < c->n_slots; s++)
+        janas_ec_drop_slot(c, (int32_t)s);
     free(order);
     janas_expert_cache_reset_stats(c);
     return rc;

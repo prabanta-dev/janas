@@ -58,6 +58,30 @@ void brebus_service_exe(const struct brebus *b, const char *name, char *out,
 #define MAX_RO 16
 #define BIG (1 << 20)
 
+/* the last call's answer, whole, as get gives it (janas_mcp_result or
+   _result_json): a copy of its own, NULL on memory. A fixed buffer read it
+   whole however long it was, past its end (and was shared by the
+   connections' threads) */
+static char *mcp_copy(janas_mcp *m,
+                      int32_t (*get)(const janas_mcp *, char *, int32_t,
+                                     int32_t *),
+                      size_t *len)
+{
+    int32_t n = 0;
+    get(m, NULL, 0, &n);
+    if (n < 0 || n == INT32_MAX)
+        return NULL;
+    char *p = malloc((size_t)n + 1);
+    if (!p)
+        return NULL;
+    if (get(m, p, n + 1, &n) != JANAS_MCP_OK) {
+        free(p);
+        return NULL;
+    }
+    *len = (size_t)n;
+    return p;
+}
+
 static void str(struct janas_buf *o, const char *s)
 {
     janas_json_write_str(o, s, strlen(s));
@@ -409,13 +433,6 @@ int brebus_tools_call(struct brebus *b, const char *body, size_t n,
        which the view may call, and which only reads */
     const char *from =
         o ? janas_json_str(janas_json_get(o, "from_view")) : NULL;
-    if (from && (!name || view_may_call(from, name) != 0)) {
-        janas_buf_puts(out, "{\"result\": \"a view may call only the "
-                            "tools of its own server that only read\", "
-                            "\"is_error\": true}");
-        janas_json_free(d);
-        return 0;
-    }
     const struct janas_json *args = o ? janas_json_get(o, "arguments") : NULL;
     struct janas_buf a = {0};
     /* the arguments as the model wrote them (a string of JSON) or as an
@@ -428,6 +445,18 @@ int brebus_tools_call(struct brebus *b, const char *body, size_t n,
         janas_buf_puts(&a, "{}");
     int rc = -1;
     pthread_mutex_lock(&b->tools_mu);
+    /* checked under the lock that guards the services' table: read before
+       it, the table could be closed and made again meanwhile (and the
+       check made on another than the call's) */
+    if (from && (!name || view_may_call(from, name) != 0)) {
+        janas_buf_puts(out, "{\"result\": \"a view may call only the "
+                            "tools of its own server that only read\", "
+                            "\"is_error\": true}");
+        pthread_mutex_unlock(&b->tools_mu);
+        janas_buf_free(&a);
+        janas_json_free(d);
+        return 0;
+    }
     if (name && !strcmp(name, "python")) {
         /* its code, from the arguments as given */
         char e2[160];
@@ -469,11 +498,11 @@ int brebus_tools_call(struct brebus *b, const char *body, size_t n,
         janas_buf_puts(out, ", \"is_error\": true}");
         rc = 0;
     } else {
-        static char res[BIG];
-        int32_t len = 0;
-        janas_mcp_result(m, res, sizeof res, &len);
+        size_t len = 0;
+        char *res = mcp_copy(m, janas_mcp_result, &len);
         janas_buf_puts(out, "{\"result\": ");
-        janas_json_write_str(out, res, (size_t)len);
+        janas_json_write_str(out, res ? res : "", res ? len : 0);
+        free(res);
         janas_buf_printf(out, ", \"is_error\": %s}",
                          janas_mcp_result_error(m) ? "true" : "false");
         rc = 0;
@@ -599,18 +628,25 @@ int brebus_open_path(struct brebus *b, const char *path)
     if (!janas_path_in(real, ws) || !strncmp(real + wl, "/.brebus/", 9))
         return -1;
     /* a document, never a program: what the model wrote is opened to be
-       read, not run (the system would run a .exe, a .bat, a .desktop, a
-       script marked to run) */
-    static const char *const run[] = {
-        ".exe", ".bat",     ".cmd",     ".com", ".scr",      ".pif", ".msi",
-        ".msp", ".ps1",     ".psm1",    ".vbs", ".vbe",      ".js",  ".jse",
-        ".wsf", ".wsh",     ".hta",     ".lnk", ".url",      ".reg", ".cpl",
-        ".jar", ".desktop", ".sh",      ".run", ".appimage", ".deb", ".rpm",
-        ".py",  ".pl",      ".command", ".app"};
+       read, not run. The kinds a document can be, by name; any other (a
+       list of those that run missed .pyw, .msc, .chm, .docm, .workflow,
+       .terminal and many more: review of 15 Dec 2026) is not opened */
+    static const char *const doc[] = {
+        ".pdf",  ".txt",  ".md",   ".markdown", ".csv",  ".tsv",  ".json",
+        ".xml",  ".yaml", ".yml",  ".toml",     ".log",  ".png",  ".jpg",
+        ".jpeg", ".gif",  ".webp", ".bmp",      ".tif",  ".tiff", ".svg",
+        ".mp3",  ".wav",  ".ogg",  ".flac",     ".m4a",  ".opus", ".mp4",
+        ".webm", ".mkv",  ".mov",  ".odt",      ".ods",  ".odp",  ".docx",
+        ".xlsx", ".pptx", ".rtf",  ".epub",     ".html", ".htm",  ".c",
+        ".h",    ".css",  ".ini",  ".tex",      ".bib",  ".srt",  ".vtt"};
     const char *dot = strrchr(real, '.');
-    for (size_t i = 0; dot && i < sizeof run / sizeof *run; i++)
-        if (!strcasecmp(dot, run[i]))
-            return -1;
+    const char *slash = strrchr(real, '/');
+    int known = 0;
+    for (size_t i = 0;
+         dot && (!slash || dot > slash) && i < sizeof doc / sizeof *doc; i++)
+        known |= !strcasecmp(dot, doc[i]);
+    if (!known)
+        return -1;
 #ifndef _WIN32
     struct stat xs;
     if (stat(real, &xs) != 0 || (S_ISREG(xs.st_mode) && (xs.st_mode & 0111)))
@@ -1024,11 +1060,12 @@ static int svc_call(struct brebus *b, const char *name, const char *args,
             return 1;
         }
         /* the whole result too, for a view: a page of Wikipedia's HTML */
-        static char res[4 << 20];
-        int32_t len = 0;
-        janas_mcp_result(svcs[i].m, res, sizeof res, &len);
+        size_t len = 0;
+        char *res = mcp_copy(svcs[i].m, janas_mcp_result, &len);
         janas_buf_puts(out, "{\"result\": ");
-        janas_json_write_str(out, res, (size_t)len);
+        janas_json_write_str(out, res ? res : "", res ? len : 0);
+        free(res);
+        res = NULL;
         janas_buf_printf(out, ", \"is_error\": %s",
                          janas_mcp_result_error(svcs[i].m) ? "true" : "false");
         /* MCP Apps: the tool's view, and the whole result for it; a
@@ -1038,13 +1075,12 @@ static int svc_call(struct brebus *b, const char *name, const char *args,
         int32_t vl = 0;
         int has_view = janas_mcp_tool_view(svcs[i].m, tool, -1, vu, sizeof vu,
                                            &vl) == JANAS_MCP_OK;
-        if (!has_view && for_view &&
-            janas_mcp_result_json(svcs[i].m, res, sizeof res, &len) ==
-                JANAS_MCP_OK) {
+        if ((has_view || for_view))
+            res = mcp_copy(svcs[i].m, janas_mcp_result_json, &len);
+        if (!has_view && for_view && res) {
             janas_buf_puts(out, ", \"raw\": ");
-            janas_buf_put(out, res, (size_t)len);
-        } else if (has_view && janas_mcp_result_json(svcs[i].m, res, sizeof res,
-                                                     &len) == JANAS_MCP_OK) {
+            janas_buf_put(out, res, len);
+        } else if (has_view && res) {
             janas_buf_puts(out, ", \"view\": {\"server\": ");
             str(out, svcs[i].name);
             janas_buf_puts(out, ", \"prefix\": ");
@@ -1052,8 +1088,9 @@ static int svc_call(struct brebus *b, const char *name, const char *args,
             janas_buf_puts(out, ", \"uri\": ");
             janas_json_write_str(out, vu, (size_t)vl);
             janas_buf_puts(out, "}, \"raw\": ");
-            janas_buf_put(out, res, (size_t)len);
+            janas_buf_put(out, res, len);
         }
+        free(res);
         janas_buf_puts(out, "}");
         return 1;
     }

@@ -4,6 +4,7 @@
  * json.c - a small JSON reader and writer (see json.h).
  */
 #include "json.h"
+#include "common/cnum.h"
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -395,7 +396,7 @@ int janas_json_is(const struct janas_json *v, const char *s)
 
 double janas_json_num(const struct janas_json *v, double def)
 {
-    return v && v->type == JANAS_JSON_NUMBER ? strtod(v->s, NULL) : def;
+    return v && v->type == JANAS_JSON_NUMBER ? janas_strtod(v->s, NULL) : def;
 }
 
 /* ---- the writer ---- */

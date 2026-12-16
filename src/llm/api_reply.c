@@ -201,8 +201,16 @@ static size_t emit(janas_llm_chat *c, char *buf, size_t cap)
 /* Bytes for the caller, as many as pend has room for. */
 static void give(janas_llm_chat *c, const char *s, size_t n)
 {
-    if (n > sizeof(c->pend) - c->npend)
-        n = sizeof(c->pend) - c->npend;
+    /* all of them: a call that did not read, given back as text, was cut
+       at the room left in 1024 bytes */
+    if (c->npend + n > c->cap_pend) {
+        size_t cap = 2 * (c->npend + n) + 1024;
+        char *p = realloc(c->pend, cap);
+        if (!p)
+            return; /* the bytes lost, as on any memory failure */
+        c->pend = p;
+        c->cap_pend = cap;
+    }
     memcpy(c->pend + c->npend, s, n);
     c->npend += n;
 }
@@ -219,7 +227,7 @@ static void give(janas_llm_chat *c, const char *s, size_t n)
 static void take(janas_llm_chat *c, int32_t t)
 {
     const janas_llm *llm = c->llm;
-    char tmp[sizeof(c->pend)];
+    char tmp[1024];
     if (!c->in_think && t != llm->think_open && t != llm->think_close)
         c->answer_tokens++; /* text or a call: what max_answer counts */
     /* Inkling: its message marks, never text (a call's end is the call's);
@@ -406,6 +414,15 @@ static void close_reasoning(janas_llm_chat *c)
     }
     if (janas_llm_session_append(c->s, ids, (uint32_t)n) != 0)
         return; /* no room for it: the context ends the reply */
+    /* the grammar told the reasoning ended: it was never sampled, and the
+       constraint, left in the reasoning, let the answer go unchecked (JSON
+       mode, a schema, a call required). Up to the mark alone: the blank
+       line after it is not the answer's grammar's */
+    for (long i = 0; i < n; i++) {
+        janas_constraint_accept(c->cons, ids[i]);
+        if (ids[i] == llm->think_close)
+            break;
+    }
     c->stats.reasoning_cut = 1;
     /* taken one a call (janas_llm_chat_next): the reasoning's last piece
        is returned as reasoning before the answer begins */

@@ -6,15 +6,17 @@
 // four of ql and two of qh, put together as q6k_matvec.comp does, from the
 // 210-byte blocks read a word at a time and realigned; the -32 of Q6_K
 // comes off with the activations' sums of 16. NOT bit for bit with the
-// CPU: rounded group by group. EXACT (constant 2): a whole block staged
-// per barrier (its two halves), its integer sum then one float
-// accumulator, as q6k_matvec.comp and the CPU: bit for bit with it.
+// CPU: rounded group by group. EXACT: a block's integer sum then one
+// float accumulator, as q6k_matvec.comp and the CPU: bit for bit with it.
+// Staged as the fast tiles are, half a block a barrier, the weights of a
+// row kept in registers across the vectors, the integer sums carried in
+// registers over the block's two halves (q4k_mmq_exact.comp).
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
-layout(local_size_x = 128) in;
+layout(local_size_x = 256) in; /* 16 outputs an invocation */
 layout(constant_id = 0) const uint NV = 8; // unused: the table's constants
 layout(constant_id = 1) const uint SG = 8;
 /* this file is the _exact variant of q6k_mmq.comp, which holds the tiles
@@ -25,9 +27,13 @@ layout(constant_id = 1) const uint SG = 8;
    this one (gpu.c). */
 const uint EXACT = 1u;
 
-const uint BM = 64u, BN = 64u, KS = EXACT != 0u ? 8u : 4u;
-const uint WM = 32u, WN = 32u, TM = 2u, TN = 2u, WARP = 32u;
-const uint WNITER = (WM * WN) / (WARP * TM * TN); // 8
+const uint BM = 64u, BN = 64u, KS = 4u; // half a block a barrier
+/* 64 rows by 64 vectors as the fast tiles, by 256 invocations: 16
+   outputs each, their sums kept in registers without spilling (by 128,
+   or in tiles of 64 by 32, Qwen3-4B's prompt went at 51 and 88 tokens/s
+   against the fast tiles' 145-151; 15 Dec 2026) */
+const uint WM = 32u, WN = 16u, TM = 2u, TN = 2u, WARP = 32u;
+const uint WNITER = (WM * WN) / (WARP * TM * TN); // 4
 const uint WSUBN = WN / WNITER;                    // 4
 const uint XB = 20u;
 
@@ -66,12 +72,14 @@ void main()
     [[unroll]] for (uint i = 0; i < WNITER * TN * TM; i++) sums[i] = 0.0;
     precise float sumsx[EXACT != 0u ? WNITER * TN * TM : 1u];
     [[unroll]] for (uint i = 0; i < sumsx.length(); i++) sumsx[i] = 0.0;
+    int isum[EXACT != 0u ? WNITER * TN * TM : 1u];
+    [[unroll]] for (uint i = 0; i < isum.length(); i++) isum[i] = 0;
     uint ngroups = p.nb * 8u;
     for (uint g0 = 0; g0 < ngroups; g0 += KS) {
         // weights: 4 invocations a row, 2 words each of the group's 8
         {
             uint iqs = id % 4u, rl = id / 4u;
-            [[unroll]] for (uint l = 0; l < BM; l += 32u) {
+            [[unroll]] for (uint l = 0; l < BM; l += 64u) {
                 uint r = min(r0 + rl + l, p.rows - 1u);
                 // the 4 groups staged share their high bits' word and two
                 // words of low nibbles: each read once (they were read once
@@ -110,7 +118,7 @@ void main()
         }
         // activations: 2 invocations a vector, each half a group's quants
         {
-            uint iqs = id % 2u, c = id / 2u;
+            uint iqs = id % 2u, c = (id / 2u) % BN; /* 256 invocations: twice */
             uint v = min(v0 + c, p.nv - 1u);
             [[unroll]] for (uint k = 0; k < KS; k++) {
                 uint g = g0 + k, b = g / 8u, G = g % 8u;
@@ -133,30 +141,38 @@ void main()
         }
         barrier();
         if (EXACT != 0u) {
-            /* the block's integer sum, then its share of the accumulator */
-            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
-                [[unroll]] for (uint cc = 0; cc < TN; cc++) {
-                    uint col = warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
-                    [[unroll]] for (uint cr = 0; cr < TM; cr++) {
-                        uint rl = warp_r * WM + tiwr * TM + cr;
-                        int isum = 0, off32 = 0;
-                        for (uint k = 0; k < 8u; k++) {
-                            ACache ca = sa[k * BM + rl];
-                            BCache cb = sb[k * BN + col];
+            /* the half block's integer sum into the block's */
+            [[unroll]] for (uint k = 0; k < KS; k++) {
+                ACache ca[TM];
+                [[unroll]] for (uint cr = 0; cr < TM; cr++)
+                    ca[cr] = sa[k * BM + warp_r * WM + tiwr * TM + cr];
+                [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
+                    [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                        BCache cb = sb[k * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc];
+                        [[unroll]] for (uint cr = 0; cr < TM; cr++) {
                             int q0 = 0, q1 = 0;
                             [[unroll]] for (uint i = 0; i < 4u; i++) {
-                                q0 += dotPacked4x8EXT(int(ca.qs[i]), cb.qs[i]);
-                                q1 += dotPacked4x8EXT(int(ca.qs[i + 4u]), cb.qs[i + 4u]);
+                                q0 += dotPacked4x8EXT(int(ca[cr].qs[i]), cb.qs[i]);
+                                q1 += dotPacked4x8EXT(int(ca[cr].qs[i + 4u]), cb.qs[i + 4u]);
                             }
-                            isum += ca.s0 * q0 + ca.s1 * q1;
-                            off32 += ca.s0 * cb.b0 + ca.s1 * cb.b1;
+                            isum[(wsic * TN + cc) * TM + cr] +=
+                                ca[cr].s0 * (q0 - 32 * cb.b0) + ca[cr].s1 * (q1 - 32 * cb.b1);
                         }
-                        isum -= 32 * off32;
-                        precise float dd = sa[rl].dsc.x * sb[col].d8;
-                        uint o = (wsic * TN + cc) * TM + cr;
-                        sumsx[o] = fma(dd, float(isum), sumsx[o]);
                     }
-                }
+            }
+            /* the block's end: its share of the accumulator */
+            if ((g0 + KS) % 8u == 0u) {
+                [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
+                    [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                        float d8 = sb[warp_c * WN + wsic * WSUBN + tiwc * TN + cc].d8;
+                        [[unroll]] for (uint cr = 0; cr < TM; cr++) {
+                            uint o = (wsic * TN + cc) * TM + cr;
+                            precise float dd = sa[warp_r * WM + tiwr * TM + cr].dsc.x * d8;
+                            sumsx[o] = fma(dd, float(isum[o]), sumsx[o]);
+                            isum[o] = 0;
+                        }
+                    }
+            }
             barrier();
             continue;
         }

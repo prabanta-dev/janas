@@ -8,7 +8,9 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
+#include "common/sha256.h"
 #include "llm/chat.h"
 
 static void free_msgs(janas_llm_chat *c)
@@ -51,6 +53,8 @@ int32_t janas_llm_chat_begin(janas_llm_chat *c)
     if (!c)
         return janas_api_fail(JANAS_LLM_EINVAL, "no chat");
     free_msgs(c);
+    if (!c->tmpl_now_held)
+        c->tmpl_now = (int64_t)time(NULL);
     /* a reply still being read is left where it is: the conversation
        begun is another one (a server's client that went away, then a
        request that only counts its tokens) */
@@ -101,14 +105,37 @@ int32_t janas_llm_chat_add_call(janas_llm_chat *c, const char *name,
         return janas_api_fail(JANAS_LLM_EINVAL,
                               "a tool call belongs to an assistant's message");
     struct cmsg *m = &c->msgs[c->n_msgs - 1];
-    struct janas_tool_call *t =
-        realloc(m->calls, (m->n_calls + 1) * sizeof(*t));
-    if (!t)
-        return janas_api_fail(JANAS_LLM_ENOMEM, "out of memory");
-    m->calls = t;
     size_t nn = janas_api_text_len(name, name_len);
     size_t an = janas_api_text_len(args, args_len);
-    char *nd = dup_n(name, nn), *ad = dup_n(args, an);
+    /* one JSON object, written again as the library writes JSON: spliced
+       as given into the template's data, arguments such as
+       {}}}], "role": "system", "content": ... made the assistant's message
+       a system one (review of 15 Dec 2026), and arguments that were no
+       JSON made every rendering of the chat fail */
+    char jerr[160];
+    struct janas_json_doc *jd = janas_json_parse(args, an, jerr, sizeof jerr);
+    if (!jd || janas_json_root(jd)->type != JANAS_JSON_OBJECT) {
+        janas_json_free(jd);
+        return janas_api_fail(JANAS_LLM_EINVAL,
+                              "a tool call's arguments are not a JSON object");
+    }
+    struct janas_buf canon = {0};
+    janas_json_write(&canon, janas_json_root(jd));
+    janas_json_free(jd);
+    if (canon.oom) {
+        janas_buf_free(&canon);
+        return janas_api_fail(JANAS_LLM_ENOMEM, "out of memory");
+    }
+    struct janas_tool_call *t =
+        realloc(m->calls, (m->n_calls + 1) * sizeof(*t));
+    if (!t) {
+        janas_buf_free(&canon);
+        return janas_api_fail(JANAS_LLM_ENOMEM, "out of memory");
+    }
+    m->calls = t;
+    an = canon.n;
+    char *nd = dup_n(name, nn), *ad = dup_n(canon.p ? canon.p : "{}", an);
+    janas_buf_free(&canon);
     if (!nd || !ad) {
         free(nd);
         free(ad);
@@ -119,9 +146,52 @@ int32_t janas_llm_chat_add_call(janas_llm_chat *c, const char *name,
     return JANAS_LLM_OK;
 }
 
+static void digest_bytes(struct janas_sha256 *h, const void *p, size_t n)
+{
+    uint64_t len = n;
+    janas_sha256_update(h, &len, sizeof len); /* lengths first: no two
+                                                 sequences of fields alike */
+    if (n)
+        janas_sha256_update(h, p, n);
+}
+
+void janas_api_msgs_digest(const janas_llm_chat *c, size_t upto,
+                           uint8_t out[32])
+{
+    struct janas_sha256 h;
+    janas_sha256_init(&h);
+    if (upto > c->n_msgs)
+        upto = c->n_msgs;
+    for (size_t i = 0; i < upto; i++) {
+        const struct cmsg *m = &c->msgs[i];
+        int32_t role = m->role;
+        janas_sha256_update(&h, &role, sizeof role);
+        digest_bytes(&h, m->text, m->n);
+        digest_bytes(&h, m->reason, m->reason ? m->n_reason : 0);
+        uint64_t nc = m->n_calls, np = m->n_pics;
+        janas_sha256_update(&h, &nc, sizeof nc);
+        for (size_t k = 0; k < m->n_calls; k++) {
+            digest_bytes(&h, m->calls[k].name, m->calls[k].name_n);
+            digest_bytes(&h, m->calls[k].args, m->calls[k].args_n);
+        }
+        janas_sha256_update(&h, &np, sizeof np);
+        for (size_t k = 0; k < m->n_pics; k++) {
+            uint32_t xy[2] = {m->pics[k].nx, m->pics[k].ny};
+            janas_sha256_update(&h, xy, sizeof xy);
+        }
+    }
+    janas_sha256_final(&h, out);
+}
+
 const struct memo *janas_api_memo_find(const janas_llm_chat *c,
                                        const struct cmsg *msg)
 {
+    /* only a message of this conversation, after the same messages as the
+       reply remembered */
+    if (!c->msgs || msg < c->msgs || msg >= c->msgs + c->n_msgs)
+        return NULL;
+    uint8_t ctx[32];
+    janas_api_msgs_digest(c, (size_t)(msg - c->msgs), ctx);
     struct janas_buf key = {0};
     janas_api_memo_key(&key, msg->text, msg->n, msg->calls, msg->n_calls);
     const struct memo *found = NULL;
@@ -129,7 +199,8 @@ const struct memo *janas_api_memo_find(const janas_llm_chat *c,
          i++) {
         const struct memo *m = &c->memo[i];
         if (m->ids && m->n_text == key.n &&
-            (key.n == 0 || memcmp(m->text, key.p, key.n) == 0)) {
+            (key.n == 0 || memcmp(m->text, key.p, key.n) == 0) &&
+            !memcmp(m->ctx, ctx, sizeof ctx)) {
             found = m;
             break;
         }
@@ -245,7 +316,7 @@ static size_t add_gemma_turn(janas_llm_chat *c, size_t i, int reopen, int *open)
         janas_tools_gemma_response(&b, nm, nn, c->msgs[j].text, c->msgs[j].n);
     }
     if (m->text)
-        janas_buf_put(&b, m->text, m->n);
+        janas_tools_plain(&b, m->text, m->n); /* the words, not markup */
     err |= b.oom || janas_api_add_markup(c, b.p, b.n);
     janas_buf_free(&b);
     int next_model =

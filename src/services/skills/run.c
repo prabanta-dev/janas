@@ -39,6 +39,14 @@
 #include "skills.h"
 
 #define RUN_SECONDS 120
+
+/* RUN_SECONDS, or less with JANAS_SKILL_SECONDS (for the tests) */
+static int run_seconds(void)
+{
+    const char *e = getenv("JANAS_SKILL_SECONDS");
+    long v = e ? atol(e) : 0;
+    return v > 0 && v < RUN_SECONDS ? (int)v : RUN_SECONDS;
+}
 #define MAX_OUT (64 * 1024) /* of each of its outputs, kept */
 #define MAX_ARGS 32
 
@@ -262,7 +270,7 @@ static int collect(struct janas_sandbox *sb, const char *input, struct out *o)
     int r1 = pthread_create(&t[1], NULL, reader, &o[1]) == 0;
     HANDLE ph = (HANDLE)sb->process;
     int status = -1;
-    if (WaitForSingleObject(ph, RUN_SECONDS * 1000) == WAIT_OBJECT_0) {
+    if (WaitForSingleObject(ph, (DWORD)run_seconds() * 1000) == WAIT_OBJECT_0) {
         DWORD code = 1;
         GetExitCodeProcess(ph, &code);
         status = (int)code;
@@ -289,7 +297,7 @@ static int collect(struct janas_sandbox *sb, const char *input, struct out *o)
         fcntl(sb->in, F_SETFL, fcntl(sb->in, F_GETFL) | O_NONBLOCK);
     o[0].fd = sb->out, o[1].fd = sb->err;
     int open_out = 1, open_err = 1, timed_out = 0;
-    time_t end = time(NULL) + RUN_SECONDS;
+    time_t end = time(NULL) + run_seconds();
     while (open_out || open_err) {
         struct pollfd p[3];
         int np = 0, io = -1, ie = -1, ii = -1;
@@ -331,9 +339,24 @@ static int collect(struct janas_sandbox *sb, const char *input, struct out *o)
         janas_sandbox_kill(sb);
         return -1;
     }
+    /* its outputs closed, the script may still run: waited for the time
+       left, no longer (a script that closed them and looped held the
+       service for ever, review of 15 Dec 2026) */
     int st = 0;
-    while (waitpid(sb->pid, &st, 0) < 0 && errno == EINTR)
-        ;
+    for (;;) {
+        pid_t w = waitpid(sb->pid, &st, WNOHANG);
+        if (w == sb->pid)
+            break;
+        if (w < 0 && errno != EINTR) {
+            st = 0;
+            break;
+        }
+        if (time(NULL) >= end) {
+            janas_sandbox_kill(sb);
+            return -1;
+        }
+        usleep(20000);
+    }
     sb->pid = 0;
     janas_sandbox_kill(sb); /* its pipes closed */
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
@@ -403,7 +426,7 @@ int sk_run(const struct sk_skill *k, const char *script,
     struct janas_buf r = {0};
     if (status < 0)
         janas_buf_printf(&r, "The script was stopped after %d seconds.",
-                         RUN_SECONDS);
+                         run_seconds());
     else
         janas_buf_printf(&r, "The script ended with exit code %d.", status);
     const char *what[2] = {"output", "errors"};

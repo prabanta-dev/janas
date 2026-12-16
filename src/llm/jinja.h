@@ -35,6 +35,9 @@ void janas_jinja_free(struct janas_jinja *t);
  * the byte came from data. Returns 0, or -1 with the reason in err (a
  * raise_exception's message, an error of the template, a limit).
  */
+/* The time strftime_now reads in this thread's renders, in seconds since
+   1970; 0: the clock at each call */
+void janas_jinja_set_now(int64_t t);
 int janas_jinja_render(const struct janas_jinja *t,
                        const struct janas_json *vars,
                        const struct janas_json *data, struct janas_buf *out,

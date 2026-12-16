@@ -120,6 +120,10 @@ void janas_llm_session_destroy(struct janas_llm_session *s);
 /* The sampling temperature from the next token on (t >= 0), the random
    sequence going on; the one before. t < 0 only asks. */
 float janas_llm_session_temperature(struct janas_llm_session *s, float t);
+/* The sampler's place in its random sequence; set (not NULL) puts it
+   there */
+uint64_t janas_llm_session_rng(struct janas_llm_session *s,
+                               const uint64_t *set);
 /* New sampling and speculation settings, from the next pass on. The seed
    restarts the random sequence. Returns 0 or -1 (invalid options). */
 int janas_llm_session_set_options(struct janas_llm_session *s,
@@ -198,6 +202,11 @@ int janas_llm_session_truncate(struct janas_llm_session *s, uint32_t n);
  */
 int janas_llm_session_bias(struct janas_llm_session *s, const int32_t *ids,
                            const float *bias, uint32_t n);
+/* The tokens this session's replies may have (n = 0: all of them), the
+   model's head restricted to them while this session runs; -1 if the head
+   cannot be (janas_llm_model_set_vocab) */
+int janas_llm_session_vocab(struct janas_llm_session *s, const int32_t *ids,
+                            uint32_t n);
 void janas_llm_session_filter(struct janas_llm_session *s,
                               const struct janas_sample_filter *f);
 void janas_llm_session_mark(struct janas_llm_session *s);

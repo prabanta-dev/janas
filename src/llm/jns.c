@@ -604,8 +604,11 @@ int janas_jns_parse_aligned(const uint8_t *image, size_t bytes,
                 }
                 continue;
             }
+            /* PTQ1_P's panels hold 8 rows: its products advance by whole
+               panels, and other rows read and wrote past the matrix */
             if (!type_geometry(mx->type, &blck, &size) || mx->rows == 0 ||
-                mx->cols == 0 || mx->cols % blck ||
+                (mx->type == 216 && mx->rows % 8) || mx->cols == 0 ||
+                mx->cols % blck ||
                 __builtin_mul_overflow(mx->cols / blck, size, &row_bytes) ||
                 __builtin_mul_overflow(row_bytes, mx->rows, &total) ||
                 /* by neuron: a float per output channel first */
@@ -700,7 +703,7 @@ int janas_jns_parse_aligned(const uint8_t *image, size_t bytes,
             continue;
         if (memchr(tn->name, 0, sizeof(tn->name)) == NULL || !dims_ok ||
             !type_geometry(tn->type, &blck, &size) || tn->dims[0] == 0 ||
-            tn->dims[0] % blck ||
+            (tn->type == 216 && rows % 8) || tn->dims[0] % blck ||
             __builtin_mul_overflow(tn->dims[0] / blck, size, &want) ||
             __builtin_mul_overflow(want, rows, &want) || want != tn->bytes ||
             !inside(tn->offset, tn->bytes, h->resident_offset,

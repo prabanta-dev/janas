@@ -508,12 +508,24 @@ int janas_opus_stream(const struct ogg_packets *o, struct audio_out *ao,
         streams = h[19];
         coupled = h[20];
         memcpy(map, h + 21, (size_t)channels);
-        if (!streams || coupled > streams || streams + coupled > 255) {
+        /* at most 8 streams (7.1 is 5): each is a whole decoder, and 255
+           of them came of a header of 276 bytes */
+        if (!streams || coupled > streams || streams > 8 ||
+            streams + coupled > 255) {
             snprintf(why, wn,
                      "an Opus stream of a channel mapping out of "
                      "range");
             return -1;
         }
+        /* every channel one of the streams' (or 255, silence): an entry
+           past them was read 254 streams past the decoded ones */
+        for (int c = 0; c < channels; c++)
+            if (map[c] != 255 && map[c] >= streams + coupled) {
+                snprintf(why, wn,
+                         "an Opus stream whose channel mapping names a "
+                         "stream it has not");
+                return -1;
+            }
     }
     struct odec **dec = calloc((size_t)streams, sizeof *dec);
     float *buf = malloc(sizeof(float) * 2 * 5760 * (size_t)streams);

@@ -169,10 +169,7 @@ static int failed(const struct srv_job *j)
 static int reply_whole(struct srv_req *r, struct ol_out *o)
 {
     struct srv_job *j = o->j;
-    pthread_mutex_lock(&j->mu);
-    while (!j->done)
-        pthread_cond_wait(&j->cv, &j->mu);
-    pthread_mutex_unlock(&j->mu);
+    srv_job_wait_done(r, j); /* the job stopped if the client leaves */
     if (failed(j))
         return ol_error(r, err_status(j), "%s",
                         j->errmsg[0] ? j->errmsg : "generation failed");

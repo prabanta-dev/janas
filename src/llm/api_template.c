@@ -560,8 +560,13 @@ int janas_api_template_vars(const janas_llm_chat *c, size_t upto, int gen,
     token_str(llm, llm->bos_tok, vars);
     janas_buf_puts(vars, ", \"eos_token\": ");
     token_str(llm, llm->eos_id, vars);
-    /* the caller's keywords, over them (a JSON object's members) */
-    if (kwargs && *kwargs) {
+    /* the caller's keywords, over them (a JSON object's members), among
+       the data: their strings marked as such, never read for the model's
+       special tokens (review of 15 Dec 2026: a "date_string" the template
+       prints made a system header of "<|eot_id|><|start_header_id|>...");
+       the conversation's own messages, and its tools when it has some,
+       stay over them */
+    if (kwargs && *kwargs && data->n && data->p[data->n - 1] == '}') {
         char err[128];
         struct janas_json_doc *d =
             janas_json_parse(kwargs, strlen(kwargs), err, sizeof err);
@@ -571,15 +576,21 @@ int janas_api_template_vars(const janas_llm_chat *c, size_t upto, int gen,
             return janas_api_fail(JANAS_LLM_EINVAL,
                                   "the template's keywords: not a JSON object");
         }
+        data->n--; /* its closing brace, put back below */
         for (const struct janas_json *e = o->child; e; e = e->next) {
             if (level && e->key_n == 16 &&
                 !memcmp(e->key, "reasoning_effort", 16))
                 continue; /* the template's own name for it, above */
-            janas_buf_puts(vars, ", ");
-            put_str(vars, e->key, e->key_n);
-            janas_buf_puts(vars, ": ");
-            janas_json_write(vars, e);
+            if ((e->key_n == 8 && !memcmp(e->key, "messages", 8)) ||
+                (e->key_n == 5 && !memcmp(e->key, "tools", 5) && tools &&
+                 has_tools(c)))
+                continue;
+            janas_buf_puts(data, ", ");
+            put_str(data, e->key, e->key_n);
+            janas_buf_puts(data, ": ");
+            janas_json_write(data, e);
         }
+        janas_buf_puts(data, "}");
         janas_json_free(d);
     }
     janas_buf_puts(vars, "}");
@@ -606,9 +617,13 @@ int janas_api_template_text(const janas_llm_chat *c, size_t upto, int gen,
         if (!dv || !dd)
             rc = janas_api_fail(JANAS_LLM_EINVAL, "the conversation: %s", err);
     }
-    if (rc == JANAS_LLM_OK &&
-        janas_jinja_render(tm->t, janas_json_root(dv), janas_json_root(dd), out,
-                           marks, err, sizeof err) != 0)
+    janas_jinja_set_now(c->tmpl_now);
+    int jr = rc == JANAS_LLM_OK ? janas_jinja_render(tm->t, janas_json_root(dv),
+                                                     janas_json_root(dd), out,
+                                                     marks, err, sizeof err)
+                                : 0;
+    janas_jinja_set_now(0);
+    if (rc == JANAS_LLM_OK && jr != 0)
         rc = janas_api_fail(JANAS_LLM_EINVAL, "the chat template: %s", err);
     janas_json_free(dv);
     janas_json_free(dd);

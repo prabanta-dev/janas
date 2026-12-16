@@ -656,7 +656,7 @@ static size_t ds3_end(const uint32_t *cp, size_t n, size_t i)
 /* The end of DeepSeek-V3's piece at i: the first two splits' runs, else
    the third expression's match, else the characters up to the next place
    any of them matches. */
-static size_t ds3_piece(const uint32_t *cp, size_t n, size_t i)
+static size_t ds3_piece(const uint32_t *cp, size_t n, size_t i, size_t *split)
 {
     if (is_number(cp[i])) {
         size_t e = i + 1;
@@ -670,10 +670,15 @@ static size_t ds3_piece(const uint32_t *cp, size_t n, size_t i)
             e++;
         return e;
     }
-    /* the third split sees only up to the next digit or CJK character */
-    size_t lim = i;
-    while (lim < n && !is_number(cp[lim]) && !is_cjk(cp[lim]))
-        lim++;
+    /* the third split sees only up to the next digit or CJK character:
+       found once for all the pieces before it (*split), not again for each
+       - a megabyte of words without digits cost 2e11 lookups (review of
+       15 Dec 2026) */
+    size_t lim = *split >= i ? *split : i;
+    if (*split < i || lim == i)
+        while (lim < n && !is_number(cp[lim]) && !is_cjk(cp[lim]))
+            lim++;
+    *split = lim;
     size_t e = ds3_end(cp, lim, i);
     if (e > i)
         return e;
@@ -893,10 +898,11 @@ static int encode_plain(const struct janas_tokenizer *t, const char *text,
         b += (size_t)l;
     }
     at[n] = len;
+    size_t split = 0; /* DeepSeek's: the next digit or CJK character */
     for (size_t i = 0; i < n;) {
         size_t e = t->tekken ? tekken_end(cp, n, i, t->o200k)
                    : t->gpt2 ? gpt2_end(cp, n, i)
-                   : t->ds3  ? ds3_piece(cp, n, i)
+                   : t->ds3  ? ds3_piece(cp, n, i, &split)
                              : pretoken_end(cp, n, i, t->marks, t->digits);
         if (t->tekken && whole(t, (const unsigned char *)text + at[i],
                                at[e] - at[i], out, max, count)) {

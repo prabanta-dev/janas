@@ -177,12 +177,27 @@ int tty_byte(unsigned char *c)
     }
 }
 
+void tty_restore_now(void)
+{
+}
+
 #else
 #include <sys/ioctl.h>
 #include <termios.h>
 
 static struct termios saved;
 static int raw_on;
+
+void tty_restore_now(void)
+{
+    if (raw_on)
+        tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    if (isatty(STDOUT_FILENO)) {
+        static const char back[] = "\033[r\033[?1049l\033[?25h\n";
+        ssize_t w = write(STDOUT_FILENO, back, sizeof back - 1);
+        (void)w;
+    }
+}
 
 void tty_setup(void)
 {

@@ -175,6 +175,54 @@ static void completed(void *cls, struct MHD_Connection *conn, void **state,
     }
 }
 
+static char desk_key[65];
+
+const char *brebus_desk_key(void)
+{
+    return desk_key;
+}
+
+void brebus_desk_key_set(const char *key)
+{
+    snprintf(desk_key, sizeof desk_key, "%s", key ? key : "");
+}
+
+/* s is the desktop's key, compared in constant time */
+static int desk_is(const struct brebus *b, const char *s)
+{
+    if (!s || strlen(s) != 64 || strlen(b->desk_key) != 64)
+        return 0;
+    uint8_t d = 0;
+    for (int k = 0; k < 64; k++)
+        d |= (uint8_t)(s[k] ^ b->desk_key[k]);
+    return !d;
+}
+
+/* the key in the request's cookie brebus_desk, or its X-Brebus-Key */
+static int desk_carried(const struct brebus *b, struct MHD_Connection *conn)
+{
+    if (desk_is(b, MHD_lookup_connection_value(conn, MHD_HEADER_KIND,
+                                               "X-Brebus-Key")))
+        return 1;
+    const char *c =
+        MHD_lookup_connection_value(conn, MHD_HEADER_KIND, "Cookie");
+    while (c && *c) {
+        while (*c == ' ' || *c == ';')
+            c++;
+        const char *e = strchr(c, ';');
+        size_t n = e ? (size_t)(e - c) : strlen(c);
+        if (n == 12 + 64 && !strncmp(c, "brebus_desk=", 12)) {
+            char k[65];
+            memcpy(k, c + 12, 64);
+            k[64] = 0;
+            if (desk_is(b, k))
+                return 1;
+        }
+        c = e;
+    }
+    return 0;
+}
+
 static enum MHD_Result json(struct MHD_Connection *conn, unsigned status,
                             struct janas_buf *o)
 {
@@ -282,6 +330,55 @@ static enum MHD_Result handler(void *cls, struct MHD_Connection *conn,
                  !strcmp(url, "/monitor/events"))) ||
         !strncmp(url, "/janas/calibration", 18) ||
         !strcmp(url, "/brebus/server") || !strncmp(url, "/brebus/server/", 15);
+    /* Brebus on this computer: its page opened with its key (which the
+       cookie then carries), and every route of Brebus's own with it; the
+       models' API (/v1/, /api/, the monitor), the libraries, the map's
+       tiles and the page's language stay anyone's on this computer, as
+       janas-server's are */
+    if (!b->serve && !b->child && b->desk_key[0]) {
+        int page = get && (!strcmp(url, "/") || !strcmp(url, "/index.html"));
+        int open =
+            (!strncmp(url, "/v1/", 4) || !strncmp(url, "/api/", 5) ||
+             (get && (!strcmp(url, "/monitor") || !strcmp(url, "/monitor/") ||
+                      !strcmp(url, "/monitor/events"))) ||
+             !strncmp(url, "/janas/calibration", 18)) ||
+            (get && (!strncmp(url, "/brebus/lib/", 12) ||
+                     !strncmp(url, "/brebus/tile/", 13) ||
+                     !strcmp(url, "/brebus/lang.js")));
+        if (page && desk_is(b, MHD_lookup_connection_value(
+                                   conn, MHD_GET_ARGUMENT_KIND, "key"))) {
+            struct MHD_Response *rs = MHD_create_response_from_buffer_static(
+                sizeof janas_brebus_app_html - 1, janas_brebus_app_html);
+            if (!rs)
+                return MHD_NO;
+            char ck[160];
+            snprintf(ck, sizeof ck,
+                     "brebus_desk=%s; Path=/; HttpOnly; SameSite=Strict",
+                     b->desk_key);
+            MHD_add_response_header(rs, "Content-Type",
+                                    "text/html; charset=utf-8");
+            MHD_add_response_header(rs, "X-Content-Type-Options", "nosniff");
+            MHD_add_response_header(rs, "Cache-Control", "no-store");
+            MHD_add_response_header(rs, "Referrer-Policy", "no-referrer");
+            MHD_add_response_header(rs, "Content-Security-Policy", CSP);
+            MHD_add_response_header(rs, "Set-Cookie", ck);
+            enum MHD_Result ret = MHD_queue_response(conn, 200, rs);
+            MHD_destroy_response(rs);
+            return ret;
+        }
+        if (!open && !desk_carried(b, conn)) {
+            if (page) {
+                static const char no[] =
+                    "<!DOCTYPE html><meta charset=\"utf-8\"><title>Brebus</title>"
+                    "<p>Open Brebus from its menu entry, or start it again: "
+                    "this page needs the key it opens with.</p>";
+                return reply(conn, 403, "text/html; charset=utf-8", no,
+                             sizeof no - 1, 1);
+            }
+            static const char no[] = "{\"error\": \"not Brebus's own page\"}";
+            return reply(conn, 403, "application/json", no, sizeof no - 1, 1);
+        }
+    }
     if (b->child) {
         /* the models are the front's: there, with this Brebus's token */
         if (models_api) {
@@ -1167,7 +1264,10 @@ routes:
         return json(conn, 200, &o);
     }
     if (get && !strcmp(url, "/brebus/server")) {
-        brebus_server_status(b, &o);
+        brebus_server_status_for(
+            b, &o,
+            b->serve && MHD_lookup_connection_value(conn, MHD_HEADER_KIND,
+                                                    "X-Brebus-Child") != NULL);
         return json(conn, 200, &o);
     }
     if (get && !strncmp(url, "/brebus/", 8)) {

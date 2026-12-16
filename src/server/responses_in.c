@@ -6,6 +6,7 @@
  * conversation), instructions, tools, the form of the text, the reasoning.
  */
 #include "request.h"
+#include "mcp_hide.h"
 #include "responses.h"
 
 #include <stdio.h>
@@ -86,12 +87,17 @@ static char *content_text(yyjson_val *c, size_t *n, struct srv_img **imgs,
         snprintf(err, el, "out of memory");
         return NULL;
     }
+    /* the same parts as counted above: a picture part's own "text" field
+       was not counted, and copied it wrote past the buffer */
     size_t w = 0;
     yyjson_arr_foreach(c, idx, max, p)
     {
-        yyjson_val *tx =
-            srv_part_text(p, yyjson_get_str(yyjson_obj_get(p, "type")));
-        if (!tx)
+        const char *t = yyjson_get_str(yyjson_obj_get(p, "type"));
+        if (!t || (strcmp(t, "input_text") && strcmp(t, "output_text") &&
+                   strcmp(t, "text") && strcmp(t, "refusal")))
+            continue;
+        yyjson_val *tx = srv_part_text(p, t);
+        if (!tx || yyjson_get_len(tx) > total - w)
             continue;
         memcpy(s + w, yyjson_get_str(tx), yyjson_get_len(tx));
         w += yyjson_get_len(tx);
@@ -423,6 +429,10 @@ static int make_echo(struct srv_req *r, struct resp *x, yyjson_val *root)
         yyjson_mut_obj_remove_key(o, "tools");
         yyjson_mut_obj_add_arr(d, o, "tools");
     }
+    /* a remote MCP server's credentials are the request's alone: not
+       repeated, stored nor served again by GET /v1/responses/{id}
+       (review of 15 Dec 2026) */
+    srv_mcp_hide(yyjson_mut_obj_get(o, "tools"));
     if (!yyjson_obj_get(root, "tool_choice")) {
         yyjson_mut_obj_remove_key(o, "tool_choice");
         yyjson_mut_obj_add_str(d, o, "tool_choice", "auto");

@@ -98,6 +98,28 @@ static int alone(janas_llm *llm, int sampled, struct reply *v)
     return 0;
 }
 
+/* One reply to the prompt, thrown away: the first prompt of a process is
+   read while the weights still go to the GPU and the tuner still measures
+   its ways, some blocks on the CPU and some on the GPU's fast prompt,
+   faithful but not the same bits; the replies after it then differ from
+   it, alone as well as together (Qwen3-0.6B on the laptop's Arc, 15 Dec
+   2026). What is checked here is the copies, read the way the rest is. */
+static int warm(janas_llm *llm)
+{
+    struct reply w;
+    struct janas_llm_chat_params p;
+    params(&p, 0, 0);
+    memset(&w, 0, sizeof(w));
+    if (janas_llm_chat_create(llm, &p, &w.c) != JANAS_LLM_OK ||
+        janas_llm_chat_send(w.c, ask, -1) != JANAS_LLM_OK)
+        return -1;
+    int r;
+    while ((r = take(&w)) > 0)
+        ;
+    janas_llm_chat_destroy(w.c);
+    return r < 0 ? -1 : 0;
+}
+
 static int together(janas_llm *llm, int sampled, struct reply *v)
 {
     for (uint32_t i = 0; i < S; i++) {
@@ -222,6 +244,10 @@ int main(int argc, char **argv)
         return 1;
     }
     struct reply *a = calloc(S, sizeof(*a)), *b = calloc(S, sizeof(*b));
+    if (warm(llm) != 0) {
+        printf("fork_check: the first reply failed\n");
+        return 1;
+    }
     int bad = 0;
     for (int sampled = 0; sampled < 2 && a && b; sampled++) {
         const char *what = sampled ? "sampled" : "greedy";

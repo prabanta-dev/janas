@@ -209,8 +209,10 @@ static void take_slot(struct janas_expert_cache *c, int32_t s, int64_t k)
 }
 
 /* Slot s emptied (its read failed, or never started). */
-static void drop_slot(struct janas_expert_cache *c, int32_t s)
+void janas_ec_drop_slot(struct janas_expert_cache *c, int32_t s)
 {
+    if (s == NONE || c->key[s] == NONE)
+        return;
     c->where[c->key[s]] = NONE;
     layer_unlink(c, s);
     c->key[s] = NONE;
@@ -574,6 +576,7 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
     c->stamp = calloc(n_slots, sizeof(uint64_t));
     /* a GGUF's expert in up to three reads */
     c->jobs = malloc(3 * n_slots * sizeof(struct janas_ec_read));
+    c->req_new = malloc(256 * sizeof(*c->req_new)); /* a request's most */
     /* the MTP file's block may come as a layer after the model's: one list
        more than there are layers costs nothing */
     c->lprev = malloc(n_slots * sizeof(int32_t));
@@ -591,8 +594,8 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
     pthread_mutex_init(&c->lock, NULL);
     pthread_cond_init(&c->cond, NULL);
     if (c->fd < 0 || !c->arena || !c->where || !c->key || !c->prev ||
-        !c->next || !c->stamp || !c->jobs || !c->lprev || !c->lnext ||
-        !c->lhead || !c->ltail || !c->pf_flag || !c->made ||
+        !c->next || !c->stamp || !c->jobs || !c->req_new || !c->lprev ||
+        !c->lnext || !c->lhead || !c->ltail || !c->pf_flag || !c->made ||
         (c->n_cls > 1 && !c->slot_cls)) {
         snprintf(err, err_len, "cannot allocate %zu slots of %llu bytes",
                  n_slots, (unsigned long long)c->slot_bytes);
@@ -769,6 +772,7 @@ void janas_expert_cache_destroy(struct janas_expert_cache *c)
     free(c->next);
     free(c->stamp);
     free(c->jobs);
+    free(c->req_new);
     free(c->key_cls);
     free(c->slot_cls);
     free(c);
@@ -1000,7 +1004,7 @@ static void pf_collect(struct janas_expert_cache *c, int p)
     if (rc == 0)
         return;
     for (size_t i = 0; i < c->pf_n[p]; i++)
-        drop_slot(c, c->pf_slot[p][i]);
+        janas_ec_drop_slot(c, c->pf_slot[p][i]);
 }
 
 /* A set settled: complete, and no longer kept (under api_lock). */
@@ -1072,7 +1076,7 @@ int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
             }
         }
         if (!ok) { /* the ring is full: this one stays unread */
-            drop_slot(c, s);
+            janas_ec_drop_slot(c, s);
             break;
         }
         c->pf_flag[s] = 1;
@@ -1109,6 +1113,7 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
         return -1;
     /* held until finish: the background filling waits for its turn */
     pthread_mutex_lock(&c->api_lock);
+    c->n_req_new = 0;
     c->last_request = now();
     if (!same)
         c->request++;
@@ -1183,6 +1188,8 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
                     pf_settle(c, p);
                 s[i] = janas_ec_load(c, layer, ids[i]);
             }
+            if (s[i] != NONE && c->req_new)
+                c->req_new[c->n_req_new++] = s[i];
             c->st.misses++;
             queued++;
         }
@@ -1287,6 +1294,12 @@ int janas_expert_cache_finish(struct janas_expert_cache *c)
     if ((c->via_ring && c->batch_rc) || c->lost) /* the submission itself
                                                      failed, or a slot */
         rc = -1;
+    /* the reads failed: the slots they filled hold old or partial weights,
+       and mapped they would be given as ready to the next request */
+    if (rc != 0)
+        for (size_t i = 0; i < c->n_req_new; i++)
+            janas_ec_drop_slot(c, c->req_new[i]);
+    c->n_req_new = 0;
     c->batch_rc = 0;
     c->lost = 0;
     c->outstanding = 0;

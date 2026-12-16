@@ -540,13 +540,13 @@ static int sync_state(struct janas_llm_model *m, int to_device)
         size_t kb = m->kv_off[s + 1] - m->kv_off[s],
                vb = m->vv_off[s + 1] - m->vv_off[s],
                sb = (m->ks_off[s + 1] - m->ks_off[s]) * sizeof(float);
-        if (janas_gpu_sync(g, m->cur->kcache + m->kv_off[s], kb, to_device) !=
+        if (janas_gpu_sync(g, m->seq0.kcache + m->kv_off[s], kb, to_device) !=
                 0 ||
-            janas_gpu_sync(g, m->cur->vcache + m->vv_off[s], vb, to_device) !=
+            janas_gpu_sync(g, m->seq0.vcache + m->vv_off[s], vb, to_device) !=
                 0 ||
-            janas_gpu_sync(g, m->cur->kscale + m->ks_off[s], sb, to_device) !=
+            janas_gpu_sync(g, m->seq0.kscale + m->ks_off[s], sb, to_device) !=
                 0 ||
-            janas_gpu_sync(g, m->cur->vscale + m->ks_off[s], sb, to_device) !=
+            janas_gpu_sync(g, m->seq0.vscale + m->ks_off[s], sb, to_device) !=
                 0)
             return -1;
     }
@@ -557,11 +557,11 @@ static int sync_state(struct janas_llm_model *m, int to_device)
                     sizeof(float),
                lm = (size_t)m->n_rec * L * m->conv_ch * sizeof(float),
                lb = (size_t)m->n_rec * L * m->n_vh * sizeof(float);
-        if (janas_gpu_sync(g, m->cur->ssm_buf, sb, to_device) != 0 ||
-            janas_gpu_sync(g, m->cur->conv_buf, cb, to_device) != 0 ||
-            janas_gpu_sync(g, m->cur->log_mixed, lm, to_device) != 0 ||
-            janas_gpu_sync(g, m->cur->log_beta, lb, to_device) != 0 ||
-            janas_gpu_sync(g, m->cur->log_decay, lb, to_device) != 0)
+        if (janas_gpu_sync(g, m->seq0.ssm_buf, sb, to_device) != 0 ||
+            janas_gpu_sync(g, m->seq0.conv_buf, cb, to_device) != 0 ||
+            janas_gpu_sync(g, m->seq0.log_mixed, lm, to_device) != 0 ||
+            janas_gpu_sync(g, m->seq0.log_beta, lb, to_device) != 0 ||
+            janas_gpu_sync(g, m->seq0.log_decay, lb, to_device) != 0)
             return -1;
     }
     /* qwen4exp: the n-gram ring, written by the passes of both; the
@@ -621,22 +621,29 @@ static int ix_piece(struct janas_llm_model *m, uint32_t p0, uint32_t k,
     return 0;
 }
 
-void janas_m_gtok_host(struct janas_llm_model *m, int write)
+int janas_m_gtok_host(struct janas_llm_model *m, int write)
 {
-    if (!m->gtok_dev)
-        return;
+    /* the card holds the model's own sequence's state alone: another's,
+       written by the CPU, leaves it where it is */
+    if (!m->gtok_dev || m->cur != &m->seq0)
+        return 0;
+    int rc = 0;
     if (m->gtok_where == JANAS_GT_DEV) {
         m->gtok_pull++;
         if (sync_state(m, 0) != 0) {
             /* the GPU's copy cannot come back: the CPU's state is not
-               this conversation's any more; the GPU left out from here */
+               this conversation's any more; the GPU left out from here,
+               and the pass that wanted it fails (it went on with that
+               state, and a save kept it: review of 15 Dec 2026) */
             fprintf(stderr, "janas: the GPU's state could not be read back\n");
             m->gtok_state = -1;
+            rc = -1;
         }
         m->gtok_where = JANAS_GT_SAME;
     }
     if (write)
         m->gtok_where = JANAS_GT_HOST;
+    return rc;
 }
 
 /* A mixture's tier of experts in the card's memory (0: none): the room the
@@ -1156,6 +1163,12 @@ static int quiet_no(const char *why)
    made where they are not yet: 0, or -1 (the products' path). */
 static int whole_ready(struct janas_llm_model *m, uint32_t pos, uint32_t n)
 {
+    /* the GPU's whole pass is the model's own sequence's: its keys, values
+       and states imported once (build), for that one alone. Another
+       conversation (--parallel's) on it read and wrote this one's, and
+       freed, left the GPU writing to its memory (review of 15 Dec 2026) */
+    if (m->cur != &m->seq0)
+        return quiet_no("another conversation than the model's own");
     if (m->gtok_state < 0)
         return quiet_no("it failed or was refused before");
     if (m->a->ds4 || m->a->ink)
@@ -1230,8 +1243,14 @@ static int whole_ready(struct janas_llm_model *m, uint32_t pos, uint32_t n)
 #else
     int apple_tok = 0;
 #endif
+    /* JANAS_GPU_TOKEN=1 takes a reply's short passes too (up to
+       JANAS_LLM_MAX_BLOCK tokens: chains of drafts to verify), not only its
+       single tokens: a reply's tokens one way and its drafts' passes the
+       other summed its norms and attention in two orders, and with drafts
+       the reply was not the one without - Qwen3-4B on code, lookup drafts
+       on the laptop's Arc, apart from token 67 on (15 Dec 2026) */
     if (!prompt && !short_pass && !whole && !apple_tok &&
-        !(tok && (n == 1 || blocks > 0)))
+        !(tok && (n <= JANAS_LLM_MAX_BLOCK || blocks > 0)))
         return quiet_no("not asked for (JANAS_GPU_TOKEN=1 asks for tokens)");
     /* a recurrent model: the GPU replays first what forward() asks (the
        m->cur->replay tokens of the last call that were kept, at most
@@ -1239,6 +1258,11 @@ static int whole_ready(struct janas_llm_model *m, uint32_t pos, uint32_t n)
        back, as the CPU's path does, in the same log */
     if (m->a->rec && m->cur->replay > JANAS_GPU_TOK_MAX_REPLAY)
         return quiet_no("more tokens to replay than the GPU logs");
+    /* the GPU set aside for one call (forward_parts, a feed-forward's
+       measurement): not this pass, the next ones still - it was turned
+       off for the rest of the process (review of 15 Dec 2026) */
+    if (m->gpu && m->gpu_off)
+        return -1;
     const char *why = not_for_gpu(m);
     if (why) {
         /* the arena may reach the GPU later: wait for it, say nothing */
@@ -1360,10 +1384,6 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
 int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
                       int all, float *logits)
 {
-    /* qwen4exp: the GPU was given the model's own sequence's rings and
-       keys; another sequence's pass stays on the CPU */
-    if (m->hc_n && m->cur != &m->seq0)
-        return -1;
     if (whole_ready(m, pos, n) != 0)
         return -1;
     /* a longer block (a prompt, only its last logits wanted) in pieces:
@@ -1407,15 +1427,24 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
         }
         if (m->gtok_md.ix_heads)
             janas_m_qsa_rope(m, m->gtok_ix_rope, pos + j, k);
-        int rc = janas_gpu_tok_run(
-            m->gpu, m->gtok, &m->gtok_md, m->x + (size_t)j * m->d_model,
-            m->rope_cos + (size_t)j * half, m->rope_sin + (size_t)j * half,
-            pos + j, k,
-            j + k < n ? 2
-            : all     ? 1
-                      : 0,
-            logits, hid ? hid + (size_t)j * hw : NULL, j ? dst : src, dst,
-            j ? 0 : m->cur->replay, logged ? j : UINT32_MAX);
+        /* JANAS_GPU_TOK_FAIL_AT=p: the piece holding position p fails
+           before it runs, as a read of its experts would (the checks of
+           the CPU's pass after it, tests/gpu_tok_fail_check.c) */
+        const char *fa = getenv("JANAS_GPU_TOK_FAIL_AT");
+        long fat = fa ? atol(fa) : -1;
+        int rc =
+            fat >= (long)(pos + j) && fat < (long)(pos + j + k)
+                ? -1
+                : janas_gpu_tok_run(m->gpu, m->gtok, &m->gtok_md,
+                                    m->x + (size_t)j * m->d_model,
+                                    m->rope_cos + (size_t)j * half,
+                                    m->rope_sin + (size_t)j * half, pos + j, k,
+                                    j + k < n ? 2
+                                    : all     ? 1
+                                              : 0,
+                                    logits, hid ? hid + (size_t)j * hw : NULL,
+                                    j ? dst : src, dst, j ? 0 : m->cur->replay,
+                                    logged ? j : UINT32_MAX);
         /* -2, or any failure after a first piece that replayed: the base
            was updated in place, the CPU cannot replay on it again */
         if (rc != 0) {
@@ -1427,8 +1456,12 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
                         "%u (%u tokens), the CPU's\n",
                         pos + j, k);
             /* the GPU's copy is not the host's any more: sent again
-               before the next pass there */
-            if (m->gtok_dev)
+               before the next pass there. Where the card held the newest
+               (a dedicated one, its tokens not yet read back) it stays
+               so, and the CPU's pass reads it back first: marked the
+               host's, the CPU computed on a cache that missed every token
+               since the last pull (review of 15 Dec 2026) */
+            if (m->gtok_dev && m->gtok_where != JANAS_GT_DEV)
                 m->gtok_where = JANAS_GT_HOST;
             return rc == -2 || (j && m->cur->replay) ? -2 : -1;
         }

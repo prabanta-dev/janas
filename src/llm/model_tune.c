@@ -469,7 +469,13 @@ static uint64_t model_fingerprint(const struct janas_llm_model *m)
     char name[128] = "";
     janas_jns_meta_str(&m->j, "general.name", name, sizeof(name));
     uint64_t h = janas_fnv1a(name, strlen(name), JANAS_FNV_INIT);
-    uint64_t v[3] = {m->j.h.n_layer, m->j.h.n_expert, m->j.h.file_bytes};
+    /* and the file's own checksums: of its tables (each expert's CRC-32
+       among them) and metadata. Name, geometry and size alone were shared
+       by a fine-tune or a requantization to the same types, whose kept
+       conversations were then restored into the other (review of 15 Dec
+       2026) */
+    uint64_t v[5] = {m->j.h.n_layer, m->j.h.n_expert, m->j.h.file_bytes,
+                     m->j.h.tables_checksum, m->j.h.metadata_checksum};
     return janas_fnv1a(v, sizeof(v), h);
 }
 

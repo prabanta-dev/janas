@@ -633,7 +633,13 @@ void brebus_chats_find(struct brebus *b, const char *query,
     for (const char *c = query ? query : ""; *c && k + 1 < sizeof q; c++)
         q[k++] = (char)(*c >= 'A' && *c <= 'Z' ? *c - 'A' + 'a' : *c);
     q[k] = 0;
-    static struct hit hits[4096];
+    /* one array a search: static, two searches at once (a request a
+       keystroke) wrote, sorted and freed the same pointers */
+    struct hit *hits = calloc(4096, sizeof *hits);
+    if (!hits) {
+        janas_buf_puts(out, "{\"chats\": [], \"more\": 0}");
+        return;
+    }
     int nh = 0;
     /* the recent workspaces, from workspaces.json */
     recent_file(b, rp, sizeof rp);
@@ -675,4 +681,5 @@ void brebus_chats_find(struct brebus *b, const char *query,
     }
     janas_buf_printf(out, "], \"more\": %d}",
                      nh > MAX_HITS ? nh - MAX_HITS : 0);
+    free(hits);
 }

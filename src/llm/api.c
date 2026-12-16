@@ -771,7 +771,10 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         p.kv_mode == JANAS_KV_AUTO &&
         janas_kv_mode_fits(JANAS_KV_K8V4, e.kv_len) &&
         (!e.len_swa || janas_kv_mode_fits(JANAS_KV_K8V4, e.len_swa)) &&
-        janas_mem_available() < mem_fixed(&e, &p) + reserve + e.experts) {
+        /* by the machine's memory, not by what is free when it opens: the
+           same command gave another cache, and other replies, on a day
+           with a browser open (review of 15 Dec 2026) */
+        janas_mem_total() < mem_fixed(&e, &p) + 2 * reserve + e.experts) {
         kv_mode = JANAS_KV_K8V4;
         mem_need(&j, p.n_ctx, p.mtp_path != NULL, pic_block, kv_mode, &e);
         fprintf(stderr, "janas: KV cache k8v4 (values at four bits): the "

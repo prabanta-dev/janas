@@ -259,13 +259,19 @@ int32_t janas_llm_chat_keep(janas_llm_chat *c, int32_t n, uint64_t bytes)
         return janas_api_fail(JANAS_LLM_EINVAL, "invalid argument");
     /* room for n, and for the current one and the one restored while
        they change places, before the evicting */
-    struct kept *k = realloc(c->kept, (size_t)(n + 3) * sizeof(*k));
+    /* fewer than are kept: the array shrinks only once evict has let
+       the others go (shrunk first, evict read and freed past its end) */
+    int32_t room = n > c->n_kept ? n : c->n_kept;
+    struct kept *k = realloc(c->kept, (size_t)(room + 3) * sizeof(*k));
     if (!k)
         return janas_api_fail(JANAS_LLM_ENOMEM, "out of memory");
     c->kept = k;
     c->keep_max = n;
     c->keep_bytes = bytes ? bytes : auto_bytes(c->llm);
     evict(c);
+    if (room > n && c->n_kept <= n &&
+        (k = realloc(c->kept, (size_t)(n + 3) * sizeof(*k))))
+        c->kept = k;
     return JANAS_LLM_OK;
 }
 

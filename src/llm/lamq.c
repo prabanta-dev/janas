@@ -159,6 +159,25 @@ static int part_ok(uint64_t off, uint64_t len, uint64_t total)
 
 const struct janas_lamq_hdr *janas_lamq_check(const void *p, uint64_t bytes)
 {
+    const struct janas_lamq_hdr *h = janas_lamq_check_head(p, bytes);
+    if (!h)
+        return NULL;
+    if (h->fmt == LAMQ_NVFP4R) {
+        const uint8_t *a = (const uint8_t *)p + h->aux_off;
+        float outer;
+        memcpy(&outer, a, 4);
+        if (!isfinite(outer))
+            return NULL;
+        for (int c = 0; c < 16; c++)
+            if ((int8_t)a[4 + c] != 1 && (int8_t)a[4 + c] != -1)
+                return NULL;
+    }
+    return h;
+}
+
+const struct janas_lamq_hdr *janas_lamq_check_head(const void *p,
+                                                   uint64_t bytes)
+{
     const struct janas_lamq_hdr *h = p;
     if (!p || (uintptr_t)p % 8 || bytes < sizeof(*h) ||
         h->magic != LAMQ_MAGIC || !h->rows || !h->cols ||
@@ -180,18 +199,8 @@ const struct janas_lamq_hdr *janas_lamq_check(const void *p, uint64_t bytes)
     } else if (h->flags) {
         return NULL; /* nvfp4r and bf16 are never rotated so */
     }
-    if (h->fmt == LAMQ_NVFP4R) {
-        if (!part_ok(h->aux_off, 4 + 16, total))
-            return NULL;
-        const uint8_t *a = (const uint8_t *)p + h->aux_off;
-        float outer;
-        memcpy(&outer, a, 4);
-        if (!isfinite(outer))
-            return NULL;
-        for (int c = 0; c < 16; c++)
-            if ((int8_t)a[4 + c] != 1 && (int8_t)a[4 + c] != -1)
-                return NULL;
-    }
+    if (h->fmt == LAMQ_NVFP4R && !part_ok(h->aux_off, 4 + 16, total))
+        return NULL;
     if (!part_ok(h->rows_off, (uint64_t)h->rows * rb, total))
         return NULL;
     return h;

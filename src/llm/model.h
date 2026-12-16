@@ -431,6 +431,9 @@ int janas_llm_model_is_eagle(const struct janas_llm_model *m);
  * the vocabulary is rejected by the pass that checks it. -1 when the head's
  * rows cannot be copied (its weights in bit planes) or memory runs out.
  */
+const void *janas_llm_model_vocab_owner(const struct janas_llm_model *m);
+void janas_llm_model_set_vocab_owner(struct janas_llm_model *m,
+                                     const void *owner);
 int janas_llm_model_set_vocab(struct janas_llm_model *m, const int32_t *ids,
                               uint32_t n);
 /* 1 when chained drafts keep the position of the first (Gemma 4's

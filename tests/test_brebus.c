@@ -70,21 +70,34 @@ static int free_port(void)
     return p;
 }
 
+/* the page's key (data/janas/brebus/desk.key), carried by every question
+   but those that try without it; or a cookie that carries it instead */
+static char key[65];
+static int no_key;
+static const char *cookie_hdr;
+
 /* status of method path, its body in out; -1 when nothing answered */
 static int ask(const char *method, const char *path, const char *body,
                const char *origin, struct janas_buf *out)
 {
-    char url[256], err[160], hdr[300];
+    char url[256], err[160], hdr[300], kh[100];
     snprintf(url, sizeof url, "http://127.0.0.1:%d%s", port, path);
     struct janas_url u;
     if (janas_url_parse(url, &u, err, sizeof err) != 0)
         return -1;
-    const char *h[2] = {"Content-Type: application/json", hdr};
+    const char *h[4] = {"Content-Type: application/json"};
+    size_t nh = 1;
     snprintf(hdr, sizeof hdr, "Origin: %s", origin ? origin : "");
+    if (origin)
+        h[nh++] = hdr;
+    snprintf(kh, sizeof kh, "X-Brebus-Key: %s", key);
+    if (!no_key && key[0])
+        h[nh++] = kh;
+    if (cookie_hdr)
+        h[nh++] = cookie_hdr;
     struct janas_http c;
-    if (janas_http_request(&c, &u, method, h, origin ? 2 : 1, body,
-                           body ? strlen(body) : 0, 10000, NULL, err,
-                           sizeof err) != 0)
+    if (janas_http_request(&c, &u, method, h, nh, body, body ? strlen(body) : 0,
+                           10000, NULL, err, sizeof err) != 0)
         return -1;
     out->n = 0;
     while (janas_http_body(&c, out, 10000) == 1)
@@ -163,6 +176,21 @@ int main(void)
        Downloads folder, and not to the user's */
     snprintf(env_h, sizeof env_h, "HOME=%s", dir);
     snprintf(env_c, sizeof env_c, "XDG_CONFIG_HOME=%s/none", dir);
+    /* an MCP server of the user's: the tests' fake one, beside brebus */
+    {
+        char cdir[4400], cfg[4500];
+        snprintf(cdir, sizeof cdir, "%s/none/janas", dir);
+        janas_mkdirs(cdir);
+        snprintf(cfg, sizeof cfg, "%s/mcp.json", cdir);
+        FILE *cf = fopen(cfg, "w");
+        if (cf) {
+            fprintf(cf,
+                    "{\"mcpServers\": {\"fake\": {\"command\": "
+                    "\"%s/mcp_fake_server%s\", \"args\": [\"legacy\"]}}}\n",
+                    exe, suffix);
+            fclose(cf);
+        }
+    }
     snprintf(supp, sizeof supp, "%s/tsan.supp", dir);
     FILE *sf = fopen(supp, "w");
     if (sf) {
@@ -186,10 +214,47 @@ int main(void)
     struct janas_buf o = {0};
     int st = -1;
     for (int i = 0; i < 100 && st < 0; i++) {
-        st = ask("GET", "/", NULL, NULL, &o);
+        st = ask("GET", "/brebus/lang.js", NULL, NULL, &o);
         if (st < 0)
             usleep(50000);
     }
+    /* the page's key, which Brebus leaves for a second start's window */
+    char kp[4400];
+    snprintf(kp, sizeof kp, "%s/janas/brebus/desk.key", data);
+    FILE *kf = fopen(kp, "r");
+    struct stat ks;
+    CHECK(kf && fgets(key, sizeof key, kf) && strlen(key) == 64 &&
+              stat(kp, &ks) == 0 && (ks.st_mode & 077) == 0,
+          "the page's key not left in %s, or readable by others", kp);
+    if (kf)
+        fclose(kf);
+    /* without it: neither the page nor Brebus's own routes; the models'
+       API and the libraries are anyone's on this computer */
+    no_key = 1;
+    st = ask("GET", "/", NULL, NULL, &o);
+    CHECK(st == 403, "the page without its key: %d", st);
+    st = ask("GET", "/brebus/models", NULL, NULL, &o);
+    CHECK(st == 403, "a route without the page's key: %d", st);
+    st = ask("POST", "/brebus/settings", "{}", NULL, &o);
+    CHECK(st == 403, "the settings written without the page's key: %d", st);
+    char wrong[100];
+    snprintf(wrong, sizeof wrong, "Cookie: brebus_desk=%064d", 0);
+    cookie_hdr = wrong;
+    st = ask("GET", "/brebus/models", NULL, NULL, &o);
+    CHECK(st == 403, "a wrong key let in: %d", st);
+    char path_k[120], ck[100];
+    snprintf(path_k, sizeof path_k, "/?window&key=%s", key);
+    cookie_hdr = NULL;
+    st = ask("GET", path_k, NULL, NULL, &o);
+    CHECK(st == 200 && strstr(o.p, "<title>Brebus</title>"),
+          "the page with its key: %d", st);
+    snprintf(ck, sizeof ck, "Cookie: other=1; brebus_desk=%s", key);
+    cookie_hdr = ck;
+    st = ask("GET", "/brebus/models", NULL, NULL, &o);
+    CHECK(st == 200, "the page's cookie refused: %d", st);
+    cookie_hdr = NULL;
+    no_key = 0;
+    st = ask("GET", "/", NULL, NULL, &o);
     CHECK(st == 200 && strstr(o.p, "<title>Brebus</title>"), "the page: %d",
           st);
     st = ask("GET", "/brebus/machine", NULL, NULL, &o);
@@ -523,6 +588,32 @@ int main(void)
     CHECK(st == 403, "Origin: null let in beyond the libraries: %d", st);
     st = ask("POST", "/brebus/open", "{\"path\": \"/etc/passwd\"}", own, &o);
     CHECK(st == 400, "a file outside the workspace opened: %d", st);
+    /* in the workspace, a kind no document is (Windows' pythonw, a
+       macro-enabled document) not handed to the system's opener */
+    {
+        static const char *const runs[] = {"report.pyw", "sheet.docm", "noext"};
+        for (size_t i = 0; i < sizeof runs / sizeof *runs; i++) {
+            char fpath[4500];
+            snprintf(fpath, sizeof fpath, "%s/work/%s", dir, runs[i]);
+            FILE *rf = fopen(fpath, "w");
+            if (rf)
+                fclose(rf);
+            snprintf(body, sizeof body, "{\"path\": \"%s\"}", fpath);
+            st = ask("POST", "/brebus/open", body, own, &o);
+            CHECK(st == 400, "%s opened by the system: %d", runs[i], st);
+        }
+    }
+    /* Brebus's data folder and its settings, the user's alone */
+    {
+        char dpath[4600], spath[4700];
+        snprintf(dpath, sizeof dpath, "%s/janas/brebus", data);
+        snprintf(spath, sizeof spath, "%s/settings.json", dpath);
+        struct stat ds, ss;
+        CHECK(stat(dpath, &ds) == 0 && (ds.st_mode & 077) == 0,
+              "Brebus's data folder open to others: %o", ds.st_mode & 0777);
+        CHECK(stat(spath, &ss) != 0 || (ss.st_mode & 077) == 0,
+              "settings.json readable by others: %o", ss.st_mode & 0777);
+    }
     /* the models' folder changed, one that is not there refused; Brebus
        started at login, then not (in the test's own configuration) */
     snprintf(body, sizeof body, "{\"path\": \"%s\"}", ro);
@@ -598,6 +689,14 @@ int main(void)
              &o);
     st = ask("GET", "/brebus/settings", NULL, NULL, &o);
     CHECK(st == 200 && strstr(o.p, "8192"), "settings kept: %s", o.p);
+    {
+        char spath[4700];
+        struct stat ss;
+        snprintf(spath, sizeof spath, "%s/janas/brebus/settings.json", data);
+        CHECK(stat(spath, &ss) == 0 && (ss.st_mode & 077) == 0,
+              "settings.json (the servers' key) readable by others: %o",
+              ss.st_mode & 0777);
+    }
     /* an export: a name of its own, never over a file */
     st = ask("POST", "/brebus/export",
              "{\"name\": \"../a/b..x\", \"text\": \"# hi\"}", own, &o);
@@ -629,6 +728,44 @@ int main(void)
     CHECK(st == 503, "/janas/calibration with no model: %d", st);
     st = ask("GET", "/api/tags", NULL, NULL, &o);
     CHECK(st == 503, "/api with no model: %d", st);
+    /* an MCP tool's answer longer than the buffer it was copied into
+       (1 MiB), read whole past its end before 16 Dec 2026: given back
+       whole now */
+    st = ask("POST", "/brebus/tools/call",
+             "{\"name\": \"janas__open_service\", \"arguments\": "
+             "{\"service\": \"fake\"}}",
+             NULL, &o);
+    st = ask("GET", "/brebus/tools", NULL, NULL, &o);
+    const char *echo = o.p ? strstr(o.p, "echo\"") : NULL;
+    if (st == 200 && echo) {
+        const char *q = echo;
+        while (q > o.p && q[-1] != '"')
+            q--;
+        char tool[128];
+        snprintf(tool, sizeof tool, "%.*s", (int)(echo + 4 - q), q);
+        size_t big = (3u << 20) / 2;
+        char *body = malloc(big + 200);
+        if (body) {
+            int k = snprintf(body, 200,
+                             "{\"name\": \"%s\", \"arguments\": {\"text\": \"",
+                             tool);
+            memset(body + k, 'x', big);
+            strcpy(body + k + big, "\"}}");
+            st = ask("POST", "/brebus/tools/call", body, NULL, &o);
+            size_t run = 0, best = 0;
+            for (size_t i = 0; o.p && i < o.n; i++)
+                if (o.p[i] == 'x') {
+                    if (++run > best)
+                        best = run;
+                } else
+                    run = 0;
+            CHECK(st == 200 && best == big,
+                  "an MCP answer of 1.5 MiB: %d, %zu of its bytes", st, best);
+            free(body);
+        }
+    } else
+        CHECK(0, "the fake MCP server's echo not listed: %d %s", st,
+              o.p ? o.p : "");
 
     janas_proc_kill(&p, 0);
     int code = -2;

@@ -1,0 +1,816 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+/*
+ * test_model_files.c - model files that say shapes the engine's buffers
+ * are not made for, refused at load rather than read or written past (the
+ * review of 15 Dec 2026). Small GGUF files are written here, in $HOME/tmp:
+ * a dense model of one layer that loads, then the same with
+ *  - more heads than taken (8388609, whose product with the head's width
+ *    wrapped in 32 bits),
+ *  - a feed-forward in BF16, which the products have no row for (it
+ *    divided by zero at the first prompt),
+ *  - a Llama of zero key-value heads (a division by zero at open),
+ *  - a Llama's queries and keys in BF16 (left in llama.cpp's row order).
+ * Each opens, or is refused with a reason: never a crash (the sanitizer
+ * builds watch the reads).
+ */
+#ifndef __linux__
+#include <stdio.h>
+int main(void)
+{
+    printf("test_model_files: skipped, written for Linux\n");
+    return 0;
+}
+#else
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "llm/jns.h"
+#include "llm/lamq.h"
+#include "llm/model.h"
+
+static int failures;
+
+#define CHECK(c, ...)                                                          \
+    do {                                                                       \
+        if (!(c)) {                                                            \
+            printf(__VA_ARGS__);                                               \
+            printf("\n");                                                      \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+struct buf {
+    uint8_t *p;
+    size_t n, cap;
+};
+
+static void put(struct buf *b, const void *s, size_t n)
+{
+    if (b->n + n > b->cap) {
+        b->cap = (b->n + n) * 2 + 4096;
+        b->p = realloc(b->p, b->cap);
+        if (!b->p)
+            exit(1);
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+}
+static void u32(struct buf *b, uint32_t v)
+{
+    put(b, &v, 4);
+}
+static void u64(struct buf *b, uint64_t v)
+{
+    put(b, &v, 8);
+}
+static void str(struct buf *b, const char *s)
+{
+    u64(b, strlen(s));
+    put(b, s, strlen(s));
+}
+static void kv_u32(struct buf *b, const char *k, uint32_t v)
+{
+    str(b, k), u32(b, 4), u32(b, v);
+}
+static void kv_f32(struct buf *b, const char *k, float v)
+{
+    str(b, k), u32(b, 6), put(b, &v, 4);
+}
+static void kv_str(struct buf *b, const char *k, const char *v)
+{
+    str(b, k), u32(b, 8), str(b, v);
+}
+
+enum { F32 = 0, Q8_0 = 8, BF16 = 30 };
+
+struct tensor {
+    char name[64];
+    uint64_t d0, d1, d2;
+    uint32_t type;
+};
+
+static uint64_t bytes_of(const struct tensor *t)
+{
+    uint64_t n = t->d0 * (t->d1 ? t->d1 : 1) * (t->d2 ? t->d2 : 1);
+    return t->type == F32 ? 4 * n : t->type == BF16 ? 2 * n : n / 32 * 34;
+}
+
+/* the model's shape, and what of it a case changes */
+struct shape {
+    const char *arch;
+    uint32_t heads, kv, ffn_type, attn_type;
+    uint32_t experts; /* 0: dense; a qwen3moe's otherwise */
+    int mtp;          /* an MTP block's tensors too */
+    uint32_t hd;      /* the key's width (key_length); 0: 64 */
+    /* more keys, after the architecture's name: "name=u:123" or
+       "name=f:1.5", up to 24 */
+    const char *const *extra;
+};
+
+/* the quants every Q8_0 weight holds (1: the default) */
+static int q8_value = 1;
+
+#define DM 256u
+#define HD 64u
+#define FF 512u
+#define NV 512u
+
+/* a GGUF of one layer at path: 0, or -1 */
+static int write_gguf(const char *path, const struct shape *s)
+{
+    struct tensor t[24];
+    int nt = 0;
+    int q3 = !strncmp(s->arch, "qwen3", 5);
+    uint32_t heads = s->heads, kv = s->kv;
+    /* the shapes of a model of 4 heads of 64 and 2 KV heads, whatever the
+       metadata says (the cases say wrong counts) */
+    uint32_t qd = 4 * HD, kd = 2 * HD;
+#define T(nm, a, b, ty)                                                        \
+    do {                                                                       \
+        snprintf(t[nt].name, sizeof t[nt].name, "%s", nm);                     \
+        t[nt].d0 = a, t[nt].d1 = b, t[nt].d2 = 0, t[nt].type = ty;             \
+        nt++;                                                                  \
+    } while (0)
+    T("token_embd.weight", DM, NV, Q8_0);
+    T("output_norm.weight", DM, 0, F32);
+    T("output.weight", DM, NV, Q8_0);
+    T("blk.0.attn_norm.weight", DM, 0, F32);
+    T("blk.0.attn_q.weight", DM, qd, s->attn_type);
+    T("blk.0.attn_k.weight", DM, kd, s->attn_type);
+    T("blk.0.attn_v.weight", DM, kd, Q8_0);
+    T("blk.0.attn_output.weight", qd, DM, Q8_0);
+    if (q3) {
+        T("blk.0.attn_q_norm.weight", HD, 0, F32);
+        T("blk.0.attn_k_norm.weight", HD, 0, F32);
+    }
+    T("blk.0.ffn_norm.weight", DM, 0, F32);
+    if (s->experts) {
+        T("blk.0.ffn_gate_inp.weight", DM, s->experts, F32);
+        T("blk.0.ffn_gate_exps.weight", DM, FF, s->ffn_type);
+        t[nt - 1].d2 = s->experts;
+        T("blk.0.ffn_up_exps.weight", DM, FF, s->ffn_type);
+        t[nt - 1].d2 = s->experts;
+        T("blk.0.ffn_down_exps.weight", FF, DM, s->ffn_type);
+        t[nt - 1].d2 = s->experts;
+    } else {
+        T("blk.0.ffn_gate.weight", DM, FF, s->ffn_type);
+        T("blk.0.ffn_up.weight", DM, FF, s->ffn_type);
+        T("blk.0.ffn_down.weight", FF, DM, s->ffn_type);
+    }
+    if (!strcmp(s->arch, "qwen4exp")) { /* the streams' final mix */
+        T("output_hc_norm.weight", 2 * DM, 0, F32);
+        T("output_hc_down.weight", 2 * DM, 256, Q8_0);
+        T("output_hc_up.weight", 256, 2 * DM, Q8_0);
+    }
+    if (s->mtp) {
+        T("mtp.eh_proj.weight", 2 * DM, DM, Q8_0);
+        T("mtp.enorm.weight", DM, 0, F32);
+        T("mtp.hnorm.weight", DM, 0, F32);
+        T("mtp.norm.weight", DM, 0, F32);
+    }
+#undef T
+    struct buf b = {0};
+    put(&b, "GGUF", 4);
+    u32(&b, 3);
+    u64(&b, (uint64_t)nt);
+    size_t n_extra = 0;
+    while (s->extra && s->extra[n_extra])
+        n_extra++;
+    u64(&b, (s->experts ? 14 : 11) + n_extra);
+    char k[96];
+    kv_str(&b, "general.architecture", s->arch);
+#define KU(name, v) snprintf(k, sizeof k, "%s." name, s->arch), kv_u32(&b, k, v)
+    KU("block_count", 1);
+    KU("context_length", 4096);
+    KU("embedding_length", DM);
+    KU("feed_forward_length", FF);
+    KU("attention.head_count", heads);
+    KU("attention.head_count_kv", kv);
+    KU("attention.key_length", s->hd ? s->hd : HD);
+    KU("attention.value_length", s->hd ? s->hd : HD);
+    if (s->experts) {
+        KU("expert_count", s->experts);
+        KU("expert_used_count", 2);
+        KU("expert_feed_forward_length", FF);
+    }
+#undef KU
+    for (size_t i = 0; i < n_extra; i++) {
+        const char *e = strchr(s->extra[i], '=');
+        snprintf(k, sizeof k, "%s.%.*s", s->arch, (int)(e - s->extra[i]),
+                 s->extra[i]);
+        if (e[1] == 'u')
+            kv_u32(&b, k, (uint32_t)strtoul(e + 3, NULL, 10));
+        else if (e[1] == 'a') { /* an array of one u32 */
+            str(&b, k), u32(&b, 9), u32(&b, 4), u64(&b, 1);
+            u32(&b, (uint32_t)strtoul(e + 3, NULL, 10));
+        } else
+            kv_f32(&b, k, strtof(e + 3, NULL));
+    }
+    snprintf(k, sizeof k, "%s.attention.layer_norm_rms_epsilon", s->arch);
+    kv_f32(&b, k, 1e-6f);
+    snprintf(k, sizeof k, "%s.rope.freq_base", s->arch);
+    kv_f32(&b, k, 10000.f);
+    uint64_t off = 0;
+    for (int i = 0; i < nt; i++) {
+        str(&b, t[i].name);
+        u32(&b, t[i].d2 ? 3 : t[i].d1 ? 2 : 1);
+        u64(&b, t[i].d0);
+        if (t[i].d1)
+            u64(&b, t[i].d1);
+        if (t[i].d2)
+            u64(&b, t[i].d2);
+        u32(&b, t[i].type);
+        u64(&b, off);
+        off += (bytes_of(&t[i]) + 31) / 32 * 32;
+    }
+    while (b.n % 32)
+        put(&b, "", 1);
+    /* the weights: small numbers (Q8_0 blocks of scale 1/64, quants 1) */
+    for (int i = 0; i < nt; i++) {
+        uint64_t n = bytes_of(&t[i]), padded = (n + 31) / 32 * 32;
+        uint8_t *w = calloc(1, padded);
+        if (!w)
+            return -1;
+        if (t[i].type == Q8_0)
+            for (uint64_t j = 0; j + 34 <= n; j += 34) {
+                w[j] = 0x00, w[j + 1] = 0x24; /* fp16 1/64 */
+                memset(w + j + 2, q8_value, 32);
+            }
+        else if (t[i].type == F32)
+            for (uint64_t j = 0; j + 4 <= n; j += 4) {
+                float one = 1.f;
+                memcpy(w + j, &one, 4);
+            }
+        else
+            for (uint64_t j = 0; j + 2 <= n; j += 2)
+                w[j + 1] = 0x3c; /* bf16 1/128 */
+        put(&b, w, padded);
+        free(w);
+    }
+    FILE *f = fopen(path, "wb");
+    int ok = f && fwrite(b.p, 1, b.n, f) == b.n;
+    if (f)
+        ok &= fclose(f) == 0;
+    free(b.p);
+    return ok ? 0 : -1;
+}
+
+/* the model at path opened: 1, or 0 with the reason in err */
+static int opens(const char *path, char *err, size_t len)
+{
+    static const int cpus[2] = {0, 1};
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, len);
+    if (!m)
+        return 0;
+    janas_llm_model_free(m);
+    return 1;
+}
+
+/* ---- JNS files: a mixture of experts written here as a GGUF, made a JNS
+   by gguf2jns (beside this program), then its tables changed and their
+   checksums made again ---- */
+
+static uint8_t *slurp(const char *path, size_t *n)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *p = len > 0 ? malloc((size_t)len) : NULL;
+    if (p && fread(p, 1, (size_t)len, f) != (size_t)len) {
+        free(p);
+        p = NULL;
+    }
+    fclose(f);
+    *n = (size_t)len;
+    return p;
+}
+
+static int spill(const char *path, const uint8_t *p, size_t n)
+{
+    FILE *f = fopen(path, "wb");
+    int ok = f && fwrite(p, 1, n, f) == n;
+    if (f)
+        ok &= fclose(f) == 0;
+    return ok ? 0 : -1;
+}
+
+/* the checksums of a JNS image made again after its tables changed */
+static void resum(uint8_t *img)
+{
+    struct janas_jns_header *h = (struct janas_jns_header *)img;
+    uint64_t slots = (uint64_t)h->n_layer * h->n_expert;
+    uint64_t sum = JANAS_FNV_INIT;
+    size_t entry = h->version == 2 ? sizeof(struct janas_jns_layer_v2)
+                                   : sizeof(struct janas_jns_layer);
+    sum = janas_fnv1a(img + h->layer_table_offset, h->n_layer * entry, sum);
+    sum = janas_fnv1a(img + h->expert_table_offset, slots * 8, sum);
+    sum = janas_fnv1a(img + h->expert_sums_offset, slots * 8, sum);
+    sum = janas_fnv1a(img + h->tensor_dir_offset,
+                      h->n_tensor * sizeof(struct janas_jns_tensor), sum);
+    h->tables_checksum = sum;
+    h->header_checksum = 0;
+    h->header_checksum = janas_fnv1a(h, sizeof *h, JANAS_FNV_INIT);
+}
+
+/* layer 0's matrices and the bytes of its slot level 1 reads, in either
+   version of the table (gguf2jns writes version 2 without planes) */
+static struct janas_jns_matrix *mats0(uint8_t *img, uint64_t *level1)
+{
+    struct janas_jns_header *h = (struct janas_jns_header *)img;
+    if (h->version == 2) {
+        struct janas_jns_layer_v2 *l =
+            (struct janas_jns_layer_v2 *)(img + h->layer_table_offset);
+        *level1 = l->slot_bytes;
+        return l->m;
+    }
+    struct janas_jns_layer *l =
+        (struct janas_jns_layer *)(img + h->layer_table_offset);
+    *level1 = l->level_bytes[0];
+    return l->m;
+}
+
+static struct janas_jns_tensor *tensor_named(uint8_t *img, const char *name)
+{
+    struct janas_jns_header *h = (struct janas_jns_header *)img;
+    struct janas_jns_tensor *t =
+        (struct janas_jns_tensor *)(img + h->tensor_dir_offset);
+    for (uint64_t i = 0; i < h->n_tensor; i++)
+        if (!strcmp(t[i].name, name))
+            return &t[i];
+    return NULL;
+}
+
+/* an NVFP4R blob of rows x cols at p (its rows zero); its bytes */
+static uint64_t nvfp4r_blob(uint8_t *p, uint32_t rows, uint32_t cols)
+{
+    struct janas_lamq_hdr h = {.magic = LAMQ_MAGIC,
+                               .fmt = LAMQ_NVFP4R,
+                               .rows = rows,
+                               .cols = cols,
+                               .row_bytes = cols / 2 + cols / 16,
+                               .aux_off = 64,
+                               .rows_off = 128};
+    h.total_bytes = 128 + (uint64_t)rows * h.row_bytes;
+    memset(p, 0, h.total_bytes);
+    memcpy(p, &h, sizeof h);
+    float one = 1.f;
+    memcpy(p + 64, &one, 4);
+    memset(p + 68, 1, 16);
+    return h.total_bytes;
+}
+
+static int jns_opens(const char *path, char *err, size_t len)
+{
+    struct janas_jns j;
+    if (janas_jns_open(path, &j, err, len) != 0)
+        return 0;
+    janas_jns_close(&j);
+    return 1;
+}
+
+static void jns_cases(const char *dir)
+{
+    char exe[4096], tool[4200], gg[600], js[600], pj[600], cmd[6000], err[512];
+    ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (el <= 0)
+        return;
+    exe[el] = 0;
+    *strrchr(exe, '/') = 0;
+    snprintf(tool, sizeof tool, "%s/gguf2jns", exe);
+    if (access(tool, X_OK) != 0) {
+        printf("test_model_files: no gguf2jns beside it, JNS cases "
+               "skipped\n");
+        return;
+    }
+    snprintf(gg, sizeof gg, "%s/janas-test-moe-%d.gguf", dir, (int)getpid());
+    snprintf(js, sizeof js, "%s/janas-test-moe-%d.jns", dir, (int)getpid());
+    snprintf(pj, sizeof pj, "%s/janas-test-moe-%d-p.jns", dir, (int)getpid());
+    struct shape moe = {"qwen3moe", 4, 2, Q8_0, Q8_0, 4, 0, 0, NULL};
+    snprintf(cmd, sizeof cmd, "'%s' '%s' '%s' >/dev/null 2>&1", tool, gg, js);
+    if (write_gguf(gg, &moe) != 0 || system(cmd) != 0) {
+        CHECK(0, "a mixture of experts not converted to JNS");
+        remove(gg);
+        return;
+    }
+    remove(gg);
+    size_t n;
+    uint8_t *img = slurp(js, &n), *w = img ? malloc(n) : NULL;
+    if (!w) {
+        CHECK(0, "%s not read", js);
+        return;
+    }
+    err[0] = 0;
+    CHECK(opens(js, err, sizeof err), "the mixture made does not open: %s",
+          err);
+    /* PTQ1_P: its panels hold 8 rows */
+    for (int bad = 0; bad < 2; bad++) {
+        memcpy(w, img, n);
+        uint64_t lv;
+        struct janas_jns_matrix *g = &mats0(w, &lv)[JANAS_JNS_GATE];
+        g->type = 216;
+        g->rows = bad ? 1001 : 1000;
+        g->cols = DM;
+        g->bytes = (uint64_t)g->rows * (DM / 128 * 28);
+        resum(w);
+        spill(pj, w, n);
+        err[0] = 0;
+        int o = jns_opens(pj, err, sizeof err);
+        CHECK(o == !bad, "PTQ1_P of %u rows: %s (%s)", g->rows,
+              o ? "taken" : "refused", err);
+    }
+    /* a LookAtMyQuant blob in a resident tensor of a model that is not
+       LookAtMyQuant's: its rows the directory's, then one more */
+    for (int bad = 0; bad < 2; bad++) {
+        memcpy(w, img, n);
+        struct janas_jns_tensor *t =
+            tensor_named(w, "blk.0.attn_output.weight");
+        if (!t) {
+            CHECK(0, "no attn_output in the JNS");
+            break;
+        }
+        t->type = JANAS_LAMQ;
+        nvfp4r_blob(w + t->offset, (uint32_t)t->dims[1] + (uint32_t)bad,
+                    (uint32_t)t->dims[0]);
+        resum(w);
+        spill(pj, w, n);
+        err[0] = 0;
+        int o = opens(pj, err, sizeof err);
+        CHECK(bad ? !o && strstr(err, "blob") : !strstr(err, "blob"),
+              "a resident blob of %s rows: %s (%s)",
+              bad ? "more" : "the directory's", o ? "taken" : "refused", err);
+    }
+    /* LookAtMyQuant's experts: gate and up one blob, down after it; every
+       expert's header read at open, the third's of one row too many */
+    for (int bad = 0; bad < 2; bad++) {
+        memcpy(w, img, n);
+        struct janas_jns_header *h = (struct janas_jns_header *)w;
+        uint64_t lv;
+        struct janas_jns_matrix *mx = mats0(w, &lv);
+        uint64_t gate_bytes = 128 + (uint64_t)(2 * FF) * (DM / 2 + DM / 16);
+        uint64_t down_at = (gate_bytes + 255) / 256 * 256;
+        uint64_t down_bytes = 128 + (uint64_t)DM * (FF / 2 + FF / 16);
+        if (down_at + down_bytes > lv) {
+            CHECK(0, "LookAtMyQuant's experts do not fit the slot");
+            break;
+        }
+        mx[JANAS_JNS_GATE] = (struct janas_jns_matrix){.type = JANAS_LAMQ,
+                                                       .rows = 2 * FF,
+                                                       .cols = DM,
+                                                       .bytes = gate_bytes};
+        mx[JANAS_JNS_UP] = (struct janas_jns_matrix){0};
+        mx[JANAS_JNS_DOWN] = (struct janas_jns_matrix){.type = JANAS_LAMQ,
+                                                       .rows = DM,
+                                                       .cols = FF,
+                                                       .offset = down_at,
+                                                       .bytes = down_bytes};
+        const uint64_t *eo = (const uint64_t *)(w + h->expert_table_offset);
+        for (uint32_t e = 0; e < h->n_expert; e++) {
+            nvfp4r_blob(w + eo[e], 2 * FF + (bad && e == 2), DM);
+            nvfp4r_blob(w + eo[e] + down_at, DM, FF);
+        }
+        resum(w);
+        spill(pj, w, n);
+        err[0] = 0;
+        int o = opens(pj, err, sizeof err);
+        CHECK(bad ? !o && strstr(err, "expert 2") : !strstr(err, "broken"),
+              "LookAtMyQuant's experts%s: %s (%s)",
+              bad ? ", the third of a row too many" : "",
+              o ? "taken" : "refused", err);
+    }
+    /* an MTP block of the mixture: as made it is taken; its up of half
+       the rows (its bytes consistent) is not of the model's shapes */
+    {
+        char mg[600], mj[600], mp[600];
+        snprintf(mg, sizeof mg, "%s/janas-test-mtp-%d.gguf", dir,
+                 (int)getpid());
+        snprintf(mj, sizeof mj, "%s/janas-test-mtp-%d.jns", dir, (int)getpid());
+        snprintf(mp, sizeof mp, "%s/janas-test-mtp-%d-p.jns", dir,
+                 (int)getpid());
+        struct shape mt = moe;
+        mt.mtp = 1;
+        snprintf(cmd, sizeof cmd, "'%s' --no-mtp '%s' '%s' >/dev/null 2>&1",
+                 tool, mg, mj);
+        size_t mn;
+        uint8_t *mi = NULL;
+        if (write_gguf(mg, &mt) == 0 && system(cmd) == 0 &&
+            (mi = slurp(mj, &mn))) {
+            for (int bad = 0; bad < 2; bad++) {
+                uint64_t lv;
+                struct janas_jns_matrix *mx = mats0(mi, &lv);
+                if (bad) {
+                    mx[JANAS_JNS_UP].rows = FF / 2;
+                    mx[JANAS_JNS_UP].bytes /= 2;
+                    resum(mi);
+                }
+                spill(mp, mi, mn);
+                static const int cpus[2] = {0, 1};
+                struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                              .n_ctx = 64,
+                                              .compute_cpus = cpus,
+                                              .n_compute = 2,
+                                              .io_cpus = cpus,
+                                              .n_io = 1,
+                                              .mtp_path = mp};
+                err[0] = 0;
+                struct janas_llm_model *m =
+                    janas_llm_model_load(js, &o, err, sizeof err);
+                CHECK(bad ? !m && strstr(err, "MTP") : m != NULL,
+                      "an MTP block%s: %s (%s)",
+                      bad ? " whose up has half the rows" : "",
+                      m ? "taken" : "refused", err);
+                if (m)
+                    janas_llm_model_free(m);
+            }
+        } else
+            CHECK(0, "an MTP block not made");
+        free(mi);
+        remove(mg);
+        remove(mj);
+        remove(mp);
+    }
+    free(w);
+    free(img);
+    if (!getenv("KEEP")) {
+        remove(js);
+        remove(pj);
+    }
+}
+
+/* the refusal of a model whose hyperparameters the buffers are not made
+   for, against a control that passes that check: the reason each gives */
+static void hyper_cases(const char *dir)
+{
+    char path[600], err[512], ctl[512];
+    snprintf(path, sizeof path, "%s/janas-test-hyp-%d.gguf", dir,
+             (int)getpid());
+    static const char *const ds4_ok[] = {
+        "hash_layer_count=u:0",
+        "hyper_connection.count=u:4",
+        "hyper_connection.sinkhorn_iterations=u:20",
+        "hyper_connection.epsilon=f:0.000001",
+        "attention.q_lora_rank=u:256",
+        "attention.output_group_count=u:64",
+        "attention.output_lora_rank=u:256",
+        "attention.indexer.head_count=u:4",
+        "attention.indexer.top_k=u:64",
+        "expert_weights_scale=f:1",
+        "attention.compress_rope_freq_base=f:160000",
+        "rope.dimension_count=u:64",
+        NULL};
+    static const char *const ds4_bad[] = {
+        "hash_layer_count=u:0",
+        "hyper_connection.count=u:4",
+        "hyper_connection.sinkhorn_iterations=u:20",
+        "hyper_connection.epsilon=f:0.000001",
+        "attention.q_lora_rank=u:256",
+        "attention.output_group_count=u:128",
+        "attention.output_lora_rank=u:256",
+        "attention.indexer.head_count=u:4",
+        "attention.indexer.top_k=u:64",
+        "expert_weights_scale=f:1",
+        "attention.compress_rope_freq_base=f:160000",
+        "rope.dimension_count=u:64",
+        NULL};
+#define SSM                                                                    \
+    "ssm.conv_kernel=u:4", "ssm.state_size=u:128", "ssm.group_count=u:2",      \
+        "ssm.time_step_rank=u:2", "ssm.inner_size=u:256"
+    static const char *const hc_ok[] = {SSM, "hyper_connection.count=u:2",
+                                        "hyper_connection.low_rank=u:256",
+                                        NULL};
+    static const char *const hc_bad[] = {SSM, "hyper_connection.count=u:2",
+                                         "hyper_connection.low_rank=u:102400",
+                                         NULL};
+#define NG(per)                                                                \
+    SSM, "hyper_connection.count=u:2", "hyper_connection.low_rank=u:256",      \
+        "ple.layers=a:0", "ple.ngram_size=u:3", "ple.heads_per_ngram=u:" per,  \
+        "ple.conv_kernel=u:4", "embedding_length_per_layer_input=u:128", NULL
+    static const char *const ng_ok[] = {NG("1")};
+    static const char *const ng_bad[] = {NG("2147483649")};
+#undef NG
+#undef SSM
+    struct {
+        const char *what;
+        struct shape ok, bad;
+        const char *why; /* in the refusal of bad, not of ok */
+    } c[] = {
+        {"DeepSeek-V4 of 128 output groups",
+         {"deepseek4", 128, 1, Q8_0, Q8_0, 4, 0, 512, ds4_ok},
+         {"deepseek4", 128, 1, Q8_0, Q8_0, 4, 0, 512, ds4_bad},
+         "hyperparameters"},
+        {"qwen4exp of a low rank wider than its streams",
+         {"qwen4exp", 4, 2, Q8_0, Q8_0, 4, 0, 0, hc_ok},
+         {"qwen4exp", 4, 2, Q8_0, Q8_0, 4, 0, 0, hc_bad},
+         "inconsistent counts"},
+        {"qwen4exp of 2^31 + 1 n-gram heads (wrapping to 2 in 32 bits)",
+         {"qwen4exp", 4, 2, Q8_0, Q8_0, 4, 0, 0, ng_ok},
+         {"qwen4exp", 4, 2, Q8_0, Q8_0, 4, 0, 0, ng_bad},
+         "n-gram embeddings: inconsistent sizes"},
+        {"heads of 2048",
+         {"qwen3", 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL},
+         {"qwen3", 4, 2, Q8_0, Q8_0, 0, 0, 2048, NULL},
+         "out of range"},
+    };
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        ctl[0] = err[0] = 0;
+        if (write_gguf(path, &c[i].ok) != 0) {
+            CHECK(0, "%s: not written", c[i].what);
+            continue;
+        }
+        opens(path, ctl, sizeof ctl);
+        if (write_gguf(path, &c[i].bad) != 0) {
+            CHECK(0, "%s: not written", c[i].what);
+            continue;
+        }
+        int o = opens(path, err, sizeof err);
+        CHECK(!o && strstr(err, c[i].why) && !strstr(ctl, c[i].why),
+              "%s: %s (%s; its control: %s)", c[i].what,
+              o ? "taken" : "refused", err, ctl[0] ? ctl : "taken");
+    }
+    remove(path);
+}
+
+/* Gemma 4's per-layer table of fewer rows than tokens, on the models'
+   folder's E2B where it is (skipped elsewhere): a copy of its tables and
+   tensors whose weights are left as a hole of zeros (the check comes
+   before any product), then the table one row short */
+static void ple_case(const char *dir)
+{
+    const char *md = getenv("JANAS_MODELS");
+    char src[4096], dst[600], err[512];
+    snprintf(src, sizeof src, "%s/jns/gemma-4-e2b-it-q4km.jns",
+             md && *md ? md : "models");
+    size_t pn = 0;
+    FILE *f = fopen(src, "rb");
+    if (!f) {
+        printf("test_model_files: %s not found, Gemma 4's case skipped\n", src);
+        return;
+    }
+    struct janas_jns_header h;
+    if (fread(&h, sizeof h, 1, f) != 1) {
+        fclose(f);
+        return;
+    }
+    pn = (size_t)h.resident_offset;
+    uint8_t *img = malloc(pn);
+    fseek(f, 0, SEEK_SET);
+    int ok = img && fread(img, 1, pn, f) == pn;
+    fclose(f);
+    if (!ok) {
+        free(img);
+        return;
+    }
+    snprintf(dst, sizeof dst, "%s/janas-test-ple-%d.jns", dir, (int)getpid());
+    for (int bad = 0; bad < 2; bad++) {
+        if (bad) {
+            struct janas_jns_tensor *t =
+                tensor_named(img, "per_layer_token_embd.weight");
+            if (!t) {
+                CHECK(0, "no per-layer table in %s", src);
+                break;
+            }
+            t->bytes -= t->bytes / t->dims[1];
+            t->dims[1]--;
+            resum(img);
+        }
+        FILE *o = fopen(dst, "wb");
+        ok = o && fwrite(img, 1, pn, o) == pn &&
+             ftruncate(fileno(o), (off_t)h.file_bytes) == 0;
+        if (o)
+            fclose(o);
+        if (!ok)
+            break;
+        err[0] = 0;
+        int op = opens(dst, err, sizeof err);
+        CHECK(bad ? !op && strstr(err, "fewer rows") : op,
+              "Gemma 4's per-layer table%s: %s (%s)",
+              bad ? " one row short" : "", op ? "taken" : "refused", err);
+    }
+    free(img);
+    remove(dst);
+}
+
+/* two files alike but for their weights (the same name, shapes and size,
+   as a fine-tune): their caches (kept conversations, expert profiles)
+   apart - they were one, and a conversation computed by one was restored
+   into the other (review of 15 Dec 2026) */
+static void fingerprint_case(const char *dir)
+{
+    char p1[600], p2[600], c1[1024] = "", c2[1024] = "", err[300];
+    snprintf(p1, sizeof p1, "%s/janas-test-fp1-%d.jns", dir, (int)getpid());
+    snprintf(p2, sizeof p2, "%s/janas-test-fp2-%d.jns", dir, (int)getpid());
+    char exe[4096], tool[4200], gg[700], cmd[6000];
+    ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (el <= 0)
+        return;
+    exe[el] = 0;
+    *strrchr(exe, '/') = 0;
+    snprintf(tool, sizeof tool, "%s/gguf2jns", exe);
+    snprintf(gg, sizeof gg, "%s/janas-test-fp-%d.gguf", dir, (int)getpid());
+    struct shape moe = {"qwen3moe", 4, 2, Q8_0, Q8_0, 4, 0, 0, NULL};
+    const char *out[2] = {p1, p2};
+    char *fp[2] = {c1, c2};
+    static const int cpus[2] = {0, 1};
+    for (int k = 0; k < 2; k++) {
+        q8_value = 1 + k;
+        snprintf(cmd, sizeof cmd, "'%s' '%s' '%s' >/dev/null 2>&1", tool, gg,
+                 out[k]);
+        if (write_gguf(gg, &moe) != 0 || system(cmd) != 0) {
+            CHECK(0, "fingerprint: the files not made");
+            q8_value = 1;
+            return;
+        }
+        struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                      .n_ctx = 64,
+                                      .compute_cpus = cpus,
+                                      .n_compute = 2,
+                                      .io_cpus = cpus,
+                                      .n_io = 1};
+        struct janas_llm_model *m =
+            janas_llm_model_load(out[k], &o, err, sizeof err);
+        if (m) {
+            janas_llm_model_cache_file(m, "keep", fp[k], 1024, 0);
+            janas_llm_model_free(m);
+        }
+    }
+    q8_value = 1;
+    CHECK(c1[0] && c2[0] && strcmp(c1, c2) != 0,
+          "two models alike but for their weights share a cache: %s", c1);
+    remove(gg);
+    remove(p1);
+    remove(p2);
+}
+
+int main(void)
+{
+    const char *home = getenv("HOME");
+    char dir[512], path[600], err[512];
+    snprintf(dir, sizeof dir, "%s/tmp", home ? home : ".");
+    snprintf(path, sizeof path, "%s/janas-test-model-%d.gguf", dir,
+             (int)getpid());
+    struct {
+        const char *what;
+        struct shape s;
+        int open;        /* 1: it opens */
+        const char *why; /* part of the reason when refused */
+    } cases[] = {
+        {"a dense Qwen3 of one layer",
+         {"qwen3", 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL},
+         1,
+         NULL},
+        {"8388609 heads",
+         {"qwen3", 8388609, 2, Q8_0, Q8_0, 0, 0, 0, NULL},
+         0,
+         NULL},
+        {"a feed-forward in BF16",
+         {"qwen3", 4, 2, BF16, Q8_0, 0, 0, 0, NULL},
+         0,
+         "type"},
+        {"a Llama of one layer",
+         {"llama", 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL},
+         1,
+         NULL},
+        {"a Llama of 0 KV heads",
+         {"llama", 4, 0, Q8_0, Q8_0, 0, 0, 0, NULL},
+         0,
+         NULL},
+        {"a Llama's queries and keys in BF16",
+         {"llama", 4, 2, Q8_0, BF16, 0, 0, 0, NULL},
+         0,
+         NULL},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        if (write_gguf(path, &cases[i].s) != 0) {
+            printf("test_model_files: cannot write %s\n", path);
+            return 1;
+        }
+        err[0] = 0;
+        int o = opens(path, err, sizeof err);
+        CHECK(o == cases[i].open, "%s: %s (%s)", cases[i].what,
+              o ? "opened" : "refused", err);
+        if (!o && cases[i].why)
+            CHECK(strstr(err, cases[i].why),
+                  "%s: refused for another reason: %s", cases[i].what, err);
+    }
+    if (!getenv("KEEP"))
+        remove(path);
+    jns_cases(dir);
+    hyper_cases(dir);
+    ple_case(dir);
+    fingerprint_case(dir);
+    printf("test_model_files: %s\n", failures ? "FAILED" : "ok");
+    return failures ? 1 : 0;
+}
+#endif

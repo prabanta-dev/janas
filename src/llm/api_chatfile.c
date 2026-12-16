@@ -18,14 +18,17 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "common/catalog.h"
+#include "common/cnum.h"
 #include "llm/chat.h"
 
 static const char *const ROLES[] = {"system", "user", "assistant", "tool"};
@@ -92,12 +95,14 @@ static void write_jsonl(const janas_llm_chat *c, struct janas_buf *b)
     put_str(b, "model", model_name(c));
     put_str(b, "model_file", c->llm->path);
     const struct janas_llm_chat_params *p = &c->p;
+    void *cn = janas_cnum_begin(); /* 0.7, not 0,7, whatever the locale */
     janas_buf_printf(b,
                      ",\"settings\":{\"temperature\":%g,\"top_k\":%d,"
                      "\"top_p\":%g,\"min_p\":%g,\"thinking\":%d,"
                      "\"max_reply\":%d}}\n",
                      (double)p->temperature, (int)p->top_k, (double)p->top_p,
                      (double)p->min_p, (int)p->thinking, (int)p->max_reply);
+    janas_cnum_end(cn);
     for (size_t i = 0; i < c->n_tr; i++) {
         const struct tmsg *m = &c->tr[i];
         janas_buf_printf(b, "{\"role\":\"%s\"", ROLES[m->role & 3]);
@@ -127,7 +132,18 @@ static int32_t write_file(const char *path, const char *s, size_t n)
     if (!tmp)
         return janas_api_fail(JANAS_LLM_ENOMEM, "out of memory");
     snprintf(tmp, pn + 8, "%s.part", path);
-    FILE *f = fopen(tmp, "wb");
+    /* the user's alone, and never through a link planted in its place
+       (fopen made it 0644 and followed one: review of 15 Dec 2026) */
+    remove(tmp);
+#ifdef O_NOFOLLOW
+    int fd =
+        open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+#else
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+#endif
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    if (!f && fd >= 0)
+        close(fd);
     if (!f) {
         int32_t rc = janas_api_fail(JANAS_LLM_EFAIL, "cannot write %s: %s", tmp,
                                     strerror(errno));
@@ -160,9 +176,15 @@ static int new_path(janas_llm_chat *c)
 {
     time_t t = (time_t)(c->tr_created ? c->tr_created : time(NULL));
     struct tm tm;
-    localtime_r(&t, &tm);
-    char stamp[32];
-    strftime(stamp, sizeof stamp, "%Y-%m-%d-%H%M%S", &tm);
+    char stamp[32] = "";
+    /* a date of a file's "created" out of the calendar: the time now
+       (an unset tm and an unterminated stamp went into the name) */
+    if (!localtime_r(&t, &tm)) {
+        t = time(NULL);
+        localtime_r(&t, &tm);
+    }
+    if (strftime(stamp, sizeof stamp, "%Y-%m-%d-%H%M%S", &tm) == 0)
+        snprintf(stamp, sizeof stamp, "chat");
     size_t n = strlen(c->tr_dir) + 48;
     char *p = malloc(n);
     if (!p)
@@ -250,10 +272,9 @@ static void when(struct janas_buf *b, int64_t at)
 {
     time_t t = (time_t)at;
     struct tm tm;
-    localtime_r(&t, &tm);
-    char s[32];
-    strftime(s, sizeof s, "%Y-%m-%d %H:%M", &tm);
-    janas_buf_puts(b, s);
+    char s[32] = "";
+    if (localtime_r(&t, &tm) && strftime(s, sizeof s, "%Y-%m-%d %H:%M", &tm))
+        janas_buf_puts(b, s);
 }
 
 /* A fence longer than any run of backquotes in s. */
@@ -269,6 +290,32 @@ static void fence(struct janas_buf *b, const char *s)
         janas_buf_put(b, "`", 1);
 }
 
+/* A message's words into an export, each line that reads as the export's
+   own structure (<!-- janas:..., a heading, [role], [call ...]) behind a
+   backslash: a tool's answer holding "<!-- janas:system -->" became a
+   system message when the export was read back (review of 15 Dec 2026) */
+static void body(struct janas_buf *b, const char *t, int md)
+{
+    for (const char *l = t; *l;) {
+        const char *e = strchr(l, '\n');
+        size_t n = e ? (size_t)(e - l) + 1 : strlen(l);
+        int own = 0;
+        if (md)
+            own = !strncmp(l, "<!-- janas:", 11);
+        else if (l[0] == '[') {
+            own = !strncmp(l, "[call ", 6);
+            for (int r = 0; r < 4 && !own; r++) {
+                size_t rl = strlen(ROLES[r]);
+                own = !strncmp(l + 1, ROLES[r], rl) && l[1 + rl] == ']';
+            }
+        }
+        if (own)
+            janas_buf_put(b, "\\", 1);
+        janas_buf_put(b, l, n);
+        l += n;
+    }
+}
+
 static void export_md(const janas_llm_chat *c, struct janas_buf *b)
 {
     janas_buf_printf(b, "# %s\n\n",
@@ -282,12 +329,15 @@ static void export_md(const janas_llm_chat *c, struct janas_buf *b)
         janas_buf_printf(b, "\n<!-- janas:%s -->\n## %s\n\n",
                          ROLES[m->role & 3], HEADS[m->role & 3]);
         if (m->reasoning && *m->reasoning)
-            janas_buf_printf(b,
-                             "<details><summary>Reasoning</summary>\n\n%s\n\n"
-                             "</details>\n\n",
-                             m->reasoning);
-        if (*m->text)
-            janas_buf_printf(b, "%s\n", m->text);
+            janas_buf_printf(b, "<details><summary>Reasoning</summary>\n\n");
+        if (m->reasoning && *m->reasoning) {
+            body(b, m->reasoning, 1);
+            janas_buf_puts(b, "\n\n</details>\n\n");
+        }
+        if (*m->text) {
+            body(b, m->text, 1);
+            janas_buf_puts(b, "\n");
+        }
         for (size_t k = 0; k < m->n_calls; k++) {
             janas_buf_printf(b, "\n<!-- janas:call %s -->\n**Calls** `%s`\n\n",
                              m->calls[k].name, m->calls[k].name);
@@ -308,11 +358,15 @@ static void export_text(const janas_llm_chat *c, struct janas_buf *b)
     for (size_t i = 0; i < c->n_tr; i++) {
         const struct tmsg *m = &c->tr[i];
         janas_buf_printf(b, "\n[%s]\n", ROLES[m->role & 3]);
-        if (*m->text)
-            janas_buf_printf(b, "%s\n", m->text);
-        for (size_t k = 0; k < m->n_calls; k++)
-            janas_buf_printf(b, "[call %s]\n%s\n", m->calls[k].name,
-                             m->calls[k].args);
+        if (*m->text) {
+            body(b, m->text, 0);
+            janas_buf_puts(b, "\n");
+        }
+        for (size_t k = 0; k < m->n_calls; k++) {
+            janas_buf_printf(b, "[call %s]\n", m->calls[k].name);
+            body(b, m->calls[k].args, 0);
+            janas_buf_puts(b, "\n");
+        }
     }
 }
 
@@ -388,8 +442,10 @@ static int read_line(janas_llm_chat *c, const char *s, size_t n, int *header)
         c->tr_title = str_of(janas_json_get(o, "title"));
         c->tr_titled = janas_json_get(o, "titled") &&
                        janas_json_get(o, "titled")->type == JANAS_JSON_TRUE;
-        c->tr_created =
-            (int64_t)janas_json_num(janas_json_get(o, "created"), 0);
+        /* seconds of a date: a number out of range (1e17) was cast into
+           an integer, undefined, and made a date no calendar has */
+        double cr = janas_json_num(janas_json_get(o, "created"), 0);
+        c->tr_created = cr > 0 && cr < 253402300800.0 ? (int64_t)cr : 0;
     } else {
         const struct janas_json *r = janas_json_get(o, "role");
         int role = r && r->type == JANAS_JSON_STRING ? role_of(r->s, r->n) : -1;
@@ -687,7 +743,9 @@ int janas_api_tr_read(janas_llm_chat *c, const char *s, size_t n,
         janas_api_tr_clear(c);
         return -1;
     }
-    if (!c->tr_created)
+    /* a header and no message (an empty chat saved): nothing to read the
+       date of (c->tr was NULL) */
+    if (!c->tr_created && c->n_tr > 0)
         c->tr_created = c->tr[0].at;
     if (!c->tr_title) { /* from its first question */
         c->tr_titled = 0;

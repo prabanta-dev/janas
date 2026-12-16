@@ -162,6 +162,8 @@ struct jscope {
 struct jrun {
     struct jarena ar;
     struct janas_buf *out, *marks; /* where the output goes now */
+    size_t held; /* bytes of the outputs a capture set aside: with out's,
+                    never more than MAX_OUT */
     struct jscope *globals;
     int depth;
     int stop; /* break 1, continue 2 */

@@ -393,6 +393,9 @@ srv_handler srv_route_find(const char *method, const char *path);
 /* Answers: JSON text (taken over, freed here), an OpenAI error, or a
    stream of server-sent events. */
 int srv_reply_json(struct srv_req *r, unsigned status, char *json, size_t n);
+/* Waits for job j to be done; the job cancelled when the client of r (NULL:
+   none, a background job) leaves meanwhile. */
+void srv_job_wait_done(struct srv_req *r, struct srv_job *j);
 /* GET and POST /janas/calibration... (calibration.c); -1: not one */
 int srv_calibration_route(struct srv_req *r);
 int srv_reply_error(struct srv_req *r, unsigned status, const char *type,

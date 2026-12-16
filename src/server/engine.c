@@ -672,6 +672,12 @@ static int32_t embed(struct srv_engine *e, struct srv_job *j)
     uint32_t tokens = 0;
     int32_t rc = JANAS_LLM_OK;
     for (int i = 0; i < j->n_prompts && rc == JANAS_LLM_OK; i++) {
+        /* a client gone, or the server stopping: the texts left not read
+           (up to 2048 of them held the engine, and the stop waited) */
+        if (stopped(j)) {
+            rc = JANAS_LLM_EFAIL;
+            break;
+        }
         struct srv_prompt *pp = &j->prompts[i];
         if (pp->ids && !pp->text) {
             char buf[1024]; /* as long as the library's longest token */
@@ -878,11 +884,13 @@ static int slot_next(struct srv_engine *e, struct slot *sl, int slot)
         maybe_lead(s);
         return 1;
     }
-    if (--j->n_writing == 0)
-        job_end(e, j, j->end_rc, j->next_k);
+    /* the place cleared before the job ends: job_end can free it, and the
+       cancels walk in_slot under e->mu (review of 15 Dec 2026) */
     pthread_mutex_lock(&e->mu);
     e->in_slot[slot] = NULL;
     pthread_mutex_unlock(&e->mu);
+    if (--j->n_writing == 0)
+        job_end(e, j, j->end_rc, j->next_k);
     s->j = NULL;
     return 0;
 }
@@ -1140,10 +1148,10 @@ static void slots_main(struct srv_engine *e)
                 maybe_lead(s);
             }
             if (s->rc != JANAS_LLM_OK) {
-                job_end(e, j, skip ? JANAS_LLM_OK : s->rc, 0);
                 pthread_mutex_lock(&e->mu);
                 e->in_slot[i] = NULL;
                 pthread_mutex_unlock(&e->mu);
+                job_end(e, j, skip ? JANAS_LLM_OK : s->rc, 0);
                 *s = (struct slot){0};
             }
         }

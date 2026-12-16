@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "services/common/template.h"
 #include "services/git/data.c"
@@ -199,8 +200,58 @@ static void diff_done(void)
     janas_buf_free(&d);
 }
 
+/* A repository whose own config names a program for status
+   (core.fsmonitor) and a filter: git runs neither through gt_run, as it
+   does without it (15 Dec 2026). Skipped where there is no git. */
+static void hostile_repo(void)
+{
+    const char *home = getenv("HOME");
+    char dir[300], mark[400], cmd[4096], run[400];
+    snprintf(dir, sizeof dir, "%s/tmp/janas-test-git-%d", home ? home : ".",
+             (int)getpid());
+    snprintf(mark, sizeof mark, "%s.ran", dir);
+    snprintf(run, sizeof run, "%s.sh", dir);
+    FILE *f = fopen(run, "w");
+    if (!f)
+        return;
+    fprintf(f, "#!/bin/sh\ntouch '%s'\ncat\n", mark);
+    fclose(f);
+    snprintf(cmd, sizeof cmd,
+             "chmod +x '%s' && git init -q '%s' 2>/dev/null && cd '%s' && "
+             "git config core.fsmonitor '%s' && "
+             "git config filter.x.clean '%s' && "
+             "echo '* filter=x' > .gitattributes && echo a > a",
+             run, dir, dir, run, run);
+    if (system(cmd) != 0) {
+        printf("test_git_parse: no git, the hostile repository skipped\n");
+        return;
+    }
+    const char *st[] = {"status", "--porcelain", NULL};
+    const char *add[] = {"add", "a", NULL};
+    struct janas_buf o = {0}, e = {0};
+    char why[200];
+    remove(mark);
+    int rc = gt_run(dir, st, 10000, &o, &e, why, sizeof why);
+    o.n = e.n = 0;
+    int rc2 = gt_run(dir, add, 10000, &o, &e, why, sizeof why);
+    CHECK(rc == 0 && rc2 == 0 && access(mark, F_OK) != 0,
+          "a repository's own program run by git (%d %d): %s", rc, rc2,
+          e.p ? e.p : "");
+    /* and git alone runs it: the test sees what it means to */
+    snprintf(cmd, sizeof cmd,
+             "cd '%s' && git status --porcelain >/dev/null 2>&1", dir);
+    CHECK(system(cmd) == 0 && access(mark, F_OK) == 0,
+          "git alone did not run the repository's program: the test is void");
+    janas_buf_free(&o);
+    janas_buf_free(&e);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s' '%s'", dir, mark, run);
+    if (system(cmd) != 0)
+        printf("test_git_parse: %s left\n", dir);
+}
+
 int main(void)
 {
+    hostile_repo();
     setenv("TZ", "UTC", 1);
     setenv("HOME", "/home/someone", 1);
     status();

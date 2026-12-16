@@ -12,7 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "files.h"
 
@@ -34,12 +36,21 @@ int fl_is_text(const char *p, size_t n)
 /* The whole file, NUL-ended, at most FILE_MAX bytes; NULL with why. */
 static char *load(const char *path, size_t *n, char *why, size_t why_len)
 {
-    FILE *f = fopen(path, "rb");
+    /* opened without waiting, then looked at: a FIFO opened for reading
+       waited for a writer, and the service with it (review of 15 Dec
+       2026) */
+#ifdef O_NONBLOCK
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#else
+    int fd = open(path, O_RDONLY);
+#endif
     struct stat st;
-    if (!f || fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+    FILE *f = NULL;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        !(f = fdopen(fd, "rb"))) {
         snprintf(why, why_len, "not a file that can be read");
-        if (f)
-            fclose(f);
+        if (fd >= 0)
+            close(fd);
         return NULL;
     }
     if (st.st_size > FILE_MAX) {
@@ -324,7 +335,8 @@ static void search_file(struct search *q, const char *path)
         return;
     }
     struct stat st;
-    if (stat(path, &st) != 0 || st.st_size > SEARCH_FILE)
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size > SEARCH_FILE)
         return;
     char why[64];
     size_t n = 0;

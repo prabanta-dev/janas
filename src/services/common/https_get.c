@@ -65,6 +65,20 @@ static int get(const char *url, const char *const *headers, size_t n_headers,
         u.policy = policy; /* on every hop: a redirect too is checked */
         if (!hop)
             first = u;
+        /* a redirect elsewhere is another's word: never from https to
+           http (an attacker on the path would then write every answer),
+           and to another host only on the Internet - a public API's 302
+           to 127.0.0.1 or 169.254.169.254 was fetched from this machine
+           and its body handed to the model (review of 15 Dec 2026). The
+           first address is the service's own, and may be local. */
+        static const struct janas_net_policy public_only = {.public_only = 1};
+        if (hop && first.tls && !u.tls) {
+            snprintf(err, err_len, "%s: redirected from https to http",
+                     first.host);
+            return -1;
+        }
+        if (hop && !policy && strcasecmp(first.host, u.host) != 0)
+            u.policy = &public_only;
         /* sent to another origin, a redirect loses the credentials (as curl
            does): a token for one server is not for the next, nor for the
            same one in clear */

@@ -10,6 +10,7 @@
  * python3.
  */
 #include "common/sandbox.h"
+#include "common/pysession.h"
 
 #ifdef _WIN32
 #include <stdio.h>
@@ -120,6 +121,44 @@ static void expect_ok(const char *name, const char *code)
     int rc = run(code, out, sizeof out, 30);
     CHECK(rc == 0 && strstr(out, "ok"), "%s: exit %d, output: %s", name, rc,
           out);
+}
+
+/* a Python session's answers (pysession.c) bounded in the host: the code
+   writes a forged length and floods its error stream (review of 15 Dec
+   2026: both grew in the host for the whole time limit) */
+static void session_bounds(void)
+{
+    char *argv[] = {"/usr/bin/python3", "-I", "-c", (char *)JANAS_PY_DRIVER,
+                    NULL};
+    char *envp[] = {"PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8", NULL};
+    const char *ro[] = {NULL};
+    struct janas_sandbox_cfg c = {.data_dir = data,
+                                  .ro = ro,
+                                  .mem_bytes = (uint64_t)1 << 30,
+                                  .file_bytes = (uint64_t)8 << 20,
+                                  .tmp_bytes = (uint64_t)16 << 20};
+    static const char *const code[2] = {
+        "import os, sys\n"
+        "os.write(sys.modules['__main__']._o.fileno(), "
+        "b'999999999999\\n')\n"
+        "import time\ntime.sleep(5)\n",
+        "import os\nfor i in range(400): os.write(2, b'x' * (1 << 20))\n"};
+    for (int k = 0; k < 2; k++) {
+        struct janas_sandbox sb;
+        char why[512];
+        if (janas_sandbox_spawn(&c, argv, envp, &sb, why, sizeof why) != 0) {
+            CHECK(0, "a session not started: %s", why);
+            return;
+        }
+        struct janas_buf raw = {0};
+        char *a = janas_py_exchange(&sb, code[k], 8, &raw, why, sizeof why);
+        CHECK(raw.n <= (128u << 10),
+              "the session's error stream kept %zu bytes in the host", raw.n);
+        CHECK(k != 0 || !a, "a forged length taken: %s", a ? a : why);
+        free(a);
+        janas_buf_free(&raw);
+        janas_sandbox_kill(&sb);
+    }
 }
 
 int main(int argc, char **argv)
@@ -233,6 +272,22 @@ int main(int argc, char **argv)
                      "    raise SystemExit('filled /tmp')\n"
                      "except OSError: pass\n"
                      "print('ok')");
+    /* the death signal kept, /dev bounded (review of 15 Dec 2026: the
+       code cleared the one and outlived every kill, and filled the other
+       to half the host's memory) */
+    expect_ok("death signal", "import ctypes\n"
+                              "libc = ctypes.CDLL(None, use_errno=True)\n"
+                              "r = libc.prctl(1, 0, 0, 0, 0)\n"
+                              "assert r != 0, 'PR_SET_PDEATHSIG cleared'\n"
+                              "print('ok')");
+    expect_ok("dev", "try:\n"
+                     "    for k in range(8):\n"
+                     "        f = open('/dev/fill%d' % k, 'wb')\n"
+                     "        f.write(b'x' * (8 << 20)); f.flush()\n"
+                     "    raise SystemExit('filled /dev with 64 MiB')\n"
+                     "except OSError: pass\n"
+                     "print('ok')");
+    session_bounds();
     /* a loop without end is killed, and the cage is gone */
     char out[256];
     CHECK(run("while True: pass", out, sizeof out, 2) == -2,

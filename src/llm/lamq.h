@@ -147,6 +147,11 @@ struct janas_lamq_ple {
 /* The header of the blob at p (bytes long), checked: every part inside
    the blob, the formats and sizes consistent; NULL if not. */
 const struct janas_lamq_hdr *janas_lamq_check(const void *p, uint64_t bytes);
+/* The same of the header alone (its 64 bytes at p, the blob bytes long):
+   every part inside the blob, without reading them - an expert's, read
+   from the file before its first use */
+const struct janas_lamq_hdr *janas_lamq_check_head(const void *p,
+                                                   uint64_t bytes);
 /* The bytes of one row of fmt, n columns. 0 for a format not known. */
 uint32_t janas_lamq_row_bytes(int fmt, uint32_t n);
 

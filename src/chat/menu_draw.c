@@ -44,6 +44,14 @@ void menu_line(struct menu_screen *m, const char *style, const char *text)
     printf("\033[%d;1H%s", m->row + 1, style);
     int c = 0;
     for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        /* titles and names of others: no byte that drives the terminal
+           (C0, DEL, C1 written in UTF-8) */
+        if (*p < 0x20 || *p == 0x7f)
+            continue;
+        if (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) {
+            p++;
+            continue;
+        }
         if ((*p & 0xC0) != 0x80 && ++c > m->cols)
             break;
         putchar(*p);

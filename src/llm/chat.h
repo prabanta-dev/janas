@@ -195,8 +195,9 @@ struct janas_llm_chat {
        piece of text comes out as reasoning or answer (close_reasoning) */
     int32_t forced[80];
     uint32_t n_forced, i_forced;
-    char pend[1024]; /* reply bytes not yet returned */
-    size_t npend;
+    char *pend; /* reply bytes not yet returned (grown as given: a call that
+                   does not read, kept as text, can be long) */
+    size_t npend, cap_pend;
     /* where each turn starts in the sequence, so that sliding the context
        forgets whole exchanges, and how long the system message is */
     uint32_t *turn;
@@ -222,6 +223,12 @@ struct janas_llm_chat {
        keywords given to whichever it uses (a JSON object, or NULL) */
     struct janas_tmpl town;
     char *kwargs;
+    /* the time the template's strftime_now reads: the clock once at a
+       conversation's start (janas_llm_chat_begin), not at each of the
+       turn's renders, which are compared by their starts; held while a
+       turn loads the transcript (its begins are one moment) */
+    int64_t tmpl_now;
+    int tmpl_now_held;
     char *text;
     size_t n_text, cap_text;
     int text_special; /* the model's special tokens in it are tokens */
@@ -266,6 +273,10 @@ struct janas_llm_chat {
         int32_t *ids; /* the whole turn, from its first special token */
         uint32_t n;
         int closed; /* it ended with a stop token */
+        /* SHA-256 of the conversation it answered (janas_api_msgs_digest):
+           keyed by its text alone, another client sending the same "OK"
+           after a conversation of its own got this one's reasoning */
+        uint8_t ctx[32];
     } memo[8];
     int memo_next;
     uint32_t reply_at; /* where the turn of the reply begins; UINT32_MAX:
@@ -426,6 +437,10 @@ void janas_api_memo_key(struct janas_buf *b, const char *text, size_t n,
                         const struct janas_tool_call *calls, size_t n_calls);
 /* The reply that just ended, remembered with its reasoning. */
 void janas_api_memo_store(janas_llm_chat *c);
+/* SHA-256 of the conversation's first upto messages: roles, texts, calls,
+   reasoning and the pictures' sizes. */
+void janas_api_msgs_digest(const janas_llm_chat *c, size_t upto,
+                           uint8_t out[32]);
 /* Bytes of the answer being read (not the reasoning). */
 int janas_api_rtext_add(janas_llm_chat *c, const char *s, size_t n);
 /* Building a message (api_chat.c): plain text accumulates, a special token

@@ -2068,9 +2068,13 @@ int janas_m_npu_layers(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
             }
             rc = janas_npu_mm_begin_v(n->lg[l], h);
         }
-    for (int h = 0; h < H; h++) /* the last layer's, and any in flight */
+    /* the last layer's, and any in flight: the last one's result checked
+       (a failure there made the previous block's rows the residual) */
+    for (int h = 0; h < H; h++)
         for (uint32_t l = 0; l < n->nl; l++)
-            janas_npu_mm_finish_v(n->lg[l], h);
+            if (janas_npu_mm_finish_v(n->lg[l], h) != 0 && l + 1 == n->nl &&
+                !rc)
+                rc = -1;
     m->q = sq, m->kk = sk, m->vv = sv, m->att = sa, m->big = sb;
     npu_loud(m, spin);
     if (rc) { /* the keys and values of some layers are written: no way

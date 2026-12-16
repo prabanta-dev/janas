@@ -204,7 +204,7 @@ int32_t janas_llm_chat_vocab(janas_llm_chat *c, int32_t n, const int32_t *ids)
         return janas_api_fail(JANAS_LLM_EINVAL, "invalid argument");
     const janas_llm *llm = c->llm;
     if (n == 0) {
-        janas_llm_model_set_vocab(llm->m, NULL, 0);
+        janas_llm_session_vocab(c->s, NULL, 0);
         return JANAS_LLM_OK;
     }
     /* the format's ends of a reply too, or none could end */
@@ -214,8 +214,7 @@ int32_t janas_llm_chat_vocab(janas_llm_chat *c, int32_t n, const int32_t *ids)
     memcpy(all, ids, (size_t)n * sizeof(int32_t));
     for (int i = 0; i < llm->n_stop; i++)
         all[n + i] = llm->stop[i];
-    int rc =
-        janas_llm_model_set_vocab(llm->m, all, (uint32_t)(n + llm->n_stop));
+    int rc = janas_llm_session_vocab(c->s, all, (uint32_t)(n + llm->n_stop));
     free(all);
     if (rc != 0)
         return janas_api_fail(JANAS_LLM_EMODEL,
@@ -345,6 +344,7 @@ int janas_api_reply_setup(janas_llm_chat *c)
         .ban_calls = tools && choice == JANAS_LLM_TOOLS_NONE,
         .thinking = c->in_think,
         .think_close = llm->think_close,
+        .think_open = llm->thinker && c->p.thinking != 0 ? llm->think_open : -1,
         .stop = llm->stop,
         .n_stop = llm->n_stop,
     };

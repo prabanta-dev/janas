@@ -311,10 +311,36 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
     if (!drop || n_kv > m->n_ctx || keep + drop > n_kv || m->hd_max > 512 ||
         m->cur->n_media || m->a->ds4 || m->a->ink)
         return -1;
+    /* a card with memory of its own holds the newest rows: back here
+       first, and moved here; the card gets them again before its next
+       pass (the card's copy stayed unshifted, and attended the dropped
+       text at the kept positions: review of 15 Dec 2026) */
+    if (janas_m_gtok_host(m, 1) != 0)
+        return -1;
     /* qwen4exp: its n-gram history first (the one part that can refuse) */
     if (m->hc_n && janas_m_hc_shift(m, keep, drop, n_kv) != 0)
         return -1;
     uint32_t move = n_kv - keep - drop, slots = m->n_attn + (m->mtp ? 1u : 0u);
+    /* a ring: the window after the shift must be rows it still has - the
+       positions moved (from lo on), or kept ones not yet written over. A
+       long kept start and a long drop left the dropped text in rows the
+       next token read as kept positions (review of 15 Dec 2026): refused,
+       the caller reads the prompt again */
+    uint32_t new_lo = 0;
+    for (uint32_t sl = 0; sl < slots; sl++) {
+        if (!m->kv_ring[sl])
+            continue;
+        uint32_t cap = m->kv_cap[sl], lo = keep + drop;
+        if (n_kv > cap && n_kv - cap > lo)
+            lo = n_kv - cap;
+        uint32_t nn = n_kv - drop, need = nn > m->window ? nn - m->window : 0,
+                 first = lo - drop;
+        if (need < first && (first > keep || need + cap < n_kv))
+            return -1;
+        uint32_t v = need < first ? need : first;
+        if (v > new_lo)
+            new_lo = v;
+    }
     float cs[256], sn[256];
     uint8_t *ring_tmp = NULL;
     for (uint32_t sl = 0; sl < slots; sl++) {
@@ -388,6 +414,10 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
         janas_m_qsa_shift(m, keep, drop, n_kv);
     if (m->cur->ring_hi > keep + drop)
         m->cur->ring_hi -= drop;
+    uint32_t was = m->cur->ring_lo;
+    m->cur->ring_lo = was > keep + drop ? was - drop : was > keep ? keep : was;
+    if (m->cur->ring_lo < new_lo)
+        m->cur->ring_lo = new_lo;
     /* the recurrent state holds what it has seen, dropped tokens included -
        that is what carries the older text - but the position it stands at
        moves with everything else */
@@ -585,6 +615,8 @@ static void ring_written(struct janas_llm_model *m, uint32_t pos0, uint32_t n)
         n = m->parts[i].n;
         if (pos0 == 0 || pos0 + n > s->ring_hi)
             s->ring_hi = pos0 + n;
+        if (pos0 == 0)
+            s->ring_lo = 0;
     }
 }
 
@@ -825,7 +857,7 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
         return -1;
     /* from the start: nothing of the GPU's copy of the state matters, the
        host's (the recurrent states zeroed below) is the one */
-    if (m->gtok_dev && pos0 == 0)
+    if (m->gtok_dev && pos0 == 0 && m->cur == &m->seq0)
         m->gtok_where = JANAS_GT_HOST;
     if (m->a->rec) {
         /* every piece's state checked before any is touched */
@@ -849,8 +881,9 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
     if (gpu == -2)
         return -1; /* the GPU failed after replaying on the base in place:
                       no state to go on from (base_pos stays invalid) */
-    if (gpu != 0)  /* the CPU's pass: the state the GPU made newer back */
-        janas_m_gtok_host(m, 1);
+    /* the CPU's pass: the state the GPU made newer back */
+    if (gpu != 0 && janas_m_gtok_host(m, 1) != 0)
+        return -1;
     if (gpu == 0) {
         /* Gemma 4's soft cap, as below */
         if (m->softcap > 0.0f) {
@@ -1168,7 +1201,7 @@ int janas_llm_model_forward_group(
     m->part_row0[1] = n;
     for (uint32_t j = 0; j < n; j++)
         embed(m, tokens[j], X + (size_t)j * dm);
-    if (m->gtok_dev && pos0 == 0)
+    if (m->gtok_dev && pos0 == 0 && m->cur == &m->seq0)
         m->gtok_where = JANAS_GT_HOST;
     /* where the group is not taken after all, the state as it was: the
        blocks' passes begin it again */
@@ -1178,8 +1211,12 @@ int janas_llm_model_forward_group(
         rec_begin(m, m->cur, pos0);
     float *sx = m->x, *sr = m->hc_res;
     uint32_t nb = (n + B - 1) / B;
-    if (npu)
-        janas_m_gtok_host(m, 1); /* a state the GPU made newer, back */
+    if (npu && janas_m_gtok_host(m, 1) != 0) { /* the GPU's newer state */
+        m->n_parts = 0;
+        free(X);
+        free(R);
+        return -1;
+    }
     /* the NPU's or the GPU's whole pass where it takes the prompt: there,
        layer by layer too */
     int rc = npu ? npu_group(m, tokens, X, R, n, pos0)
@@ -1198,7 +1235,12 @@ int janas_llm_model_forward_group(
         return rc < 0 ? -1 : rc == 2 ? 1 : 0;
     }
     rc = 0;
-    janas_m_gtok_host(m, 1); /* a state the GPU made newer, back */
+    if (janas_m_gtok_host(m, 1) != 0) { /* a state the GPU made newer */
+        m->n_parts = 0;
+        free(X);
+        free(R);
+        return -1;
+    }
     if (hd)
         for (uint32_t b = 0; b < nb; b++) {
             m->x = X + (size_t)b * B * dm;
@@ -1335,7 +1377,9 @@ int janas_llm_model_rewind_ok(const struct janas_llm_model *m, uint32_t n)
     /* a ring keeps the window before n only while nothing past n + (its
        capacity - the window) has been written over it */
     for (uint32_t sl = 0; sl < m->n_attn; sl++)
-        if (m->kv_ring[sl] && m->cur->ring_hi > n + m->kv_cap[sl] - m->window)
+        if (m->kv_ring[sl] &&
+            (m->cur->ring_hi > n + m->kv_cap[sl] - m->window ||
+             (n > m->window ? n - m->window : 0) < m->cur->ring_lo))
             return 0;
     if (m->a->ink)
         return janas_m_ink_rewind_ok(m, n);
@@ -1391,6 +1435,17 @@ double janas_m_exp_sum(const float *l, uint32_t n, float mx)
     for (; i < n; i++)
         sum += janas_exp_det(l[i] - mx);
     return sum;
+}
+
+const void *janas_llm_model_vocab_owner(const struct janas_llm_model *m)
+{
+    return m->vs_owner;
+}
+
+void janas_llm_model_set_vocab_owner(struct janas_llm_model *m,
+                                     const void *owner)
+{
+    m->vs_owner = owner;
 }
 
 int janas_llm_model_set_vocab(struct janas_llm_model *m, const int32_t *ids,

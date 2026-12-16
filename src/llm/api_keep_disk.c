@@ -336,10 +336,12 @@ int32_t janas_llm_chat_keep_disk(janas_llm_chat *c, uint64_t bytes)
                                          : NULL;
         if (f)
             fclose(f);
-        if (!sv) {
-            unlink(p); /* not a copy of this model's: of no use */
+        /* another configuration's (a smaller context, another KV mode):
+           left where it is, for the run that has it again - unlinked, one
+           run with a smaller context erased gigabytes that the next wrote
+           again (review of 15 Dec 2026) */
+        if (!sv)
             continue;
-        }
         index_add(c, e->d_name, sv, (uint64_t)st.st_size, mtime_ns(&st),
                   is_prefix_name(e->d_name));
         janas_llm_saved_free(sv);

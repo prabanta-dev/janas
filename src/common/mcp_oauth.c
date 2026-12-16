@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -206,6 +207,31 @@ static int is_https_or_local(const char *url)
            !strcmp(u.host, "localhost") || !strcmp(u.host, "::1");
 }
 
+/* The MCP server being signed in to, for fetch: the addresses its answers
+   name (its metadata, the authorization server, the endpoints) are its
+   word, and a remote server's pointed this client at 127.0.0.1 or the
+   local network (review of 15 Dec 2026). Elsewhere than its own host they
+   must be on the Internet, unless the server itself is this computer's. */
+static _Thread_local char server_url[2048];
+
+static void server_set(const char *url)
+{
+    snprintf(server_url, sizeof server_url, "%s", url ? url : "");
+}
+
+int janas_oauth_public_only(const char *server, const char *url)
+{
+    struct janas_url s, u;
+    char err[160];
+    if (janas_url_parse(url, &u, err, sizeof err) != 0)
+        return 1;
+    if (!server || janas_url_parse(server, &s, err, sizeof err) != 0)
+        return 1;
+    int local = !strcmp(s.host, "127.0.0.1") || !strcmp(s.host, "localhost") ||
+                !strcmp(s.host, "::1");
+    return !local && strcasecmp(u.host, s.host) != 0;
+}
+
 /* method on url, a body of content type ctype or none: the status, the
    answer (MAX_ANSWER at most) and its WWW-Authenticate */
 static int fetch(const char *method, const char *url, const char *ctype,
@@ -215,6 +241,9 @@ static int fetch(const char *method, const char *url, const char *ctype,
     struct janas_url u;
     if (janas_url_parse(url, &u, err, err_len) != 0)
         return -1;
+    static const struct janas_net_policy public_only = {.public_only = 1};
+    if (janas_oauth_public_only(server_url, url))
+        u.policy = &public_only;
     char ct[128];
     const char *h[2] = {"Accept: application/json", ct};
     size_t nh = 1;
@@ -345,6 +374,7 @@ struct found {
 static int discover(const char *url, struct found *f, char *err, size_t err_len)
 {
     memset(f, 0, sizeof *f);
+    server_set(url);
     char www[1024] = "", prm[3200], origin[1024], path[2048];
     struct janas_buf b = {0};
     int st = 0;
@@ -542,6 +572,7 @@ int janas_oauth_begin(const char *name, const char *url,
 static int token(struct kept *k, const char *grant, const char *code, char *err,
                  size_t err_len)
 {
+    server_set(k->url);
     struct janas_buf body = {0}, ans = {0};
     form(&body, "grant_type", grant);
     if (code) {

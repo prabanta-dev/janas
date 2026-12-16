@@ -129,6 +129,14 @@ struct mframes {
 
 static int add_frame(struct mframes *f, size_t off, size_t len)
 {
+    /* a frame of no bytes carries no sound: kept, each cost 16 bytes of
+       table (a block of 7 bytes laced 256 of them: 1 MiB of file, 613 MB)
+       and a decoder made a whole frame of silence of it */
+    if (!len)
+        return 0;
+    /* the table's bound where it grows, not after the cluster */
+    if (f->count >= JANAS_AUDIO_MAX_SAMPLES / 64)
+        return -1;
     if (f->count == f->cap) {
         size_t c = f->cap ? f->cap * 2 : 1024;
         size_t *o = realloc(f->off, sizeof(size_t) * c);

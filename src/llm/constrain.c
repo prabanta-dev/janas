@@ -21,6 +21,7 @@ struct janas_constraint {
     uint8_t *special; /* a bit per token */
     int32_t *stop;
     enum part part;
+    int fresh; /* nothing of the reply taken yet */
     struct janas_gmatch *answer, *call;
     int broken; /* a grammar gave out (memory): let everything through */
 };
@@ -60,6 +61,7 @@ janas_constraint_new(const struct janas_constraint_spec *spec,
     }
     c->part =
         spec->thinking && spec->think_close >= 0 ? PART_THINK : PART_ANSWER;
+    c->fresh = 1;
     return c;
 }
 
@@ -140,6 +142,9 @@ static int allows(void *ctx, int32_t t)
         return 1;
     switch (c->part) {
     case PART_ANSWER:
+        if (c->fresh && t == c->spec.think_open && c->spec.think_open >= 0 &&
+            c->spec.think_close >= 0)
+            return 1; /* the reasoning the model opens itself */
         if (c->answer)
             return fits(c, c->answer, t);
         return !(c->spec.ban_calls && t == c->spec.call_open);
@@ -155,6 +160,13 @@ static void accept(void *ctx, int32_t t)
     struct janas_constraint *c = ctx;
     if (c->broken)
         return;
+    int fresh = c->fresh;
+    c->fresh = 0;
+    if (fresh && c->part == PART_ANSWER && t == c->spec.think_open &&
+        c->spec.think_open >= 0 && c->spec.think_close >= 0) {
+        c->part = PART_THINK;
+        return;
+    }
     switch (c->part) {
     case PART_THINK:
         if (t == c->spec.think_close)
@@ -179,6 +191,12 @@ static void accept(void *ctx, int32_t t)
     case PART_DONE:
         break;
     }
+}
+
+void janas_constraint_accept(struct janas_constraint *c, int32_t t)
+{
+    if (c)
+        accept(c, t);
 }
 
 void janas_constraint_filter(struct janas_constraint *c,

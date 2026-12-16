@@ -4,6 +4,7 @@
  * words.c - the words a user gives a program, read strictly (see words.h).
  */
 #include "common/words.h"
+#include "common/cnum.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -115,7 +116,7 @@ int janas_word_real(const char *v, double lo, double hi, double *out, char *why,
                     size_t why_len)
 {
     char *end;
-    double x = v && *v && !isspace((unsigned char)*v) ? strtod(v, &end) : 0;
+    double x = v && *v && !isspace((unsigned char)*v) ? janas_strtod(v, &end) : 0;
     if (!v || !*v || isspace((unsigned char)*v) || *end || !isfinite(x)) {
         if (v)
             snprintf(why, why_len, "%s is not a number", v);

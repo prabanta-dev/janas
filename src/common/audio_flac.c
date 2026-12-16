@@ -302,8 +302,8 @@ static size_t frame(struct stream *st, const uint8_t *d, size_t n, size_t at)
     return len + 2;
 }
 
-int janas_audio_flac(const uint8_t *d, size_t n, struct audio_out *o,
-                     char *why, size_t wn)
+int janas_audio_flac(const uint8_t *d, size_t n, struct audio_out *o, char *why,
+                     size_t wn)
 {
     if (n < 4 || memcmp(d, "fLaC", 4))
         return 1;
@@ -348,12 +348,17 @@ int janas_audio_flac(const uint8_t *d, size_t n, struct audio_out *o,
             return -1;
         }
     o->rate = st.rate;
-    while (at + 2 <= n && !st.stopped) {
+    /* candidates that decode to nothing (each decoded whole before its
+       CRC-16 is read: a million multiply-adds for 31 bytes, review of 15
+       Dec 2026): 256 in a row, and the rest is no FLAC this reads */
+    uint32_t bad = 0;
+    while (at + 2 <= n && !st.stopped && bad < 256) {
         if (d[at] != 0xFF || (d[at + 1] & 0xFE) != 0xF8) {
             at++;
             continue;
         }
         size_t len = frame(&st, d, n, at);
+        bad = len ? 0 : bad + 1;
         at += len ? len : 1;
     }
     for (uint32_t c = 0; c < st.ch; c++)

@@ -53,12 +53,11 @@ static struct resp *resp_new(struct srv_req *r)
     return x;
 }
 
-static void wait_done(struct srv_job *j)
+/* r: the client whose leaving stops the job, NULL for one in the
+   background */
+static void wait_done(struct srv_req *r, struct srv_job *j)
 {
-    pthread_mutex_lock(&j->mu);
-    while (!j->done)
-        pthread_cond_wait(&j->cv, &j->mu);
-    pthread_mutex_unlock(&j->mu);
+    srv_job_wait_done(r, j);
 }
 
 /* ---- the responses in the background, and their cancelling ---- */
@@ -90,9 +89,9 @@ static void *bg_main(void *arg)
                           x->context);
         free(json);
     }
-    wait_done(x->j);
+    wait_done(NULL, x->j);
     while (resp_mcp_round(x) == 1) /* MCP calls run, and the model again */
-        wait_done(x->j);
+        wait_done(NULL, x->j);
     resp_keep(x);
     pthread_mutex_lock(&bg_mu);
     for (struct bg **p = &bg_list; *p; p = &(*p)->next)
@@ -273,9 +272,9 @@ int srv_responses_create(struct srv_req *r)
     }
     if (x->stream) /* the stream holds x from here on */
         return srv_reply_stream(r, resp_stream_next, resp_stream_done, x);
-    wait_done(x->j);
+    wait_done(r, x->j);
     while (resp_mcp_round(x) == 1) /* MCP calls run, and the model again */
-        wait_done(x->j);
+        wait_done(r, x->j);
     if (x->j->err != JANAS_LLM_OK) {
         ret = engine_error(r, x->j);
         resp_free(x);
@@ -340,7 +339,7 @@ int srv_responses_cancel(struct srv_req *r)
                                "Only a response in the background that is "
                                "not over can be cancelled.");
     }
-    wait_done(j);
+    wait_done(r, j);
     srv_job_release(j);
     /* the background thread keeps it cancelled; wait for that */
     for (int i = 0; i < 200; i++) {
@@ -430,7 +429,7 @@ int srv_responses_input_tokens(struct srv_req *r)
         resp_free(x);
         return queue_full(r);
     }
-    wait_done(x->j);
+    wait_done(r, x->j);
     if (x->j->err != JANAS_LLM_OK) {
         ret = engine_error(r, x->j);
         resp_free(x);
@@ -483,7 +482,7 @@ int srv_responses_compact(struct srv_req *r)
         resp_free(x);
         return queue_full(r);
     }
-    wait_done(j);
+    wait_done(r, j);
     if (j->err != JANAS_LLM_OK) {
         ret = engine_error(r, j);
         resp_free(x);

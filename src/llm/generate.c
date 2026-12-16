@@ -269,6 +269,10 @@ static int mtp_step(struct janas_llm_model *m, const int32_t *hist,
 
 struct janas_llm_session {
     struct janas_llm_model *m;
+    /* the tokens this session's replies may have (janas_llm_session_vocab),
+       n_vocab_set of them; 0: the whole vocabulary */
+    int32_t *vocab_set;
+    uint32_t n_vocab_set;
     struct janas_gen_options o;
     uint32_t nv, cap; /* vocabulary, context */
     /* hist[0 .. n): the sequence; hist[0 .. n_kv) are in the model's state
@@ -277,6 +281,12 @@ struct janas_llm_session {
        call_start, the first position of the model's last forward call */
     int32_t *hist;
     uint32_t n, n_kv, ret, call_start;
+    /* hist's length when the sampler's sequence last started again (its
+       seed set): the tokens before it were drawn from the sequence that
+       ended there, and taking them back must not move the new one (a
+       reply after a cut one with drafts drew from seed - 3 steps; review
+       of 15 Dec 2026) */
+    uint32_t seeded_at;
     float *logits, *hrow;
     struct janas_sampler *smp;
     struct janas_token_lp *lp; /* LP_RING of them, when logprobs are on */
@@ -368,10 +378,41 @@ int janas_llm_session_want_checkpoint(struct janas_llm_session *s, uint32_t pos)
     return 0;
 }
 
-/* the session's sequence made the model's current one, before any call */
+/* the session's sequence made the model's current one, before any call,
+   and its vocabulary the model's: one chat's restriction held the model's
+   other chats to its words too (review of 15 Dec 2026) */
 static void on_seq(const struct janas_llm_session *s)
 {
     janas_llm_model_set_seq(s->m, s->seq);
+    if (janas_llm_model_vocab_owner(s->m) != s) {
+        if (s->n_vocab_set || janas_llm_model_vocab_owner(s->m))
+            janas_llm_model_set_vocab(s->m, s->vocab_set, s->n_vocab_set);
+        janas_llm_model_set_vocab_owner(s->m, s);
+    }
+}
+
+int janas_llm_session_vocab(struct janas_llm_session *s, const int32_t *ids,
+                            uint32_t n)
+{
+    int32_t *v = NULL;
+    if (n) {
+        v = malloc((size_t)n * sizeof(int32_t));
+        if (!v)
+            return -1;
+        memcpy(v, ids, (size_t)n * sizeof(int32_t));
+    }
+    if (janas_llm_model_set_vocab(s->m, v, n) != 0) {
+        free(v);
+        /* the model's rows of before are no one's now */
+        janas_llm_model_set_vocab_owner(s->m, NULL);
+        janas_llm_model_set_vocab(s->m, NULL, 0);
+        return -1;
+    }
+    janas_llm_model_set_vocab_owner(s->m, s);
+    free(s->vocab_set);
+    s->vocab_set = v;
+    s->n_vocab_set = n;
+    return 0;
 }
 
 static int valid_options(const struct janas_llm_model *m,
@@ -480,6 +521,13 @@ static int sampler_setup(struct janas_llm_session *s)
     return 0;
 }
 
+uint64_t janas_llm_session_rng(struct janas_llm_session *s, const uint64_t *set)
+{
+    if (set)
+        janas_sampler_set_rng(s->smp, *set);
+    return janas_sampler_rng(s->smp);
+}
+
 float janas_llm_session_temperature(struct janas_llm_session *s, float t)
 {
     float was = s->o.temperature;
@@ -488,6 +536,14 @@ float janas_llm_session_temperature(struct janas_llm_session *s, float t)
         janas_sampler_temperature(s->smp, t);
     }
     return was;
+}
+
+/* the tokens drawn and not returned, from the sampler's current sequence
+   alone */
+static uint32_t unread_drawn(const struct janas_llm_session *s)
+{
+    uint32_t from = s->ret > s->seeded_at ? s->ret : s->seeded_at;
+    return s->n > from ? s->n - from : 0;
 }
 
 int janas_llm_session_set_options(struct janas_llm_session *s,
@@ -499,6 +555,7 @@ int janas_llm_session_set_options(struct janas_llm_session *s,
     s->o = *o;
     if (sampler_setup(s) != 0)
         return -1;
+    s->seeded_at = s->n;
     /*
      * The MTP block's KV cache has no rows for what ran without it, so a
      * block turned on mid-sequence waits for a reset. Turning the drafts
@@ -563,6 +620,11 @@ void janas_llm_session_destroy(struct janas_llm_session *s)
         return;
     planner_save(s);
     ck_drop(s);
+    if (janas_llm_model_vocab_owner(s->m) == s) {
+        janas_llm_model_set_vocab(s->m, NULL, 0);
+        janas_llm_model_set_vocab_owner(s->m, NULL);
+    }
+    free(s->vocab_set);
     free(s->hist);
     free(s->logits);
     free(s->hrow);
@@ -580,6 +642,7 @@ void janas_llm_session_reset(struct janas_llm_session *s)
     s->dpos_set = 0;
     s->held = 0;
     s->n = s->n_kv = s->ret = s->call_start = 0;
+    s->seeded_at = 0;
     s->n_mdraft = 0;
     s->mtp = janas_llm_model_has_mtp(s->m);
     memset(s->lp_pos, 0, sizeof(s->lp_pos));
@@ -636,6 +699,7 @@ int janas_llm_session_restore(struct janas_llm_session *s,
     ck_drop(s); /* the cache is another sequence's now */
     memcpy(s->hist, sv->hist, sv->n * sizeof(int32_t));
     s->n = s->ret = sv->n;
+    s->seeded_at = 0; /* a conversation put back: its draws were its own */
     s->n_kv = s->call_start = sv->n_kv;
     s->n_mdraft = 0;
     memset(s->lp_pos, 0, sizeof(s->lp_pos));
@@ -767,7 +831,9 @@ int janas_llm_session_truncate(struct janas_llm_session *s, uint32_t n)
             kv = 0;
     }
     ck_drop_from(s, kv); /* what they stand on is no longer there */
-    janas_sampler_rewind(s->smp, s->n - s->ret); /* drawn, never returned */
+    janas_sampler_rewind(s->smp, unread_drawn(s)); /* drawn, never returned */
+    if (s->seeded_at > n)
+        s->seeded_at = n;
     s->n = s->ret = n;
     janas_llm_model_media_drop(s->m, n); /* pictures past the cut */
     if (s->n_kv > kv)
@@ -812,8 +878,10 @@ int janas_llm_session_append(struct janas_llm_session *s, const int32_t *tokens,
            otherwise a reply cut short with drafts accepted past the cut
            left every later reply of the conversation drawn from other
            numbers than without drafts (1 Oct 2026) */
-        janas_sampler_rewind(s->smp, s->n - s->ret);
+        janas_sampler_rewind(s->smp, unread_drawn(s));
         s->n = s->ret;
+        if (s->seeded_at > s->n)
+            s->seeded_at = s->n;
         if (s->n > 0 && s->n_kv > s->n - 1)
             s->n_kv = s->n - 1;
         if (!janas_llm_model_rewind_ok(s->m, s->n_kv))

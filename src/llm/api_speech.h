@@ -47,4 +47,10 @@ int janas_speech_diarize(janas_llm_speech *s,
                          size_t err_len);
 void janas_speech_turns_free(janas_llm_speech *s);
 
+/* A known speaker's recording decoded: whole when short, else its first
+   32 s (api_speech_diar.c); 0, or -1 with why */
+struct janas_audio;
+int janas_speech_decode_ref(const void *data, size_t n, struct janas_audio *a,
+                            char *why, size_t wn);
+
 #endif

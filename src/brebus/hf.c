@@ -205,12 +205,19 @@ static int rd_u(struct rd *r, size_t k, uint64_t *v)
 }
 
 /* a value of type t skipped (its string kept when s is not NULL) */
-static int rd_skip(struct rd *r, uint32_t t, const char **s, size_t *sn)
+static int rd_skip_at(struct rd *r, uint32_t t, const char **s, size_t *sn,
+                      int depth)
 {
+    if (depth > 8)
+        return -1; /* arrays of arrays: no file has them this deep, and a
+                      megabyte of them overflowed the stack */
     static const size_t w[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
     uint64_t n, t2;
     if (t == 8) { /* string */
-        if (rd_u(r, 8, &n) || r->at + n > r->n)
+        /* lengths against what is left: r->at + n wrapped for an n near
+           2^64, and the loop that read on never ended (review of 15 Dec
+           2026) */
+        if (rd_u(r, 8, &n) || n > r->n - r->at)
             return -1;
         if (s)
             *s = (const char *)r->p + r->at, *sn = (size_t)n;
@@ -221,22 +228,69 @@ static int rd_skip(struct rd *r, uint32_t t, const char **s, size_t *sn)
         if (rd_u(r, 4, &t2) || rd_u(r, 8, &n) || t2 > 12)
             return -1;
         if (t2 != 8 && t2 != 9) {
-            if (r->at + n * w[t2] > r->n)
+            if (w[t2] && n > (r->n - r->at) / w[t2])
                 return -1;
             r->at += (size_t)(n * w[t2]);
             return 0;
         }
+        /* each element takes a byte at least: no more of them than bytes
+           left (an array of 2^63 empty arrays) */
+        if (n > r->n - r->at)
+            return -1;
         for (uint64_t i = 0; i < n; i++)
-            if (rd_skip(r, (uint32_t)t2, NULL, NULL))
+            if (rd_skip_at(r, (uint32_t)t2, NULL, NULL, depth + 1))
                 return -1;
         return 0;
     }
     if (t > 12)
         return -1;
-    if (r->at + w[t] > r->n)
+    if (w[t] > r->n - r->at)
         return -1;
     r->at += w[t];
     return 0;
+}
+
+static int rd_skip(struct rd *r, uint32_t t, const char **s, size_t *sn)
+{
+    return rd_skip_at(r, t, s, sn, 0);
+}
+
+/* The architecture a GGUF's first bytes name, into a (cap bytes; "" when
+   they name none): 0, or -1 when they do not read as a GGUF's head */
+static int gguf_arch(const unsigned char *p, size_t n, char *a, size_t cap)
+{
+    struct rd d = {p, n, 0};
+    uint64_t magic, ver, nt, nkv;
+    const char *arch = NULL;
+    size_t an = 0;
+    a[0] = 0;
+    int good = !rd_u(&d, 4, &magic) && magic == 0x46554747 /* "GGUF" */ &&
+               !rd_u(&d, 4, &ver) && ver >= 2 && !rd_u(&d, 8, &nt) &&
+               !rd_u(&d, 8, &nkv);
+    for (uint64_t i = 0; good && i < nkv && !arch; i++) {
+        uint64_t kl, t;
+        if (rd_u(&d, 8, &kl) || kl > d.n - d.at) {
+            good = 0;
+            break;
+        }
+        const char *k = (const char *)d.p + d.at;
+        d.at += (size_t)kl;
+        if (rd_u(&d, 4, &t)) {
+            good = 0;
+            break;
+        }
+        const char *s = NULL;
+        size_t sn = 0;
+        if (rd_skip(&d, (uint32_t)t, &s, &sn)) {
+            good = 0;
+            break;
+        }
+        if (kl == 20 && !memcmp(k, "general.architecture", 20) && t == 8)
+            arch = s, an = sn;
+    }
+    if (arch)
+        snprintf(a, cap, "%.*s", (int)(an < cap - 1 ? an : cap - 1), arch);
+    return good ? 0 : -1;
 }
 
 int brebus_hf_check(struct brebus *b, const char *repo, const char *file,
@@ -267,40 +321,12 @@ int brebus_hf_check(struct brebus *b, const char *repo, const char *file,
         janas_buf_puts(out, "}");
         return 0; /* an answer: Hugging Face would not give it */
     }
-    struct rd d = {(const unsigned char *)r.p, r.n, 0};
-    uint64_t magic, ver, nt, nkv;
-    const char *arch = NULL;
-    size_t an = 0;
-    int good = !rd_u(&d, 4, &magic) && magic == 0x46554747 /* "GGUF" */ &&
-               !rd_u(&d, 4, &ver) && ver >= 2 && !rd_u(&d, 8, &nt) &&
-               !rd_u(&d, 8, &nkv);
-    for (uint64_t i = 0; good && i < nkv && !arch; i++) {
-        uint64_t kl, t;
-        if (rd_u(&d, 8, &kl) || d.at + kl > d.n) {
-            good = 0;
-            break;
-        }
-        const char *k = (const char *)d.p + d.at;
-        d.at += (size_t)kl;
-        if (rd_u(&d, 4, &t)) {
-            good = 0;
-            break;
-        }
-        const char *s = NULL;
-        size_t sn = 0;
-        if (rd_skip(&d, (uint32_t)t, &s, &sn)) {
-            good = 0;
-            break;
-        }
-        if (kl == 20 && !memcmp(k, "general.architecture", 20) && t == 8)
-            arch = s, an = sn;
-    }
     char a[64] = "";
-    if (arch)
-        snprintf(a, sizeof a, "%.*s", (int)(an < 63 ? an : 63), arch);
-    int runs = arch && janas_arch_find(a, (unsigned)strlen(a)) != NULL;
+    int good = gguf_arch((const unsigned char *)r.p, r.n, a, sizeof a) == 0;
+    int has = a[0] != 0;
+    int runs = has && janas_arch_find(a, (unsigned)strlen(a)) != NULL;
     janas_buf_puts(out, "{\"state\": ");
-    str(out, !good || !arch ? "unknown" : runs ? "likely" : "unsupported");
+    str(out, !good || !has ? "unknown" : runs ? "likely" : "unsupported");
     janas_buf_puts(out, ", \"arch\": ");
     str(out, a);
     janas_buf_puts(out, "}");

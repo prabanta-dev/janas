@@ -173,10 +173,7 @@ int srv_infill(struct srv_req *r)
                                "Try again shortly.",
                                r->srv->cfg.max_queue);
     }
-    pthread_mutex_lock(&j->mu);
-    while (!j->done)
-        pthread_cond_wait(&j->cv, &j->mu);
-    pthread_mutex_unlock(&j->mu);
+    srv_job_wait_done(r, j); /* the job stopped if the client leaves */
     int ret;
     if (j->err != JANAS_LLM_OK || j->ch[0].finish == JANAS_LLM_FINISH_ERROR) {
         unsigned code =

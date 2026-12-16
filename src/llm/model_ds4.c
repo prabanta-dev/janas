@@ -183,9 +183,11 @@ int janas_m_ds4_params(struct janas_llm_model *m)
     m->swiglu_limit = d->limit;
     if (hc != HC || d->sk_iter == 0 || m->head_dim != LAT || m->n_rot != ROT ||
         m->n_head_kv != 1 || d->q_rank % JANAS_QK || d->o_groups == 0 ||
-        m->n_head % d->o_groups || (m->n_head / d->o_groups * LAT) % JANAS_QK ||
-        d->o_rank % JANAS_QK || d->ix_heads == 0 || d->ix_topk == 0 ||
-        d->ix_topk > MAX_TOPK || m->d_model % JANAS_QK)
+        /* the output's groups go through an array of 64 tasks */
+        d->o_groups > 64 || m->n_head % d->o_groups ||
+        (m->n_head / d->o_groups * LAT) % JANAS_QK || d->o_rank % JANAS_QK ||
+        d->ix_heads == 0 || d->ix_topk == 0 || d->ix_topk > MAX_TOPK ||
+        m->d_model % JANAS_QK)
         return -1;
     const char *ol = getenv("JANAS_DS4_LAYERS");
     for (const char *p = ol; p && *p && d->n_only < 64;) {

@@ -208,6 +208,15 @@ static void seccomp_on(void)
         BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        /* prctl, but not clearing the death signal: the code cleared it
+           and outlived its watcher's kill and every time limit (review of
+           15 Dec 2026) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_prctl, 0, 4),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                 offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_PDEATHSIG, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 #ifdef SYS_clone3
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
@@ -492,7 +501,10 @@ void janas_sandbox_main(int argc, char **argv)
     /* /dev: a few devices */
     snprintf(p, sizeof p, "%s/dev", root);
     make_dirs(p);
-    if (mount("tmpfs", p, "tmpfs", MS_NOSUID | MS_NOEXEC, "mode=0755") != 0)
+    /* sized: without, half the host's memory to fill (review of 15 Dec
+       2026) */
+    if (mount("tmpfs", p, "tmpfs", MS_NOSUID | MS_NOEXEC,
+              "mode=0755,size=64k,nr_inodes=64") != 0)
         die("/dev");
     static const char *const dev[] = {"null", "zero", "full", "random",
                                       "urandom"};

@@ -47,7 +47,7 @@ void janas_audio_free(struct janas_audio *a);
  * end, known only once the file is read.
  */
 struct janas_audio_sink {
-    int (*rate)(void *user, uint32_t rate); /* nonzero: stop */
+    int (*rate)(void *user, uint32_t rate);           /* nonzero: stop */
     int (*put)(void *user, const float *x, size_t n); /* nonzero: stop */
     void *user;
 };
@@ -92,8 +92,8 @@ void janas_audio_stream_close(struct janas_audio_stream *s);
 struct audio_out {
     const struct janas_audio_sink *sink;
     uint32_t rate;
-    int told;            /* the sink has the rate */
-    uint64_t got;        /* samples given */
+    int told;             /* the sink has the rate */
+    uint64_t got;         /* samples given */
     uint64_t skip, total; /* of them, the sound's; total UINT64_MAX: got */
 };
 /* n samples given: 0, or -1 with why when the sink stops */
@@ -113,6 +113,11 @@ struct audio_rs {
     uint32_t L, M;
     int taps; /* 0: the rates are the same */
     float *table;
+    /* 0: table holds the L phases; else QPH + 1 phases evenly spaced, the
+       ones between read by interpolation (rates whose L phases would not
+       fit, coprime ones: every tap computed a sine and two Bessel series,
+       2.6e7 a second of sound, review of 15 Dec 2026) */
+    uint32_t qph;
 };
 /* the samples out of n in, from one rate to another */
 uint64_t audio_resampled_length(uint64_t n, uint32_t from, uint32_t to);
@@ -126,28 +131,28 @@ float audio_rs_out(const struct audio_rs *r, uint64_t i, const float *x,
 
 /* audio_wav.c: RIFF WAVE, PCM of 8 to 32 bits or float of 32 or 64,
    plain or extensible; 1 when the bytes are not a WAV file */
-int janas_audio_wav(const uint8_t *d, size_t n, struct audio_out *o,
-                    char *why, size_t wn);
+int janas_audio_wav(const uint8_t *d, size_t n, struct audio_out *o, char *why,
+                    size_t wn);
 /* audio_mp3.c (and audio_mp2.c): MPEG-1, 2 and 2.5 audio, Layers I, II
    and III; 1 when no frames are found in the first 64 KiB */
-int janas_audio_mpeg(const uint8_t *d, size_t n, struct audio_out *o,
-                     char *why, size_t wn);
+int janas_audio_mpeg(const uint8_t *d, size_t n, struct audio_out *o, char *why,
+                     size_t wn);
 /* audio_ogg.c: Ogg with Vorbis, Opus or FLAC; 1 when not Ogg */
-int janas_audio_ogg(const uint8_t *d, size_t n, struct audio_out *o,
-                    char *why, size_t wn);
+int janas_audio_ogg(const uint8_t *d, size_t n, struct audio_out *o, char *why,
+                    size_t wn);
 /* audio_flac.c: FLAC, every kind RFC 9639 describes; 1 when not FLAC */
-int janas_audio_flac(const uint8_t *d, size_t n, struct audio_out *o,
-                     char *why, size_t wn);
+int janas_audio_flac(const uint8_t *d, size_t n, struct audio_out *o, char *why,
+                     size_t wn);
 /* audio_mp4.c: MP4, M4A, MOV with AAC, ALAC, MP3, Opus, FLAC or PCM; 1
    when not MP4 */
-int janas_audio_mp4(const uint8_t *d, size_t n, struct audio_out *o,
-                    char *why, size_t wn);
+int janas_audio_mp4(const uint8_t *d, size_t n, struct audio_out *o, char *why,
+                    size_t wn);
 /* audio_mkv.c: Matroska and WebM with Opus, Vorbis, FLAC, AAC, MPEG
    audio, ALAC or PCM; 1 when not EBML */
-int janas_audio_mkv(const uint8_t *d, size_t n, struct audio_out *o,
-                    char *why, size_t wn);
+int janas_audio_mkv(const uint8_t *d, size_t n, struct audio_out *o, char *why,
+                    size_t wn);
 /* audio_aac.c: AAC in ADTS frames (.aac); 1 when not ADTS */
-int janas_audio_adts(const uint8_t *d, size_t n, struct audio_out *o,
-                     char *why, size_t wn);
+int janas_audio_adts(const uint8_t *d, size_t n, struct audio_out *o, char *why,
+                     size_t wn);
 
 #endif

@@ -711,7 +711,9 @@ tp_flags()
             "-I$c/core -I$v/builtin/src -I$c/dispatch -I$c/extras" \
             "-I$c/platform -I$c/utilities -I$v/pqcp/src" \
             "-I$v/pqcp/mldsa-native/mldsa" ;;
-    yyjson) ;;
+    # at most 256 nested arrays and objects: a request is walked by
+    # recursive functions, and a megabyte of brackets overflowed their stack
+    yyjson) echo "-DYYJSON_READER_DEPTH_LIMIT=256" ;;
     *)
         # without its flags it would be compiled wrong, or not at all
         echo "build.sh: no flags for the library of others $1" \
@@ -829,11 +831,11 @@ if [ "$VARIANT" = release ]; then
         */common_release_sig.o | */common_update_rel.o) ;;
         # what the services share (src/services/common/): theirs only
         */services_*.o) ;;
-        # the JSON reader and the strict reading of words, the sockets and
-        # the programs started, the cache's directory, what Windows lacks of
-        # POSIX: both
-        */llm_json.o | */common_words.o | */common_sock.o | */common_proc.o | \
-            */common_cache_dir.o | \
+        # the JSON reader and the strict reading of words (and their numbers
+        # in the C locale), the sockets and the programs started, the
+        # cache's directory, what Windows lacks of POSIX: both
+        */llm_json.o | */common_words.o | */common_cnum.o | */common_sock.o | \
+            */common_proc.o | */common_cache_dir.o | \
             */common_proc_win.o | */common_win_compat.o | */common_win_posix.o | \
             */common_mac_posix.o)
             mcp_objs+=("$o") llm_objs+=("$o") ;;
@@ -1068,6 +1070,11 @@ if [ "$ACTION" = test ]; then
     if [ -n "${JANAS_RUN:-}" ]; then
         # shellcheck disable=SC2206
         RUN+=($JANAS_RUN)
+    fi
+    # ThreadSanitizer: third-party races by design (tests/tsan.supp), for
+    # the programs the tests start too
+    if [ "$VARIANT" = tsan ]; then
+        export TSAN_OPTIONS="suppressions=$PWD/tests/tsan.supp ${TSAN_OPTIONS:-}"
     fi
     for t in "$BIN"/test_*"$SUFFIX$EXE"; do
         # in release, skip the sanitizer builds (test_x-asan and the like)

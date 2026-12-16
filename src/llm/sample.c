@@ -82,6 +82,16 @@ void janas_sampler_destroy(struct janas_sampler *s)
     free(s);
 }
 
+uint64_t janas_sampler_rng(const struct janas_sampler *s)
+{
+    return s->rng;
+}
+
+void janas_sampler_set_rng(struct janas_sampler *s, uint64_t rng)
+{
+    s->rng = rng;
+}
+
 void janas_sampler_set(struct janas_sampler *s,
                        const struct janas_sample_params *p, uint64_t seed)
 {

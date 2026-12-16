@@ -35,9 +35,14 @@ static void words(char *to, size_t cap, const struct janas_buf *out,
     to[0] = 0;
     const struct janas_buf *v[2] = {err, out};
     for (int i = 0; i < 2; i++)
-        if (v[i]->n && k + 1 < cap)
-            k += (size_t)snprintf(to + k, cap - k, "%s%.*s", k ? "\n" : "",
-                                  (int)v[i]->n, v[i]->p);
+        if (v[i]->n && k + 1 < cap) {
+            int w = snprintf(to + k, cap - k, "%s%.*s", k ? "\n" : "",
+                             (int)v[i]->n, v[i]->p);
+            /* what was written, not what would have been: past cap, the
+               loop below read and zeroed the stack beyond the array
+               (review of 15 Dec 2026) */
+            k = w < 0 ? k : k + (size_t)w >= cap ? cap - 1 : k + (size_t)w;
+        }
     while (k && (to[k - 1] == '\n' || to[k - 1] == ' '))
         to[--k] = 0;
 }

@@ -231,7 +231,8 @@ static int download(const char *url, int public, const char *dir, char *path,
                     size_t cap, char *why, size_t wn)
 {
     static const struct janas_net_policy pub = {.public_only = 1};
-    static char at[8800];
+    char at[8800]; /* each request its own: shared, another request's
+                      redirect was followed without the public rule */
     snprintf(at, sizeof at, "%s", url);
     struct janas_http h;
     struct janas_url u;
