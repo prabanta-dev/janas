@@ -1769,7 +1769,7 @@ static inline void iq2_sub_mask(int type, const void *blk, int l,
    scalar loads (0) in quant_dotn.h's iq3_grid8: the same words, the
    faster way for each thread, measured by the thread itself on its first
    such product (iq_gather_measure) - so while its neighbours compute
-   theirs, as they will from then on. On the hybrid Core Ultra 7 155H the
+   theirs, as they will from then on. On the hybrid Core Ultra 9 185H the
    gather wins on a performance core and loses by 30-45% on efficiency
    cores busy together; on Zen 2 it loses everywhere (issue #102).
    JANAS_IQ_GATHER=0 or 1 (iq_gather_forced) says instead. */
