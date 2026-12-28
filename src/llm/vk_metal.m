@@ -1057,9 +1057,9 @@ static VkResult vkm_WaitForFences(VkDevice dv, uint32_t n, const VkFence *fs,
                          : pthread_cond_timedwait(&f->c, &f->m, &until);
         /* signalled as the time ran out: done, not a timeout (review, M16:
            it marked the GPU hung in the check) */
-        int done = f->signaled || f->lost;
+        int ended = f->signaled || f->lost;
         pthread_mutex_unlock(&f->m);
-        if (rc != 0 && !done)
+        if (rc != 0 && !ended)
             return VK_TIMEOUT;
     }
 }
