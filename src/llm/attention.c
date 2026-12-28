@@ -1032,8 +1032,10 @@ void janas_attn_values16(float *const *w, const int8_t *V, uint32_t nt,
 {
     const int32_t *wp[8];
     float wsc[8];
+#if defined(__x86_64__)
     /* the AVX2 kernels only where AVX2 is: they ran on any x86-64 (#7) */
     int kk = janas_attn_k16();
+#endif
     for (int s = 0; s < ns; s++) {
 #if defined(__x86_64__)
         if (kk)

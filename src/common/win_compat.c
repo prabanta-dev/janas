@@ -77,8 +77,11 @@ int janas_private_acl(const char *path, int dir)
     if (!ok)
         return -1;
     /* full control to the user, nobody else, nothing inherited from the
-       folder; a directory's entry handed on to what it will hold */
-    EXPLICIT_ACCESS_A ea = {.grfAccessPermissions = GENERIC_ALL,
+       folder; a directory's entry handed on to what it will hold. The
+       rights by their own names, not GENERIC_ALL: a generic right handed
+       on makes two entries of a directory's one (its own, and one for
+       what it will hold) */
+    EXPLICIT_ACCESS_A ea = {.grfAccessPermissions = FILE_ALL_ACCESS,
                             .grfAccessMode = SET_ACCESS,
                             .grfInheritance =
                                 dir ? SUB_CONTAINERS_AND_OBJECTS_INHERIT

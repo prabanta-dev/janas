@@ -15,19 +15,15 @@
 #include "quant.h"
 #include "vmath.h"
 
+#if defined(__x86_64__)
+#include <immintrin.h>
+
 /* the processor's AVX2 and FMA: the kernels below, the same bits as the
    portable ones (janas_bf16_dot_ref) */
 static int avx2_fma(void)
 {
-#if defined(__x86_64__)
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#else
-    return 0;
-#endif
 }
-
-#if defined(__x86_64__)
-#include <immintrin.h>
 
 __attribute__((target("avx2,fma"))) static float
 dot_avx2(const uint16_t *w, const float *x, uint32_t n)

@@ -282,7 +282,9 @@ static void rm_under(int fd, int depth)
         if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
             continue;
         if (S_ISDIR(st.st_mode) && depth < 64) {
-            fchmodat(dirfd(d), e->d_name, 0700, 0);
+            /* opened to its owner if it can be: the openat below tells */
+            if (fchmodat(dirfd(d), e->d_name, 0700, 0) != 0)
+                errno = 0;
             int sub = openat(dirfd(d), e->d_name,
                              O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             if (sub >= 0)
@@ -475,7 +477,8 @@ static void measure(int dir, int64_t *bytes, int64_t *entries, int depth)
                 /* a directory the code closed to the server: its own
                    again, or over the quota (its bytes were never counted;
                    D5) */
-                fchmodat(dirfd(d), e->d_name, 0700, 0);
+                if (fchmodat(dirfd(d), e->d_name, 0700, 0) != 0)
+                    errno = 0; /* the openat below tells */
                 sub = openat(dirfd(d), e->d_name,
                              O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             }
