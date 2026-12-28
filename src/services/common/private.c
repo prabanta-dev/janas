@@ -8,6 +8,7 @@
 #include "private.h"
 
 #include <stdio.h>
+#include <ctype.h>
 #include <string.h>
 #include <strings.h>
 
@@ -169,16 +170,30 @@ int janas_startup_path(const char *home, const char *path)
 int janas_path_under(const char *path, const char *root)
 {
     size_t n = strlen(root);
+    if (n == 1 && root[0] == '/') /* the root holds every absolute path */
+        return path[0] == '/';
     if (n > 1 && root[n - 1] == '/')
         n--;
     return same_n(path, root, n) == 0 && (path[n] == 0 || path[n] == '/');
 }
 
 /* s matches pattern p, whose '*' stand for any run of characters */
+/* a name's characters compared as the file system does: without case on
+   Windows and macOS (.ENV, ID_RSA, server.PEM opened the same files and
+   passed; review of 15 Dec 2026, P1) */
+static int same_char(char a, char b)
+{
+#if defined(_WIN32) || defined(__APPLE__)
+    return tolower((unsigned char)a) == tolower((unsigned char)b);
+#else
+    return a == b;
+#endif
+}
+
 static int match(const char *p, const char *s, size_t n)
 {
     while (*p && *p != '*') {
-        if (!n || *p != *s)
+        if (!n || !same_char(*p, *s))
             return 0;
         p++, s++, n--;
     }

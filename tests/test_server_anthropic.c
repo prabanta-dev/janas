@@ -213,6 +213,24 @@ static void valid(void)
               "an error result as one");
         srv_job_release(j);
     }
+
+    /* a tool's picture: said in its place, never an empty result (review
+       of 15 Dec 2026, S11) */
+    j = NULL;
+    static const char pic_result[] =
+        "{\"max_tokens\":10,\"messages\":[{\"role\":\"assistant\","
+        "\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"f\","
+        "\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":"
+        "\"tool_result\",\"tool_use_id\":\"t\",\"content\":[{\"type\":"
+        "\"image\",\"source\":{}}]}]}]}";
+    err = job_of(pic_result, sizeof pic_result - 1, &j);
+    CHECK(!err, "a picture's result refused: %s", err);
+    if (j) {
+        CHECK(j->n_msg == 2 && strstr(j->msg[1].text, "type image") &&
+                  strstr(j->msg[1].text, "left out"),
+              "a picture's result: '%s'", j->n_msg == 2 ? j->msg[1].text : "");
+        srv_job_release(j);
+    }
 }
 
 static void refused(void)

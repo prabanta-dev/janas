@@ -51,7 +51,13 @@ function dialog(o) {
       box.remove(); document.removeEventListener("keydown", key, true);
       done(res);
     };
+    /* o.guard (a tool's approval): it can come up while the user types;
+       for its first 600 ms no key nor click decides, and the refusing
+       button has the focus, not the approving one (review of 15 Dec 2026) */
+    const t0 = Date.now();
+    const early = () => o.guard && Date.now() - t0 < 600;
     const key = (e) => {
+      if (early() && e.key !== "Escape") { e.preventDefault(); e.stopPropagation(); return; }
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); end(btns[btns.length - 1]); }
       /* Enter: the main button from a field; on a button, that button (the
          browser's own click) - never the main one, as Cancel or Don't allow
@@ -62,9 +68,10 @@ function dialog(o) {
       }
     };
     document.addEventListener("keydown", key, true);
-    for (const b of box.querySelectorAll("button[data-i]")) b.onclick = () => end(btns[+b.dataset.i]);
+    for (const b of box.querySelectorAll("button[data-i]")) b.onclick = () => { if (!early()) end(btns[+b.dataset.i]); };
     if (o.ready) o.ready(box);
-    (fieldEl || box.querySelector("button.act:not(.quiet)") || box.querySelector("button"))?.focus();
+    if (o.guard) [...box.querySelectorAll("button[data-i]")].at(-1)?.focus();
+    else (fieldEl || box.querySelector("button.act:not(.quiet)") || box.querySelector("button"))?.focus();
   });
 }
 /* Prabanta's five dots, lit in turn (app.css): Brebus working */

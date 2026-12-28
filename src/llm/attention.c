@@ -5,6 +5,7 @@
  */
 #include "attention.h"
 
+#include <pthread.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdatomic.h>
@@ -42,22 +43,18 @@ struct janas_attn {
     int16_t *qi; /* q to 16 bits: MAX_BLOCK x n_head x hd */
     float *qs;   /* its scale, one per token and head */
     int n_threads;
-    int scores;           /* JANAS_ATTN_FLOAT or JANAS_ATTN_INT16, resolved */
-    int scores_auto;      /* 1: the engine chose it */
-    float scale;          /* of the scores: 1 / sqrt(head_dim) unless set */
-    int kt, vt;           /* the rows' formats (kv_format.h), keys' and
-                             values': I8 unless set */
-    size_t krow, vrow;    /* and their bytes */
-    int ring;             /* position p in row p mod n_ctx (with a window) */
-    uint32_t window;      /* a token sees the last window positions; 0: all */
+    int scores;        /* JANAS_ATTN_FLOAT or JANAS_ATTN_INT16, resolved */
+    int scores_auto;   /* 1: the engine chose it */
+    float scale;       /* of the scores: 1 / sqrt(head_dim) unless set */
+    int kt, vt;        /* the rows' formats (kv_format.h), keys' and
+                          values': I8 unless set */
+    size_t krow, vrow; /* and their bytes */
+    int ring;          /* position p in row p mod n_ctx (with a window) */
+    int scalar;        /* the portable kernels only (janas_attn_set_scalar) */
+    uint32_t window;   /* a token sees the last window positions; 0: all */
     const uint32_t *last; /* the next call's last position a token sees
                              (janas_attn_set_last); NULL: its own */
     atomic_uint *done;    /* chunks finished, per (KV head, subgroup) */
-    /* the engine's choice (scores_auto): the sixteen-bit query from this
-       position on, a token's calls [0] and a block's [1] (UINT32_MAX:
-       never), measured once before the first call (attn_calibrate) */
-    uint32_t from16[2];
-    int calibrated;
 };
 
 struct attn_job {
@@ -206,20 +203,34 @@ static inline float wide_at(const uint16_t *r, size_t i, int kind)
     return (float)(int16_t)r[i];
 }
 
+/*
+ * A score over a sixteen-bit key in the order of the AVX2 kernel, which
+ * every device follows (attn_decode.comp's sixteen-bit way): eight lanes,
+ * lane l the products l, l + 8, l + 16 ... chained by fused multiply-adds,
+ * then the tree ((0 + 4) + (2 + 6)) + ((1 + 5) + (3 + 7)).
+ */
+static float dot_lanes16(const float *q, const uint16_t *k, uint32_t hd,
+                         int kind)
+{
+    float l[8] = {0};
+    for (uint32_t i = 0; i < hd; i++)
+        l[i % 8] = fmaf(q[i], wide_at(k, i, kind), l[i % 8]);
+    return ((l[0] + l[4]) + (l[2] + l[6])) + ((l[1] + l[5]) + (l[3] + l[7]));
+}
+
 static void att_scores_f32_ref16(const float *const *q, const uint16_t *K,
                                  const float *ks, uint32_t nt, uint32_t hd,
                                  float scale, float *const *sc, int ns,
                                  int kind)
 {
     for (uint32_t t = 0; t < nt; t++)
-        for (int s = 0; s < ns; s++) {
-            float sum = 0.0f;
-            for (uint32_t i = 0; i < hd; i++)
-                sum += q[s][i] * wide_at(K, (size_t)t * hd + i, kind);
-            sc[s][t] = sum * scale * ks[t];
-        }
+        for (int s = 0; s < ns; s++)
+            sc[s][t] =
+                dot_lanes16(q[s], K + (size_t)t * hd, hd, kind) * scale * ks[t];
 }
 
+/* The values: one fused multiply-add a position, in order, as the AVX2
+   kernel */
 static void att_values_ref16(const float *const *w, const uint16_t *V,
                              uint32_t nt, uint32_t hd, float *const *out,
                              int ns, int kind)
@@ -228,7 +239,7 @@ static void att_values_ref16(const float *const *w, const uint16_t *V,
         for (uint32_t i = 0; i < hd; i++) {
             float acc = 0.0f;
             for (uint32_t t = 0; t < nt; t++)
-                acc += w[s][t] * wide_at(V, (size_t)t * hd + i, kind);
+                acc = fmaf(w[s][t], wide_at(V, (size_t)t * hd + i, kind), acc);
             out[s][i] = acc;
         }
 }
@@ -256,7 +267,7 @@ static void att_values_ref_q4(const float *const *w, const uint8_t *V,
         for (uint32_t i = 0; i < hd; i++) {
             float acc = 0.0f;
             for (uint32_t t = 0; t < nt; t++)
-                acc += w[s][t] * q4_at(V + (size_t)t * vrow, hd, i);
+                acc = fmaf(w[s][t], q4_at(V + (size_t)t * vrow, hd, i), acc);
             out[s][i] = acc;
         }
 }
@@ -444,7 +455,9 @@ static AVX2 void att_wquant_avx2(float *row, uint32_t nt)
     __m256 m8 = _mm256_setzero_ps();
     uint32_t t = 0;
     for (; t + 8 <= nt; t += 8)
-        m8 = _mm256_max_ps(m8, _mm256_loadu_ps(row + t));
+        m8 = _mm256_max_ps(_mm256_loadu_ps(row + t), m8); /* a NaN
+                                                skipped, as the reference's
+                                                comparison skips it (#6) */
     float m[8], mx = 0.0f;
     _mm256_storeu_ps(m, m8);
     for (int l = 0; l < 8; l++)
@@ -711,7 +724,7 @@ att_weights_avx2(float *row, uint32_t nt, uint32_t vis, float *mx)
     __m256 vm = _mm256_set1_ps(-INFINITY);
     uint32_t t = 0;
     for (; t + 8 <= vis; t += 8)
-        vm = _mm256_max_ps(vm, _mm256_loadu_ps(row + t));
+        vm = _mm256_max_ps(_mm256_loadu_ps(row + t), vm); /* (#6) */
     __m128 h =
         _mm_max_ps(_mm256_castps256_ps128(vm), _mm256_extractf128_ps(vm, 1));
     h = _mm_max_ps(h, _mm_movehl_ps(h, h));
@@ -955,8 +968,8 @@ static void quant_worker(void *arg, int tid, int n_threads)
             if (v > mx)
                 mx = v;
         }
-        A->qs[it] = mx / 32767.0f;
-        float inv = mx > 0.0f ? 32767.0f / mx : 0.0f;
+        A->qs[it] = mx / JANAS_ATTN_Q16_MAX;
+        float inv = mx > 0.0f ? JANAS_ATTN_Q16_MAX / mx : 0.0f;
         for (uint32_t i = 0; i < hd; i++)
             dst[i] = (int16_t)lrintf(src[i] * inv);
     }
@@ -965,14 +978,17 @@ static void quant_worker(void *arg, int tid, int n_threads)
 int janas_attn_k16(void)
 {
 #if defined(__x86_64__)
-    static int k = -1;
-    if (k < 0) {
+    /* atomic: set by whichever thread asks first (#9) */
+    static _Atomic int k = -1;
+    int got = atomic_load(&k);
+    if (got < 0) {
         int avx = __builtin_cpu_supports("avx2") &&
                   __builtin_cpu_supports("fma") &&
                   __builtin_cpu_supports("f16c");
-        k = avx ? 1 + janas_use_vnni() : 0; /* 1 AVX2, 2 VNNI, 3 AVX-512 */
+        got = avx ? 1 + janas_use_vnni() : 0; /* 1 AVX2, 2 VNNI, 3 AVX-512 */
+        atomic_store(&k, got);
     }
-    return k;
+    return got;
 #else
     return 0;
 #endif
@@ -986,8 +1002,8 @@ void janas_attn_q16(const float *q, uint32_t hd, int16_t *qi, float *qs)
         if (v > mx)
             mx = v;
     }
-    *qs = mx / 32767.0f;
-    float inv = mx > 0.0f ? 32767.0f / mx : 0.0f;
+    *qs = mx / JANAS_ATTN_Q16_MAX;
+    float inv = mx > 0.0f ? JANAS_ATTN_Q16_MAX / mx : 0.0f;
     for (uint32_t i = 0; i < hd; i++)
         qi[i] = (int16_t)lrintf(q[i] * inv);
 }
@@ -1002,8 +1018,10 @@ void janas_attn_scores16(const int16_t *const *q, const float *qs,
         att_scores_i16_evnni(q, K, ks, nt, hd, qs, scale, sc, NULL, ns);
     else if (k == 2)
         att_scores_i16_vnni(q, K, ks, nt, hd, qs, scale, sc, NULL, ns);
-    else
+    else if (k == 1)
         att_scores_i16_avx2(q, K, ks, nt, hd, qs, scale, sc, NULL, ns);
+    else
+        att_scores_i16_ref(q, K, ks, nt, hd, qs, scale, sc, ns);
 #else
     att_scores_i16_ref(q, K, ks, nt, hd, qs, scale, sc, ns);
 #endif
@@ -1014,9 +1032,14 @@ void janas_attn_values16(float *const *w, const int8_t *V, uint32_t nt,
 {
     const int32_t *wp[8];
     float wsc[8];
+    /* the AVX2 kernels only where AVX2 is: they ran on any x86-64 (#7) */
+    int kk = janas_attn_k16();
     for (int s = 0; s < ns; s++) {
 #if defined(__x86_64__)
-        att_wquant_avx2(w[s], nt);
+        if (kk)
+            att_wquant_avx2(w[s], nt);
+        else
+            att_wquant_ref(w[s], nt);
 #else
         att_wquant_ref(w[s], nt);
 #endif
@@ -1024,13 +1047,14 @@ void janas_attn_values16(float *const *w, const int8_t *V, uint32_t nt,
         wsc[s] = w[s][ATT_CHUNK - 1];
     }
 #if defined(__x86_64__)
-    int k = janas_attn_k16();
-    if (k == 3)
+    if (kk == 3)
         att_values_i16_evnni(wp, wsc, V, nt, hd, out, ns);
-    else if (k == 2)
+    else if (kk == 2)
         att_values_i16_vnni(wp, wsc, V, nt, hd, out, ns);
-    else
+    else if (kk == 1)
         att_values_i16_avx2(wp, wsc, V, nt, hd, out, ns);
+    else
+        att_values_i16_ref(wp, wsc, V, nt, hd, out, ns);
 #else
     att_values_i16_ref(wp, wsc, V, nt, hd, out, ns);
 #endif
@@ -1046,7 +1070,18 @@ _Static_assert(ATT_CHUNK == JANAS_ATTN_K16_ROWS, "values16's rows");
  * past 16384 positions. Off, it costs one test per merge item.
  */
 static int skip_stat = -1;
+static pthread_once_t skip_once = PTHREAD_ONCE_INIT;
 static _Atomic uint64_t skip_n[2], skip_k[2][3];
+
+static void skip_report(void);
+
+static void skip_init(void)
+{
+    const char *e = getenv("JANAS_ATTN_SKIPSTAT");
+    skip_stat = e && atoi(e) > 0;
+    if (skip_stat)
+        atexit(skip_report);
+}
 
 static void skip_report(void)
 {
@@ -1097,11 +1132,19 @@ static void merge_one(struct attn_job *a, uint32_t j, uint32_t h)
     }
     float *out = a->out + (size_t)j * qd + (size_t)h * hd;
     memset(out, 0, hd * sizeof(float));
+    /* the same operations on every instruction set and on the GPU
+       (attn_merge.comp): janas_exp_det, fused multiply-adds in chunk
+       order, one correctly rounded division (janas_expf's double and an
+       axpy fused or not by the instruction set gave other bits; review of
+       15 Dec 2026); a chunk below e^-80 of the largest weighs nothing, as
+       a position does in att_weights_ref (where janas_exp_det would give a
+       denormal, which a GPU may flush) */
     for (uint32_t c = a->c0; c < nc; c++) {
         const float *pm = att_partial(A, kvh, c, j, g);
-        float w = janas_expf(pm[0] - mx);
-        sum += w * pm[1];
-        janas_axpy_f32(out, w, pm + 2, hd);
+        float d = pm[0] - mx;
+        float w = d < -80.0f ? 0.0f : janas_exp_det(d);
+        sum = fmaf(w, pm[1], sum);
+        janas_axpy_fma_f32(out, w, pm + 2, hd);
     }
     float inv = 1.0f / sum;
     for (uint32_t i = 0; i < hd; i++)
@@ -1131,8 +1174,8 @@ static void attn_worker(void *arg, int tid, int n_threads)
     float *sc = A->scr + (size_t)tid * JANAS_ATTN_MAX_BLOCK * group * ATT_CHUNK;
     int avx = 0, vnni = 0;
 #if defined(__x86_64__)
-    avx = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
-          __builtin_cpu_supports("f16c");
+    avx = !A->scalar && __builtin_cpu_supports("avx2") &&
+          __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
     vnni = avx ? janas_use_vnni() : 0; /* 1 AVX-VNNI, 2 AVX-512 VNNI */
 #endif
     for (;;) {
@@ -1159,10 +1202,9 @@ static void attn_worker(void *arg, int tid, int n_threads)
 }
 
 /*
- * Which way the scores go: asked by the caller (or JANAS_ATTN), else the
- * engine's, measured on the calls (attn_tune_pick) - this, the way until
- * the first measures: the sixteen-bit query where the arithmetic for it is
- * there and the context is long.
+ * Which way the scores go: the sixteen-bit query, unless the caller (or
+ * JANAS_ATTN=float) asks for floats; head widths not a multiple of sixteen
+ * and keys other than eight-bit integers (janas_attn_set_kv) take floats.
  */
 static int scores_choice(int asked, uint32_t head_dim, uint32_t n_ctx,
                          int *chosen_here)
@@ -1178,9 +1220,10 @@ static int scores_choice(int asked, uint32_t head_dim, uint32_t n_ctx,
     /* sixteen keys at a time, so head_dim has to be a multiple of sixteen */
     if (head_dim % 16)
         return JANAS_ATTN_FLOAT;
-    if (asked == JANAS_ATTN_FLOAT || asked == JANAS_ATTN_INT16)
+    (void)n_ctx;
+    if (asked == JANAS_ATTN_FLOAT)
         return asked;
-    return n_ctx > 16384 ? JANAS_ATTN_INT16 : JANAS_ATTN_FLOAT;
+    return JANAS_ATTN_INT16; /* the one way (see janas_attn_run) */
 }
 
 size_t janas_attn_part_bytes(uint32_t n_head, uint32_t n_head_kv,
@@ -1249,6 +1292,11 @@ void janas_attn_set_window(struct janas_attn *a, uint32_t window)
     a->window = window;
 }
 
+void janas_attn_set_scalar(struct janas_attn *a, int on)
+{
+    a->scalar = on != 0;
+}
+
 uint32_t janas_attn_ring_positions(uint32_t window, uint32_t n)
 {
     /* the window before the first token, the tokens, and a chunk more for
@@ -1274,10 +1322,9 @@ void janas_attn_set_kv(struct janas_attn *a, int kt, int vt)
 
 int janas_attn_int16_at(const struct janas_attn *a, uint32_t pos, uint32_t n)
 {
+    (void)pos, (void)n; /* one way at every position and block size */
     if (!a || a->kt != JANAS_KVT_I8 || !a->qi)
         return 0;
-    if (a->scores_auto && a->calibrated)
-        return pos >= a->from16[n > 1];
     return a->scores == JANAS_ATTN_INT16;
 }
 
@@ -1304,197 +1351,31 @@ void janas_attn_destroy(struct janas_attn *A)
 }
 
 /*
- * The attention's scores: over the query as it is, or over the query at
- * sixteen bits (an integer sum, a relative 3e-5 of error where the eight-bit
- * keys carry 4e-3: the most likely token the same at 2,961 of 3,200
- * positions against llama.cpp as at 2,963 in float, Qwen3 0.6B and 4B,
- * Qwen3.5 0.8B and 2B, two texts each, 26 Oct 2026). Which is faster
- * depends on the processor (AVX-VNNI or not, its cores) and grows with the
- * position. Measured on the calls themselves (until 28 Oct 2026) the way
- * changed between passes, and so did the results; now it is measured once,
- * before the first call, on made-up keys of this attention's geometry at
- * contexts of 1,024 positions and up (a token's calls to 65,536, a block's
- * of 64 to 16,384): the sixteen-bit way from the shortest at which it wins
- * there and at every longer one. The result is kept in ~/.cache/janas
- * (attn.txt) by processor, threads and geometry, so every session uses the
- * same. JANAS_ATTN=float or int16 fixes it.
+ * The attention's scores: over the query at sixteen bits wherever the keys
+ * and values are eight-bit integers (an integer sum, a relative 3e-5 of
+ * error where the eight-bit keys carry 4e-3: the most likely token the same
+ * at 2,961 of 3,200 positions against llama.cpp as at 2,963 in float, Qwen3
+ * 0.6B and 4B, Qwen3.5 0.8B and 2B, two texts each, 26 Oct 2026). Until 16
+ * Dec 2026 the engine chose between it and the float scores by timing them
+ * (attn.txt): the same token took one way alone and the other inside a
+ * block, so the drafts could change the text, and the choice changed with
+ * the machine's load the day it was measured (review of 15 Dec 2026, C1).
+ * One way now, the same bits on every instruction set, alone or in any
+ * block; and faster at every length measured (bench_attn, 12 threads,
+ * 16 Dec 2026: a token at 128 positions 0.016 against 0.021 ms a layer,
+ * at 1024 0.056 against 0.072, Qwen3-4B's 32/8/128). JANAS_ATTN=float
+ * keeps the float scores, to compare.
  */
-static double attn_now(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
-}
-
 static void run_way(struct janas_attn *A, struct janas_pool *pool,
                     const float *q, const int8_t *k, const float *ks,
                     const int8_t *v, const float *vs, uint32_t n, uint32_t pos0,
                     float *out);
-
-static void calib_key(const struct janas_attn *A, char *key, size_t len)
-{
-    char cpu[128];
-    janas_cpu_name(cpu, sizeof(cpu));
-    for (char *c = cpu; *c; c++)
-        if (*c == ' ' || *c == '\t')
-            *c = '_';
-    snprintf(key, len, "%s|%d|%u/%u/%u|%u|%u", cpu, A->n_threads, A->n_head,
-             A->n_kv, A->hd, A->window, A->n_ctx);
-    /* values of another format time otherwise (keys other than eight bits
-       have no choice to make) */
-    if (A->vt != JANAS_KVT_I8) {
-        size_t l = strlen(key);
-        snprintf(key + l, len - l, "|v%d", A->vt);
-    }
-}
-
-static int calib_load(struct janas_attn *A, const char *key)
-{
-    char path[1024], line[512];
-    if (janas_cache_dir(path, sizeof(path), 0) != 0)
-        return -1;
-    strcat(path, "/attn.txt");
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return -1;
-    int found = -1;
-    while (fgets(line, sizeof(line), f)) {
-        char k[400];
-        unsigned a, b;
-        if (sscanf(line, "%399s %u %u", k, &a, &b) == 3 && !strcmp(k, key)) {
-            A->from16[0] = a;
-            A->from16[1] = b;
-            found = 0;
-        }
-    }
-    fclose(f);
-    return found;
-}
-
-static void calib_save(const struct janas_attn *A, const char *key)
-{
-    char path[1024];
-    if (janas_cache_dir(path, sizeof(path), 1) != 0)
-        return;
-    strcat(path, "/attn.txt");
-    FILE *f = fopen(path, "a");
-    if (!f)
-        return;
-    fprintf(f, "%s %u %u\n", key, A->from16[0], A->from16[1]);
-    fclose(f);
-}
-
-/* seconds of the faster of three calls of this way */
-static double time_way(struct janas_attn *A, struct janas_pool *pool, int way,
-                       const float *q, const int8_t *k, const float *ks,
-                       const int8_t *v, const float *vs, uint32_t n,
-                       uint32_t pos0, float *out)
-{
-    double best = 1e30;
-    A->scores = way;
-    for (int r = 0; r < 3; r++) {
-        double t0 = attn_now();
-        run_way(A, pool, q, k, ks, v, vs, n, pos0, out);
-        double t = attn_now() - t0;
-        if (t < best)
-            best = t;
-    }
-    return best;
-}
-
-static void attn_calibrate(struct janas_attn *A, struct janas_pool *pool)
-{
-    char key[512];
-    A->calibrated = 1;
-    A->from16[0] = A->from16[1] = UINT32_MAX;
-    calib_key(A, key, sizeof(key));
-    if (calib_load(A, key) == 0)
-        return;
-    uint32_t nb = JANAS_ATTN_MAX_BLOCK < 64 ? JANAS_ATTN_MAX_BLOCK : 64;
-    /* made-up rows only as far as measured: the layout's stride shortened
-       for the while (a ring keeps its own) */
-    uint32_t keep_ctx = A->n_ctx, keep_chunks = A->chunks;
-    if (!A->ring && A->n_ctx > 65536 + nb) {
-        A->n_ctx = 65536 + nb;
-        A->chunks = (A->n_ctx + ATT_CHUNK - 1) / ATT_CHUNK;
-    }
-    uint32_t top = A->n_ctx;
-    size_t cells = (size_t)A->n_kv * A->n_ctx;
-    int8_t *k = malloc(cells * A->hd), *v = malloc(cells * A->hd);
-    float *ks = malloc(cells * sizeof(float)),
-          *vs = malloc(cells * sizeof(float));
-    size_t qn = (size_t)nb * A->n_head * A->hd;
-    float *q = malloc(qn * sizeof(float)), *out = malloc(qn * sizeof(float));
-    if (!k || !v || !ks || !vs || !q || !out)
-        goto done;
-    uint32_t r = 12345;
-    for (size_t i = 0; i < cells * A->hd; i++) {
-        r = r * 1103515245u + 12345u;
-        k[i] = (int8_t)((r >> 16) % 255 - 127);
-        v[i] = (int8_t)((r >> 8) % 255 - 127);
-    }
-    for (size_t i = 0; i < cells; i++)
-        ks[i] = vs[i] = 0.01f;
-    /* four-bit values: their groups' scales sane numbers */
-    if (A->vt == JANAS_KVT_Q4R) {
-        uint16_t h = janas_kv_f2h(0.01f);
-        for (size_t i = 0; i < cells; i++)
-            for (uint32_t g = 0; g < A->hd / JANAS_KV_Q4_GROUP; g++)
-                memcpy((uint8_t *)v + i * A->vrow + A->hd / 2 + 2 * g, &h, 2);
-    }
-    for (size_t i = 0; i < qn; i++) {
-        r = r * 1103515245u + 12345u;
-        q[i] = (float)((int)(r >> 16) % 2001 - 1000) / 500.0f;
-    }
-    for (int c = 0; c < 2; c++) {
-        uint32_t n = c ? nb : 1, limit = c ? 16384 : 65536;
-        uint32_t from = UINT32_MAX;
-        for (uint32_t p = 1024; p + n <= top && p <= limit; p *= 2) {
-            double tf =
-                time_way(A, pool, JANAS_ATTN_FLOAT, q, k, ks, v, vs, n, p, out);
-            double ti =
-                time_way(A, pool, JANAS_ATTN_INT16, q, k, ks, v, vs, n, p, out);
-            if (ti < tf) {
-                if (from == UINT32_MAX)
-                    from = p;
-            } else {
-                from = UINT32_MAX; /* it must win at every longer one */
-            }
-        }
-        A->from16[c] = from;
-    }
-    calib_save(A, key);
-done:
-    A->n_ctx = keep_ctx;
-    A->chunks = keep_chunks;
-    free(k);
-    free(v);
-    free(ks);
-    free(vs);
-    free(q);
-    free(out);
-}
 
 void janas_attn_run(struct janas_attn *A, struct janas_pool *pool,
                     const float *q, const int8_t *k, const float *ks,
                     const int8_t *v, const float *vs, uint32_t n, uint32_t pos0,
                     float *out)
 {
-    /* the engine's choice: measured once (attn_calibrate) */
-    if (A->scores_auto && A->qi && A->kt == JANAS_KVT_I8) {
-        if (!A->calibrated) {
-            /* the caller's last positions (janas_attn_set_last) are this
-               call's: the measures on made-up rows took them, and the
-               call itself then ran causal (a picture's tokens of Gemma 4
-               at the first start, review of 15 Dec 2026) */
-            const uint32_t *last = A->last;
-            A->last = NULL;
-            attn_calibrate(A, pool);
-            A->last = last;
-        }
-        A->scores =
-            pos0 >= A->from16[n > 1] ? JANAS_ATTN_INT16 : JANAS_ATTN_FLOAT;
-    }
     run_way(A, pool, q, k, ks, v, vs, n, pos0, out);
 }
 
@@ -1544,7 +1425,7 @@ static void run_way(struct janas_attn *A, struct janas_pool *pool,
        over all the threads. 30B at 1900 positions: attention 6.9 -> 6.6
        ms a token (7 Oct 2026). JANAS_ATTN_FUSE=0 never, =N up to N
        partials a subgroup */
-    static int fuse_max = -1;
+    static _Atomic int fuse_max = -1; /* (#9) */
     if (fuse_max < 0) {
         const char *e = getenv("JANAS_ATTN_FUSE");
         fuse_max = e ? atoi(e) : 16384;
@@ -1554,12 +1435,7 @@ static void run_way(struct janas_attn *A, struct janas_pool *pool,
         for (uint32_t i = 0; i < A->n_kv * split; i++)
             atomic_store_explicit(&A->done[i], 0, memory_order_relaxed);
     atomic_init(&job.next, 0);
-    if (skip_stat < 0) {
-        const char *e = getenv("JANAS_ATTN_SKIPSTAT");
-        skip_stat = e && atoi(e) > 0;
-        if (skip_stat)
-            atexit(skip_report);
-    }
+    pthread_once(&skip_once, skip_init); /* once, whichever thread (#9) */
     if (A->scores == JANAS_ATTN_INT16 && A->kt == JANAS_KVT_I8)
         janas_pool_run(pool, quant_worker, &job);
     janas_pool_run(pool, attn_worker, &job);

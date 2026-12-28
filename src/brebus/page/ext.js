@@ -254,7 +254,7 @@ function drawRegistry(mine) {
   if (extReg.next) box.insertAdjacentHTML("beforeend", `<p><button type="button" class="act quiet" id="regmore">${T("More")}</button></p>`);
   const mb = $("#regmore");
   if (mb) mb.onclick = () => extRegistry(extReg.q, true);
-  for (const b of box.querySelectorAll(".regsrc")) b.onclick = () => window.open(b.dataset.u, "_blank", "noopener");
+  for (const b of box.querySelectorAll(".regsrc")) b.onclick = () => { if (/^https?:\/\//i.test(b.dataset.u)) window.open(b.dataset.u, "_blank", "noopener"); };
   for (const b of box.querySelectorAll(".regadd"))
     b.onclick = async () => {
       if (b.dataset.n) { await fetch("/brebus/mcp/remove", {method: "POST", body: JSON.stringify({name: b.dataset.n})}); extChanged(); return; }

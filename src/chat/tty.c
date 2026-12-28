@@ -229,9 +229,11 @@ int tty_raw(int on)
         r.c_lflag &= (tcflag_t) ~(ICANON | ECHO);
         r.c_cc[VMIN] = 1;
         r.c_cc[VTIME] = 0;
-        if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &r) != 0)
+        /* TCSADRAIN: what is typed ahead or pasted stays to be read (each
+           switch threw it away; review of 15 Dec 2026, C5) */
+        if (tcsetattr(STDIN_FILENO, TCSADRAIN, &r) != 0)
             return -1;
-    } else if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved) != 0)
+    } else if (tcsetattr(STDIN_FILENO, TCSADRAIN, &saved) != 0)
         return -1;
     raw_on = on;
     return 0;

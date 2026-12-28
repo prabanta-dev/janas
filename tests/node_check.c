@@ -70,6 +70,15 @@ static const char script[] =
     /* the same message after a reset, read whole */
     "  await chat.reset();\n"
     "  say('t1again', hex(await chat.send(P1).text()));\n"
+    /* the Reply unreachable while its text() is awaited, the collector
+       running meanwhile: the whole answer (it was stopped when the
+       object went: 0 characters; review of 15 Dec 2026, N1) */
+    "  require('v8').setFlagsFromString('--expose_gc');\n"
+    "  const gc = require('vm').runInNewContext('gc');\n"
+    "  const gcs = setInterval(gc, 5);\n"
+    "  const tgc = await chat.send(P1).text();\n"
+    "  clearInterval(gcs);\n"
+    "  assert.ok(tgc.length > 0, 'a collected Reply stopped its reply');\n"
     /* leaving the loop, an AbortSignal fired, one aborted before */
     "  await chat.reset();\n"
     "  const r4 = chat.send('Count from one to two hundred, one number a "
@@ -128,7 +137,15 @@ static const char script[] =
     "  await assert.rejects(m.chat(), { code: 'ECLOSED' });\n"
     /* one left open: node leaves all the same, closing it */
     "  const m2 = await janas.open(path, { context: 1024 });\n"
-    "  await (await m2.chat({ ...greedy, maxReply: 8 })).send('Hi').text();\n"
+    /* a path with a NUL in it refused, never cut there (review of 15 Dec
+       2026, N6) */
+    "  assert.throws(() => janas.open(path + '\\0.json'), TypeError);\n"
+    "  const c2 = await m2.chat({ ...greedy, maxReply: 8 });\n"
+    "  assert.throws(() => c2.export('/nonexistent/x\\0.json'), "
+    "TypeError);\n"
+    "  assert.throws(() => janas.listChats('/nonexistent\\0x'), "
+    "TypeError);\n"
+    "  await c2.send('Hi').text();\n"
     "  say('done', 1);\n"
     "})().catch((e) => { console.error(e); process.exitCode = 1; });\n";
 

@@ -218,9 +218,25 @@ void janas_tuner_allow(struct janas_tuner *t, int cls, int mask)
     t->cls[cls].def = class_def(t, cls);
 }
 
+/* The settling that unforced passes do as they pick (janas_tuner_pick),
+   done once the forced ones end: their costs are every candidate's, but
+   without it the blocks' choice stayed among the default's threads -
+   janas-bench reported 8 threads, the CPU alone, at 211.7 tokens/s where
+   its 24 read the prompt at 283.2 (issue #95) */
+static void settle_all(struct janas_tuner *t)
+{
+    for (int cls = 0; cls < JANAS_TUNE_CLASSES; cls++) {
+        settle_devices(t, cls);
+        settle_threads(t, cls);
+    }
+}
+
 void janas_tuner_force(struct janas_tuner *t, int cand)
 {
+    int was = t->forced;
     t->forced = cand >= 0 && cand < t->n_cand ? cand : -1;
+    if (was >= 0 && t->forced < 0 && !t->fixed)
+        settle_all(t);
 }
 
 void janas_tuner_allow_gpu(struct janas_tuner *t, int allow)

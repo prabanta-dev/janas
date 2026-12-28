@@ -253,6 +253,7 @@ static int editor(int argc, char **argv)
     int n = janas_models_dir(dir, sizeof dir) == 0
                 ? janas_models_scan(dir, m, JANAS_MODELS_MAX)
                 : 0;
+    n = setup_only_safe_names(m, n);
     static struct setup_editor e[4];
     int n_e = setup_editors_find(e, 4, udd, xd);
     if (only) {

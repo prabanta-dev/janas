@@ -16,6 +16,7 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,7 +132,7 @@ static int is_off(struct brebus *b, const char *name)
     return yes;
 }
 
-void brebus_skills_get(struct brebus *b, struct janas_buf *out)
+static void brebus_skills_get_one(struct brebus *b, struct janas_buf *out)
 {
     static struct skill s[MAX_SKILLS];
     int n = scan(b, s, MAX_SKILLS);
@@ -154,8 +155,18 @@ void brebus_skills_get(struct brebus *b, struct janas_buf *out)
     janas_buf_puts(out, "}");
 }
 
-void brebus_skills_tool(struct brebus *b, struct janas_buf *tool,
-                        struct janas_buf *catalog)
+void brebus_skills_get(struct brebus *b, struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    brebus_skills_get_one(b, out);
+    pthread_mutex_unlock(&one);
+}
+
+static void brebus_skills_tool_one(struct brebus *b, struct janas_buf *tool,
+                                   struct janas_buf *catalog)
 {
     static struct skill s[MAX_SKILLS];
     int n = scan(b, s, MAX_SKILLS), on = 0;
@@ -184,8 +195,19 @@ void brebus_skills_tool(struct brebus *b, struct janas_buf *tool,
         "\"required\": [\"name\"]}}}");
 }
 
-int brebus_skills_call(struct brebus *b, const char *args, size_t n,
-                       struct janas_buf *out)
+void brebus_skills_tool(struct brebus *b, struct janas_buf *tool,
+                        struct janas_buf *catalog)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    brebus_skills_tool_one(b, tool, catalog);
+    pthread_mutex_unlock(&one);
+}
+
+static int brebus_skills_call_one(struct brebus *b, const char *args, size_t n,
+                                  struct janas_buf *out)
 {
     char err[160];
     struct janas_json_doc *d =
@@ -236,6 +258,18 @@ int brebus_skills_call(struct brebus *b, const char *args, size_t n,
     janas_buf_free(&t);
     janas_json_free(d);
     return 0;
+}
+
+int brebus_skills_call(struct brebus *b, const char *args, size_t n,
+                       struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_skills_call_one(b, args, n, out);
+    pthread_mutex_unlock(&one);
+    return r;
 }
 
 /* a folder copied whole into another, made: 0, or -1 */
@@ -361,8 +395,8 @@ int brebus_skills_add(struct brebus *b, const char *body, size_t n,
     return rc;
 }
 
-int brebus_skills_remove(struct brebus *b, const char *body, size_t n,
-                         struct janas_buf *out)
+static int brebus_skills_remove_one(struct brebus *b, const char *body,
+                                    size_t n, struct janas_buf *out)
 {
     char err[200];
     struct janas_json_doc *d =
@@ -380,4 +414,16 @@ int brebus_skills_remove(struct brebus *b, const char *body, size_t n,
     janas_buf_puts(out,
                    rc ? "{\"error\": \"no such skill of every chat\"}" : "{}");
     return rc;
+}
+
+int brebus_skills_remove(struct brebus *b, const char *body, size_t n,
+                         struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_skills_remove_one(b, body, n, out);
+    pthread_mutex_unlock(&one);
+    return r;
 }

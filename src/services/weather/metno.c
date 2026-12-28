@@ -30,8 +30,13 @@ static double det(const struct janas_json *d, const char *k)
 static time_t utc_of(const char *s)
 {
     struct tm tm = {0};
-    if (!s || sscanf(s, "%d-%d-%dT%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-                     &tm.tm_hour, &tm.tm_min) != 5)
+    /* years of 1970-2100 alone: one of 10000 left the day's text without
+       its end, and its sign overflowed past INT_MAX (review of 15 Dec
+       2026, X3, X6) */
+    if (!s ||
+        sscanf(s, "%d-%d-%dT%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+               &tm.tm_hour, &tm.tm_min) != 5 ||
+        tm.tm_year < 1970 || tm.tm_year > 2100)
         return (time_t)-1;
     tm.tm_year -= 1900;
     tm.tm_mon -= 1;
@@ -138,8 +143,9 @@ int wx_met_parse(const char *text, size_t n, const char *tz,
             h->code = -1;
             symbol_of(n1, h->symbol, sizeof h->symbol);
         }
-        char date[11];
-        strftime(date, sizeof date, "%Y-%m-%d", &lt);
+        char date[11] = "";
+        if (strftime(date, sizeof date, "%Y-%m-%d", &lt) == 0)
+            continue;
         struct wx_day *y = f->n_day ? &f->day[f->n_day - 1] : NULL;
         if (!y || strcmp(y->date, date) != 0) {
             if (f->n_day == WX_DAYS)

@@ -3,6 +3,7 @@
 /* What Brebus's updates read of a release (update_rel.h): versions, which
    is newer, GitHub's answer for a release, SHA256SUMS's lines. */
 #include "common/update_rel.h"
+#include "common/sha256.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -163,11 +164,55 @@ static void sums(void)
           "a missing name found");
 }
 
+/* The version the signature covers (review of 15 Dec 2026, I7): an old
+   release served under a newer tag, its own brebus-version, is refused;
+   so are a version file that is not the signed one, one that names
+   another tag, and one not newer than the running program */
+static void signed_version(void)
+{
+    char sums[512], err[200];
+    struct janas_sha256 h;
+    char hex[65];
+    const char *v16 = "2026.12.16\n";
+    janas_sha256_init(&h);
+    janas_sha256_update(&h, v16, strlen(v16));
+    janas_sha256_hex(&h, hex);
+    snprintf(sums, sizeof sums,
+             "%s  brebus-version\n"
+             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+             "  brebus-x86_64.AppImage\n",
+             hex);
+    size_t sl = strlen(sums);
+    CHECK(janas_rel_signed_version(sums, sl, v16, strlen(v16), "v2026.12.16",
+                                   "2026.12.10", err, sizeof err) == 0,
+          "a release with its own signed version refused: %s", err);
+    /* the attack: that release under a forged tag */
+    CHECK(janas_rel_signed_version(sums, sl, v16, strlen(v16), "v2099.1.1",
+                                   "2026.12.10", err, sizeof err) != 0,
+          "an old release under tag v2099.1.1 taken");
+    /* a version file that is not the signed one */
+    CHECK(janas_rel_signed_version(sums, sl, "2099.1.1\n", 9, "v2099.1.1",
+                                   "2026.12.10", err, sizeof err) != 0,
+          "an unsigned version file taken");
+    /* the signed version, but not newer than this program */
+    CHECK(janas_rel_signed_version(sums, sl, v16, strlen(v16), "v2026.12.16",
+                                   "2026.12.16", err, sizeof err) != 0,
+          "the running version taken as newer");
+    /* no version in SHA256SUMS: an older release, refused */
+    const char *old = "0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+                      "89abcdef  brebus-x86_64.AppImage\n";
+    CHECK(janas_rel_signed_version(old, strlen(old), v16, strlen(v16),
+                                   "v2026.12.16", "2026.12.10", err,
+                                   sizeof err) != 0,
+          "a release without a signed version taken");
+}
+
 int main(void)
 {
     versions();
     release_json();
     sums();
+    signed_version();
     if (failures) {
         printf("test_update_rel: %d failures\n", failures);
         return 1;

@@ -560,8 +560,20 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
                 close(c->fd);
                 c->fd = -1;
             }
-    } else
+    } else {
         c->fd = janas_reopen_read(j->fd, direct);
+        /* a file system that refuses O_DIRECT (tmpfs, some FUSE mounts):
+           read through the page cache, as the GGUF path does, said once -
+           it failed with an unrelated "cannot allocate slots" (review of
+           15 Dec 2026, B6) */
+        if (c->fd < 0 && direct) {
+            c->fd = janas_reopen_read(j->fd, 0);
+            if (c->fd >= 0)
+                fprintf(stderr, "janas: the model's file system refuses "
+                                "direct reads: experts read through the "
+                                "page cache\n");
+        }
+    }
     /* on 2 MB boundaries, for a GPU that imports it (model_load.c
        janas_m_huge_pages) */
     size_t arena_bytes = (used + JANAS_ARENA_GUARD + JANAS_HUGE_PAGE - 1) /
@@ -933,8 +945,11 @@ int janas_expert_cache_rebase(struct janas_expert_cache *c, uint8_t *arena)
         }
     int wfd = fd >= 0 && w ? janas_reopen_read(c->j->fd, 0) : -1;
     if (fd < 0 || (w && wfd < 0)) {
-        if (fd >= 0)
+        if (fd >= 0) { /* the GGUF's parts opened above too (B7) */
+            for (int i = 0; i < c->n_gfd; i++)
+                close(gfd[i]);
             close(fd);
+        }
         if (w)
             pthread_mutex_unlock(&w->api_lock);
         pthread_mutex_unlock(&c->api_lock);
@@ -1071,8 +1086,21 @@ int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
             /* a part of its reads queued: those in flight finished first,
                the slot then given up */
             if (!ok && queued > 1) {
-                janas_uring_submit(c->pf_ring[p]);
-                janas_uring_wait(c->pf_ring[p]);
+                /* every read of the ring waited for here, those of the
+                   slots already taken in this call too: an error among
+                   them empties them all, never a slot later taken for
+                   read (review of 15 Dec 2026, B4) */
+                int bad = janas_uring_submit(c->pf_ring[p]) != 0;
+                bad |= janas_uring_wait(c->pf_ring[p]) != 0;
+                if (bad) {
+                    for (size_t q = 0; q < c->pf_n[p]; q++) {
+                        c->pf_flag[c->pf_slot[p][q]] = 0;
+                        janas_ec_drop_slot(c, c->pf_slot[p][q]);
+                    }
+                    c->pf_n[p] = 0;
+                    count = 0;
+                    bytes = 0;
+                }
             }
         }
         if (!ok) { /* the ring is full: this one stays unread */

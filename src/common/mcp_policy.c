@@ -58,6 +58,12 @@ static int v6_public(const uint8_t *b)
         return v4_public(be32(b + 12));
     if (!memcmp(b, zero, 12)) /* ::, ::1, IPv4-compatible (deprecated) */
         return 0;
+    /* NAT64's local-use prefix (RFC 8215), 64:ff9b:1::/48: what it
+       translates to is the network's choice, a private address as likely
+       as not (review of 15 Dec 2026, D20) */
+    if (b[0] == 0 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+        b[4] == 0 && b[5] == 1)
+        return 0;
     if (b[0] == 0x20 && b[1] == 0x02) /* 6to4: the IPv4 address after */
         return v4_public(be32(b + 2));
     if ((b[0] & 0xfe) == 0xfc) /* unique local */

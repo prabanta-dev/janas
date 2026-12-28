@@ -14,10 +14,12 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "brebus.h"
+#include "common/paths.h"
 #include "common/pysession.h"
 #include "common/sandbox.h"
 
@@ -141,7 +143,9 @@ static int ro_paths(struct brebus *b, char ro[][4096], int max)
              a && a->type == JANAS_JSON_ARRAY ? a->child : NULL;
          e && n < max; e = e->next) {
         const char *s = janas_json_str(e);
-        if (s && *s == '/' && strlen(s) < 4096)
+        /* absolute by the system's own rule: "C:/x" on Windows never
+           reached the cage, a share's "//server/x" did (P16) */
+        if (s && janas_path_abs(s) && strlen(s) < 4096)
             snprintf(ro[n++], 4096, "%s", s);
     }
     janas_json_free(d);
@@ -165,6 +169,12 @@ static int session(struct brebus *b, char *why, size_t n)
     for (int i = 0; i < nr; i++)
         rl[i] = ro[i];
     rl[nr] = NULL;
+    /* .brebus there before the cage starts, so that the cage hides it: one
+       the cage's code made itself when there was none was not hidden, nor
+       read as Brebus's (A13) */
+    char own[4200];
+    snprintf(own, sizeof own, "%s/.brebus", ws);
+    mkdir(own, 0700);
     struct janas_sandbox_cfg c = {.data_dir = ws,
                                   .ro = rl,
                                   .mem_bytes = (uint64_t)3 << 30,
@@ -175,6 +185,11 @@ static int session(struct brebus *b, char *why, size_t n)
        environment, the workspace given by its path */
     char rt[4096], tmp[4096], py[4200];
     py_dirs(rt, sizeof rt, tmp, sizeof tmp);
+    /* the workspace's own temporary folder, never one for all (P5) */
+    if (janas_sandbox_tmp_dir(ws, tmp, sizeof tmp) != 0) {
+        snprintf(why, n, "no temporary folder for the cage");
+        return -1;
+    }
     snprintf(py, sizeof py, "%s\\python.exe", rt);
     static char e_path[4300], e_tmp[4200], e_temp[4200], e_mpl[4300],
         e_data[4200], e_home[4200];

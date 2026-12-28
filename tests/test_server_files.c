@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "common/md5.c"
+#include "common/utf8.c"
 #include "server/files_store.c"
 #include "server/multipart.c"
 #include "server/store_disk.c"
@@ -131,6 +132,27 @@ static void store(void)
               !strcmp(b.filename, "b.txt") &&
               b.expires_at == b.created_at + 3600,
           "add b");
+    /* a name of bytes that are not UTF-8, and one cut at the name's room
+       inside a character: valid UTF-8 kept (D2: GET /v1/files failed for
+       everyone while such a file lived) */
+    {
+        struct srv_file u8;
+        char longn[600];
+        memset(longn, 'a', 254);
+        memcpy(longn + 254, "\xc3\xa9\xc3\xa9", 4);
+        longn[258] = 0;
+        CHECK(srv_files_add(f, "\xff\xfe.txt", "user_data", "q", 1, 0, &u8, err,
+                            sizeof err) == 0 &&
+                  janas_utf8_valid(u8.filename, strlen(u8.filename)) &&
+                  strstr(u8.filename, ".txt"),
+              "a name not UTF-8 kept as it came: %s", u8.filename);
+        srv_files_delete(f, u8.id);
+        CHECK(srv_files_add(f, longn, "user_data", "q", 1, 0, &u8, err,
+                            sizeof err) == 0 &&
+                  janas_utf8_valid(u8.filename, strlen(u8.filename)),
+              "a long name cut inside a character");
+        srv_files_delete(f, u8.id);
+    }
     CHECK(srv_files_add(f, "c", "assistants", "xyz", 3, 0, &c, err,
                         sizeof err) == 0,
           "add c");

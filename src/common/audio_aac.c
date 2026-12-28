@@ -29,6 +29,10 @@
 #include "audio_aac_usac_tab.h"
 #include "audio_fft.h"
 
+/* unreadable frames in a row, each made silence, past which a stream is
+   refused (one damaged now and then is concealed) */
+#define BAD_RUN 32
+
 /* ---- Huffman codes ---- */
 
 static int vlc_fill(struct vlc *v, int bits, const uint32_t *code,
@@ -1629,8 +1633,11 @@ int aac_stream(const struct aac_cfg *c, const uint8_t *data, const size_t *off,
         int ns = aac_frame(d, data + off[i], len[i], w, sizeof w);
         if (ns < 0) {
             /* a frame that cannot be read is silence, as a decoder
-               conceals it; a stream of nothing else is refused */
-            if (++bad > 8 && got == 0) {
+               conceals it; a stream of nothing else is refused, and so is
+               one past BAD_RUN of them in a row - each was a whole frame
+               of silence, 7 bytes of file 1024 samples, without end
+               (review of 15 Dec 2026, AAC-1) */
+            if (++bad > 8 && (got == 0 || bad > BAD_RUN)) {
                 snprintf(why, wn, "%s", w);
                 goto end;
             }
@@ -1638,6 +1645,8 @@ int aac_stream(const struct aac_cfg *c, const uint8_t *data, const size_t *off,
                 continue;
             ns = rate == 2 * c->rate ? 2 * d->frame : d->frame;
             d->out_ch = 0;
+        } else {
+            bad = 0; /* a good frame ends the run */
         }
         if (!rate)
             rate = aac_out_rate(d);
@@ -1764,8 +1773,10 @@ int janas_audio_adts(const uint8_t *d, size_t n, struct audio_out *ao,
                     goto end;
                 }
             }
+            if (be <= bs)
+                continue; /* a header alone: no frame (AAC-1) */
             off[count] = bs;
-            len[count++] = be > bs ? be - bs : 0;
+            len[count++] = be - bs;
             if (blocks > 1 && !crc)
                 break; /* not separable: the first block only */
         }

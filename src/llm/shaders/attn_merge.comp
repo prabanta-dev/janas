@@ -4,12 +4,15 @@
 // Attention of one token, second step, with the quantization of its output
 // for the products that follow: one workgroup per block of 256 of the
 // n_head x hd outputs, a value a thread (element e: head e / hd, dimension
-// e % hd). The runs of attn_decode.comp joined in their order - the
-// largest maximum M, each run's sums and l scaled by e^(m - M), the sums
-// divided by the total - then quantized to Q8_K as norm_quant.comp does
+// e % hd). The runs of attn_decode.comp joined in their order as the
+// CPU's merge_one - the largest maximum M, each run's weight e^(m - M) by
+// janas_exp_det (nothing below e^-80), the sums and l by fused
+// multiply-adds run after run, times 1 / l correctly rounded (with turn,
+// four-bit values, turned back after, as janas_kv_unturn) - then
+// quantized to Q8_K as norm_quant.comp does
 // (q256, and q32 if set): no dispatch of its own between the two. With
 // gate set (qwen3.5's attention), each output times sigmoid of its gate
-// (gs floats a token) before. With a window (Gemma 4's sliding layers) the
+// (gs floats a token) before, as janas_sigmoid_det. With a window (Gemma 4's sliding layers) the
 // runs wholly before it, which attn_decode.comp left, are not read. With
 // xf set, the outputs also go there as floats (n_head x hd a token): for
 // weights in a rotated basis (prism.hadamard), turned by hd_rot.comp and
@@ -21,7 +24,7 @@
 
 layout(local_size_x = 256) in;
 
-const uint C = 128u; /* positions a run, as attn_decode.comp */
+const uint C = 256u; /* positions a run, as attn_decode.comp */
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
@@ -37,10 +40,12 @@ layout(push_constant) uniform P {
     uvec2 list; /* attn_decode.comp's, if set: the positions' count */
     uint ls, window;
     uvec2 xf;
+    uint turn; /* 1: values of four bits, the sums turned (kv_format.h Q4R) */
 } p;
 
 shared float m8[32];        /* the block's maxima, eight values each */
 shared int s8a[32], s8b[32]; /* and its quants' sums, eight each */
+shared float sv[512];        /* turn: the heads the block's outputs are in */
 
 bool set(uvec2 a) { return a.x != 0u || a.y != 0u; }
 
@@ -56,10 +61,111 @@ float recip_det(float d)
    the output quantized as janas_q8k_quantize does it (att_out_tok) */
 float div_cr(float a, float b)
 {
-    precise float r = recip_det(b);
-    precise float q = a * r;
-    precise float e = fma(-q, b, a);
-    return fma(e, r, q);
+    /* the mantissas' quotient (both in [0.5, 1)) by the reciprocal and its
+       remainder, then its neighbour on the side of the exact remainder if
+       that is nearer; the exponents put back exactly. Without the last
+       step 1 / b was one ulp off for b's largest mantissa, and quotients
+       or remainders out of the normal range lost bits (review of 15 Dec
+       2026, I1; checked over every mantissa: tests/test_det.c) */
+    int ea, eb;
+    float ma = frexp(a, ea), mb = frexp(b, eb);
+    precise float r = recip_det(mb);
+    precise float q = ma * r;
+    precise float e = fma(-q, mb, ma);
+    precise float d = fma(e, r, q);
+    precise float e2 = fma(-d, mb, ma);
+    precise float dn = uintBitsToFloat(floatBitsToUint(d) + (e2 > 0.0 ? 1u : 0xffffffffu));
+    precise float en = fma(-dn, mb, ma);
+    float c = e2 != 0.0 && abs(en) < abs(e2) ? dn : d;
+    return ldexp(c, ea - eb);
+}
+
+/* e^x as vmath.h janas_exp_det: the CPU's bits */
+float exp_det(float x)
+{
+    precise float xc = clamp(x, -88.0, 88.0);
+    precise float n = roundEven(xc * 1.44269504088896341);
+    precise float r = fma(-n, 0.693359375, xc);
+    r = fma(-n, -2.12194440e-4, r);
+    precise float y = 1.9875691500e-4;
+    y = fma(y, r, 1.3981999507e-3);
+    y = fma(y, r, 8.3334519073e-3);
+    y = fma(y, r, 4.1665795894e-2);
+    y = fma(y, r, 1.6666665459e-1);
+    y = fma(y, r, 5.0000001201e-1);
+    precise float rr = r * r;
+    y = fma(y, rr, r);
+    y = y + 1.0;
+    /* precise does not cross a return */
+    precise float e = y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    return e;
+}
+
+/* 1 / (1 + e^-x) as vmath.h janas_sigmoid_det: the CPU's bits */
+float sigmoid_det(float x)
+{
+    precise float d = 1.0 + exp_det(clamp(-x, -88.0, 80.0));
+    precise float s = div_cr(1.0, d);
+    return s;
+}
+
+/* the turn's fixed signs (kv_format.c sign_of) */
+float sign_of(uint i)
+{
+    uint h = i * 2654435761u;
+    h ^= h >> 15;
+    return ((h >> 7) & 1u) != 0u ? -1.0 : 1.0;
+}
+
+/* Output i of head h of token j0: its runs joined in their order as the
+   CPU's merge_one - the largest maximum M, each run's weight e^(m - M)
+   by janas_exp_det (nothing below e^-80), the sums and l by fused
+   multiply-adds run after run, times 1 / l correctly rounded. Runs c0 ..
+   runs - 1. */
+float merged(uint j0, uint h, uint i, uint c0, uint runs)
+{
+    R PR = R(p.part);
+    uint hd = p.hd, at = j0 * p.ps + h * p.nch * (hd + 2u);
+    float M = PR.v[at + c0 * (hd + 2u) + hd];
+    for (uint c = c0 + 1u; c < runs; c++)
+        M = max(M, PR.v[at + c * (hd + 2u) + hd]);
+    precise float L = 0.0, a = 0.0;
+    for (uint c = c0; c < runs; c++) {
+        uint o = at + c * (hd + 2u);
+        precise float d = PR.v[o + hd] - M;
+        float f = d >= -80.0 ? exp_det(d) : 0.0;
+        L = fma(f, PR.v[o + hd + 1u], L);
+        a = fma(f, PR.v[o + i], a);
+    }
+    precise float v = a * div_cr(1.0, L);
+    return v;
+}
+
+/* Output e of token j0 where the sums are turned (turn): every head the
+   block's 256 outputs fall in (half a head of 512) joined in sv, turned
+   back as janas_kv_unturn - the Walsh-Hadamard's stages, then times 1 /
+   hd and the sign. Every thread of the workgroup calls it. */
+float unturned(uint j0, uint e, uint t, uint c0, uint runs)
+{
+    uint hd = p.hd, nb = max(256u, hd), hb = e - t;
+    hb = hd > 256u ? hb / hd * hd : hb; /* the first output of sv */
+    for (uint k = t; k < nb; k += 256u)
+        sv[k] = merged(j0, (hb + k) / hd, (hb + k) % hd, c0, runs);
+    barrier();
+    for (uint len = 1u; len < hd; len <<= 1) {
+        for (uint k = t; k < nb / 2u; k += 256u) {
+            uint kk = k % (hd / 2u);
+            uint i = k / (hd / 2u) * hd + kk / len * 2u * len + kk % len;
+            precise float a = sv[i] + sv[i + len];
+            precise float b = sv[i] - sv[i + len];
+            sv[i] = a;
+            sv[i + len] = b;
+        }
+        barrier();
+    }
+    precise float x = sv[e - hb] * (1.0 / float(hd));
+    precise float y = x * sign_of(e % hd);
+    return y;
 }
 
 int q8(float v, float id)
@@ -70,7 +176,11 @@ int q8(float v, float id)
 
 void main()
 {
-    uint t = gl_LocalInvocationID.x, b = gl_WorkGroupID.x, hd = p.hd;
+    /* the invocation's index from its subgroup and lane, not the local
+       index: the clusters of 8 and 4 below are lanes, and Vulkan does not
+       say how local indices map to lanes (review of 15 Dec 2026, I5) */
+    uint t = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID,
+         b = gl_WorkGroupID.x, hd = p.hd;
     U Q = U(p.q256), Q32 = U(p.q32);
     /* token j of a block (workgroup y): positions 0 .. pos + j */
     uint j0 = gl_WorkGroupID.y;
@@ -79,23 +189,14 @@ void main()
     uint runs = (npos + C - 1u) / C; /* rounded up */
     uint lo = !lst && p.window != 0u && npos > p.window ? npos - p.window : 0u;
     uint c0 = lo / C; /* the first run attn_decode.comp computed */
-    R PR = R(p.part);
-    uint e = 256u * b + t, h = e / hd, i = e % hd;
-    uint at = j0 * p.ps + h * p.nch * (hd + 2u);
-    float M = PR.v[at + c0 * (hd + 2u) + hd];
-    for (uint c = c0 + 1u; c < runs; c++)
-        M = max(M, PR.v[at + c * (hd + 2u) + hd]);
-    float L = 0.0, a = 0.0;
-    for (uint c = c0; c < runs; c++) {
-        uint o = at + c * (hd + 2u);
-        float f = exp(PR.v[o + hd] - M);
-        L += PR.v[o + hd + 1u] * f;
-        a += PR.v[o + i] * f;
-    }
-    float v = a / L;
+    uint e = 256u * b + t;
+    float v = p.turn != 0u ? unturned(j0, e, t, c0, runs) : merged(j0, e / hd, e % hd, c0, runs);
     if (set(p.gate)) {
         float gv = R(p.gate).v[j0 * p.gs + e];
-        v *= 1.0 / (1.0 + exp(-gv));
+        precise float y = v * sigmoid_det(gv);
+        /* below the normal numbers a zero of its sign, as janas_gate_det:
+           the same whether this GPU flushes or not */
+        v = abs(y) < 1.17549435e-38 ? uintBitsToFloat(floatBitsToUint(y) & 0x80000000u) : y;
     }
     if (set(p.xf))
         WF(p.xf).v[j0 * gl_NumWorkGroups.x * 256u + e] = v;

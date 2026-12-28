@@ -152,7 +152,7 @@ static struct janas_json_doc *gh_tree(struct gh *g, char *license, size_t ln,
     struct janas_buf t = {0};
     snprintf(url, sizeof url, "https://api.github.com/repos/%s/%s", g->owner,
              g->repo);
-    if (janas_hf_get_url(url, NULL, NULL, &t, NULL, 0, why, wn) != 0)
+    if (janas_hf_get_url_max(url, BREBUS_FETCH_MAX, &t, why, wn) != 0)
         return NULL;
     struct janas_json_doc *d = janas_json_parse(t.p, t.n, why, wn);
     janas_buf_free(&t);
@@ -174,7 +174,7 @@ static struct janas_json_doc *gh_tree(struct gh *g, char *license, size_t ln,
     snprintf(url, sizeof url,
              "https://api.github.com/repos/%s/%s/git/trees/%s?recursive=1",
              g->owner, g->repo, g->ref);
-    if (janas_hf_get_url(url, NULL, NULL, &t, NULL, 0, why, wn) != 0)
+    if (janas_hf_get_url_max(url, BREBUS_FETCH_MAX, &t, why, wn) != 0)
         return NULL;
     d = t.n < (32u << 20) ? janas_json_parse(t.p, t.n, why, wn) : NULL;
     janas_buf_free(&t);
@@ -195,7 +195,7 @@ static int gh_file(const struct gh *g, const char *file, const char *path,
     snprintf(url, sizeof url, "https://raw.githubusercontent.com/%s/%s/%s/%s",
              g->owner, g->repo, g->ref, ep);
     struct janas_buf t = {0};
-    int rc = janas_hf_get_url(url, NULL, NULL, &t, NULL, 0, why, wn);
+    int rc = janas_hf_get_url_max(url, BREBUS_FETCH_MAX, &t, why, wn);
     if (rc == 0) {
         FILE *f = fopen(path, "wb");
         rc = f ? 0 : -1;
@@ -215,8 +215,11 @@ static int gh_file(const struct gh *g, const char *file, const char *path,
 /* a folder of the data folder's for one download, made empty */
 static int staging(struct brebus *b, char *dir, size_t n)
 {
-    snprintf(dir, n, "%s/skill-get/%ld-%ld", b->data_dir, (long)getpid(),
-             (long)time(NULL));
+    /* its own name, a count beside the second (two at once shared one and
+       each then removed the other's; review of 15 Dec 2026, M9) */
+    static _Atomic unsigned seq;
+    snprintf(dir, n, "%s/skill-get/%ld-%ld-%u", b->data_dir, (long)getpid(),
+             (long)time(NULL), ++seq);
     brebus_remove_tree(dir, 0);
     return janas_mkdirs(dir);
 }
@@ -309,16 +312,14 @@ int brebus_skills_scan(struct brebus *b, const char *body, size_t n,
     }
     janas_buf_puts(out, "]}");
     janas_json_free(t);
-    char top[4300];
-    snprintf(top, sizeof top, "%s/skill-get", b->data_dir);
-    brebus_remove_tree(top, 0);
+    brebus_remove_tree(tmp, 0); /* its own folder alone */
     return 0;
 }
 
 int brebus_skills_fetch(struct brebus *b, const char *body, size_t n,
                         struct janas_buf *out)
 {
-    char why[300] = "", license[64], tmp[4300], top[4300], url[1400];
+    char why[300] = "", license[64], tmp[4300] = "", url[1400];
     struct janas_json_doc *d =
         n ? janas_json_parse(body, n, why, sizeof why) : NULL;
     const struct janas_json *r = d ? janas_json_root(d) : NULL;
@@ -343,7 +344,6 @@ int brebus_skills_fetch(struct brebus *b, const char *body, size_t n,
         gh_tree(&g, license, sizeof license, why, sizeof why);
     int rc = -1;
     char name[128] = "";
-    snprintf(top, sizeof top, "%s/skill-get", b->data_dir);
     if (t && staging(b, tmp, sizeof tmp) == 0) {
         const struct janas_json *tree =
             janas_json_get(janas_json_root(t), "tree");
@@ -396,7 +396,8 @@ int brebus_skills_fetch(struct brebus *b, const char *body, size_t n,
     } else if (t)
         snprintf(why, sizeof why, "no folder to download into");
     janas_json_free(t);
-    brebus_remove_tree(top, 0);
+    if (tmp[0])
+        brebus_remove_tree(tmp, 0); /* its own folder alone */
     janas_buf_puts(out, rc ? "{\"error\": " : "{\"name\": ");
     str(out, rc ? (why[0] ? why : "not installed") : name);
     if (rc == 0) {

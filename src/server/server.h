@@ -36,6 +36,8 @@ struct srv_config {
     const char *host;     /* address to listen on (default 127.0.0.1) */
     uint16_t port;        /* default 8080 */
     const char *api_key;  /* NULL: none asked */
+    char proof[65];       /* JANAS_PROOF of the program that started it: GET
+                             /janas/proof answers its challenges (proof.h) */
     uint32_t max_queue;   /* requests waiting at most (default 16) */
     int parallel;         /* replies written at once: 0 as the memory allows
                              (default), 1 one at a time, N at most N */
@@ -340,6 +342,9 @@ extern _Thread_local int srv_engine_low;
 /* A flag the jobs submitted on this thread watch: set to 1 elsewhere, they
    end at their next token (a run of the Assistants API cancelled). */
 extern _Thread_local const _Atomic int *srv_engine_watch;
+/* the request's client has closed its connection: 1, or 0 */
+struct srv_req;
+int srv_req_gone(struct srv_req *r);
 /* How much of choice k's answer may be handed out now: while the reply
    runs, the end that could still turn out to be the start of a stop string
    is held back. Call with j->mu held. */
@@ -499,6 +504,12 @@ int srv_evals_start(struct srv *s);
 void srv_evals_stop(void);
 /* containers.c: the Containers API (containers.h), and the sessions of
    code_interpreter, ended at stop */
+/* An array's items as pointers, in order (malloc'd; *n their count): a
+   walk by yyjson_arr_get steps over every item before the one asked, and
+   paging loops of it were quadratic in an array a client made (review of
+   15 Dec 2026). */
+yyjson_val **srv_arr_all(yyjson_val *arr, size_t *n);
+
 int srv_containers_create(struct srv_req *r);
 int srv_containers_list(struct srv_req *r);
 int srv_containers_get(struct srv_req *r);

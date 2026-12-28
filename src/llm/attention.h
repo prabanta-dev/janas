@@ -27,6 +27,10 @@
 #include "common/pool.h"
 
 #define JANAS_ATTN_MAX_BLOCK 64
+/* the sixteen-bit query's largest magnitude: 127 * 256 + 127, so that its
+   two bytes are both signed on the GPU (qk_rope.comp, two dotPacked4x8);
+   32767 until 16 Dec 2026 */
+#define JANAS_ATTN_Q16_MAX 32639.0f
 
 /*
  * How the scores are computed. FLOAT reads the query as it is and sums in
@@ -73,6 +77,9 @@ void janas_attn_set_scale(struct janas_attn *a, float scale);
 /* A sliding window: token p sees positions p - window + 1 .. p only; 0 (the
    default) for all. The cache still holds every position. */
 void janas_attn_set_window(struct janas_attn *a, uint32_t window);
+/* The portable kernels only, even where the processor has AVX2: the tests
+   check that they give the same bits (on 1, off 0). */
+void janas_attn_set_scalar(struct janas_attn *a, int on);
 /* The formats of the key and the value rows (kv_format.h JANAS_KVT_*), I8
    both until set. Keys of sixteen bits (I16, F16, BF16) have their scores
    computed over the float query (FLOAT): twice the bytes of eight, some

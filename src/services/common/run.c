@@ -44,6 +44,12 @@ int janas_run(const char *dir, const char *const *argv, const char *const *env,
     struct janas_proc pr;
     char e[256];
     int nul = janas_null_fd(0);
+    if (nul < 0) {
+        /* never the service's own input, the JSON-RPC stream (A16) */
+        close(po[0]), close(po[1]), close(pe[0]), close(pe[1]);
+        snprintf(why, why_len, "no null device");
+        return -1;
+    }
     int started = janas_proc_start(&pr, argv, env, dir, nul, po[1], pe[1],
                                    JANAS_PROC_DETACHED, e, sizeof e);
     int start_errno = errno;
@@ -98,11 +104,21 @@ int janas_run(const char *dir, const char *const *argv, const char *const *env,
     if (late)
         janas_proc_kill(&pr, 1); /* it and what it started */
     int code = -1;
-    janas_proc_wait(&pr, -1, &code);
+    /* its outputs closed, its end waited for with the time left, then it
+       is stopped: one that closed them and stayed was waited for ever
+       (review of 15 Dec 2026, A16) */
+    int left = (int)(end - now_ms());
+    if (janas_proc_wait(&pr, left > 1000 ? left : 1000, &code) == 0) {
+        janas_proc_kill(&pr, 1);
+        janas_proc_wait(&pr, -1, &code);
+        late = 1;
+    }
     janas_buf_put(out, "", 1);
-    out->n--;
+    if (!out->oom && out->n)
+        out->n--;
     janas_buf_put(err, "", 1);
-    err->n--;
+    if (!err->oom && err->n)
+        err->n--;
     if (late) {
         snprintf(why, why_len, "%s took over %d s and was stopped", name,
                  timeout_ms / 1000);

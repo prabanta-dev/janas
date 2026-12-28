@@ -2,6 +2,9 @@
   "name": "Italiano",
   "locale": "it",
   "texts": {
+    "A link {name}'s view asks to open": "Un collegamento che la vista di {name} chiede di aprire",
+    "{name}'s view asks to save {file}": "La vista di {name} chiede di salvare {file}",
+    "Save it": "Salvalo",
     "Search the chats and the projects (Ctrl+K)": "Cerca nelle chat e nei progetti (Ctrl+K)",
     "Search": "Cerca",
     "Hide the side bar (Ctrl+B)": "Nascondi la barra laterale (Ctrl+B)",
@@ -1051,6 +1054,11 @@
     "keys at 8 bits, values at 4: less memory": "chiavi a 8 bit, valori a 4: meno memoria",
     "half floats (fp16), as llama.cpp keeps them": "mezzi float (fp16), come li tiene llama.cpp",
     "bfloat16 (bf16), as the model's makers keep them": "bfloat16 (bf16), come li tengono gli autori del modello",
-    "What it has read of the chat is kept as numbers (the KV cache): fewer bits leave more memory to the model and to longer chats, more bits keep them closer to the model's own arithmetic.": "Ciò che ha letto della chat è tenuto come numeri (la cache KV): meno bit lasciano più memoria al modello e a chat più lunghe, più bit li tengono più vicini all'aritmetica del modello stesso."
+    "What it has read of the chat is kept as numbers (the KV cache): fewer bits leave more memory to the model and to longer chats, more bits keep them closer to the model's own arithmetic.": "Ciò che ha letto della chat è tenuto come numeri (la cache KV): meno bit lasciano più memoria al modello e a chat più lunghe, più bit li tengono più vicini all'aritmetica del modello stesso.",
+    "This chat could not be written to the workspace: {why}. Its messages are still here; Brebus tries again every half minute, and at the next message. Do not close Brebus until it is saved, or copy what you need.": "Non è stato possibile scrivere questa chat nello spazio di lavoro: {why}. I suoi messaggi sono ancora qui; Brebus riprova ogni mezzo minuto, e al prossimo messaggio. Non chiudere Brebus finché non è salvata, oppure copia ciò che ti serve.",
+    "Chat not saved": "Chat non salvata",
+    "A reply is being written in this chat. Leaving stops it; what it has written so far is kept.": "In questa chat si sta scrivendo una risposta. Uscendo si ferma; ciò che ha scritto finora viene conservato.",
+    "Stop the reply?": "Fermare la risposta?",
+    "Stop and leave": "Ferma ed esci"
   }
 }

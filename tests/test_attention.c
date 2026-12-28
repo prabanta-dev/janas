@@ -30,6 +30,7 @@
 
 #include "common/catalog.h"
 #include "common/pool.h"
+#include "common/sysinfo.h"
 #include "llm/attention.h"
 #include "llm/kv_format.h"
 
@@ -242,7 +243,10 @@ static void run_both(struct janas_pool *pool, uint32_t pos0, uint32_t n,
                 worst = e;
         }
     }
-    CHECK(worst < 1e-5, "both ways, picture %u..%u in %u..%u: error %g", pic,
+    /* the sixteen-bit way (the engine's own since 16 Dec 2026) with its
+       quantization's error, as in run */
+    double lim = janas_attn_scores_mode(a) == JANAS_ATTN_INT16 ? 1e-3 : 1e-5;
+    CHECK(worst < lim, "both ways, picture %u..%u in %u..%u: error %g", pic,
           pic_end - 1, pos0, pos0 + n - 1, worst);
     printf("both ways, picture %4u..%4u in %4u..%4u: error %.2e\n", pic,
            pic_end - 1, pos0, pos0 + n - 1, worst);
@@ -255,6 +259,23 @@ static void run_both(struct janas_pool *pool, uint32_t pos0, uint32_t n,
     free(last);
     free(ref);
     janas_attn_destroy(a);
+}
+
+/* The block again on the portable kernels (janas_attn_set_scalar): 1 if
+   every output has the bits of the processor's own kernels in blk. */
+static int same_scalar(struct janas_attn *a, struct janas_pool *pool,
+                       const float *q, const void *K, const float *ks,
+                       const void *V, const float *vs, uint32_t n,
+                       uint32_t pos0, const float *blk, size_t qd)
+{
+    float *alt = malloc(n * qd * sizeof(float));
+    janas_attn_set_scalar(a, 1);
+    janas_attn_run(a, pool, q, (const int8_t *)K, ks, (const int8_t *)V, vs, n,
+                   pos0, alt);
+    janas_attn_set_scalar(a, 0);
+    int same = memcmp(alt, blk, n * qd * sizeof(float)) == 0;
+    free(alt);
+    return same;
 }
 
 /*
@@ -332,6 +353,9 @@ static void run16(struct janas_pool *pool, uint32_t n_head, uint32_t n_kv,
     }
     CHECK(same, "16-bit, window %u, pos0 %u, n %u: block differs", window, pos0,
           n);
+    CHECK(same_scalar(a, pool, q, K, ks, V, vs, n, pos0, blk, qd),
+          "16-bit, window %u, pos0 %u, n %u: the portable kernels differ",
+          window, pos0, n);
     CHECK(janas_attn_scores_mode(a) == JANAS_ATTN_FLOAT,
           "16-bit keys with integer scores");
     CHECK(worst < 1e-5, "16-bit, window %u, pos0 %u, n %u: error %g", window,
@@ -433,6 +457,13 @@ static void run_fmt(struct janas_pool *pool, uint32_t n_head, uint32_t n_kv,
                                                                : 1e-5;
     CHECK(same, "kv %d/%d, window %u, pos0 %u, n %u: block differs", kt, vt,
           window, pos0, n);
+    /* the float scores of eight-bit keys are a diagnostic, outside the
+       bits every device shares */
+    if (kt != JANAS_KVT_I8 || janas_attn_scores_mode(a) == JANAS_ATTN_INT16)
+        CHECK(same_scalar(a, pool, q, K, ks, V, vs, n, pos0, blk, qd),
+              "kv %d/%d, window %u, pos0 %u, n %u: the portable kernels "
+              "differ",
+              kt, vt, window, pos0, n);
     CHECK(worst < lim, "kv %d/%d, window %u, pos0 %u, n %u: error %g", kt, vt,
           window, pos0, n, worst);
     printf("heads %2u/%u dim %3u, positions %4u..%4u, kv %d/%d, window %4u: "
@@ -571,6 +602,35 @@ int main(void)
         run_both(pool, 0, 64, 0, 64, JANAS_ATTN_AUTO);
         char f[600];
         snprintf(f, sizeof f, "%s/attn.txt", cd);
+        remove(f);
+        remove(cd);
+        unsetenv("JANAS_CACHE_DIR");
+    }
+    /* the engine's own choice past 1024 positions with a measure on file
+       that took the sixteen-bit query for single tokens from 1024 and for
+       blocks from 2048 (an entry the calibration wrote on this laptop):
+       a block at 1500 went float and its tokens alone int16 - the drafts
+       could change the text (review of 15 Dec 2026, C1). One way now,
+       the file not read */
+    {
+        char cd[512], f[600], cpu[128];
+        const char *home = getenv("HOME");
+        snprintf(cd, sizeof cd, "%s/tmp/janas-test-attn1-%d", home ? home : ".",
+                 (int)getpid());
+        janas_mkdirs(cd);
+        setenv("JANAS_CACHE_DIR", cd, 1);
+        janas_cpu_name(cpu, sizeof cpu);
+        for (char *c = cpu; *c; c++)
+            if (*c == ' ' || *c == '\t')
+                *c = '_';
+        snprintf(f, sizeof f, "%s/attn.txt", cd);
+        FILE *af = fopen(f, "w");
+        if (af) {
+            fprintf(af, "%s|%d|%u/%u/%u|%u|%u 1024 2048\n", cpu,
+                    janas_pool_size(pool), 32u, 8u, 128u, 0u, 4096u);
+            fclose(af);
+        }
+        run(pool, 32, 8, 128, 4096, 1500, 64, JANAS_ATTN_AUTO);
         remove(f);
         remove(cd);
         unsetenv("JANAS_CACHE_DIR");

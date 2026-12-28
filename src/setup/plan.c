@@ -59,6 +59,36 @@ static void named_complete(struct setup_plan *p,
     printf(".\n");
 }
 
+/* a name janas-setup can write into the editors' JSON and YAML and into
+   its plan as it is: letters, digits, ' ', '.', '_', '+', '-', '(', ')';
+   a path with no line break or quote. A file named with a quote in it
+   could add members to the extensions' settings, an address among them
+   (review of 15 Dec 2026, S4) */
+int setup_name_safe(const struct janas_model_file *f)
+{
+    for (const char *c = f->name; *c; c++)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+              (*c >= '0' && *c <= '9') || strchr(" ._+-()", *c)))
+            return 0;
+    return f->name[0] && !strpbrk(f->path, "\"\r\n");
+}
+
+/* the models left out when their names are not safe, said */
+int setup_only_safe_names(struct janas_model_file *m, int n)
+{
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        if (setup_name_safe(&m[i]))
+            m[k++] = m[i];
+        else
+            fprintf(stderr,
+                    "janas-setup: %s left out: rename it with letters, "
+                    "digits, spaces and . _ + - ( ) alone\n",
+                    m[i].path);
+    }
+    return k;
+}
+
 void setup_plan_propose(struct setup_plan *p, const struct janas_model_file *m,
                         int n, uint64_t mem, const struct setup_choice *c)
 {

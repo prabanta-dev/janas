@@ -5,6 +5,7 @@
  */
 #include "deltanet.h"
 
+#include <assert.h>
 #include <math.h>
 
 #include "quant.h"
@@ -13,23 +14,48 @@
 #include <immintrin.h>
 #endif
 
+/*
+ * The AVX2 kernels' sums in portable code, the specification: element i in
+ * lane i % 8 of accumulator (i / 8) % 2, by fused multiply-adds; the two
+ * accumulators added lane by lane, then the eight lanes as janas_hsum8.
+ */
+static float sum16(const float a[16])
+{
+    float l[8];
+    for (int k = 0; k < 8; k++)
+        l[k] = a[k] + a[8 + k];
+    return ((l[0] + l[4]) + (l[2] + l[6])) + ((l[1] + l[5]) + (l[3] + l[7]));
+}
+
+/* One row's step on r (dim floats, decayed in place first): the output
+   q . r' times scale, r' = r + ((v - k . r) beta) k by fused
+   multiply-adds, as gdn_step_avx2 */
+static float row_step(float *r, const float *q, const float *k, float v,
+                      float decay, float beta, float scale, size_t dim)
+{
+    float a[16] = {0};
+    for (size_t i = 0; i < dim; i++) {
+        r[i] *= decay;
+        a[(i / 8) % 2 * 8 + i % 8] =
+            fmaf(r[i], k[i], a[(i / 8) % 2 * 8 + i % 8]);
+    }
+    float d = (v - sum16(a)) * beta;
+    for (int x = 0; x < 16; x++)
+        a[x] = 0.0f;
+    for (size_t i = 0; i < dim; i++) {
+        r[i] = fmaf(d, k[i], r[i]);
+        a[(i / 8) % 2 * 8 + i % 8] =
+            fmaf(r[i], q[i], a[(i / 8) % 2 * 8 + i % 8]);
+    }
+    return sum16(a) * scale;
+}
+
 void janas_gdn_step_ref(float *M, const float *q, const float *k,
                         const float *v, float decay, float beta, float scale,
                         float *o, size_t dim, size_t rows)
 {
-    for (size_t j = 0; j < rows; j++) {
-        float *r = M + j * dim, sk = 0.0f, sq = 0.0f;
-        for (size_t i = 0; i < dim; i++) {
-            r[i] *= decay;
-            sk += r[i] * k[i];
-        }
-        float d = (v[j] - sk) * beta;
-        for (size_t i = 0; i < dim; i++) {
-            r[i] += d * k[i];
-            sq += r[i] * q[i];
-        }
-        o[j] = sq * scale;
-    }
+    for (size_t j = 0; j < rows; j++)
+        o[j] = row_step(M + j * dim, q, k, v[j], decay, beta, scale, dim);
 }
 
 #if defined(__x86_64__)
@@ -94,25 +120,18 @@ gdn_step_avx2(float *M, const float *q, const float *k, const float *v,
 }
 #endif
 
-static void gdn_step_h_ref(uint16_t *M, const float *q, const float *k,
-                           const float *v, float decay, float beta, float scale,
-                           float *o, size_t dim, size_t rows)
+void janas_gdn_step_h_ref(uint16_t *M, const float *q, const float *k,
+                          const float *v, float decay, float beta, float scale,
+                          float *o, size_t dim, size_t rows)
 {
     float r[256];
     for (size_t j = 0; j < rows; j++) {
         uint16_t *m = M + j * dim;
-        float sk = 0.0f, sq = 0.0f;
-        for (size_t i = 0; i < dim; i++) {
-            r[i] = janas_fp16_to_fp32(m[i]) * decay;
-            sk += r[i] * k[i];
-        }
-        float d = (v[j] - sk) * beta;
-        for (size_t i = 0; i < dim; i++) {
-            r[i] += d * k[i];
-            sq += r[i] * q[i];
+        for (size_t i = 0; i < dim; i++)
+            r[i] = janas_fp16_to_fp32(m[i]);
+        o[j] = row_step(r, q, k, v[j], decay, beta, scale, dim);
+        for (size_t i = 0; i < dim; i++)
             m[i] = janas_fp32_to_fp16(r[i]);
-        }
-        o[j] = sq * scale;
     }
 }
 
@@ -185,6 +204,9 @@ void janas_gdn_step(float *M, const float *q, const float *k, const float *v,
                     float decay, float beta, float scale, float *o, size_t dim,
                     size_t rows)
 {
+    /* the vector kernel's contract, checked here: whole groups of 8 and at
+       most 256, which only the engine's caller kept (#12) */
+    assert(dim % 8 == 0 && dim <= 256);
 #if defined(__x86_64__)
     if (use_avx2) {
         gdn_step_avx2(M, q, k, v, decay, beta, scale, o, dim, rows);
@@ -198,13 +220,14 @@ void janas_gdn_step_h(uint16_t *M, const float *q, const float *k,
                       const float *v, float decay, float beta, float scale,
                       float *o, size_t dim, size_t rows)
 {
+    assert(dim % 8 == 0 && dim <= 256); /* (#12) */
 #if defined(__x86_64__)
     if (use_avx2 && use_f16c) {
         gdn_step_h_avx2(M, q, k, v, decay, beta, scale, o, dim, rows);
         return;
     }
 #endif
-    gdn_step_h_ref(M, q, k, v, decay, beta, scale, o, dim, rows);
+    janas_gdn_step_h_ref(M, q, k, v, decay, beta, scale, o, dim, rows);
 }
 
 const char *janas_gdn_kernel_name(void)

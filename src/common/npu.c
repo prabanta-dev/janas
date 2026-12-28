@@ -18,6 +18,7 @@
 #include "npu_amd.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,9 +35,10 @@ static void amd_reason(char *err, size_t err_len)
 
 #if defined(__linux__) || defined(_WIN32)
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
-#include <pthread.h>
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -154,6 +156,11 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
+static void cache_size_off(void)
+{
+    setenv("ZE_INTEL_NPU_CACHE_SIZE", "0", 0);
+}
+
 struct janas_npu *janas_npu_create(char *err, size_t err_len)
 {
     struct janas_npu *u = calloc(1, sizeof(*u));
@@ -163,7 +170,12 @@ struct janas_npu *janas_npu_create(char *err, size_t err_len)
     }
     /* the driver's own cache off, its directory not even made (unless the
        caller set its size): Janas keeps its own (janas_npu_set_cache) */
-    setenv("ZE_INTEL_NPU_CACHE_SIZE", "0", 0);
+    {
+        /* set once, before other threads may read the environment
+           (review, M17: at every NPU open) */
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        pthread_once(&once, cache_size_off);
+    }
     const char *lib = getenv("JANAS_NPU_LOADER");
     if (!lib || !*lib)
 #ifdef _WIN32
@@ -301,15 +313,90 @@ void janas_npu_destroy(struct janas_npu *u)
     free(u);
 }
 
+/*
+ * The cache's folder kept in hand (review of 15 Dec 2026, M17): the
+ * leftovers of a store a kill cut short (*.tmp, an hour old) removed, and
+ * past NPU_CACHE_MAX bytes of graphs the oldest removed, down to three
+ * quarters of it (a graph is some MB; every model and driver adds its own).
+ */
+#define NPU_CACHE_MAX ((long long)4 << 30)
+
+static void cache_tidy(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct graph_file {
+        char name[80];
+        long long bytes;
+        time_t at;
+    } *g = NULL;
+    size_t n = 0, cap = 0;
+    long long all = 0;
+    time_t t = time(NULL);
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        size_t len = strlen(e->d_name);
+        int tmp = len > 4 && !strcmp(e->d_name + len - 4, ".tmp"),
+            npu = len > 4 && !strcmp(e->d_name + len - 4, ".npu");
+        char p[4200];
+        struct stat st;
+        if ((!tmp && !npu) || len >= sizeof g->name ||
+            snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p ||
+            stat(p, &st) || !S_ISREG(st.st_mode))
+            continue;
+        if (tmp) {
+            if (t - st.st_mtime > 3600)
+                unlink(p);
+            continue;
+        }
+        if (n == cap) {
+            size_t nc = cap ? 2 * cap : 64;
+            struct graph_file *ng = realloc(g, nc * sizeof(*g));
+            if (!ng)
+                break;
+            g = ng, cap = nc;
+        }
+        memcpy(g[n].name, e->d_name, len + 1);
+        g[n].bytes = (long long)st.st_size;
+        g[n].at = st.st_mtime;
+        all += g[n++].bytes;
+    }
+    closedir(d);
+    if (all > NPU_CACHE_MAX)
+        while (n && all > NPU_CACHE_MAX / 4 * 3) {
+            size_t old = 0;
+            for (size_t i = 1; i < n; i++)
+                if (g[i].at < g[old].at)
+                    old = i;
+            char p[4200];
+            snprintf(p, sizeof p, "%s/%s", dir, g[old].name);
+            unlink(p);
+            all -= g[old].bytes;
+            g[old] = g[--n];
+        }
+    free(g);
+}
+
 int janas_npu_set_cache(struct janas_npu *u, const char *dir)
 {
     free(u->cache);
     u->cache = NULL;
     if (!dir || !*dir)
         return 0;
-    if (mkdir(dir, 0755) && errno != EEXIST)
+    if (mkdir(dir, 0700) && errno != EEXIST)
         return -1;
+#ifndef _WIN32
+    /* graphs the NPU runs as they are: from a folder of this user's that
+       no one else writes (review of 15 Dec 2026, M17) */
+    struct stat st;
+    if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+        (st.st_mode & 002) || ((st.st_mode & 020) && st.st_gid != getgid()))
+        return -1; /* a group of the user's own (umask 002) may write */
+#endif
     u->cache = strdup(dir);
+    if (u->cache)
+        cache_tidy(u->cache);
     return u->cache ? 0 : -1;
 }
 
@@ -329,7 +416,9 @@ static void cache_path(const struct janas_npu *u, const uint8_t *model,
     janas_sha256_update(&h, &u->cmajor, sizeof u->cmajor);
     janas_sha256_update(&h, &u->cminor, sizeof u->cminor);
     janas_sha256_hex(&h, hex);
-    snprintf(path, len, "%s/%s.npu", u->cache, hex);
+    int w = snprintf(path, len, "%s/%s.npu", u->cache, hex);
+    if (w < 0 || (size_t)w >= len)
+        path[0] = 0; /* cut short: no cache for it (review, M17) */
 }
 
 static uint8_t *read_file(const char *path, size_t *bytes)
@@ -362,11 +451,29 @@ static void cache_store(struct janas_npu *u, ze_graph_handle_t graph,
     static _Atomic unsigned seq;
     char tmp[4200];
     snprintf(tmp, sizeof tmp, "%s.%d.%u.tmp", path, (int)getpid(), ++seq);
-    FILE *f =
-        b && !u->g->pfnGetNativeBinary(graph, &n, b) ? fopen(tmp, "wb") : NULL;
-    if (f) {
-        int ok = fwrite(b, 1, n, f) == n;
-        ok = !fclose(f) && ok;
+    /* a new file of this user's only, on the disk before its name is the
+       graph's (review, M17) */
+#ifdef _WIN32
+    int flags = O_WRONLY | O_CREAT | O_EXCL | O_BINARY;
+#else
+    int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+#endif
+    int fd = b && !u->g->pfnGetNativeBinary(graph, &n, b)
+                 ? open(tmp, flags, 0600)
+                 : -1;
+    if (fd >= 0) {
+        int ok = 1;
+        for (size_t at = 0; ok && at < n;) {
+            ssize_t k = write(fd, b + at, n - at);
+            if (k <= 0)
+                ok = 0;
+            else
+                at += (size_t)k;
+        }
+#ifndef _WIN32
+        ok = ok && !fsync(fd);
+#endif
+        ok = !close(fd) && ok;
         if (!ok || rename(tmp, path))
             unlink(tmp);
     }
@@ -547,8 +654,10 @@ static struct janas_npu_mm *from_ir(struct janas_npu *u, struct npu_ir *irp,
     double t0 = now();
     ze_result_t r = 1;
     char path[4096];
-    if (u->cache && u->driver_known) {
+    path[0] = 0;
+    if (u->cache && u->driver_known)
         cache_path(u, model, bytes, path, sizeof path);
+    if (path[0]) {
         size_t nb = 0;
         uint8_t *blob = read_file(path, &nb);
         if (blob) {
@@ -565,7 +674,7 @@ static struct janas_npu_mm *from_ir(struct janas_npu *u, struct npu_ir *irp,
     }
     if (r) {
         r = u->g->pfnCreate2(u->ctx, u->dev, &gd, &p->graph);
-        if (!r && u->cache && u->driver_known)
+        if (!r && path[0])
             cache_store(u, p->graph, path);
     }
     free(model);
@@ -612,6 +721,9 @@ static struct janas_npu_mm *from_ir(struct janas_npu *u, struct npu_ir *irp,
                                       "no fence"};
         snprintf(err, err_len, "NPU product not set up: %s (0x%x)", what[step],
                  (unsigned)sr);
+        if (p->blob && path[0])
+            unlink(path); /* a cached graph that loads and fails: not kept
+                             to fail again at every start (review, M17) */
         janas_npu_mm_destroy(p);
         return NULL;
     }
@@ -948,16 +1060,22 @@ void janas_npu_stats(const struct janas_npu *u, int *products, int *cached,
 
 #endif
 
+static int npu_known;
+
+static void npu_probe(void)
+{
+    char err[256];
+    struct janas_npu *u = janas_npu_create(err, sizeof err);
+    npu_known = u != NULL;
+    janas_npu_destroy(u);
+}
+
 int janas_npu_available(void)
 {
-    static int known = -1;
-    if (known < 0) {
-        char err[256];
-        struct janas_npu *u = janas_npu_create(err, sizeof err);
-        known = u != NULL;
-        janas_npu_destroy(u);
-    }
-    return known;
+    /* once, whatever thread asks first (review, M17) */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, npu_probe);
+    return npu_known;
 }
 
 int janas_npu_mm_run(struct janas_npu_mm *p)

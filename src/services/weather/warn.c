@@ -15,6 +15,20 @@
 
 #define OTHERS 8 /* warnings elsewhere in the country, listed at most */
 
+/* a source's words, in quotes, on one line: control characters and
+   newlines as spaces, its own quotes as apostrophes - remote text read by
+   the model as the tool's own (review of 15 Dec 2026, X7) */
+static void put_said(struct janas_buf *out, const char *s, size_t n)
+{
+    janas_buf_puts(out, "\"");
+    for (size_t i = 0; i < n && s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        char o = c < 0x20 || c == 0x7f ? ' ' : c == '"' ? '\'' : (char)c;
+        janas_buf_put(out, &o, 1);
+    }
+    janas_buf_puts(out, "\"");
+}
+
 static void alert_line(const struct wx_alert *a, int full, const char *tz,
                        struct janas_buf *out)
 {
@@ -29,16 +43,23 @@ static void alert_line(const struct wx_alert *a, int full, const char *tz,
         wx_local_time(t1, tz, to, sizeof to);
     else
         snprintf(to, sizeof to, "%.16s", a->expires);
-    janas_buf_printf(out, "- %s, %s level, %s: from %s to %s", a->event,
-                     a->level, a->area, from, to);
+    janas_buf_puts(out, "- ");
+    put_said(out, a->event, strlen(a->event));
+    janas_buf_printf(out, ", %s level, ", a->level);
+    put_said(out, a->area, strlen(a->area));
+    janas_buf_printf(out, ": from %s to %s", from, to);
     if (full && a->text[0]) {
         /* the first line of the description: the rest is a disclaimer */
         const char *nl = strchr(a->text, '\n');
-        int n = nl ? (int)(nl - a->text) : (int)strlen(a->text);
-        janas_buf_printf(out, ". %.*s", n, a->text);
+        size_t n = nl ? (size_t)(nl - a->text) : strlen(a->text);
+        janas_buf_puts(out, ". The source says: ");
+        put_said(out, a->text, n);
     }
-    if (full && a->sender[0])
-        janas_buf_printf(out, " (%s)", a->sender);
+    if (full && a->sender[0]) {
+        janas_buf_puts(out, " (from ");
+        put_said(out, a->sender, strlen(a->sender));
+        janas_buf_puts(out, ")");
+    }
     janas_buf_puts(out, "\n");
 }
 

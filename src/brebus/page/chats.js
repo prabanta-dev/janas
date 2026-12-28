@@ -10,11 +10,56 @@ const CONV_NOW = new Set(["compacting"]);
 /* a chat's title as shown: "New chat", the one kept for a chat with no
    words to name it (provisionalTitle), in the page's language */
 const chatTitle = (t) => !t || t === "New chat" ? T("New chat") : t;
+/* the chats whose last save the workspace did not keep (saveConv) */
+const unsaved = new Set();
+/* one POST of a chat's file: "" when the workspace kept it, else why not */
+async function postConv(id, body) {
+  try {
+    const r = await fetch("/brebus/chats/" + id, {method: "POST", body});
+    if (r.ok) return "";
+    return (await r.json().catch(() => ({}))).error || "HTTP " + r.status;
+  } catch (e) { return e.message || "no answer"; }
+}
+/* a chat written to its file: true when the workspace kept it. fetch does
+   not fail on a refusal (HTTP 400: the disk full, the folder gone), and a
+   save that failed left the file as it was before with nothing said - the
+   messages since gone at the next start (issue #103). Now tried three
+   times, then said, once a chat until a save of it goes through; the chat
+   stays in the page, and saveLater tries again. */
 async function saveConv(c) {
   c.updated = Date.now();
-  await fetch("/brebus/chats/" + c.id, {method: "POST",
-    body: JSON.stringify(c, (k, v) => CONV_NOW.has(k) ? undefined : v)});
+  const body = JSON.stringify(c, (k, v) => CONV_NOW.has(k) ? undefined : v);
+  let why = "";
+  for (let tries = 0; tries < 3; tries++) {
+    if (tries) await new Promise((r) => setTimeout(r, 300 * tries));
+    why = await postConv(c.id, body);
+    if (!why) break;
+  }
+  if (!why) unsaved.delete(c.id);
+  else if (!unsaved.has(c.id)) {
+    unsaved.add(c.id);
+    say(T("This chat could not be written to the workspace: {why}. Its messages are still here; Brebus tries again every half minute, and at the next message. Do not close Brebus until it is saved, or copy what you need.", {why}), T("Chat not saved"));
+  }
   refreshTree(); /* its title, its place among the newest */
+  return !why;
+}
+/* the open chat, where its last save failed, written again when nothing
+   is being written to it */
+setInterval(() => { if (cur && unsaved.has(cur.id) && !busy) saveConv(cur); }, 30000);
+/* a reply or a summary being written to the open chat (busy): when it is
+   over and kept (runTurn, compactChat) */
+let turnEnd = null;
+/* before another chat takes the open one's place: true when it may. A
+   turn works on the open chat (cur, the page's log); leaving in the middle
+   of one put the rest of the reply into the chat opened and saved that
+   one, the reply's own chat never written (issue #103). So the user is
+   asked, the reply stopped, and what it wrote kept first. */
+async function leaveChat() {
+  if (!busy) return true;
+  if (!await yes(T("A reply is being written in this chat. Leaving stops it; what it has written so far is kept."), T("Stop the reply?"), T("Stop and leave"))) return false;
+  if (busy) busy.abort();
+  await turnEnd;
+  return true;
 }
 async function readConvs() {
   /* those the first Brebus kept in the browser, moved once */
@@ -41,7 +86,8 @@ async function openConv(id) {
   if (cur && cur.approvals) {
     const age = settings._approvals ? settings._approvals.age : 86400;
     for (const [k, a] of Object.entries(cur.approvals))
-      if (age === 0 || (age > 0 && Date.now() - (a.used || 0) > age * 1000)) delete cur.approvals[k];
+      if (age === 0 || !(typeof a.used === "number" && a.used <= Date.now()) ||
+          (age > 0 && Date.now() - a.used > age * 1000)) delete cur.approvals[k];
   }
   listConvs(); drawLog();
   if (typeof thinkButton === "function") thinkButton();
@@ -93,6 +139,7 @@ function newConv() {
 }
 /* a new chat of no project: in the free chats' place */
 async function newFree() {
+  if (!await leaveChat()) return;
   if (!ws.free) { await wsOpen("", "free", "new"); show("chat"); return; }
   newConv();
 }
@@ -106,6 +153,7 @@ async function renameConv() {
   listConvs(); refreshTree();
 }
 async function deleteConv() {
+  if (!await leaveChat()) return;
   if (!await yes(T('"{title}" and its messages are deleted from the workspace.', {title: chatTitle(cur.title)}), T("Delete this chat?"), T("Delete"))) return;
   await fetch("/brebus/chats/" + cur.id, {method: "DELETE"});
   convs = convs.filter((c) => c.id !== cur.id);

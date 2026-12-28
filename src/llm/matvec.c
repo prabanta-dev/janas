@@ -207,12 +207,14 @@ static void lamq_task(struct janas_pool *pool,
     const struct janas_lamq_hdr *b = t->w;
     size_t nb = (t->cols + JANAS_QK - 1) / JANAS_QK,
            xs = t->x_stride ? t->x_stride : nb,
-           ys = t->y_stride ? t->y_stride : t->rows;
-    float *x = malloc(t->n_vec * (nb * JANAS_QK + t->rows) * sizeof(float));
+           ys = t->y_stride ? t->y_stride : t->rows,
+           nv = t->n_vec ? t->n_vec : 1; /* zero means one, as matvec.h
+                                            says (#11) */
+    float *x = malloc(nv * (nb * JANAS_QK + t->rows) * sizeof(float));
     if (!x)
         abort();
-    float *y = x + t->n_vec * nb * JANAS_QK;
-    for (size_t v = 0; v < t->n_vec; v++)
+    float *y = x + nv * nb * JANAS_QK;
+    for (size_t v = 0; v < nv; v++)
         for (size_t k = 0; k < nb; k++) {
             const struct janas_block_q8k *q = t->x + v * xs + k;
             float *o = x + v * t->cols + k * JANAS_QK;
@@ -222,8 +224,8 @@ static void lamq_task(struct janas_pool *pool,
             for (size_t i = 0; i < w; i++)
                 o[i] = q->d * (float)q->qs[i];
         }
-    janas_lamq_matvec(b, pool, x, y, (uint32_t)t->n_vec);
-    for (size_t v = 0; v < t->n_vec; v++)
+    janas_lamq_matvec(b, pool, x, y, (uint32_t)nv);
+    for (size_t v = 0; v < nv; v++)
         memcpy(t->y + v * ys, y + v * t->rows, t->rows * sizeof(float));
     free(x);
 }
@@ -273,7 +275,8 @@ static void lamq_group(struct janas_pool *pool,
     for (size_t k = 0; k < n; k++) {
         const struct janas_lamq_hdr *b = t[k]->w;
         size_t nb = (t[k]->cols + JANAS_QK - 1) / JANAS_QK,
-               xs = t[k]->x_stride ? t[k]->x_stride : nb, nv = t[k]->n_vec;
+               xs = t[k]->x_stride ? t[k]->x_stride : nb,
+               nv = t[k]->n_vec ? t[k]->n_vec : 1;
         float *x = malloc(nv * (2 * t[k]->cols + t[k]->rows) * sizeof(float));
         if (!x)
             abort();

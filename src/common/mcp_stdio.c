@@ -89,17 +89,35 @@ int janas_mcp_proc_send(struct janas_mcp_proc *p, const char *s, size_t n)
     int was_pending = sigismember(&pending, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &pipe_set, &old);
     int rc = 0;
+    /* not blocking: a server that reads nothing (or is itself blocked
+       writing what nobody reads) is given up after 60 s without a byte
+       taken, instead of holding the client in write for ever (review of
+       15 Dec 2026, A12) */
+    int fl = fcntl(p->in, F_GETFL);
+    if (fl >= 0 && !(fl & O_NONBLOCK))
+        fcntl(p->in, F_SETFL, fl | O_NONBLOCK);
+    time_t last = time(NULL);
     while (n > 0) {
         ssize_t w = write(p->in, s, n);
-        if (w < 0 && errno == EINTR)
+        if (w < 0 && (errno == EINTR || errno == EAGAIN)) {
+            if (time(NULL) - last > 60) {
+                rc = -1;
+                break;
+            }
+            struct pollfd pf = {.fd = p->in, .events = POLLOUT};
+            poll(&pf, 1, 1000);
             continue;
+        }
         if (w <= 0) {
             rc = -1;
             break;
         }
         s += w;
         n -= (size_t)w;
+        last = time(NULL);
     }
+    if (fl >= 0 && !(fl & O_NONBLOCK))
+        fcntl(p->in, F_SETFL, fl);
     if (rc && !was_pending) {
         struct timespec zero = {0, 0};
         while (sigtimedwait(&pipe_set, NULL, &zero) < 0 && errno == EINTR)

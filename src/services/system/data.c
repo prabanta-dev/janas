@@ -14,13 +14,25 @@
 #include <time.h>
 
 #include "system.h"
+#include "common/utf8.h"
+
+/* a name, a path or a journal line as JSON: valid UTF-8, no control
+   characters (a Latin-1 file name or a line cut inside a character made
+   the whole answer invalid for a strict client, and a line's newlines
+   stood beside the brief's instructions; review of 15 Dec 2026, S3) */
+static void sy_str(struct janas_buf *b, const char *v)
+{
+    char t[4096];
+    janas_utf8_clean(t, sizeof t, v ? v : "");
+    janas_json_write_str(b, t, strlen(t));
+}
 
 void sy_jstr(struct janas_buf *b, const char *key, const char *v)
 {
     if (!v)
         v = "";
     janas_buf_printf(b, ", \"%s\": ", key);
-    janas_json_write_str(b, v, strlen(v));
+    sy_str(b, v);
 }
 
 static double round1(double x)
@@ -100,7 +112,7 @@ static void disk(struct janas_buf *b, const struct sy_disk *d, int first)
     int p = pct(used, d->total);
     janas_buf_puts(b, first ? "{" : ", {");
     janas_buf_puts(b, "\"mount\": ");
-    janas_json_write_str(b, d->mount, strlen(d->mount));
+    sy_str(b, d->mount);
     sy_jstr(b, "dev", d->dev);
     sy_jstr(b, "fs", d->fs);
     jsize(b, "used", used);
@@ -113,7 +125,7 @@ static void disk(struct janas_buf *b, const struct sy_disk *d, int first)
 void sy_status_data(struct janas_buf *b, const struct sy_status *s)
 {
     janas_buf_puts(b, "{\"host\": ");
-    janas_json_write_str(b, s->host, strlen(s->host));
+    sy_str(b, s->host);
     sy_jstr(b, "os", s->os);
     sy_jstr(b, "kernel", s->kernel);
     sy_jstr(b, "cpu", s->cpu);
@@ -229,7 +241,7 @@ void sy_errors_data(struct janas_buf *b, const struct sy_errors *e)
     for (int i = 0; i < e->n; i++) {
         const struct sy_err *x = &e->e[i];
         janas_buf_puts(b, i ? ", {\"who\": " : "{\"who\": ");
-        janas_json_write_str(b, x->who, strlen(x->who));
+        sy_str(b, x->who);
         sy_jstr(b, "text", x->text);
         janas_buf_printf(b, ", \"count\": %d, \"again\": %s", x->count,
                          tf(x->count > 1));
@@ -241,7 +253,7 @@ void sy_errors_data(struct janas_buf *b, const struct sy_errors *e)
     janas_buf_puts(b, ", \"failed\": [");
     for (int i = 0; i < e->n_failed; i++) {
         janas_buf_puts(b, i ? ", {\"unit\": " : "{\"unit\": ");
-        janas_json_write_str(b, e->failed[i], strlen(e->failed[i]));
+        sy_str(b, e->failed[i]);
         janas_buf_printf(b, ", \"count\": %d, \"again\": %s}", e->failed_n[i],
                          tf(e->failed_n[i] > 1));
     }
@@ -265,7 +277,7 @@ void sy_updates_data(struct janas_buf *b, const struct sy_updates *u)
     for (int i = 0; i < u->n; i++) {
         const struct sy_update *x = &u->u[i];
         janas_buf_puts(b, i ? ", {\"pkg\": " : "{\"pkg\": ");
-        janas_json_write_str(b, x->name, strlen(x->name));
+        sy_str(b, x->name);
         sy_jstr(b, "to", x->to);
         sy_jstr(b, "from", x->from);
         janas_buf_printf(b, ", \"sec\": %s}", tf(x->security));
@@ -276,12 +288,12 @@ void sy_updates_data(struct janas_buf *b, const struct sy_updates *u)
 void sy_net_data(struct janas_buf *b, const struct sy_net *n)
 {
     janas_buf_puts(b, "{\"gateway\": ");
-    janas_json_write_str(b, n->gateway, strlen(n->gateway));
+    sy_str(b, n->gateway);
     sy_jstr(b, "gw_iface", n->gw_iface);
     janas_buf_puts(b, ", \"dns\": [");
     for (int i = 0; i < n->n_dns; i++) {
         janas_buf_puts(b, i ? ", " : "");
-        janas_json_write_str(b, n->dns[i], strlen(n->dns[i]));
+        sy_str(b, n->dns[i]);
     }
     janas_buf_printf(b,
                      "], \"n_dns\": %d, \"n\": %d, \"more\": %d, \"items\": [",
@@ -289,14 +301,14 @@ void sy_net_data(struct janas_buf *b, const struct sy_net *n)
     for (int i = 0; i < n->n; i++) {
         const struct sy_iface *x = &n->i[i];
         janas_buf_puts(b, i ? ", {\"name\": " : "{\"name\": ");
-        janas_json_write_str(b, x->name, strlen(x->name));
+        sy_str(b, x->name);
         janas_buf_printf(b, ", \"kind\": \"%s\", \"state\": \"%s\"", x->kind,
                          x->state);
         janas_buf_printf(b, ", \"up\": %s", tf(!strcmp(x->state, "up")));
         janas_buf_puts(b, ", \"addrs\": [");
         for (int k = 0; k < x->n_addr; k++) {
             janas_buf_puts(b, k ? ", " : "");
-            janas_json_write_str(b, x->addr[k], strlen(x->addr[k]));
+            sy_str(b, x->addr[k]);
         }
         janas_buf_printf(b,
                          "], \"speed\": %ld, \"signal\": %d, \"wifi_pct\": "
@@ -325,7 +337,7 @@ void sy_usage_data(struct janas_buf *b, const struct sy_usage *u)
     for (int i = 0; i < u->n; i++) {
         const struct sy_entry *x = &u->e[i];
         janas_buf_puts(b, i ? ", {\"entry\": " : "{\"entry\": ");
-        janas_json_write_str(b, x->name, strlen(x->name));
+        sy_str(b, x->name);
         janas_buf_printf(b, ", \"dir\": %s, \"files\": %ld", tf(x->dir),
                          x->files);
         jsize(b, "size", x->bytes);

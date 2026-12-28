@@ -9,6 +9,7 @@
  * known only to the server running, so a restart drops it and the parts
  * left over are removed at start.
  */
+#include "common/utf8.h"
 #include "server.h"
 
 #include <dirent.h>
@@ -35,9 +36,12 @@
 #define UPLOAD_LIFE 3600               /* seconds */
 #define UPLOADS_KEPT 256               /* uploads remembered at most */
 
-enum { PENDING, COMPLETED, CANCELLED, EXPIRED };
+/* JOINING: its parts being made a File, outside the lock - never taken
+   by the eviction, which unlinked the parts being read (review of 15 Dec
+   2026, D13); shown as completed */
+enum { PENDING, COMPLETED, CANCELLED, EXPIRED, JOINING };
 static const char *const STATUS[] = {"pending", "completed", "cancelled",
-                                     "expired"};
+                                     "expired", "completed"};
 
 struct upload {
     char id[48];
@@ -137,7 +141,7 @@ static int reply_upload(struct srv_req *r, const struct upload *u)
         yyjson_mut_obj_add_null(d, o, "file");
     yyjson_mut_doc_set_root(d, o);
     size_t n;
-    char *out = yyjson_mut_write(d, 0, &n);
+    char *out = yyjson_mut_write(d, YYJSON_WRITE_ALLOW_INVALID_UNICODE, &n);
     yyjson_mut_doc_free(d);
     return srv_reply_json(r, 200, out, n);
 }
@@ -147,6 +151,9 @@ static int bad(struct srv_req *r, const char *msg)
     return srv_reply_error(r, 400, "invalid_request_error", "invalid_value",
                            "%s", msg);
 }
+
+/* bytes of parts being written, outside the lock (mu) */
+static uint64_t writing;
 
 static int no_upload(struct srv_req *r)
 {
@@ -209,7 +216,7 @@ int srv_uploads_create(struct srv_req *r)
     }
     struct upload u = {0};
     srv_new_id(u.id, sizeof u.id, "upload_");
-    snprintf(u.filename, sizeof u.filename, "%s", filename);
+    janas_utf8_clean(u.filename, sizeof u.filename, filename); /* D2 */
     snprintf(u.purpose, sizeof u.purpose, "%s", purpose);
     u.bytes = yyjson_get_uint(by);
     u.created_at = (int64_t)time(NULL);
@@ -222,7 +229,8 @@ int srv_uploads_create(struct srv_req *r)
     if (ok && n_ups == UPLOADS_KEPT) {
         /* the oldest that is no longer pending makes room */
         size_t k = 0;
-        while (k < n_ups && (age(&ups[k]), ups[k].status == PENDING))
+        while (k < n_ups && (age(&ups[k]), ups[k].status == PENDING ||
+                                               ups[k].status == JOINING))
             k++;
         if (k == n_ups)
             ok = 0;
@@ -274,6 +282,13 @@ int srv_uploads_part(struct srv_req *r)
     else if (u->got + data->n > u->bytes)
         ret = bad(r, "The parts would pass the bytes the upload was created "
                      "with.");
+    /* parts of no bytes, and past 10,000 a part: free otherwise, they grew
+       the upload and its directory without end (review of 15 Dec 2026,
+       D3) */
+    else if (data->n == 0)
+        ret = bad(r, "A part has at least one byte.");
+    else if (u->np >= 10000)
+        ret = bad(r, "An upload has at most 10000 parts.");
     /* the parts of every pending upload, and the disk beside them: within
        what the files kept may take, a margin left free */
     uint64_t pending = 0;
@@ -284,16 +299,21 @@ int srv_uploads_part(struct srv_req *r)
     uint64_t avail = statvfs(parts_dir, &vs) == 0
                          ? (uint64_t)vs.f_bavail * (uint64_t)vs.f_frsize
                          : 0;
-    if (ret == -1 && pending + data->n > SRV_FILES_MAX)
+    if (ret == -1 && pending + writing + data->n > SRV_FILES_MAX)
         ret = srv_reply_error(r, 507, "server_error", NULL,
                               "the pending uploads would pass %llu GiB: "
                               "complete or cancel some",
                               (unsigned long long)(SRV_FILES_MAX >> 30));
-    else if (ret == -1 && avail < data->n + SRV_FILES_DISK_FREE)
+    else if (ret == -1 && avail < writing + data->n + SRV_FILES_DISK_FREE)
         ret = srv_reply_error(r, 507, "server_error", NULL,
                               "not enough disk for this part");
     int64_t now = (int64_t)time(NULL);
     if (ret == -1) {
+        /* the part written outside the lock, its bytes counted meanwhile:
+           64 MiB under it held every other upload (review of 15 Dec 2026,
+           D15) */
+        writing += data->n;
+        pthread_mutex_unlock(&mu);
         part_path(path, sizeof path, id);
         int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         size_t done = 0;
@@ -303,13 +323,22 @@ int srv_uploads_part(struct srv_req *r)
                 break;
             done += (size_t)w;
         }
+        int closed = fd >= 0 && close(fd) == 0;
+        pthread_mutex_lock(&mu);
+        writing -= data->n;
+        u = find(r->param[0]); /* cancelled or expired meanwhile: none */
+        if (!u || u->status != PENDING) {
+            unlink(path);
+            pthread_mutex_unlock(&mu);
+            return u ? not_pending(r, u) : no_upload(r);
+        }
         void *a = realloc(u->part, (u->np + 1) * sizeof(*u->part));
         if (a)
             u->part = a;
         void *b = realloc(u->part_bytes, (u->np + 1) * sizeof(uint64_t));
         if (b)
             u->part_bytes = b;
-        if (fd < 0 || close(fd) != 0 || done != data->n || !a || !b) {
+        if (!closed || done != data->n || !a || !b) {
             unlink(path);
             ret = srv_reply_error(r, 500, "server_error", NULL,
                                   "cannot keep the part");
@@ -330,7 +359,7 @@ int srv_uploads_part(struct srv_req *r)
     yyjson_mut_obj_add_strcpy(d, o, "upload_id", r->param[0]);
     yyjson_mut_doc_set_root(d, o);
     size_t len;
-    char *out = yyjson_mut_write(d, 0, &len);
+    char *out = yyjson_mut_write(d, YYJSON_WRITE_ALLOW_INVALID_UNICODE, &len);
     yyjson_mut_doc_free(d);
     return srv_reply_json(r, 200, out, len);
 }
@@ -388,7 +417,7 @@ int srv_uploads_complete(struct srv_req *r)
     /* joined outside the lock: the upload is marked so meanwhile */
     struct upload copy;
     if (ret == -1) {
-        u->status = COMPLETED; /* nothing else may touch it now */
+        u->status = JOINING; /* nothing else may touch it now */
         copy = *u;
     }
     pthread_mutex_unlock(&mu);
@@ -402,6 +431,7 @@ int srv_uploads_complete(struct srv_req *r)
         u = find(copy.id);
         if (u) {
             if (rc == 0) {
+                u->status = COMPLETED;
                 u->file = f;
                 drop_parts(u);
                 copy = *u;

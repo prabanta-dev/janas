@@ -21,6 +21,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <ftw.h>
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -30,6 +31,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include "files_store.h"
@@ -82,9 +84,14 @@ int srv_vectors_write(const char *path, const char *text, size_t n)
 {
     char tmp[4400];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f)
+    /* the user's alone whatever the umask (M3) */
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    if (!f) {
+        if (fd >= 0)
+            close(fd);
         return -1;
+    }
     int ok = fwrite(text, 1, n, f) == n;
     ok = !fclose(f) && ok;
     if (!ok || rename(tmp, path) != 0) {
@@ -377,13 +384,41 @@ static void sizes(const char *vs, const char *id, size_t *size, size_t *over)
     *over *= 4;
 }
 
+/* a file whose status could not be written (the disk full), left alone
+   this long: it was taken again at once, embedded again and again, for
+   ever (review of 15 Dec 2026, M7) */
+#define HOLD_SECONDS 60
+static char held_vs[64], held_id[64];
+static time_t held_until;
+
+static void hold(const char *vs, const char *id)
+{
+    snprintf(held_vs, sizeof held_vs, "%s", vs);
+    snprintf(held_id, sizeof held_id, "%s", id);
+    held_until = time(NULL) + HOLD_SECONDS;
+}
+
+static int held(const char *vs, const char *id)
+{
+    return time(NULL) < held_until && !strcmp(vs, held_vs) &&
+           !strcmp(id, held_id);
+}
+
 static void index_file(const char *vs, const char *id)
 {
     char buf[32];
     struct srv_file f;
     if (srv_files_get(server->files, id, &f) != 0) {
-        srv_vectors_set_status(vs, id, "failed", "invalid_file",
-                               "The file is not there any more.", 0);
+        if (srv_vectors_set_status(vs, id, "failed", "invalid_file",
+                                   "The file is not there any more.", 0) != 0)
+            hold(vs, id);
+        return;
+    }
+    /* nothing more written on a disk nearly full (I5) */
+    if (srv_disk_low(root)) {
+        if (srv_vectors_set_status(vs, id, "failed", "server_error",
+                                   "The server's disk is nearly full.", 0) != 0)
+            hold(vs, id);
         return;
     }
     if (f.bytes > TEXT_MAX) {
@@ -499,12 +534,13 @@ static void index_file(const char *vs, const char *id)
         return; /* left in progress: indexed again at the next start */
     if (strcmp(status_of(vs, id, buf, sizeof buf), "in_progress") != 0)
         return; /* cancelled or detached meanwhile */
-    if (ok)
-        srv_vectors_set_status(vs, id, "completed", NULL, NULL,
-                               (long long)usage);
-    else
-        srv_vectors_set_status(vs, id, "failed", "server_error",
-                               "The chunks could not be embedded.", 0);
+    int rc =
+        ok ? srv_vectors_set_status(vs, id, "completed", NULL, NULL,
+                                    (long long)usage)
+           : srv_vectors_set_status(vs, id, "failed", "server_error",
+                                    "The chunks could not be embedded.", 0);
+    if (rc != 0)
+        hold(vs, id);
 }
 
 /* The oldest file waiting, of any store: 1 with vs and id, or 0. */
@@ -534,8 +570,10 @@ static int next_file(char *vs, size_t vcap, char *id, size_t icap)
             const char *st = yyjson_get_str(yyjson_obj_get(o, "status"));
             long long at = yyjson_get_sint(yyjson_obj_get(o, "created_at"));
             size_t vn = strlen(e->d_name);
+            char fid[64];
+            snprintf(fid, sizeof fid, "%.*s", (int)(n - 5), g->d_name);
             if (st && !strcmp(st, "in_progress") && (best < 0 || at < best) &&
-                n - 5 < icap && vn < vcap) {
+                n - 5 < icap && vn < vcap && !held(e->d_name, fid)) {
                 best = at;
                 memcpy(vs, e->d_name, vn + 1);
                 memcpy(id, g->d_name, n - 5);
@@ -551,12 +589,56 @@ static int next_file(char *vs, size_t vcap, char *id, size_t icap)
     return best >= 0;
 }
 
+static int sweep_rm(const char *p, const struct stat *s, int f, struct FTW *w)
+{
+    (void)s, (void)f, (void)w;
+    return remove(p);
+}
+
+/* the stores removed that are expired (expires_at past: they were only
+   said to be), and the folders left without meta.json by a delete that
+   met the indexer writing (review of 15 Dec 2026, I5, M8) */
+static void sweep_stores(void)
+{
+    DIR *d = opendir(root);
+    struct dirent *e;
+    time_t now = time(NULL);
+    while (d && (e = readdir(d))) {
+        if (!srv_disk_name_ok(e->d_name))
+            continue;
+        char dir[4500], meta[4600];
+        snprintf(dir, sizeof dir, "%s/%s", root, e->d_name);
+        snprintf(meta, sizeof meta, "%s/meta.json", dir);
+        struct stat st;
+        size_t len;
+        pthread_mutex_lock(&mu);
+        char *t = read_text(meta, &len);
+        yyjson_doc *jd = t ? yyjson_read(t, len, 0) : NULL;
+        int64_t exp = yyjson_get_sint(
+            yyjson_obj_get(yyjson_doc_get_root(jd), "expires_at"));
+        /* no meta.json for a minute: not one being made */
+        int orphan = !t && stat(dir, &st) == 0 && now - st.st_mtime > 60;
+        if (orphan || (exp > 0 && now >= exp))
+            nftw(dir, sweep_rm, 16, FTW_DEPTH | FTW_PHYS);
+        pthread_mutex_unlock(&mu);
+        yyjson_doc_free(jd);
+        free(t);
+    }
+    if (d)
+        closedir(d);
+}
+
 static void *worker_main(void *arg)
 {
     (void)arg;
     srv_engine_low = 1; /* behind every client's request */
     char vs[64], id[64];
+    time_t swept = 0;
     for (;;) {
+        if (time(NULL) - swept >= 600) {
+            sweep_stores();
+            swept = time(NULL);
+        }
         pthread_mutex_lock(&mu);
         int stop = stopping;
         kicked = 0;
@@ -567,9 +649,13 @@ static void *worker_main(void *arg)
             index_file(vs, id);
             continue;
         }
-        pthread_mutex_lock(&mu); /* nothing waiting: until woken */
-        while (!stopping && !kicked)
-            pthread_cond_wait(&cv, &mu);
+        pthread_mutex_lock(&mu); /* nothing waiting: until woken, or a
+                                    while for one held and the sweep */
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        t.tv_sec += HOLD_SECONDS;
+        if (!stopping && !kicked)
+            pthread_cond_timedwait(&cv, &mu, &t);
         pthread_mutex_unlock(&mu);
     }
     return NULL;
@@ -804,9 +890,22 @@ int srv_vectors_search(const char *vs, const char *const *queries, int nq,
             yyjson_doc_free(jd);
             continue;
         }
+        /* a file deleted from the Files API: no hit, and its chunks gone -
+           its text was found after its delete (review of 15 Dec 2026,
+           M1) */
         struct srv_file f;
-        const char *fname =
-            srv_files_get(server->files, id, &f) == 0 ? f.filename : id;
+        if (srv_files_get(server->files, id, &f) != 0) {
+            yyjson_doc_free(jd);
+            char gone[4500];
+            file_path(gone, sizeof gone, vs, id, ".chunks");
+            unlink(gone);
+            file_path(gone, sizeof gone, vs, id, ".vec");
+            unlink(gone);
+            srv_vectors_set_status(vs, id, "failed", "invalid_file",
+                                   "The file was deleted.", 0);
+            continue;
+        }
+        const char *fname = f.filename;
         char *attr_text = attrs ? yyjson_val_write(attrs, 0, NULL) : NULL;
         yyjson_doc_free(jd);
         /* the chunks, and their vectors if any */

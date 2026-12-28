@@ -8,6 +8,7 @@
 #include "jns_gguf.h"
 #include "common/io_chunk.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -242,7 +243,7 @@ static int check_metadata(const uint8_t *m, uint64_t bytes)
             !skip_value(m, &pos, bytes, t, 0))
             return 0;
     }
-    return 1;
+    return pos == bytes; /* fully used, as said: trailing bytes passed (A9) */
 }
 
 /* Finds a key; on success *type and *pos (start of the value) are set. */
@@ -797,6 +798,8 @@ int janas_jns_pread(const struct janas_jns *j, void *dst, size_t n,
     for (size_t done = 0; done < n;) {
         ssize_t r =
             pread(j->fd, d + done, janas_io_len(n - done), (off_t)(off + done));
+        if (r < 0 && errno == EINTR)
+            continue; /* a signal, not a failure: the pass went on (D) */
         if (r <= 0)
             return -1;
         done += (size_t)r;

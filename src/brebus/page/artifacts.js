@@ -86,7 +86,13 @@ function artShow(title, version) {
     const f = document.createElement("iframe");
     f.setAttribute("sandbox", "allow-scripts allow-forms allow-modals allow-downloads");
     f.src = "/brebus/frame";
-    artFrame = {win: null, title, art: a, el: f};
+    /* its chat, bound now (an artifact left in the pane acted on the chat
+       opened after it), and its loads counted: a second is a page of
+       somewhere else it went to, which asks nothing (review of 15 Dec
+       2026) */
+    artFrame = {win: null, title, art: a, el: f, chat: cur ? cur.id : "", loads: 0};
+    const mine = artFrame;
+    f.addEventListener("load", () => { mine.loads++; });
     body.append(f);
     artFrame.win = f.contentWindow;
   } else if (a.type === "markdown" && artMode === "preview") {
@@ -173,7 +179,7 @@ const artFileOk = new Set();
    of somewhere else it went to asks nothing */
 window.addEventListener("message", async (e) => {
   const f = artFrame;
-  if (!f || e.source !== f.el.contentWindow || e.origin !== "null" || !e.data) return;
+  if (!f || e.source !== f.el.contentWindow || e.origin !== "null" || !e.data || f.loads > 1) return;
   const d = e.data;
   if (d.janasReady) {
     const dark = isDark();
@@ -199,6 +205,8 @@ window.addEventListener("message", async (e) => {
 });
 let artAsking = Promise.resolve();
 async function artCall(f, c) {
+  if ((c.op === "storage" || c.op === "file") && (cur ? cur.id : "") !== f.chat)
+    throw new Error("this artifact belongs to another chat");
   if (c.op === "complete") {
     /* one question at a time, as Claude's: the model has one reply to write */
     const run = async () => {
@@ -217,7 +225,7 @@ async function artCall(f, c) {
   if (c.op === "storage") {
     if (!ws.path) throw new Error("no workspace: storage needs one");
     const r = await fetch("/brebus/artifact-store", {method: "POST",
-      body: JSON.stringify({title: f.title, chat: cur ? cur.id : "", act: c.act, key: c.key, value: c.value, prefix: c.prefix,
+      body: JSON.stringify({title: f.title, chat: f.chat, act: c.act, key: c.key, value: c.value, prefix: c.prefix,
         /* the chat's point, for the data's history */
         at: cur ? cur.messages.length : 0})});
     const j = await r.json();
@@ -295,7 +303,7 @@ async function drawDiagram(pre) {
   try {
     let svg = diagrams.get(src);
     if (!svg) {
-      await loadLib("mermaid@11.4.1/dist/mermaid.min.js");
+      await loadLib("mermaid@11.17.2/dist/mermaid.min.js");
       const dark = isDark();
       mermaid.initialize({startOnLoad: false, securityLevel: "strict", suppressErrorRendering: true,
         theme: dark ? "dark" : "default", htmlLabels: false, flowchart: {htmlLabels: false}});

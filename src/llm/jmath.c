@@ -122,6 +122,10 @@ float janas_expf(float x)
 
 float janas_softplusf(float x)
 {
+    /* log(1 + e^x) is x past 40 to a float's last bit; e^x overflowed past
+       709.78 and the softplus was infinite (review of 15 Dec 2026, #10) */
+    if (x > 40.0f)
+        return x;
     double y = janas_exp((double)x);
     if (y < 0x1p-20) /* log(1 + y) = y - y^2/2 + y^3/3 - ... */
         return (float)(y - y * y * 0.5 + y * y * y * (1.0 / 3.0));

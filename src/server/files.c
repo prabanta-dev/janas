@@ -52,7 +52,7 @@ static int reply_doc(struct srv_req *r, yyjson_mut_doc *d, yyjson_mut_val *o)
 {
     yyjson_mut_doc_set_root(d, o);
     size_t n;
-    char *out = yyjson_mut_write(d, 0, &n);
+    char *out = yyjson_mut_write(d, YYJSON_WRITE_ALLOW_INVALID_UNICODE, &n);
     yyjson_mut_doc_free(d);
     return srv_reply_json(r, 200, out, n);
 }

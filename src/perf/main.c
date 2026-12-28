@@ -342,6 +342,11 @@ static int perplexity(janas_llm *llm, const char *text_path, uint32_t chunk,
         return 1;
     struct janas_tokenizer *tk = janas_llm_internal_tokenizer(llm);
     int32_t *ids = malloc((tl + 16) * sizeof(int32_t));
+    if (!ids) {
+        fprintf(stderr, "janas-perf: out of memory for the text's tokens\n");
+        free(text);
+        return 1;
+    }
     /* the BOS the model's format writes (llama-perplexity's add_bos): ahead
        of the whole text, and in place of each chunk's first token */
     int32_t bos = llm->bos;
@@ -356,7 +361,22 @@ static int perplexity(janas_llm *llm, const char *text_path, uint32_t chunk,
     float *lg = malloc((size_t)blk * nv * sizeof(float));
     double nll = 0, nll2 = 0;
     long scored = 0;
-    int chunks = (int)(nt / chunk);
+    int chunks = nt > 0 ? (int)(nt / chunk) : 0;
+    /* no whole chunk: an error, not a perplexity of nan that a script
+       takes for a run (review of 15 Dec 2026, S8) */
+    if (!lg || chunks < 1) {
+        if (lg)
+            fprintf(stderr,
+                    "janas-perf: the text is %ld tokens, less than one "
+                    "chunk of %u\n",
+                    nt, (unsigned)chunk);
+        else
+            fprintf(stderr, "janas-perf: out of memory for the logits\n");
+        free(lg);
+        free(ids);
+        free(text);
+        return 1;
+    }
     if (max_chunks > 0 && chunks > max_chunks)
         chunks = max_chunks;
     for (int c = 0; c < chunks; c++) {
@@ -412,6 +432,21 @@ static int32_t cal_progress(void *user, const struct janas_llm_calibration *w)
                 w->seconds);
     }
     return 0;
+}
+
+/* s as the inside of a JSON string, cut to fit cap: quotes and
+   backslashes escaped, control characters as spaces */
+static void json_text(char *out, size_t cap, const char *s)
+{
+    size_t k = 0;
+    for (; s && *s && k + 3 < cap; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\')
+            out[k++] = '\\', out[k++] = (char)c;
+        else
+            out[k++] = c < 32 ? ' ' : (char)c;
+    }
+    out[k] = 0;
 }
 
 int main(int argc, char **argv)
@@ -563,6 +598,15 @@ int main(int argc, char **argv)
     struct utsname un;
     uname(&un);
     janas_cpu_name(cpu, sizeof cpu);
+    /* every text from outside escaped: a Windows path's backslashes or a
+       label with a quote made the line something other than JSON (review
+       of 15 Dec 2026, S7) */
+    char label_j[512], path_j[8400], cpu_j[256], sys_j[256], rel_j[256];
+    json_text(label_j, sizeof label_j, label);
+    json_text(path_j, sizeof path_j, mp.path);
+    json_text(cpu_j, sizeof cpu_j, cpu);
+    json_text(sys_j, sizeof sys_j, un.sysname);
+    json_text(rel_j, sizeof rel_j, un.release);
     janas_llm_describe(llm, desc, sizeof desc, &dl);
     for (char *c = desc; *c; c++)
         if (*c == '"' || *c == '\\' || (unsigned char)*c < 32)
@@ -577,10 +621,10 @@ int main(int argc, char **argv)
             "\"system\": \"%s %s\", \"memory_gib\": %.1f, \"mtp\": %d, "
             "\"load_s\": %.3f, \"peak_kib\": %lld, \"gpu\": \"%s\", "
             "\"npu\": \"%s\", \"calibrate_s\": %.1f, \"tuning\": \"%s\"}\n",
-            JANAS_VERSION, label, exact ? "exact" : "auto", stamp, mp.path,
-            desc, cpu, un.sysname, un.release,
-            (double)janas_mem_total() / (1 << 30), janas_llm_model_has_mtp(m),
-            load_s, proc_value("/proc/self/status", "VmHWM:"),
+            JANAS_VERSION, label_j, exact ? "exact" : "auto", stamp, path_j,
+            desc, cpu_j, sys_j, rel_j, (double)janas_mem_total() / (1 << 30),
+            janas_llm_model_has_mtp(m), load_s,
+            proc_value("/proc/self/status", "VmHWM:"),
             janas_llm_model_gpu(m) ? janas_gpu_name(janas_llm_model_gpu(m))
                                    : "",
             janas_llm_model_npu_name(m) ? janas_llm_model_npu_name(m) : "",
@@ -620,7 +664,7 @@ int main(int argc, char **argv)
                     "\"read_bytes\": %lld, \"expert_requests\": %llu, "
                     "\"expert_hits\": %llu, \"expert_read_bytes\": %llu, "
                     "\"drafted\": %u, \"accepted\": %u, \"joules\": %.2f}\n",
-                    label, exact ? "exact" : "auto", r, (unsigned)depths[i],
+                    label_j, exact ? "exact" : "auto", r, (unsigned)depths[i],
                     t.prompt_tokens, t.prompt_s, t.first_s, t.reply_tokens,
                     t.reply_s, t.peak_kib, t.read_bytes,
                     (unsigned long long)t.requests, (unsigned long long)t.hits,

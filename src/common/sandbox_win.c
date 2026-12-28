@@ -3,23 +3,29 @@
 /*
  * sandbox_win.c - the cage of sandbox.h on Windows, with what Windows has
  * for it:
- *   - an AppContainer, "Janas.Python", made once for the user: a process
- *     in it has no network (no capability is given to it), and reaches
- *     only what is granted to it - the data directory to read and write,
- *     the read-only paths and the program's own folder to read, a folder
- *     of its own for its temporary files; the grants are entries for the
- *     AppContainer's SID in those folders' access lists, kept (granting
- *     again changes nothing);
+ *   - an AppContainer per data directory, "Janas.Python.<hash of its
+ *     path>": a process in it has no network (no capability is given to
+ *     it), and reaches only what is granted to it - its data directory to
+ *     read, write and delete in (never to change who may), the read-only
+ *     paths and the program's own folder to read, a temporary folder of
+ *     its own; the grants are entries for that AppContainer's SID in those
+ *     folders' access lists, kept (granting again changes nothing). One
+ *     container for every workspace let today's code reach last month's
+ *     workspace, and one temporary folder for all of them (review of 15
+ *     Dec 2026, P5);
  *   - a Job Object around it: a memory limit, its first process alone (no
  *     other process started), no access to the user's windows nor to the
  *     clipboard, and every process of it ended when the job's last handle
  *     goes - the caller's, so the cage dies with its caller.
  * The data directory is the program's current folder (on Linux it is
  * /mnt/data). Windows has no limit on a file's size as Linux's
- * RLIMIT_FSIZE: file_bytes and tmp_bytes are not enforced here.
+ * RLIMIT_FSIZE: file_bytes and tmp_bytes are not enforced here; what the
+ * code writes is bounded by data_quota, the data's disk watched from
+ * outside, as on Linux. The processor's time is the caller's timeouts'.
  */
 #ifdef _WIN32
 
+#include <ctype.h>
 #include <errno.h>
 #include <io.h>
 #include <fcntl.h>
@@ -34,7 +40,14 @@
 
 #include "sandbox.h"
 
-#define CONTAINER L"Janas.Python"
+#define CONTAINER "Janas.Python"
+/* what the cage may do in its folders: read, write, run, delete - never
+   WRITE_DAC or WRITE_OWNER, which GENERIC_ALL gave it on the user's
+   workspace */
+#define CAGE_RW                                                                \
+    (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE)
+/* the data's disk kept above this, whatever the quota */
+#define DISK_FLOOR ((uint64_t)1 << 30)
 
 /* userenv's calls, looked up when first needed: present from Windows 8 */
 typedef HRESULT(WINAPI *create_profile_fn)(PCWSTR, PCWSTR, PCWSTR,
@@ -73,6 +86,64 @@ static WCHAR *wide(const char *s)
     return w;
 }
 
+/* where the containers made are listed, for janas_sandbox_forget */
+static int containers_file(char *out, size_t cap)
+{
+    const char *la = getenv("LOCALAPPDATA");
+    int n =
+        snprintf(out, cap, "%s\\janas\\python\\containers.txt", la ? la : ".");
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+/* the container's name and the temporary folder's for a data directory:
+   a hash of its path, its case as Windows ignores it */
+static void cage_name(const char *data_dir, char *name, size_t cap)
+{
+    uint64_t h = 14695981039346656037ull;
+    for (const char *c = data_dir; *c; c++) {
+        char x = *c == '\\' ? '/' : (char)tolower((unsigned char)*c);
+        h = (h ^ (unsigned char)x) * 1099511628211ull;
+    }
+    snprintf(name, cap, CONTAINER ".%016llx", (unsigned long long)h);
+}
+
+int janas_sandbox_tmp_dir(const char *data_dir, char *out, size_t cap)
+{
+    char name[96];
+    cage_name(data_dir, name, sizeof name);
+    const char *la = getenv("LOCALAPPDATA");
+    int k = snprintf(out, cap, "%s\\janas\\python\\tmp", la ? la : ".");
+    if (k <= 0 || (size_t)k >= cap)
+        return -1;
+    CreateDirectoryA(out, NULL); /* there already, most times */
+    k = snprintf(out, cap, "%s\\janas\\python\\tmp\\%s", la ? la : ".",
+                 name + sizeof CONTAINER);
+    if (k <= 0 || (size_t)k >= cap)
+        return -1;
+    CreateDirectoryA(out, NULL);
+    return 0;
+}
+
+/* a container's name listed once */
+static void remember_container(const char *name)
+{
+    char list[4200], line[128];
+    if (containers_file(list, sizeof list) != 0)
+        return;
+    FILE *f = fopen(list, "r");
+    int known = 0;
+    while (f && !known && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        known = !strcmp(line, name);
+    }
+    if (f)
+        fclose(f);
+    if (!known && (f = fopen(list, "a"))) {
+        fprintf(f, "%s\n", name);
+        fclose(f);
+    }
+}
+
 void janas_sandbox_forget(void)
 {
     typedef HRESULT(WINAPI * delete_profile_fn)(PCWSTR);
@@ -81,12 +152,27 @@ void janas_sandbox_forget(void)
         u ? (delete_profile_fn)(void (*)(void))GetProcAddress(
                 u, "DeleteAppContainerProfile")
           : NULL;
-    if (del)
-        del(CONTAINER);
+    if (!del)
+        return;
+    del(L"" CONTAINER); /* the one container of the versions before */
+    char list[4200];
+    FILE *f = containers_file(list, sizeof list) == 0 ? fopen(list, "r") : NULL;
+    char name[128];
+    while (f && fgets(name, sizeof name, f)) {
+        name[strcspn(name, "\r\n")] = 0;
+        WCHAR *w = wide(name);
+        if (w && !strncmp(name, CONTAINER ".", sizeof CONTAINER))
+            del(w);
+        free(w);
+    }
+    if (f) {
+        fclose(f);
+        remove(list);
+    }
 }
 
 /* The AppContainer's SID, its profile made the first time */
-static PSID container_sid(char *why, size_t n)
+static PSID container_sid(const char *name, char *why, size_t n)
 {
     HMODULE u = userenv();
     create_profile_fn create =
@@ -102,12 +188,18 @@ static PSID container_sid(char *why, size_t n)
         snprintf(why, n, "no AppContainers here (Windows 8 or later)");
         return NULL;
     }
-    HRESULT hr = create(CONTAINER, L"Janas Python",
+    WCHAR *w = wide(name);
+    if (!w) {
+        snprintf(why, n, "out of memory");
+        return NULL;
+    }
+    HRESULT hr = create(w, L"Janas Python",
                         L"The code a model writes, run by Janas without "
                         L"network and with its workspace alone",
                         NULL, 0, &sid);
     if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
-        hr = derive(CONTAINER, &sid);
+        hr = derive(w, &sid);
+    free(w);
     if (FAILED(hr) || !sid) {
         snprintf(why, n, "the AppContainer could not be made (0x%08lx)",
                  (unsigned long)hr);
@@ -216,6 +308,70 @@ static WCHAR *env_block(char *const envp[])
     return b;
 }
 
+/* the disk watcher's own handles and bounds */
+struct disk_watch {
+    HANDLE process, job;
+    char path[4096];
+    uint64_t free0, quota;
+};
+
+static uint64_t disk_free_of(const char *path)
+{
+    ULARGE_INTEGER avail;
+    return GetDiskFreeSpaceExA(path, &avail, NULL, NULL) ? avail.QuadPart : 0;
+}
+
+/* while the cage lives: its job ended when it has written more than its
+   quota to the data's disk, or left less than DISK_FLOOR there (nothing
+   bounded what it wrote on Windows; P5) */
+static DWORD WINAPI disk_watch_run(LPVOID arg)
+{
+    struct disk_watch *w = arg;
+    while (WaitForSingleObject(w->process, 500) == WAIT_TIMEOUT) {
+        uint64_t now = disk_free_of(w->path);
+        if (now && (now < DISK_FLOOR ||
+                    (w->free0 > now && w->free0 - now > w->quota))) {
+            TerminateJobObject(w->job, 1);
+            break;
+        }
+    }
+    CloseHandle(w->process);
+    CloseHandle(w->job);
+    free(w);
+    return 0;
+}
+
+/* the watcher started for the cage's process and job: 0, or -1 */
+static int disk_watch_start(HANDLE process, HANDLE job, const char *path,
+                            uint64_t quota)
+{
+    struct disk_watch *w = calloc(1, sizeof *w);
+    HANDLE me = GetCurrentProcess();
+    if (!w || !DuplicateHandle(me, process, me, &w->process, 0, FALSE,
+                               DUPLICATE_SAME_ACCESS)) {
+        free(w);
+        return -1;
+    }
+    if (!DuplicateHandle(me, job, me, &w->job, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS)) {
+        CloseHandle(w->process);
+        free(w);
+        return -1;
+    }
+    snprintf(w->path, sizeof w->path, "%s", path);
+    w->free0 = disk_free_of(path);
+    w->quota = quota ? quota : (uint64_t)4 << 30;
+    HANDLE t = CreateThread(NULL, 64 << 10, disk_watch_run, w, 0, NULL);
+    if (!t) {
+        CloseHandle(w->process);
+        CloseHandle(w->job);
+        free(w);
+        return -1;
+    }
+    CloseHandle(t);
+    return 0;
+}
+
 int janas_sandbox_spawn(const struct janas_sandbox_cfg *c, char *const argv[],
                         char *const envp[], struct janas_sandbox *sb, char *why,
                         size_t n)
@@ -226,9 +382,12 @@ int janas_sandbox_spawn(const struct janas_sandbox_cfg *c, char *const argv[],
         snprintf(why, n, "no program or no data directory for the cage");
         return -1;
     }
-    PSID sid = container_sid(why, n);
+    char name[96];
+    cage_name(c->kin ? c->kin : c->data_dir, name, sizeof name);
+    PSID sid = container_sid(name, why, n);
     if (!sid)
         return -1;
+    remember_container(name);
     /* what it reaches: the data directory, the program's folder, the
        read-only paths, a temporary folder of its own */
     char prog_dir[4096], tmp[4200];
@@ -238,12 +397,15 @@ int janas_sandbox_spawn(const struct janas_sandbox_cfg *c, char *const argv[],
         slash = bs;
     if (slash)
         *slash = 0;
-    const char *la = getenv("LOCALAPPDATA");
-    snprintf(tmp, sizeof tmp, "%s\\janas\\python\\tmp", la ? la : ".");
-    CreateDirectoryA(tmp, NULL); /* there already, most times */
+    if (janas_sandbox_tmp_dir(c->kin ? c->kin : c->data_dir, tmp, sizeof tmp) !=
+        0) {
+        snprintf(why, n, "no temporary folder for the cage");
+        FreeSid(sid);
+        return -1;
+    }
     int bad =
-        grant(sid, c->data_dir, GENERIC_ALL, why, n) ||
-        grant(sid, tmp, GENERIC_ALL, why, n) ||
+        grant(sid, c->data_dir, CAGE_RW, why, n) ||
+        grant(sid, tmp, CAGE_RW, why, n) ||
         (slash && grant(sid, prog_dir, GENERIC_READ | GENERIC_EXECUTE, why, n));
     for (size_t i = 0; !bad && c->ro && c->ro[i]; i++)
         bad = grant(sid, c->ro[i], GENERIC_READ | GENERIC_EXECUTE, why, n);
@@ -337,8 +499,9 @@ int janas_sandbox_spawn(const struct janas_sandbox_cfg *c, char *const argv[],
         CloseHandle(job);
         goto fail;
     }
-    /* in its job before it runs a single instruction */
-    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+    /* in its job before it runs a single instruction, its disk watched */
+    if (!AssignProcessToJobObject(job, pi.hProcess) ||
+        disk_watch_start(pi.hProcess, job, c->data_dir, c->data_quota) != 0) {
         snprintf(why, n, "the cage's limits could not hold it");
         TerminateProcess(pi.hProcess, 1);
         CloseHandle(pi.hThread), CloseHandle(pi.hProcess), CloseHandle(job);

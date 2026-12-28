@@ -1172,9 +1172,14 @@ static void slots_main(struct srv_engine *e)
         }
         start_waiting(e, sl);
     }
-    /* the server stops: the replies under way end as they are */
+    /* the server stops: the replies under way end as they are, their
+       places cleared first (as slot_next does: nothing may find a job
+       there once it can be freed; review of 15 Dec 2026, M0-6) */
     for (int i = 0; i < e->n_slots; i++)
         if (sl[i].j) {
+            pthread_mutex_lock(&e->mu);
+            e->in_slot[i] = NULL;
+            pthread_mutex_unlock(&e->mu);
             sl[i].rc = JANAS_LLM_EFAIL;
             job_end(e, sl[i].j, JANAS_LLM_EFAIL, sl[i].k);
         }

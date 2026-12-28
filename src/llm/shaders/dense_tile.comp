@@ -1,0 +1,267 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// Dense products of a prompt's block, weights left as they are - f32
+// (KIND 0, or 3 in one chain a lane), bf16 (1) or Q8_0 (2) - on float
+// vectors, in tiles staged in shared memory and in the CPU's order, so the
+// same bits as the CPU and as dense_lanes.comp (a token's few vectors) for
+// any number of vectors (way B). The order is dense_lanes.comp's: each
+// output summed in eight lanes, lane l taking the elements 8m + l -
+// KIND 0, as quant.c janas_dot_f32: two chains a lane, elements 16m + l
+// and 16m + 8 + l over the whole sixteens, the two added;
+// KIND 1, as bf16.c janas_bf16_dot: one chain over the whole eights, and
+// KIND 3 the same on f32 weights (bf16.c janas_f32w_dot);
+// KIND 2, as bf16.c janas_q8w_dot (blocks of 32: an fp16 scale, 32 int8):
+// each block's sum of its quants l, 8 + l, 16 + l, 24 + l times x by fused
+// multiply-adds from zero, fused onto the lane times the block's scale;
+// the lanes added as janas_hsum8, ((a0 + a4) + (a2 + a6)) + ((a1 + a5) +
+// (a3 + a7)), the elements past the lanes multiplied and added one at a
+// time, then times scale.
+// Here an invocation is one lane of TM rows by TN vectors: eight
+// invocations of a subgroup the eight lanes of the same outputs, which
+// shuffles then join by halving (7 shuffles an eight of outputs, where
+// joining each output alone takes 24: the join weighs most on short rows).
+// 256 invocations, 32 cells of eight lanes, 8 down the rows by 4 along the
+// vectors: tiles of BM = 8 TM rows by BN = 4 TN vectors, BK = 32 columns
+// staged per barrier. TM and TN are the GPU's
+// choice (gpu_dense.c: the shapes measured on it, the fastest kept): more
+// sums an invocation read the staged columns fewer times, until its
+// registers run out (KIND 0 keeps two sums an output).
+// y[v * ys + r]; vectors cols floats apart. The subgroup a multiple of 8.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint NV = 32; // unused: the tile is TM, TN's
+layout(constant_id = 1) const uint SG = 8;  // unused: the subgroup is asked
+layout(constant_id = 2) const uint KIND = 0;
+layout(constant_id = 3) const uint TM = 8;  // a cell's rows: 4 or 8
+layout(constant_id = 4) const uint TN = 4;  // a cell's vectors: 4 or 8
+
+const uint CR = 8u, BM = CR * TM, BN = 4u * TN, BK = 32u;
+// staged column by column, a cell's rows (vectors) next to each other so
+// that they load together; padded so that the lanes' columns spread banks
+const uint SA = BM + 12u, SB = BN + 12u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F1 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+
+layout(push_constant) uniform P { uvec2 w, x, y; uint rows, cols, nv, ys; float scale; } p;
+
+shared float sa[BK * SA]; // weights (Q8_0: the quants), [column][row]
+shared float sb[BK * SB]; // vectors, [column][vector]
+shared float sd[BM * (BK / 32u)]; // Q8_0: the staged blocks' scales
+
+/* the join below wants lane l's sum acc[i TN + j] to be of the output
+   (i ^ xa(l), j ^ xb(l)): the lane's bits xor the index's top three.
+   Column c is lane c % 8's, so it is staged so permuted - row (vector)
+   p of a cell at p ^ xa (p ^ xb) - and the lanes read their rows in order */
+uint xa(uint l)
+{
+    return l * (TM * TN / 8u) / TN;
+}
+
+uint xb(uint l)
+{
+    return l * (TM * TN / 8u) % TN;
+}
+
+/* weight i of the matrix (rows after rows, cols each) for KIND 0, 1, 3 */
+float wt(uint i)
+{
+    if (KIND == 0u || KIND == 3u)
+        return F1(p.w).v[i];
+    uint u = U1(p.w).v[i >> 1];
+    return uintBitsToFloat((i & 1u) != 0u ? u & 0xffff0000u : u << 16);
+}
+
+/* byte k of the Q8_0 matrix, sign-extended */
+int q8_byte(uint k)
+{
+    return bitfieldExtract(int(U1(p.w).v[k >> 2]), int(8u * (k & 3u)), 8);
+}
+
+/* the scale of the Q8_0 block starting at byte k (two-byte aligned) */
+float q8_scale(uint k)
+{
+    uint dw = U1(p.w).v[k >> 2];
+    return unpackHalf2x16((k & 2u) != 0u ? dw >> 16 : dw & 0xffffu).x;
+}
+
+/* stage columns k0 .. k0 + BK - 1 of the tile's rows and vectors, an
+   element an invocation in turn, along the columns so that neighbours read
+   neighbours (none past cols) */
+void stage(uint r0, uint v0, uint k0)
+{
+    uint id = gl_LocalInvocationID.x;
+    [[unroll]] for (uint e = id; e < BM * BK; e += 256u) {
+        uint ld = e / BK, kq = e % BK, k = k0 + kq;
+        uint r = min(r0 + ld, p.rows - 1u);
+        float w;
+        if (KIND == 2u) {
+            uint b = (r * (p.cols / 32u) + k / 32u) * 34u;
+            if (k % 32u == 0u)
+                sd[ld * (BK / 32u) + kq / 32u] = q8_scale(b);
+            w = float(q8_byte(b + 2u + k % 32u));
+        } else
+            w = k < p.cols ? wt(r * p.cols + k) : 0.0;
+        sa[kq * SA + (ld ^ xa(kq % 8u))] = w;
+    }
+    [[unroll]] for (uint e = id; e < BN * BK; e += 256u) {
+        uint ld = e / BK, kq = e % BK, k = k0 + kq;
+        uint xo = min(v0 + ld, p.nv - 1u) * p.cols;
+        sb[kq * SB + (ld ^ xb(kq % 8u))] = k < p.cols ? F1(p.x).v[xo + k] : 0.0;
+    }
+}
+
+/* stage_wide: the same, eight columns an invocation by 16-byte loads -
+   where the weights and vectors start on 16 bytes, the rows are whole
+   eights and the columns staged all within them (KIND 0, 1 and 3) */
+bool wide_ok(uint k0)
+{
+    return KIND != 2u && p.cols % 8u == 0u && k0 + BK <= p.cols &&
+           (p.w.x & 15u) == 0u && (p.x.x & 15u) == 0u;
+}
+
+void stage_wide(uint r0, uint v0, uint k0)
+{
+    uint id = gl_LocalInvocationID.x;
+    [[unroll]] for (uint e = id; e < BM * BK / 8u; e += 256u) {
+        uint ld = e / (BK / 8u), kq = (e % (BK / 8u)) * 8u;
+        uint i = min(r0 + ld, p.rows - 1u) * p.cols + k0 + kq;
+        float f[8];
+        if (KIND != 1u) {
+            vec4 a = F4(p.w).v[i / 4u], b = F4(p.w).v[i / 4u + 1u];
+            f = float[8](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+        } else {
+            uvec4 u = U4(p.w).v[i / 8u];
+            [[unroll]] for (uint t = 0; t < 4u; t++) {
+                f[2u * t] = uintBitsToFloat(u[t] << 16);
+                f[2u * t + 1u] = uintBitsToFloat(u[t] & 0xffff0000u);
+            }
+        }
+        [[unroll]] for (uint t = 0; t < 8u; t++)
+            sa[(kq + t) * SA + (ld ^ xa(t))] = f[t];
+    }
+    [[unroll]] for (uint e = id; e < BN * BK / 8u; e += 256u) {
+        uint ld = e / (BK / 8u), kq = (e % (BK / 8u)) * 8u;
+        uint i = min(v0 + ld, p.nv - 1u) * p.cols + k0 + kq;
+        vec4 a = F4(p.x).v[i / 4u], b = F4(p.x).v[i / 4u + 1u];
+        float f[8] = float[8](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+        [[unroll]] for (uint t = 0; t < 8u; t++)
+            sb[(kq + t) * SB + (ld ^ xb(t))] = f[t];
+    }
+}
+
+void main()
+{
+    uint lane = gl_SubgroupInvocationID % 8u;
+    uint cell = (gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID) / 8u;
+    uint cr = (cell % CR) * TM, cv = (cell / CR) * TN; // within the tile
+    uint r0 = gl_WorkGroupID.y * BM, v0 = gl_WorkGroupID.x * BN;
+    /* lane l's sum acc[i TN + j] is of the output (i ^ xa(lane), j ^ xb(lane)),
+       staging's permutation (xa, xb) */
+    uint mo = lane * (TM * TN / 8u), mi = xa(lane);
+    /* KIND 0's second chains; none for the others */
+    const uint N1 = KIND == 0u ? TM * TN : 1u;
+    precise float acc[TM * TN], acc1[N1];
+    [[unroll]] for (uint o = 0; o < TM * TN; o++)
+        acc[o] = 0.0;
+    [[unroll]] for (uint o = 0; o < N1; o++)
+        acc1[o] = 0.0;
+    /* the elements the lanes take; the rest by the first lane after */
+    uint done = KIND == 0u ? p.cols / 16u * 16u
+              : KIND == 2u ? p.cols : p.cols / 8u * 8u;
+    for (uint k0 = 0; k0 < done; k0 += BK) {
+        if (wide_ok(k0))
+            stage_wide(r0, v0, k0);
+        else
+            stage(r0, v0, k0);
+        barrier();
+        if (KIND == 2u) {
+            /* one block of 32: the quants l, 8 + l, 16 + l, 24 + l */
+            [[unroll]] for (uint i = 0; i < TM; i++) {
+                float d = sd[(cr + (i ^ mi)) * (BK / 32u)];
+                [[unroll]] for (uint j = 0; j < TN; j++) {
+                    uint a = lane * SA + cr + i, b = lane * SB + cv + j;
+                    precise float bs = fma(sa[a], sb[b], 0.0);
+                    bs = fma(sa[a + 8u * SA], sb[b + 8u * SB], bs);
+                    bs = fma(sa[a + 16u * SA], sb[b + 16u * SB], bs);
+                    bs = fma(sa[a + 24u * SA], sb[b + 24u * SB], bs);
+                    acc[i * TN + j] = fma(bs, d, acc[i * TN + j]);
+                }
+            }
+        } else {
+            /* four eights; KIND 0's odd eights onto the second chain.
+               The test is the same for every lane (done is whole eights) */
+            [[unroll]] for (uint kk = 0; kk < BK / 8u; kk++) {
+                if (k0 + kk * 8u >= done)
+                    break;
+                float a[TM], b[TN];
+                [[unroll]] for (uint i = 0; i < TM; i++)
+                    a[i] = sa[(kk * 8u + lane) * SA + cr + i];
+                [[unroll]] for (uint j = 0; j < TN; j++)
+                    b[j] = sb[(kk * 8u + lane) * SB + cv + j];
+                if (KIND == 0u && (kk & 1u) != 0u) {
+                    [[unroll]] for (uint i = 0; i < TM; i++)
+                        [[unroll]] for (uint j = 0; j < TN; j++)
+                            acc1[(i * TN + j) % N1] =
+                                fma(a[i], b[j], acc1[(i * TN + j) % N1]);
+                } else {
+                    [[unroll]] for (uint i = 0; i < TM; i++)
+                        [[unroll]] for (uint j = 0; j < TN; j++)
+                            acc[i * TN + j] = fma(a[i], b[j], acc[i * TN + j]);
+                }
+            }
+        }
+        barrier();
+    }
+    if (KIND == 0u)
+        [[unroll]] for (uint o = 0; o < TM * TN; o++)
+            acc[o] = acc[o] + acc1[o % N1];
+    /* the lanes joined by halving: at the step of bit m each lane keeps
+       the first nh sums and is sent its partner's next nh, which are of the
+       same outputs (the partners' indices differ by that bit, flipped in
+       the upper half). Steps 4, 2, 1 give janas_hsum8's order, each
+       addition commuting; 7 shuffles an eight of outputs, where joining
+       each output alone took 24 */
+    const uint NH = TM * TN / 2u; // the step of bit 4: halves of NH
+    [[unroll]] for (uint h = 0; h < NH; h++) {
+        precise float t = acc[h] + subgroupShuffleXor(acc[h + NH], 4u);
+        acc[h] = t;
+    }
+    [[unroll]] for (uint h = 0; h < NH / 2u; h++) {
+        precise float t = acc[h] + subgroupShuffleXor(acc[h + NH / 2u], 2u);
+        acc[h] = t;
+    }
+    [[unroll]] for (uint h = 0; h < NH / 4u; h++) {
+        precise float t = acc[h] + subgroupShuffleXor(acc[h + NH / 4u], 1u);
+        acc[h] = t;
+    }
+    /* lane l holds the outputs mo + h: one row of a cell of 8 vectors, the
+       eight lanes neighbouring rows. The elements past the lanes one at a
+       time, the loop over them outside so that the one over the sums
+       unrolls (an index known when compiled keeps them in registers) */
+    const uint NL = TM * TN / 8u;
+    F1 X = F1(p.x);
+    for (uint k = done; k < p.cols; k++)
+        [[unroll]] for (uint h = 0; h < NL; h++) {
+            uint row = min(r0 + cr + (mo + h) / TN, p.rows - 1u);
+            uint v = min(v0 + cv + (mo + h) % TN, p.nv - 1u);
+            precise float m = wt(row * p.cols + k) * X.v[v * p.cols + k];
+            acc[h] = acc[h] + m;
+        }
+    FO Y = FO(p.y);
+    [[unroll]] for (uint h = 0; h < NL; h++) {
+        uint row = r0 + cr + (mo + h) / TN, v = v0 + cv + (mo + h) % TN;
+        precise float r = acc[h] * p.scale;
+        if (row < p.rows && v < p.nv)
+            Y.v[v * p.ys + row] = r;
+    }
+}

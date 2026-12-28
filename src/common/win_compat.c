@@ -7,6 +7,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <aclapi.h>
 
 #include <ctype.h>
 #include <math.h>
@@ -31,9 +32,6 @@
 #undef strndup
 #undef getline
 #undef mkdtemp
-#undef open_memstream
-#undef fflush
-#undef fclose
 
 char *janas_getenv(const char *name)
 {
@@ -61,6 +59,52 @@ char *janas_getenv(const char *name)
         return kept[i];
     }
     return v;
+}
+
+int janas_private_acl(const char *path, int dir)
+{
+    /* the user's SID, from the process's token */
+    HANDLE tok = NULL;
+    union {
+        TOKEN_USER tu;
+        unsigned char b[256];
+    } u;
+    DWORD n = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+        return -1;
+    BOOL ok = GetTokenInformation(tok, TokenUser, &u, sizeof u, &n);
+    CloseHandle(tok);
+    if (!ok)
+        return -1;
+    /* full control to the user, nobody else, nothing inherited from the
+       folder; a directory's entry handed on to what it will hold */
+    EXPLICIT_ACCESS_A ea = {.grfAccessPermissions = GENERIC_ALL,
+                            .grfAccessMode = SET_ACCESS,
+                            .grfInheritance =
+                                dir ? SUB_CONTAINERS_AND_OBJECTS_INHERIT
+                                    : NO_INHERITANCE,
+                            .Trustee = {.TrusteeForm = TRUSTEE_IS_SID,
+                                        .TrusteeType = TRUSTEE_IS_USER,
+                                        .ptstrName = (LPSTR)u.tu.User.Sid}};
+    PACL acl = NULL;
+    if (SetEntriesInAclA(1, &ea, NULL, &acl) != ERROR_SUCCESS)
+        return -1;
+    DWORD r = SetNamedSecurityInfoA((LPSTR)path, SE_FILE_OBJECT,
+                                    DACL_SECURITY_INFORMATION |
+                                        PROTECTED_DACL_SECURITY_INFORMATION,
+                                    NULL, NULL, acl, NULL);
+    LocalFree(acl);
+    return r == ERROR_SUCCESS ? 0 : -1;
+}
+
+int janas_mkdir_mode(const char *path, int mode)
+{
+    if (janas_mkdir(path) != 0)
+        return -1;
+    /* 0700 and the like: the owner's alone, as on POSIX (P14) */
+    if (!(mode & 077))
+        janas_private_acl(path, 1);
+    return 0;
 }
 
 int janas_mkdir(const char *path)
@@ -141,8 +185,14 @@ int janas_open(const char *path, int flags, ...)
         mode = va_arg(ap, int);
         va_end(ap);
     }
-    return _open(path, flags | _O_BINARY,
-                 mode ? (mode & 0200 ? _S_IREAD | _S_IWRITE : _S_IREAD) : 0);
+    int fd = _open(path, flags | _O_BINARY,
+                   mode ? (mode & 0200 ? _S_IREAD | _S_IWRITE : _S_IREAD) : 0);
+    /* 0600 and the like: the owner's alone, whatever the folder grants -
+       a key, a chat or a store under a folder the user chose was readable
+       by every local user (review of 15 Dec 2026, P14) */
+    if (fd >= 0 && (flags & O_CREAT) && mode && !(mode & 077))
+        janas_private_acl(path, 0);
+    return fd;
 }
 
 FILE *janas_fopen(const char *path, const char *mode)
@@ -174,6 +224,40 @@ int janas_rename(const char *from, const char *to)
     return -1;
 }
 
+/* the calling thread's event for at_offset, closed when the thread ends
+   (a __thread one was left behind by every thread that read at an offset:
+   one handle per connection thread for the server's life; review of 15
+   Dec 2026, P13) */
+static DWORD ev_slot = FLS_OUT_OF_INDEXES;
+
+static VOID WINAPI ev_close(PVOID ev)
+{
+    if (ev)
+        CloseHandle(ev);
+}
+
+static BOOL CALLBACK ev_slot_make(PINIT_ONCE once, PVOID arg, PVOID *ctx)
+{
+    (void)once, (void)arg, (void)ctx;
+    ev_slot = FlsAlloc(ev_close);
+    return TRUE;
+}
+
+static HANDLE thread_event(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, ev_slot_make, NULL, NULL);
+    if (ev_slot == FLS_OUT_OF_INDEXES)
+        return NULL;
+    HANDLE ev = FlsGetValue(ev_slot);
+    if (!ev && (ev = CreateEventA(NULL, TRUE, FALSE, NULL)) &&
+        !FlsSetValue(ev_slot, ev)) {
+        CloseHandle(ev);
+        ev = NULL;
+    }
+    return ev;
+}
+
 /* A read at an offset through an OVERLAPPED structure, as POSIX's: the
    handle's position is left where it is not counted on. */
 static ssize_t at_offset(int fd, void *buf, size_t n, int64_t off, int write)
@@ -188,9 +272,11 @@ static ssize_t at_offset(int fd, void *buf, size_t n, int64_t off, int write)
     /* an event of the thread's own: on a handle opened for overlapped
        reads (reopen.c) the call may return before the read is done, and
        several threads may read through the same handle */
-    static __thread HANDLE ev;
-    if (!ev)
-        ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE ev = thread_event();
+    if (!ev) {
+        errno = ENOMEM;
+        return -1;
+    }
     OVERLAPPED o = {.Offset = (DWORD)(uint64_t)off,
                     .OffsetHigh = (DWORD)((uint64_t)off >> 32),
                     .hEvent = ev};
@@ -227,17 +313,51 @@ int janas_remove(const char *path)
     return remove(path);
 }
 
+/*
+ * A path to its end as the disk knows it (review of 15 Dec 2026, P1):
+ * links and junctions followed (the profile's own "Application Data" and
+ * "Local Settings" among them), short names long (SSH~1 is .ssh), the
+ * disk's case; a stream (a ':' past the drive's) and a share refused. The
+ * private-files rule judges this text: _fullpath resolved only "..".
+ */
 char *janas_realpath(const char *path, char *resolved)
 {
-    char *r = _fullpath(resolved, path, resolved ? MAX_PATH : 0);
-    if (!r)
-        return NULL;
-    if (GetFileAttributesA(r) == INVALID_FILE_ATTRIBUTES) {
-        if (!resolved)
-            free(r);
+    if (!path || strchr(path + (path[0] && path[1] == ':' ? 2 : 0), ':')) {
         errno = ENOENT;
         return NULL;
     }
+    char full[MAX_PATH];
+    if (!_fullpath(full, path, sizeof full) ||
+        (full[0] == '\\' && full[1] == '\\')) {
+        errno = ENOENT;
+        return NULL;
+    }
+    HANDLE h = CreateFileA(
+        full, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = ENOENT;
+        return NULL;
+    }
+    char fin[MAX_PATH + 8];
+    DWORD n = GetFinalPathNameByHandleA(h, fin, sizeof fin,
+                                        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    const char *p = fin;
+    if (n == 0 || n >= sizeof fin) {
+        errno = ENOENT;
+        return NULL;
+    }
+    if (!strncmp(p, "\\\\?\\UNC\\", 8)) { /* a share: refused */
+        errno = ENOENT;
+        return NULL;
+    }
+    if (!strncmp(p, "\\\\?\\", 4))
+        p += 4;
+    char *r = resolved ? resolved : malloc(MAX_PATH);
+    if (!r)
+        return NULL;
+    snprintf(r, MAX_PATH, "%s", p);
     return r;
 }
 
@@ -332,95 +452,6 @@ char *janas_mkdtemp(char *tmpl)
             return NULL;
     }
     return NULL;
-}
-
-/* the memory streams open, with where their content goes */
-static struct memstream {
-    FILE *f;
-    char **ptr;
-    size_t *size;
-} memstreams[16];
-static SRWLOCK memstreams_lock = SRWLOCK_INIT;
-
-FILE *janas_open_memstream(char **ptr, size_t *size)
-{
-    char dir[MAX_PATH], path[MAX_PATH];
-    if (!GetTempPathA(sizeof dir, dir) ||
-        !GetTempFileNameA(dir, "jns", 0, path))
-        return NULL;
-    /* T: kept in memory where it can, D: deleted when closed */
-    FILE *f = fopen(path, "w+bTD");
-    if (!f)
-        return NULL;
-    AcquireSRWLockExclusive(&memstreams_lock);
-    int slot = -1;
-    for (int i = 0; i < 16 && slot < 0; i++)
-        if (!memstreams[i].f)
-            slot = i;
-    if (slot >= 0)
-        memstreams[slot] = (struct memstream){f, ptr, size};
-    ReleaseSRWLockExclusive(&memstreams_lock);
-    if (slot < 0) {
-        fclose(f);
-        errno = EMFILE;
-        return NULL;
-    }
-    *ptr = NULL;
-    *size = 0;
-    return f;
-}
-
-/* The content written so far, into a buffer of its own for the caller. */
-static int memstream_publish(struct memstream *m)
-{
-    if (fflush(m->f) != 0)
-        return -1;
-    long end = ftell(m->f);
-    if (end < 0)
-        return -1;
-    char *b = malloc((size_t)end + 1);
-    if (!b)
-        return -1;
-    rewind(m->f);
-    size_t got = fread(b, 1, (size_t)end, m->f);
-    b[got] = 0;
-    fseek(m->f, end, SEEK_SET);
-    free(*m->ptr);
-    *m->ptr = b;
-    *m->size = got;
-    return 0;
-}
-
-static struct memstream *memstream_of(FILE *f)
-{
-    for (int i = 0; i < 16; i++)
-        if (memstreams[i].f == f)
-            return &memstreams[i];
-    return NULL;
-}
-
-int janas_fflush(FILE *f)
-{
-    if (!f)
-        return fflush(NULL);
-    AcquireSRWLockExclusive(&memstreams_lock);
-    struct memstream *m = memstream_of(f);
-    int rc = m ? memstream_publish(m) : fflush(f);
-    ReleaseSRWLockExclusive(&memstreams_lock);
-    return rc;
-}
-
-int janas_fclose(FILE *f)
-{
-    AcquireSRWLockExclusive(&memstreams_lock);
-    struct memstream *m = memstream_of(f);
-    int rc = 0;
-    if (m) {
-        rc = memstream_publish(m);
-        m->f = NULL;
-    }
-    ReleaseSRWLockExclusive(&memstreams_lock);
-    return fclose(f) == 0 ? rc : EOF;
 }
 
 #if defined(__x86_64__)

@@ -159,7 +159,7 @@ static int copy_out(janas_llm_speech *s, struct transcribe_job *tj)
     }
     for (int32_t i = 0; i < nt; i++, tj->n_turns++) {
         struct span *sp = &tj->turns[i];
-        char who[256];
+        char who[256] = ""; /* read even when the call failed (N7) */
         TAKE(sp->text,
              janas_llm_speech_turn(s, i, &sp->start, &sp->end, who, sizeof(who),
                                    NULL, buf, cap, &len));
@@ -167,6 +167,22 @@ static int copy_out(janas_llm_speech *s, struct transcribe_job *tj)
             return -1;
     }
     return 0;
+}
+
+void janas_node_stop_transcription(struct janas_node_model *m)
+{
+    pthread_mutex_lock(&m->mu);
+    atomic_store(&m->ending, 1);
+    if (m->transcribing)
+        atomic_store(m->transcribing, 1);
+    pthread_mutex_unlock(&m->mu);
+}
+
+static void transcribing_over(struct janas_node_model *m)
+{
+    pthread_mutex_lock(&m->mu);
+    m->transcribing = NULL;
+    pthread_mutex_unlock(&m->mu);
 }
 
 static void transcribe_run(struct janas_node_job *j)
@@ -178,7 +194,13 @@ static void transcribe_run(struct janas_node_job *j)
         snprintf(j->error, sizeof(j->error), "janas: the model is closed");
         return;
     }
+    pthread_mutex_lock(&j->m->mu);
+    if (atomic_load(&j->m->ending))
+        atomic_store(&tj->stop, 1); /* queued before the end: not run */
+    j->m->transcribing = &tj->stop;
+    pthread_mutex_unlock(&j->m->mu);
     if (atomic_load(&tj->stop)) {
+        transcribing_over(j->m);
         j->rc = JANAS_LLM_EFAIL;
         snprintf(j->error, sizeof(j->error), "janas: stopped");
         return;
@@ -192,6 +214,7 @@ static void transcribe_run(struct janas_node_job *j)
        sets it on JavaScript's thread */
     tj->p.stop = (volatile int32_t *)&tj->stop;
     j->rc = janas_llm_speech_transcribe(s, tj->data, (int64_t)tj->n, &tj->p);
+    transcribing_over(j->m);
     if (j->rc != JANAS_LLM_OK) {
         snprintf(j->error, sizeof(j->error), "janas: %s",
                  janas_llm_last_error());
@@ -248,7 +271,7 @@ napi_value janas_node_open_speech(napi_env env, napi_callback_info info)
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     struct janas_node_env *st = janas_node_env(env);
     size_t len = 0;
-    char *path = argc ? janas_node_text(env, argv[0], &len) : NULL;
+    char *path = argc ? janas_node_cstr(env, argv[0], &len) : NULL;
     if (!st || !path)
         return len == SIZE_MAX
                    ? janas_node_throw(env, JANAS_LLM_ENOMEM,
@@ -438,7 +461,7 @@ static int speakers(napi_env env, napi_value o, const char *w,
             napi_typeof(env, e, &t) != napi_ok || t != napi_object ||
             napi_get_named_property(env, e, "name", &name) != napi_ok ||
             napi_get_named_property(env, e, "data", &data) != napi_ok ||
-            !(tj->names[i] = janas_node_text(env, name, &len)) ||
+            !(tj->names[i] = janas_node_cstr(env, name, &len)) ||
             !(tj->refs[i] = janas_node_bytes(env, data, &bytes))) {
             if (len == SIZE_MAX || bytes == SIZE_MAX)
                 janas_node_throw(env, JANAS_LLM_ENOMEM, "janas: out of memory");

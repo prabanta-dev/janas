@@ -18,7 +18,9 @@ float janas_xfma(float a, float b, float c)
     precise double s = p + dc;
     precise double bv = s - p;
     precise double err = (p - (s - bv)) + (dc - bv);
-    if (err != 0.0) {
+    // an infinite s (an infinite operand, or an overflow) as it is: its
+    // err is NaN, and the step below made -inf a NaN
+    if (err != 0.0 && !isinf(s) && !isnan(s)) {
         uvec2 u = unpackDouble2x32(s);
         if ((u.x & 1u) == 0u) {
             // one step towards err: away from zero if err has s's sign

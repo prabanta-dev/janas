@@ -23,10 +23,21 @@ __attribute__((unused)) static int is_file(const char *p)
     return stat(p, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-/* a folder this user may write in: where the new version goes beside */
+/* a folder this user may write in, and no other user (review of 15 Dec
+   2026, M11: another could place a link under the finisher's fixed names);
+   a group of the user's own (umask 002) may write too: where the new
+   version goes beside */
 static int writable(const char *dir)
 {
-    return access(dir, W_OK) == 0;
+    if (access(dir, W_OK) != 0)
+        return 0;
+#ifndef _WIN32
+    struct stat st;
+    if (stat(dir, &st) != 0 || st.st_uid != getuid() || (st.st_mode & 002) ||
+        ((st.st_mode & 020) && st.st_gid != getgid()))
+        return 0;
+#endif
+    return 1;
 }
 
 static void parent(const char *p, char *out, size_t len)

@@ -6,6 +6,7 @@
  * formats, and the n-gram table of qwen4exp, read a row at a time from
  * the file.
  */
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -127,6 +128,8 @@ static int read_all(int fd, void *buf, size_t n, uint64_t off)
     uint8_t *p = buf;
     while (n) {
         ssize_t got = pread(fd, p, janas_io_len(n), (off_t)off);
+        if (got < 0 && errno == EINTR)
+            continue;
         if (got <= 0)
             return -1;
         p += got;
@@ -166,6 +169,10 @@ int janas_lamq_ple_row(const struct janas_lamq_ple *p, const uint8_t *bucket_id,
                                 NULL, 1.0f, out);
         return 0;
     }
+    /* within the table, as the branch in memory asks: another part of the
+       file was read (D) */
+    if (at + rb > p->total_bytes)
+        return -1;
     uint8_t stack[1024], *row = rb <= sizeof(stack) ? stack : malloc(rb);
     if (!row)
         return -1;

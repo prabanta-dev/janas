@@ -281,8 +281,10 @@ int dz_xlsx_text(const uint8_t *p, size_t n, struct janas_buf *out, char *why,
     why[0] = 0;
     const char *q = wb, *end = wb + wbn;
     int sheets = 0;
-    for (const char *t; sheets < MAX_PARTS && out->n < DZ_TEXT_MAX &&
-                        (t = of_find_tag(q, end, "sheet"));
+    size_t inflated = 0;
+    for (const char *t;
+         sheets < MAX_PARTS && out->n < DZ_TEXT_MAX &&
+         inflated < DZ_INFLATED_MAX && (t = of_find_tag(q, end, "sheet"));
          sheets++) {
         const char *e = of_tag_end(t, end);
         char name[256] = "", rid[64] = "", file[512];
@@ -305,6 +307,7 @@ int dz_xlsx_text(const uint8_t *p, size_t n, struct janas_buf *out, char *why,
             why[0] = 0;
             continue;
         }
+        inflated += xn;
         if (out->n)
             janas_buf_puts(out, "\n\n");
         janas_buf_puts(out, "## ");
@@ -355,7 +358,11 @@ int dz_xlsx_text(const uint8_t *p, size_t n, struct janas_buf *out, char *why,
                     const char *val = v.p;
                     if (!strcmp(type, "s")) {
                         size_t idx = (size_t)strtoul(v.p, NULL, 10);
-                        val = idx < nat ? strs.p + at[idx] : "";
+                        /* the strings' table lost to memory: none (its
+                           NULL plus an offset was written; P5) */
+                        val = idx < nat && !strs.oom && strs.p
+                                  ? strs.p + at[idx]
+                                  : "";
                     } else if (!strcmp(type, "b"))
                         val = v.p[0] == '1' ? "TRUE" : "FALSE";
                     /* a tab for each column from the last one written: the
@@ -420,7 +427,9 @@ int dz_pptx_text(const uint8_t *p, size_t n, struct janas_buf *out, char *why,
     why[0] = 0;
     const char *q = pr, *end = pr + prn;
     int slide = 0;
+    size_t inflated = 0;
     for (const char *t; slide < MAX_PARTS && out->n < DZ_TEXT_MAX &&
+                        inflated < DZ_INFLATED_MAX &&
                         (t = of_find_tag(q, end, "p:sldId"));) {
         const char *e = of_tag_end(t, end);
         char rid[64] = "", file[512];
@@ -440,6 +449,7 @@ int dz_pptx_text(const uint8_t *p, size_t n, struct janas_buf *out, char *why,
             why[0] = 0;
             continue;
         }
+        inflated += xn;
         while (out->n && out->p[out->n - 1] == '\n')
             out->n--;
         janas_buf_printf(out, "%s## Slide %d\n", out->n ? "\n\n" : "", ++slide);

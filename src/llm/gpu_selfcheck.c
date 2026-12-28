@@ -13,8 +13,12 @@
  * driver's version, the subgroup size and Janas's version, so that the
  * check runs once per driver. JANAS_GPU_SELFCHECK=0 leaves it out
  * (gpu_check does, to see every shader), =2 runs it even when the cache
- * has the answer; JANAS_GPU_VERBOSE prints what it did. Not the fast
- * prompt's tiles (64 vectors and more, rounded otherwise: gpu_fast_check).
+ * has the answer; JANAS_GPU_VERBOSE prints what it did. The fast prompt's
+ * tiles on 64 vectors where they are the CPU's sums (Q4_K and Q6_K's exact
+ * ones; the others round: gpu_fast_check), and the bf16 products where the
+ * CPU has their eight lanes. A card through CUDA, HIP or Metal's kernels is
+ * checked the same way, its wrong types to the CPU (it has no other
+ * shaders).
  */
 #include "gpu.h"
 
@@ -26,6 +30,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "bf16.h"
 #include "common/aligned.h"
 #include "common/pool.h"
 #include "matvec.h"
@@ -36,7 +41,7 @@
 #define JANAS_VERSION "dev"
 #endif
 
-enum { ROWS = 128, MAXC = 640, NV_MAX = 9, SLOT = 128 << 10 };
+enum { ROWS = 128, MAXC = 640, NV_MAX = 64, SLOT = 128 << 10 };
 
 /* the types the products take, their block's bytes and where its scales
    are (offset of d, of a second scale or -1; d -2 IQ1_M's nibbles, -3 PTQ1_P's
@@ -64,9 +69,21 @@ enum { N_KINDS = sizeof(kinds) / sizeof(kinds[0]) };
 
 /* vector counts: one (the row shaders, or the one-vector ones), 2 and 3
    (the row shaders' variants, the lanes on the vectors), 5 and 9 (the
-   shaders of many vectors) */
-static const size_t nvs[] = {1, 2, 3, 5, 9};
+   shaders of many vectors), 64 (the fast prompt's tiles: tiles_too) */
+static const size_t nvs[] = {1, 2, 3, 5, 9, 64};
 enum { N_NVS = sizeof(nvs) / sizeof(nvs[0]) };
+
+/* every case of the check, for the arrays of the wrong ones */
+enum { N_CASES = N_KINDS * 2 * N_NVS };
+
+/* 64 vectors only where they run on tiles that sum as the CPU: Vulkan's
+   fast prompt with the exact Q4_K and Q6_K tiles; elsewhere 64 vectors run
+   on the shaders the smaller counts check already */
+static int tiles_too(const struct janas_gpu *g, int type)
+{
+    return !g->cuda && janas_gpu_fast_prompt() && janas_g_tiles_exact() &&
+           (type == JANAS_Q4_K || type == JANAS_Q6_K);
+}
 
 static uint64_t rng = 0x9e3779b97f4a7c15ull;
 
@@ -83,6 +100,14 @@ static void fill(const struct kind *k, uint8_t *w, size_t bytes)
 {
     for (size_t i = 0; i < bytes; i++)
         w[i] = (uint8_t)rnd();
+    if (k->type == JANAS_Q6_K) {
+        /* the first row's first block saturated: every weight -32, every
+           scale 127, a block sum of 16 * 127 * 16 * -32 * 127 = -1.3e8 on
+           the first vector, past 2^24, where the conversion to float rounds
+           (review of 15 Dec 2026, I3: random blocks sum to about 1e6) */
+        memset(w, 0, 192);
+        memset(w + 192, 127, 16);
+    }
     for (size_t b = 0; b + k->step <= bytes; b += k->step) {
         uint16_t d = janas_fp32_to_fp16(0.0005f + (rnd() % 1000) * 1e-6f);
         if (k->type == JANAS_MXFP4) {
@@ -125,6 +150,27 @@ struct wrong {
 static char key_now[160]; /* the check's key, for running_write */
 static void running_write(const char *key, const char *what);
 
+/* For the tests: JANAS_GPU_CHECK_WRONG, words separated by commas, makes
+   the check find wrong the products of the shaders whose name holds one of
+   them ("bf16": the bf16 products) - a driver that gets them wrong. */
+static int spoiled(const char *shader)
+{
+    const char *e = getenv("JANAS_GPU_CHECK_WRONG");
+    while (e && *e) {
+        const char *c = strchr(e, ',');
+        size_t n = c ? (size_t)(c - e) : strlen(e);
+        if (n && n < 64) {
+            char word[64];
+            memcpy(word, e, n);
+            word[n] = 0;
+            if (strstr(shader, word))
+                return 1;
+        }
+        e = c ? c + 1 : NULL;
+    }
+    return 0;
+}
+
 /* Runs kind k's product of cols columns on nv vectors on the GPU, all
    its rows, and compares it with the CPU's: 1 right, 0 wrong (shader
    named), -1 not taken by the GPU. */
@@ -134,6 +180,7 @@ static int check_one(struct janas_gpu *g, struct janas_pool *pool,
                      char *shader, size_t len)
 {
     size_t nbx = (cols + JANAS_QK - 1) / JANAS_QK;
+    snprintf(shader, len, "?");
     struct janas_matvec_task t = {.type = kinds[k].type,
                                   .w = w,
                                   .x = x,
@@ -155,19 +202,37 @@ static int check_one(struct janas_gpu *g, struct janas_pool *pool,
     int waited;
     if (janas_gpu_begin(g, &t, &rows, 1) != 0)
         return -1;
-    if (janas_gpu_finish(g, &waited) != 0)
+    if (janas_gpu_finish(g, &waited) != 0) {
+        snprintf(shader, len, "(a product that failed) ");
         return 0;
+    }
     janas_gpu_last_shader(g, shader, len);
+    if (spoiled(shader))
+        yb[0] = -yb[0] - 1.0f;
     return memcmp(ya, yb, ROWS * nv * sizeof(float)) == 0;
 }
 
 /* The cache's key for this device and driver, and its file. */
+/* With the paths the environment chose (JANAS_GPU_NO_ROW, _ROW_NV, _MVD,
+   _MV, _NV, the fast prompt and its exact tiles): a start that takes other
+   shaders is checked again, not given an answer about those it never ran.
+   A card through its maker's API by its name. */
 static void cache_key(const struct janas_gpu *g, char *key, size_t len)
 {
-    snprintf(key, len, "%04x:%04x:%08x:sg%u:%s:%s%s", g->vendor_id,
-             g->device_id, g->driver_version, g->sg,
+    if (g->cuda) {
+        char name[64];
+        int n = 0;
+        for (const char *p = janas_gpu_name(g); *p && n < 63; p++)
+            name[n++] = *p == ' ' ? '_' : *p;
+        name[n] = 0;
+        snprintf(key, len, "drv:%s:%s", name, JANAS_VERSION);
+        return;
+    }
+    snprintf(key, len, "%04x:%04x:%08x:sg%u:%s:%s%s:p%d%d%d%d.%u.%d%d",
+             g->vendor_id, g->device_id, g->driver_version, g->sg,
              janas_gpu_shares_host(g) ? "shared" : "copy", JANAS_VERSION,
-             g->xfma ? ":xfma" : "");
+             g->xfma ? ":xfma" : "", g->row_on, g->row_nv, g->mvd_on, g->mv_on,
+             g->nvg, janas_gpu_fast_prompt(), janas_g_tiles_exact());
 }
 
 /* What a saved check says: 1 found (switches and types applied). */
@@ -181,12 +246,13 @@ static int load(struct janas_gpu *g, const char *key, int *flags)
     if (!f)
         return 0;
     char line[512];
-    int found = 0, row = 1, mvd = 1, mv = 1, off[16], n_off = 0;
+    int found = 0, row = 1, mvd = 1, mv = 1, b16 = 1, off[JANAS_G_OFF_MAX],
+        n_off = 0;
     while (fgets(line, sizeof(line), f)) {
         char k[160], types[256] = "";
-        int r, d, v;
-        if (sscanf(line, "%159s row=%d mvd=%d mv=%d off=%255s", k, &r, &d, &v,
-                   types) < 4 ||
+        int r, d, v, b = 1;
+        if (sscanf(line, "%159s row=%d mvd=%d mv=%d off=%255s b16=%d", k, &r,
+                   &d, &v, types, &b) < 4 ||
             strcmp(k, key) != 0)
             continue;
         /* the last line of the key counts */
@@ -194,8 +260,9 @@ static int load(struct janas_gpu *g, const char *key, int *flags)
         row = r;
         mvd = d;
         mv = v;
+        b16 = b;
         n_off = 0;
-        for (char *p = types; *p && n_off < 16;) {
+        for (char *p = types; *p && n_off < JANAS_G_OFF_MAX;) {
             off[n_off++] = atoi(p);
             p = strchr(p, ',');
             if (!p)
@@ -211,6 +278,7 @@ static int load(struct janas_gpu *g, const char *key, int *flags)
     g->row_on &= row;
     g->mvd_on &= mvd;
     g->mv_on &= mv;
+    g->b16_off |= !b16;
     flags[0] = row;
     flags[1] = mvd;
     flags[2] = mv;
@@ -236,7 +304,7 @@ static void save(const struct janas_gpu *g, const char *key, int row, int mvd,
     fprintf(f, "%s row=%d mvd=%d mv=%d off=", key, row, mvd, mv);
     for (int i = 0; i < g->n_off; i++)
         fprintf(f, "%s%d", i ? "," : "", g->off_types[i]);
-    fprintf(f, "%s\n", g->n_off ? "" : "-");
+    fprintf(f, "%s b16=%d\n", g->n_off ? "" : "-", !g->b16_off);
     fclose(f);
 }
 
@@ -338,7 +406,7 @@ static int stuck_load(struct janas_gpu *g, const char *key)
             if (!strcmp(w, "making"))
                 making = 1;
             else if (sscanf(w, "type=%d", &t) == 1 && g &&
-                     !janas_g_type_off(g, t) && g->n_off < 16)
+                     !janas_g_type_off(g, t) && g->n_off < JANAS_G_OFF_MAX)
                 g->off_types[g->n_off++] = t;
         }
     fclose(f);
@@ -516,6 +584,9 @@ static void make_note(struct janas_gpu *g, int row, int mvd, int mv)
                       : n ? "; on the CPU: "
                           : "on the CPU: ",
                       type_name(g->off_types[i]));
+    if (g->b16_off && (size_t)n < len)
+        n += snprintf(p + n, len - (size_t)n, "%sthe bf16 products",
+                      n ? "; on the CPU: " : "on the CPU: ");
     if (p[0] && (size_t)n < len)
         snprintf(p + n, len - (size_t)n,
                  " (wrong or never finished on this driver)");
@@ -533,13 +604,15 @@ static int run_all(struct janas_gpu *g, struct janas_pool *pool, uint8_t *w,
         for (int c = 0; c < 1 + kinds[k].tail; c++)
             for (int v = 0; v < N_NVS; v++) {
                 size_t cols = c ? MAXC : 512, nv = nvs[v];
+                if (nv > 9 && !tiles_too(g, kinds[k].type))
+                    continue;
                 int want = !only;
                 for (int i = 0; only && i < n_only; i++)
                     want |= only[i].k == k && only[i].cols == cols &&
                             only[i].nv == nv;
                 if (!want)
                     continue;
-                char sh[96];
+                char sh[96] = "";
                 int ok = check_one(g, pool, w + (size_t)k * SLOT, x, ya, yb, k,
                                    cols, nv, sh, sizeof(sh));
                 if (g->hung) /* the queue holds it: nothing more */
@@ -556,6 +629,64 @@ static int run_all(struct janas_gpu *g, struct janas_pool *pool, uint8_t *w,
     return n < max ? n : max;
 }
 
+/* The bf16 products on float vectors (janas_gpu_bf16_mv) against the
+   CPU's eight lanes, where the CPU has them: a row ending inside a group
+   of eight, two and five vectors, scaled; wrong, they go to the CPU. */
+static void check_bf16(struct janas_gpu *g)
+{
+    if (!janas_bf16_lanes())
+        return;
+    enum { BR = 64, BC = 1003, BN = 5 };
+    size_t wb = ((size_t)BR * BC * 2 + 4095) / 4096 * 4096;
+    uint16_t *w16 =
+        g->cuda ? janas_gpu_alloc(g, wb) : janas_aligned_alloc(4096, wb);
+    float *x = malloc((size_t)BN * BC * sizeof(float)),
+          *y = malloc((size_t)BN * BR * sizeof(float)),
+          *ref = malloc((size_t)BN * BR * sizeof(float));
+    int imported = 0;
+    if (!w16 || !x || !y || !ref)
+        goto out;
+    for (size_t i = 0; i < (size_t)BR * BC; i++) {
+        float f = (float)((int)(rnd() % 20001) - 10000) * 1e-5f;
+        uint32_t u;
+        memcpy(&u, &f, 4);
+        w16[i] = (uint16_t)(u >> 16);
+    }
+    for (size_t i = 0; i < (size_t)BN * BC; i++)
+        x[i] = (float)((int)(rnd() % 2001) - 1000) / 500.0f;
+    if (!g->cuda) {
+        if (janas_gpu_import(g, w16, wb) != 0)
+            goto out;
+        imported = 1;
+    }
+    size_t min_n = g->min_n;
+    g->min_n = 1;
+    static const size_t ns[] = {1, 2, BN};
+    for (size_t k = 0; k < sizeof ns / sizeof *ns && !g->b16_off; k++) {
+        size_t n = ns[k];
+        for (size_t v = 0; v < n; v++)
+            for (size_t r = 0; r < BR; r++)
+                ref[v * BR + r] =
+                    janas_bf16_dot(w16 + r * BC, x + v * BC, BC) * 0.25f;
+        memset(y, 0, n * BR * sizeof(float));
+        if (janas_gpu_bf16_mv(g, w16, x, y, BR, BC, n, 0.25f) != 0)
+            continue; /* not taken: nothing to say */
+        if (spoiled("bf16"))
+            y[0] = -y[0] - 1.0f;
+        if (memcmp(y, ref, n * BR * sizeof(float)) != 0)
+            g->b16_off = 1;
+    }
+    g->min_n = min_n;
+out:
+    if (imported)
+        janas_g_drop_region(g, w16);
+    if (!g->cuda)
+        janas_aligned_free(w16);
+    free(x);
+    free(y);
+    free(ref);
+}
+
 void janas_g_selfcheck(struct janas_gpu *g)
 {
     const char *e = getenv("JANAS_GPU_SELFCHECK"),
@@ -563,11 +694,17 @@ void janas_g_selfcheck(struct janas_gpu *g)
     int mode = e ? atoi(e) : 1;
     if (re && atoi(re) > 0 && mode == 1)
         mode = 2; /* tried again: what was saved left aside */
-    if (mode == 0 || g->broken)
+    if (g->broken)
         return;
     char key[160], what[96];
     cache_key(g, key, sizeof(key));
     snprintf(key_now, sizeof(key_now), "%s", key);
+    if (mode == 0) {
+        /* the check left out, not what never finished (issue #85): those
+           types stay on the CPU unless JANAS_GPU_RETRY says otherwise */
+        stuck_load(g, key);
+        return;
+    }
     int st;
     if (running_found(key, 0, what, sizeof(what)) &&
         sscanf(what, "type=%d", &st) == 1)
@@ -598,25 +735,50 @@ void janas_g_selfcheck(struct janas_gpu *g)
         fill(&kinds[k], w + (size_t)k * SLOT, SLOT);
     for (size_t v = 0; v < NV_MAX; v++) {
         /* the activations of a row ending inside a group: its last group
-           whole, past the row's end zero (model_ffn.c) */
+           whole, past the row's end zero (model_ffn.c); the first vector
+           all at 127, so that the saturated Q6_K block below sums past
+           2^24 */
         for (size_t i = 0; i < nbx * JANAS_QK; i++)
-            xf[i] =
-                i < MAXC ? (float)((int)(rnd() % 2001) - 1000) / 500.0f : 0.0f;
+            xf[i] = i >= MAXC ? 0.0f
+                    : v == 0  ? 2.0f
+                              : (float)((int)(rnd() % 2001) - 1000) / 500.0f;
         janas_q8k_quantize(xf, x + v * nbx, nbx * JANAS_QK);
     }
-    if (janas_gpu_import(g, w, wbytes) != 0)
+    if (g->cuda) {
+        /* a card through its maker's API: the weights in its own pinned
+           memory (it has no way to let an import go), kept to the end */
+        janas_aligned_free(w);
+        w = janas_gpu_alloc(g, wbytes);
+        if (!w)
+            goto done_drv;
+        for (int k = 0; k < N_KINDS; k++)
+            fill(&kinds[k], w + (size_t)k * SLOT, SLOT);
+    } else if (janas_gpu_import(g, w, wbytes) != 0)
         goto done;
     int was_row = g->row_on, was_mvd = g->mvd_on, was_mv = g->mv_on;
-    enum { MAXW = 64 };
-    struct wrong bad[MAXW];
+    /* room for every case: a driver wrong on everything has each of its
+       types left out, not the first 64 alone */
+    enum { MAXW = N_CASES };
+    int n = 0;
+    struct wrong *bad = malloc(2 * MAXW * sizeof(*bad)), *still = bad + MAXW;
+    if (!bad)
+        goto done_w;
     /* a product of the check takes a millisecond: 20 s is one that will
        not end */
     const char *wl = getenv("JANAS_GPU_CHECK_WAIT_US");
     uint64_t limit_us = wl && atol(wl) > 0 ? (uint64_t)atol(wl) : 20000000;
     g->wait_limit_ns = limit_us * 1000ull;
-    int n = run_all(g, pool, w, x, ya, yb, NULL, 0, bad, MAXW);
-    if (n < 0)
+    n = run_all(g, pool, w, x, ya, yb, NULL, 0, bad, MAXW);
+    if (n < 0) {
+        free(bad);
         goto hung;
+    }
+    if (!g->broken) {
+        check_bf16(g);
+        if (g->b16_off)
+            fprintf(stderr, "gpu: the GPU's bf16 products differ from the "
+                            "CPU's on this driver: on the CPU\n");
+    }
     if (n > 0) {
         /* the families with another shader for the same products off, as
            far as one of theirs was wrong; then again */
@@ -628,15 +790,18 @@ void janas_g_selfcheck(struct janas_gpu *g)
             if (strstr(bad[i].shader, "q4k_mv "))
                 g->mv_on = 0;
         }
-        struct wrong still[MAXW];
-        int m = run_all(g, pool, w, x, ya, yb, bad, n, still, MAXW);
+        /* every case again, not the wrong ones alone: a family left out
+           moves the other types onto shaders the first pass never ran */
+        int m = run_all(g, pool, w, x, ya, yb, NULL, 0, still, MAXW);
         if (m < 0) {
             n = m;
+            free(bad);
             goto hung;
         }
         /* what is still wrong: the type to the CPU */
         for (int i = 0; i < m; i++)
-            if (!janas_g_type_off(g, kinds[still[i].k].type) && g->n_off < 16)
+            if (!janas_g_type_off(g, kinds[still[i].k].type) &&
+                g->n_off < JANAS_G_OFF_MAX)
                 g->off_types[g->n_off++] = kinds[still[i].k].type;
         make_note(g, g->row_on || !was_row, g->mvd_on || !was_mvd,
                   g->mv_on || !was_mv);
@@ -648,16 +813,31 @@ void janas_g_selfcheck(struct janas_gpu *g)
                 n, bad[0].shader, type_name(kinds[bad[0].k].type), bad[0].cols,
                 bad[0].nv, g->check_note);
     }
+    free(bad);
     g->wait_limit_ns = 0;
     running_clear(0);
-    save(g, key, g->row_on || !was_row, g->mvd_on || !was_mvd,
-         g->mv_on || !was_mv);
-    janas_g_drop_region(g, w);
+    if (g->broken) {
+        /* a GPU that broke under way answered nothing more: no verdict
+           kept for the next start, which checks again */
+        snprintf(g->check_note, sizeof(g->check_note),
+                 "left out: the GPU failed during its check");
+    } else {
+        if (n == 0)
+            make_note(g, 1, 1, 1);
+        save(g, key, g->row_on || !was_row, g->mvd_on || !was_mvd,
+             g->mv_on || !was_mv);
+    }
+done_w:
+    if (!g->cuda)
+        janas_g_drop_region(g, w);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     if (g->verbose || getenv("JANAS_GPU_VERBOSE"))
         fprintf(stderr, "gpu self-check: %d wrong, %.0f ms (%s)\n", n,
                 (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6,
                 g->check_note[0] ? g->check_note : "all right");
+    goto done;
+done_drv:
+    w = NULL;
     goto done;
 hung: {
     /* written down at once (the process may never end: issue #85); the
@@ -681,7 +861,8 @@ hung: {
 }
 done:
     janas_pool_destroy(pool);
-    janas_aligned_free(w);
+    if (!g->cuda)
+        janas_aligned_free(w);
     free(x);
     free(ya);
     free(yb);

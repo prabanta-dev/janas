@@ -753,6 +753,69 @@ static void fingerprint_case(const char *dir)
     remove(p2);
 }
 
+/* A6: the light experts not in RAM are left out only when asked for
+   (min_quality LOWEST), never by default: a mixture of 32 experts with a
+   cache of an eighth of them, opened at each quality */
+static void skip_case(const char *dir)
+{
+    char exe[4096], tool[4200], gg[600], js[600], cmd[9000], err[512];
+    ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (el <= 0)
+        return;
+    exe[el] = 0;
+    *strrchr(exe, '/') = 0;
+    snprintf(tool, sizeof tool, "%s/gguf2jns", exe);
+    if (access(tool, X_OK) != 0)
+        return;
+    snprintf(gg, sizeof gg, "%s/janas-test-skip-%d.gguf", dir, (int)getpid());
+    snprintf(js, sizeof js, "%s/janas-test-skip-%d.jns", dir, (int)getpid());
+    struct shape moe = {"qwen3moe", 4, 2, Q8_0, Q8_0, 32, 0, 0, NULL};
+    snprintf(cmd, sizeof cmd, "'%s' '%s' '%s' >/dev/null 2>&1", tool, gg, js);
+    if (write_gguf(gg, &moe) != 0 || system(cmd) != 0) {
+        CHECK(0, "the mixture of 32 experts not converted to JNS");
+        remove(gg);
+        return;
+    }
+    remove(gg);
+    struct janas_jns j;
+    if (janas_jns_open(js, &j, err, sizeof err) != 0) {
+        CHECK(0, "the mixture of 32 experts does not open: %s", err);
+        remove(js);
+        return;
+    }
+    uint64_t all = j.h.experts_bytes;
+    janas_jns_close(&j);
+    static const int cpus[2] = {0, 1};
+    static const struct {
+        int q;
+        int skip;
+    } want[] = {{-1, 1}, {0, 0}, {1, 0}, {2, 0}};
+    for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
+        struct janas_llm_options o = {.cache_bytes = all / 8,
+                                      .n_ctx = 64,
+                                      .compute_cpus = cpus,
+                                      .n_compute = 2,
+                                      .io_cpus = cpus,
+                                      .n_io = 1,
+                                      .min_quality = want[i].q};
+        err[0] = 0;
+        struct janas_llm_model *m =
+            janas_llm_model_load(js, &o, err, sizeof err);
+        if (!m) {
+            CHECK(0, "quality %d: the mixture does not load: %s", want[i].q,
+                  err);
+            continue;
+        }
+        float t = janas_llm_model_miss_skip(m);
+        CHECK((t > 0) == want[i].skip,
+              "quality %d with an eighth of the experts in cache: light "
+              "experts not in RAM %s (threshold %g)",
+              want[i].q, t > 0 ? "left out" : "read", (double)t);
+        janas_llm_model_free(m);
+    }
+    remove(js);
+}
+
 int main(void)
 {
     const char *home = getenv("HOME");
@@ -810,6 +873,7 @@ int main(void)
     hyper_cases(dir);
     ple_case(dir);
     fingerprint_case(dir);
+    skip_case(dir);
     printf("test_model_files: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

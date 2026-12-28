@@ -16,6 +16,7 @@
 #include "server.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -40,6 +41,17 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static pthread_t worker;
 static int running, stopping;
+/* the run the worker is on, and its stop: raised by a cancel or a delete of
+   that run and by the server's stop, read between rows and by the engine
+   during a row (the row under way ran to its end; review of 15 Dec 2026,
+   M5) */
+static char working[64];
+static _Atomic int halt;
+/* a run's document saved every SAVE_ROWS rows or SAVE_SECONDS, not at
+   every row: it holds the request's inline rows, and 10,000 rows of 30 MiB
+   wrote 300 GB (I12) */
+#define SAVE_ROWS 64
+#define SAVE_SECONDS 5
 static struct srv *server;
 static char work[4200];
 
@@ -148,11 +160,16 @@ static yyjson_val *path(yyjson_val *root, const char *p, size_t n)
     return v;
 }
 
-/* A template filled from the namespaces item and sample (malloc'd). */
+/* a filled template's most bytes: a row times a thousand placeholders
+   asked for 16 GiB a row (review of 15 Dec 2026, I11) */
+#define RENDER_MAX ((size_t)4 << 20)
+
+/* A template filled from the namespaces item and sample (malloc'd); NULL
+   past RENDER_MAX (the grader fails) */
 static char *render(const char *t, yyjson_val *item, yyjson_val *sample)
 {
     struct janas_buf b = {0};
-    for (const char *p = t; *p;) {
+    for (const char *p = t; *p && b.n <= RENDER_MAX;) {
         const char *open = strstr(p, "{{");
         if (!open) {
             janas_buf_put(&b, p, strlen(p));
@@ -188,7 +205,7 @@ static char *render(const char *t, yyjson_val *item, yyjson_val *sample)
         p = close + 2;
     }
     janas_buf_put(&b, "", 1);
-    if (b.oom) {
+    if (b.oom || b.n > RENDER_MAX) {
         janas_buf_free(&b);
         return NULL;
     }
@@ -528,6 +545,12 @@ static void run_one(const char *run_id)
         yyjson_mut_doc_free(d);
         return;
     }
+    /* nothing more written on a disk nearly full (review of 15 Dec 2026,
+       I5) */
+    if (all && srv_disk_low(work)) {
+        snprintf(why, sizeof why, "the server's disk is nearly full");
+        all = NULL;
+    }
     if (!all || yyjson_arr_size(all) > MAX_ROWS) {
         yyjson_mut_obj_remove_key(o, "status");
         yyjson_mut_obj_add_str(d, o, "status", "failed");
@@ -555,17 +578,14 @@ static void run_one(const char *run_id)
     size_t total = yyjson_arr_size(all), nc = yyjson_arr_size(criteria);
     char op[4600];
     out_path(op, sizeof op, run_id);
+    time_t saved_at = time(NULL);
     for (size_t i = (size_t)next; i < total; i++) {
         pthread_mutex_lock(&mu);
         int stop = stopping;
         pthread_mutex_unlock(&mu);
-        /* a cancel saved meanwhile */
-        char *now = store_get(RUN, run_id, NULL);
-        /* or deleted: a run gone ran on for every row (review of 15 Dec
-           2026) */
-        int cancelled = !now || run_status_is(now, "canceled");
-        free(now);
-        if (stop || cancelled)
+        /* a cancel, a delete or the server's stop: the run's state is read
+           after the loop */
+        if (stop || atomic_load(&halt))
             break;
         yyjson_val *row = yyjson_arr_get(all, i);
         yyjson_val *item = yyjson_obj_get(row, "item");
@@ -705,6 +725,10 @@ static void run_one(const char *run_id)
             yyjson_mut_obj_add_int(d, slot, key, v + 1);
         }
         yyjson_mut_doc_free(od);
+        if ((i + 1) % SAVE_ROWS && i + 1 < total && !atomic_load(&halt) &&
+            time(NULL) - saved_at < SAVE_SECONDS)
+            continue; /* the counts saved with a later row */
+        saved_at = time(NULL);
         char nx[32];
         snprintf(nx, sizeof nx, "%zu", i + 1);
         pthread_mutex_lock(&mu);
@@ -770,9 +794,42 @@ static void *worker_main(void *arg)
         pthread_mutex_unlock(&mu);
         if (stop)
             break;
+        pthread_mutex_lock(&mu);
+        snprintf(working, sizeof working, "%s", id);
+        atomic_store(&halt, 0);
+        pthread_mutex_unlock(&mu);
+        srv_engine_watch = &halt;
         run_one(id);
+        srv_engine_watch = NULL;
+        pthread_mutex_lock(&mu);
+        working[0] = 0;
+        pthread_mutex_unlock(&mu);
     }
     return NULL;
+}
+
+/* the output files of runs the store no longer holds (it evicts past 1000
+   without telling): removed at the start, never kept for ever (I5) */
+static void drop_orphans(void)
+{
+    DIR *d = opendir(work);
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        size_t n = strlen(e->d_name);
+        if (n < 7 || n > 70 || strcmp(e->d_name + n - 6, ".jsonl"))
+            continue;
+        char run[72];
+        snprintf(run, sizeof run, "%.*s", (int)(n - 6), e->d_name);
+        char *t = srv_disk_name_ok(run) ? store_get(RUN, run, NULL) : NULL;
+        if (!t) {
+            char p[4600];
+            out_path(p, sizeof p, run);
+            unlink(p);
+        }
+        free(t);
+    }
+    if (d)
+        closedir(d);
 }
 
 int srv_evals_start(struct srv *s)
@@ -781,6 +838,7 @@ int srv_evals_start(struct srv *s)
     snprintf(work, sizeof work, "%s/.evals", srv_files_dir(s->files));
     if (mkdir(work, 0700) != 0 && errno != EEXIST)
         return -1;
+    drop_orphans();
     stopping = 0;
     if (pthread_create(&worker, NULL, worker_main, NULL) != 0)
         return -1;
@@ -794,6 +852,7 @@ void srv_evals_stop(void)
         return;
     pthread_mutex_lock(&mu);
     stopping = 1;
+    atomic_store(&halt, 1);
     pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
     pthread_join(worker, NULL);
@@ -1157,19 +1216,26 @@ int srv_eval_runs_list(struct srv_req *r)
 
 int srv_eval_runs_cancel(struct srv_req *r)
 {
+    /* read, changed and saved under the lock: a copy read before it put
+       back the counts of a row saved meanwhile, and turned a run that had
+       completed into a canceled one (review of 15 Dec 2026, M6) */
+    pthread_mutex_lock(&mu);
     yyjson_doc *x = run_of(r);
-    if (!x)
+    if (!x) {
+        pthread_mutex_unlock(&mu);
         return not_found(r, "run", r->param[1]);
+    }
     yyjson_mut_doc *d = yyjson_doc_mut_copy(x, NULL);
     yyjson_mut_val *o = yyjson_mut_doc_get_root(d);
     const char *st = yyjson_mut_get_str(yyjson_mut_obj_get(o, "status"));
     if (st && (!strcmp(st, "queued") || !strcmp(st, "in_progress"))) {
         yyjson_mut_obj_remove_key(o, "status");
         yyjson_mut_obj_add_str(d, o, "status", "canceled");
-        pthread_mutex_lock(&mu);
         save(RUN, r->param[1], o, NULL, 0);
-        pthread_mutex_unlock(&mu);
+        if (!strcmp(working, r->param[1]))
+            atomic_store(&halt, 1); /* the row under way stopped too */
     }
+    pthread_mutex_unlock(&mu);
     char *out = yyjson_mut_val_write(o, 0, NULL);
     yyjson_mut_doc_free(d);
     yyjson_doc_free(x);
@@ -1184,6 +1250,8 @@ int srv_eval_runs_delete(struct srv_req *r)
     yyjson_doc_free(x);
     pthread_mutex_lock(&mu);
     srv_store_del(r->srv->store, RUN, r->param[1]);
+    if (!strcmp(working, r->param[1]))
+        atomic_store(&halt, 1); /* a run gone does not run on */
     pthread_mutex_unlock(&mu);
     char p[4600];
     if (srv_disk_name_ok(r->param[1])) {

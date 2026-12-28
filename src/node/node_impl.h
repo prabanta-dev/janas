@@ -90,14 +90,22 @@ struct janas_node_model {
                     the model */
     int pending; /* jobs posted and not back: while there are some, the
                     thread-safe function keeps the event loop alive */
-    int closing; /* close asked for, or the model did not open */
-    int engine;  /* the engine's thread runs */
+    atomic_int closing; /* close asked for, or the model did not open
+                           (atomic: set by JavaScript's thread, read by
+                           the engine's; review of 15 Dec 2026, N3) */
+    int engine;         /* the engine's thread runs */
     int has_chat;
     napi_deferred *close_wait; /* close() calls waiting */
     int n_close_wait;
     struct janas_node_job *close_job; /* made with the engine, so that a
                                          model can always be closed */
     struct janas_node_reply *replies; /* those not over */
+    /* the stop flag of the transcription the engine runs, under mu, and
+       the environment's end: then that one is stopped and those queued are
+       not run, not to hold the exit for a recording of hours (review of 15
+       Dec 2026, N4). close() still lets them finish, as documented */
+    atomic_int *transcribing;
+    atomic_int ending;
     napi_threadsafe_function tsfn;
     pthread_t thread;
     pthread_mutex_t mu;
@@ -136,8 +144,11 @@ struct janas_node_reply {
     int n_stats_wait, cap_stats_wait;
     napi_ref signal, listener; /* an AbortSignal and the listener on it */
     napi_ref chat;             /* the chat's object, until the reply is over */
-    int collect;               /* text() took the pieces: the answer's */
-    char *answer;              /* text so far */
+    napi_ref self; /* the reply's own object, until the reply is over: a
+                      Reply collected while its text() was awaited stopped
+                      the reply (review of 15 Dec 2026, N1) */
+    int collect;   /* text() took the pieces: the answer's */
+    char *answer;  /* text so far */
     size_t answer_len, answer_cap;
     napi_deferred *text_wait; /* text() calls waiting */
     int n_text_wait, cap_text_wait;
@@ -194,6 +205,10 @@ void *janas_node_self(napi_env env, napi_callback_info info,
 /* a string's UTF-8 bytes, NUL-terminated, malloc'd; NULL when v is not a
    string (nothing thrown) or memory ran out (*len SIZE_MAX) */
 char *janas_node_text(napi_env env, napi_value v, size_t *len);
+/* the same for a text used as a C string (a path, a name): NULL, *len 0,
+   when it holds a NUL - "/home/u/.bashrc\0.json" was taken as .bashrc
+   (review of 15 Dec 2026, N6) */
+char *janas_node_cstr(napi_env env, napi_value v, size_t *len);
 /* a copy of the bytes of a Buffer, a typed array or an ArrayBuffer,
    malloc'd; NULL when v is none of them or is empty (nothing thrown), or
    memory ran out (*len SIZE_MAX) */
@@ -284,5 +299,8 @@ napi_value janas_node_reply(napi_env env, struct janas_node_chat *c,
 void janas_node_reply_back(napi_env env, struct janas_node_msg *msg);
 /* asks every reply of the model not over to stop */
 void janas_node_stop_replies(struct janas_node_model *m);
+/* the environment ends: the transcription under way stopped, the queued
+   ones not run */
+void janas_node_stop_transcription(struct janas_node_model *m);
 
 #endif

@@ -16,6 +16,7 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -257,10 +258,29 @@ static int put_file(void *ctx, const char *name, size_t name_n,
         return 1;
     int bad = fwrite(p, 1, n, f) != n;
     bad |= fclose(f) != 0;
+    return bad; /* 0644: the manifest's programs made runnable after */
+}
+
+/* A file the manifest names in the bundle (${__dirname}/...) made
+   runnable: its command, an argument, its entry point - not every file
+   of the bundle (review of 15 Dec 2026, M16) */
+static void make_runnable(const char *dir, const char *s)
+{
 #ifndef _WIN32
-    chmod(path, 0755); /* a program of the bundle runs */
+    static const char pre[] = "${__dirname}/";
+    if (!s || strncmp(s, pre, sizeof pre - 1))
+        return;
+    const char *rel = s + sizeof pre - 1;
+    if (!*rel || !safe_name(rel, strlen(rel)))
+        return;
+    char p[4600];
+    snprintf(p, sizeof p, "%s/%s", dir, rel);
+    struct stat st;
+    if (lstat(p, &st) == 0 && S_ISREG(st.st_mode))
+        chmod(p, 0755);
+#else
+    (void)dir, (void)s;
 #endif
-    return bad;
 }
 
 /* the manifest of a bundle at path, parsed: NULL with the reason */
@@ -398,7 +418,20 @@ int brebus_connector_inspect(struct brebus *b, const char *body, size_t n,
 
 /* mcp.json with its entry name replaced (entry NULL: removed), the rest as
    it was: 0, or -1 */
+static int set_entry_locked(const char *cfg, const char *name,
+                            const char *entry);
+
+/* read, changed and written as one: two at once lost an entry (M15) */
 static int set_entry(const char *cfg, const char *name, const char *entry)
+{
+    brebus_files_lock();
+    int rc = set_entry_locked(cfg, name, entry);
+    brebus_files_unlock();
+    return rc;
+}
+
+static int set_entry_locked(const char *cfg, const char *name,
+                            const char *entry)
 {
     size_t n = 0;
     uint8_t *t = slurp(cfg, 4 << 20, &n);
@@ -451,20 +484,10 @@ static int set_entry(const char *cfg, const char *name, const char *entry)
         *sl = 0;
         janas_mkdirs(dir);
     }
-    snprintf(tmp, sizeof tmp, "%s.new", cfg);
-    FILE *f = fopen(tmp, "wb");
-    int bad = !f || o.oom;
-    if (f) {
-        bad |= fwrite(o.p, 1, o.n, f) != o.n;
-        bad |= fclose(f) != 0;
-    }
-    /* it may hold a connector's keys: the user's alone */
-    if (!bad)
-        janas_tls_private(tmp);
-    if (bad || rename(tmp, cfg) != 0) {
-        remove(tmp);
-        bad = 1;
-    }
+    /* it may hold a connector's keys: the user's alone from the start, a
+       name of its own (M10, M15) */
+    (void)tmp;
+    int bad = o.oom || brebus_write_file(cfg, o.p, o.n) != 0;
     janas_buf_free(&o);
     return bad ? -1 : 0;
 }
@@ -563,6 +586,15 @@ int brebus_connector_install(struct brebus *b, const char *body, size_t n,
                      "outside its folder: not installed");
         brebus_remove_tree(dir, 0);
         goto out;
+    }
+    make_runnable(dir, cmd);
+    make_runnable(dir, sget(srv, "entry_point"));
+    {
+        const struct janas_json *av = janas_json_get(mc, "args");
+        for (const struct janas_json *a =
+                 av && av->type == JANAS_JSON_ARRAY ? av->child : NULL;
+             a; a = a->next)
+            make_runnable(dir, janas_json_str(a));
     }
     /* its entry: the command, its arguments and its environment, the
        manifest's ${...} put in */
@@ -927,8 +959,17 @@ static int entry_ok(struct brebus *b, const struct janas_json *e, char *why,
     }
     if (url) {
         const char *u = janas_json_str(url);
-        if (!u || (strncmp(u, "https://", 8) && strncmp(u, "http://", 7))) {
-            snprintf(why, wn, "the address starts with https://");
+        /* plain http only to this computer: its headers (a key, a
+           token) would travel in clear (review of 15 Dec 2026, M10) */
+        int loop = u && (!strncmp(u, "http://127.0.0.1:", 17) ||
+                         !strncmp(u, "http://127.0.0.1/", 17) ||
+                         !strncmp(u, "http://localhost:", 17) ||
+                         !strncmp(u, "http://localhost/", 17) ||
+                         !strncmp(u, "http://[::1]", 12));
+        if (!u || (strncmp(u, "https://", 8) && !loop)) {
+            snprintf(why, wn,
+                     "the address starts with https:// (http:// "
+                     "only for this computer)");
             return 0;
         }
         if (!strings_object(janas_json_get(e, "headers")) &&

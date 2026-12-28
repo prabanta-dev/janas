@@ -21,8 +21,13 @@ static int q6(float x, float a)
 {
     if (a == 0.0f)
         return 0;
-    int q = (int)lrintf(x / a);
-    return q < -32 ? -32 : q > 31 ? 31 : q;
+    /* no integer (NaN, an infinity): -32 on every machine, not LONG_MIN
+       cut to 0 on x86 and another value on ARM (file 7 #2) */
+    float v = x / a;
+    if (!(v > -2147483648.0f && v < 2147483648.0f))
+        return -32;
+    long q = lrintf(v);
+    return q < -32 ? -32 : q > 31 ? 31 : (int)q;
 }
 
 /* The scale of a group of 16, among a few near its largest magnitude, of

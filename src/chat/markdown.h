@@ -218,17 +218,28 @@ static void md_write(struct janas_md *m, const char *s, size_t n)
         term_write(m->t, s, n);
         return;
     }
+    term_hold(m->t); /* the piece drawn once, not a byte at a time (C6) */
     for (size_t i = 0; i < n; i++)
         md_feed(m, s[i]);
+    term_release(m->t);
 }
 
 /* The reply is over. What was held back is decided as if the text ended
    there: a mark that closes is closed, not printed - a reply that ends in
    **bold** or `code` showed the last two stars or the last backtick. */
+static void md_end_held(struct janas_md *m);
+
 static void md_end(struct janas_md *m)
 {
     if (!m->on)
         return;
+    term_hold(m->t);
+    md_end_held(m);
+    term_release(m->t);
+}
+
+static void md_end_held(struct janas_md *m)
+{
     if (m->math)
         md_math_raw(m, 0); /* an open formula: as it came */
     if (m->pn)

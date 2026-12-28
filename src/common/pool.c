@@ -315,7 +315,12 @@ void janas_pool_run_named(struct janas_pool *p, janas_pool_fn fn, void *arg,
         pool_trace_run(p, fn, name, t0, now(), active);
 }
 
-/* The trace of one run, from the caller's thread: nothing here is shared. */
+/* The trace of one run, from the caller's thread. The sites are shared by
+   every pool: two pools run from two threads (the compute pool and the
+   I/O pool) lost sites and tore n_sites (review of 15 Dec 2026, #8); a
+   lock, taken only when tracing */
+static pthread_mutex_t sites_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void pool_trace_run(struct janas_pool *p, janas_pool_fn fn,
                            const char *name, double t0, double t1, int active)
 {
@@ -323,12 +328,15 @@ static void pool_trace_run(struct janas_pool *p, janas_pool_fn fn,
     double w = 0; /* every thread's: those out of this run add nothing */
     for (int i = 0; i < p->n_threads; i++)
         w += p->done[i].work;
+    pthread_mutex_lock(&sites_lock);
     int i = 0;
     while (i < n_sites && sites[i].fn != fn)
         i++;
     if (i == n_sites) {
-        if (n_sites == 32)
+        if (n_sites == 32) {
+            pthread_mutex_unlock(&sites_lock);
             return;
+        }
         sites[n_sites].fn = fn;
         sites[n_sites].name = name;
         n_sites++;
@@ -337,6 +345,8 @@ static void pool_trace_run(struct janas_pool *p, janas_pool_fn fn,
     sites[i].work += w - p->work_prev;
     sites[i].threads += (unsigned long long)active;
     sites[i].runs++;
+    unsigned epoch = trace_epoch;
+    pthread_mutex_unlock(&sites_lock);
     p->work_prev = w;
     if (!p->trace_gap) {
         pthread_mutex_lock(&traced_lock);
@@ -347,25 +357,27 @@ static void pool_trace_run(struct janas_pool *p, janas_pool_fn fn,
             return;
     }
     struct trace_gaps *g = p->trace_gap;
-    if (p->trace_epoch != trace_epoch) /* a new count: from this run on */
+    if (p->trace_epoch != epoch) /* a new count: from this run on */
         memset(g, 0, sizeof *g);
     else {
         g->s[p->trace_site][i] += t0 - p->trace_end;
         g->n[p->trace_site][i]++;
     }
     g->runs++;
-    p->trace_epoch = trace_epoch;
+    p->trace_epoch = epoch;
     p->trace_end = t1;
     p->trace_site = i;
 }
 
 void janas_pool_trace_reset(void)
 {
+    pthread_mutex_lock(&sites_lock);
     for (int i = 0; i < n_sites; i++) {
         sites[i].wall = sites[i].work = 0;
         sites[i].runs = sites[i].threads = 0;
     }
     trace_epoch++;
+    pthread_mutex_unlock(&sites_lock);
 }
 
 void janas_pool_trace_report(const char *what, double wall)

@@ -384,7 +384,13 @@ if [ -n "$GLSLANG" ]; then
         # a shader that calls fma() gets an _xfma variant, fma() rounded
         # once in float64 (shaders/xfma.glsl after its #extension lines),
         # for the drivers that split it (gpu_fma.c)
-        grep -q 'fma(' "$comp" || continue
+        # (a call in the code: comments left out, review of 15 Dec 2026)
+        awk '{ while (1) { if (c) { e = index($0, "*/"); if (!e) { $0 = ""; break }
+                   $0 = substr($0, e + 2); c = 0 }
+               s = index($0, "/*"); if (!s) break
+               printf "%s ", substr($0, 1, s - 1); $0 = substr($0, s + 2); c = 1 }
+             sub(/\/\/.*/, ""); print }' "$comp" |
+            grep -q '\(^\|[^_A-Za-z0-9]\)fma(' || continue
         xout="$SPV/${name}_xfma.h"
         if [ ! -f "$xout" ] || [ "$comp" -nt "$xout" ] ||
             [ "$SPV_FMA" -nt "$xout" ] ||

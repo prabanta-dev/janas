@@ -72,15 +72,11 @@ static void file_status(const char *vs, const char *id, char *out, size_t cap)
     size_t n = strlen(p);
     snprintf(p + n, sizeof p - n, "/files/%s.json", id);
     out[0] = 0;
+    /* the whole file: attributes take it past 4 KiB, and the cut text
+       read as no status (review of 15 Dec 2026, M2) */
     srv_vectors_lock();
-    FILE *f = fopen(p, "rb");
-    char buf[4096];
-    size_t len = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
-    if (f)
-        fclose(f);
+    yyjson_doc *d = yyjson_read_file(p, 0, NULL, NULL);
     srv_vectors_unlock();
-    buf[len] = 0;
-    yyjson_doc *d = len ? yyjson_read(buf, len, 0) : NULL;
     const char *s =
         yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(d), "status"));
     snprintf(out, cap, "%s", s ? s : "");

@@ -8,6 +8,7 @@
  */
 #ifdef __linux__
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <dirent.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -68,13 +69,89 @@ static int slurp_buf(const char *path, struct janas_buf *b)
     return b->oom ? -1 : 0;
 }
 
-
 static void sleep_ms(int ms)
 {
     struct timespec t = {.tv_sec = ms / 1000,
                          .tv_nsec = (long)(ms % 1000) * 1000000L};
     while (nanosleep(&t, &t) != 0 && errno == EINTR)
         ;
+}
+
+/* statvfs with a deadline: on a dead NFS, CIFS or FUSE mount it never
+   returns, and the service answered nothing again (review of 15 Dec 2026,
+   S5-S9). The thread asking is left to finish on its own then, its cell
+   freed by whichever of the two ends last */
+#define STATVFS_MS 2000
+
+struct statvfs_ask {
+    pthread_mutex_t mu;
+    pthread_cond_t done_cv;
+    int done, rc, owners;
+    struct statvfs v;
+    char path[4096];
+};
+
+static void statvfs_drop(struct statvfs_ask *a)
+{
+    pthread_mutex_lock(&a->mu);
+    int last = --a->owners == 0;
+    pthread_mutex_unlock(&a->mu);
+    if (last) {
+        pthread_mutex_destroy(&a->mu);
+        pthread_cond_destroy(&a->done_cv);
+        free(a);
+    }
+}
+
+static void *statvfs_run(void *arg)
+{
+    struct statvfs_ask *a = arg;
+    struct statvfs v = {0};
+    int rc = statvfs(a->path, &v);
+    pthread_mutex_lock(&a->mu);
+    a->rc = rc;
+    a->v = v;
+    a->done = 1;
+    pthread_cond_signal(&a->done_cv);
+    pthread_mutex_unlock(&a->mu);
+    statvfs_drop(a);
+    return NULL;
+}
+
+static int statvfs_within(const char *path, struct statvfs *out, int ms)
+{
+    struct statvfs_ask *a = calloc(1, sizeof *a);
+    if (!a || strlen(path) >= sizeof a->path) {
+        free(a);
+        return -1;
+    }
+    pthread_mutex_init(&a->mu, NULL);
+    pthread_cond_init(&a->done_cv, NULL);
+    snprintf(a->path, sizeof a->path, "%s", path);
+    a->owners = 2;
+    pthread_t t;
+    if (pthread_create(&t, NULL, statvfs_run, a) != 0) {
+        pthread_mutex_destroy(&a->mu);
+        pthread_cond_destroy(&a->done_cv);
+        free(a);
+        return -1;
+    }
+    pthread_detach(t);
+    struct timespec end;
+    clock_gettime(CLOCK_REALTIME, &end);
+    end.tv_sec += ms / 1000;
+    end.tv_nsec += (long)(ms % 1000) * 1000000;
+    if (end.tv_nsec >= 1000000000)
+        end.tv_sec++, end.tv_nsec -= 1000000000;
+    pthread_mutex_lock(&a->mu);
+    while (!a->done && pthread_cond_timedwait(&a->done_cv, &a->mu, &end) == 0)
+        ;
+    int rc = a->done ? a->rc : -1;
+    if (a->done && rc == 0)
+        *out = a->v;
+    pthread_mutex_unlock(&a->mu);
+    statvfs_drop(a);
+    return rc;
 }
 
 int sy_get_disks(struct sy_disks *d, char *err, size_t err_len)
@@ -88,8 +165,8 @@ int sy_get_disks(struct sy_disks *d, char *err, size_t err_len)
     sy_read_mountinfo(b.p, d);
     janas_buf_free(&b);
     for (int i = 0; i < d->n; i++) {
-        struct statvfs v;
-        if (statvfs(d->d[i].mount, &v) == 0) {
+        struct statvfs v = {0};
+        if (statvfs_within(d->d[i].mount, &v, STATVFS_MS) == 0) {
             d->d[i].total = (uint64_t)v.f_blocks * v.f_frsize;
             d->d[i].avail = (uint64_t)v.f_bavail * v.f_frsize;
         }
@@ -511,6 +588,14 @@ int sy_get_errors(int hours, struct sy_errors *e, char *err, size_t err_len)
                         NULL};
     struct janas_buf out = {0}, er = {0};
     int rc = janas_run(NULL, av, env, SY_RUN_MS, &out, &er, why, sizeof why);
+    /* a status that is not 0 with nothing read is a failure, not "no
+       errors" (review of 15 Dec 2026, S4) */
+    if (rc > 0 && !out.n) {
+        size_t l = er.p ? strcspn(er.p, "\n") : 0;
+        snprintf(why, sizeof why, "journalctl ended with status %d%s%.*s", rc,
+                 l ? ": " : "", (int)(l < 200 ? l : 200), er.p ? er.p : "");
+        rc = -1;
+    }
     if (rc < 0) {
         janas_buf_free(&out);
         janas_buf_free(&er);
@@ -599,6 +684,16 @@ int sy_get_updates(struct sy_updates *u, char *err, size_t err_len)
                  "no package manager known here (apt, dnf, pacman)");
         return -1;
     }
+    /* any other status a failure, told with its first words (dnf's 1, an
+       apt that could not read its lists: "no update available" until 16
+       Dec 2026; S4) */
+    if (rc > 0) {
+        size_t l = er.p ? strcspn(er.p, "\n") : 0;
+        snprintf(why, sizeof why, "%s ended with status %d%s%.*s",
+                 u->tool[0] ? u->tool : "apt", rc, l ? ": " : "",
+                 (int)(l < 200 ? l : 200), er.p ? er.p : "");
+        rc = -1;
+    }
     janas_buf_free(&out);
     janas_buf_free(&er);
     if (rc < 0) {
@@ -629,7 +724,11 @@ int sy_get_net(struct sy_net *n, char *err, size_t err_len)
             i++;
         if (i == n->n) {
             if (n->n == SY_IFACES) {
-                n->more++;
+                /* interfaces, not their addresses (S5-S9) */
+                int seen = 0;
+                for (struct ifaddrs *b = ifs; b != a && !seen; b = b->ifa_next)
+                    seen = !strcmp(b->ifa_name, a->ifa_name);
+                n->more += !seen;
                 continue;
             }
             struct sy_iface *x = &n->i[n->n++];

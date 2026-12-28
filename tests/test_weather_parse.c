@@ -19,6 +19,7 @@
 
 #include "services/weather/alerts.c"
 #include "services/weather/fetch.c"
+#include "services/weather/jdata.c"
 #include "services/weather/metar.c"
 #include "services/weather/metno.c"
 #include "services/weather/openmeteo.c"
@@ -868,9 +869,65 @@ static void words(void)
     CHECK(strcmp(s, "from the north-west (321°)") == 0, "direction: '%s'", s);
 }
 
+/* the data for the layouts stays JSON whatever a source answers, and
+   what a source answers is bounded (review of 15 Dec 2026, X1, X3-X5) */
+static void hostile(void)
+{
+    struct janas_buf b = {0};
+    janas_buf_puts(&b, "{");
+    wx_jdate(&b, "not a date");
+    janas_buf_puts(&b, ", \"t\": ");
+    wx_jval(&b, NAN, 1);
+    janas_buf_puts(&b, ", \"u\": ");
+    wx_jval(&b, INFINITY, 1);
+    wx_jnum(&b, "v", -INFINITY, 1);
+    wx_jnum(&b, "w", 2.5, 1);
+    janas_buf_puts(&b, ", ");
+    wx_jtime(&b, "2026-10-01T1\"\\:0");
+    janas_buf_puts(&b, "}");
+    struct janas_json_doc *d = janas_json_parse(b.p, b.n, NULL, 0);
+    CHECK(d && janas_json_get(janas_json_root(d), "w") &&
+              !janas_json_get(janas_json_root(d), "v"),
+          "a source's null, infinity, date and time: %.*s", (int)b.n, b.p);
+    janas_json_free(d);
+    janas_buf_free(&b);
+    CHECK(utc_of("10000-01-01T00:00:00Z") == (time_t)-1 &&
+              utc_of("2026-10-01T00:00:00Z") != (time_t)-1,
+          "MET Norway: a year past 2100 taken");
+    CHECK(wx_code_of(3) == 3 && wx_code_of(NAN) == -1 &&
+              wx_code_of(1e300) == -1 && wx_code_of(2.5) == -1 &&
+              wx_iso_time("2026-10-01T00:00:00+99999999:00") == 0,
+          "a source's code or offset out of range taken");
+    CHECK(wx_point_ok(38, 12.5) && !wx_point_ok(1e9, 0) &&
+              !wx_point_ok(0, 181) && !wx_point_ok(NAN, 0),
+          "a point off the Earth taken");
+    /* MeteoAlarm: a million items, read in a moment, 512 kept at most */
+    size_t items = 1000000, cap = items * 2 + 64, at = 0;
+    char *big = malloc(cap);
+    at += (size_t)snprintf(big, cap, "{\"warnings\": [");
+    for (size_t i = 0; i < items; i++)
+        big[at++] = '0', big[at++] = i + 1 < items ? ',' : ']';
+    at += (size_t)snprintf(big + at, cap - at, "}");
+    struct wx_alert *v = NULL;
+    size_t n = 0;
+    char err[256];
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int r = wx_meteoalarm_parse(big, at, "Sicilia", "it", 0, &v, &n, err,
+                                sizeof err);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double s =
+        (double)(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    CHECK(r == 0 && n == 0 && s < 5, "MeteoAlarm, a million items: %d, %.2f s",
+          r, s);
+    free(v);
+    free(big);
+}
+
 int main(void)
 {
     alarm(60);
+    hostile();
     forecast();
     sea();
     station();

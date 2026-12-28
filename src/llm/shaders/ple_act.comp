@@ -32,7 +32,9 @@ float exp_det(float x)
     precise float rr = r * r;
     y = fma(y, rr, r);
     y = y + 1.0;
-    return y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    /* precise does not cross a return (review of 15 Dec 2026, M3) */
+    precise float e = y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    return e;
 }
 
 float recip_det(float d)

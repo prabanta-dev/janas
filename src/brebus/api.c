@@ -7,6 +7,7 @@
  * machine of this memory.
  */
 #include <dirent.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,7 +89,7 @@ static void speech(const char *dir, struct janas_buf *o)
     janas_buf_puts(o, "]");
 }
 
-static void models(struct brebus *b, struct janas_buf *o)
+static void models_one(struct brebus *b, struct janas_buf *o)
 {
     static struct janas_model_file m[JANAS_MODELS_MAX];
     int n = janas_models_scan(b->models_dir, m, JANAS_MODELS_MAX);
@@ -118,6 +119,16 @@ static void models(struct brebus *b, struct janas_buf *o)
     janas_buf_puts(o, "]}");
 }
 
+static void models(struct brebus *b, struct janas_buf *o)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    models_one(b, o);
+    pthread_mutex_unlock(&one);
+}
+
 /* a companion's own suffix: an MTP head's, a vision encoder's */
 static size_t companion(const char *f)
 {
@@ -131,8 +142,8 @@ static size_t companion(const char *f)
     return 0;
 }
 
-int brebus_model_remove(struct brebus *b, const char *name, char *why,
-                        size_t wn)
+static int brebus_model_remove_one(struct brebus *b, const char *name,
+                                   char *why, size_t wn)
 {
     static struct janas_model_file m[JANAS_MODELS_MAX];
     int n = janas_models_scan(b->models_dir, m, JANAS_MODELS_MAX), at = -1;
@@ -186,6 +197,18 @@ int brebus_model_remove(struct brebus *b, const char *name, char *why,
     return 0;
 }
 
+int brebus_model_remove(struct brebus *b, const char *name, char *why,
+                        size_t wn)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_model_remove_one(b, name, why, wn);
+    pthread_mutex_unlock(&one);
+    return r;
+}
+
 static void catalog(struct janas_buf *o)
 {
     /* the catalog's memory is the machine's as sold, in GB: a 32 GB
@@ -227,8 +250,8 @@ static void catalog(struct janas_buf *o)
  * {"error": "..."}; for My models to show and to start a template of the
  * user's own from.
  */
-int brebus_model_template(struct brebus *b, const char *name,
-                          struct janas_buf *out)
+static int brebus_model_template_one(struct brebus *b, const char *name,
+                                     struct janas_buf *out)
 {
     static struct janas_model_file m[JANAS_MODELS_MAX];
     int n = janas_models_scan(b->models_dir, m, JANAS_MODELS_MAX), at = -1;
@@ -261,6 +284,18 @@ int brebus_model_template(struct brebus *b, const char *name,
     return 200;
 }
 
+int brebus_model_template(struct brebus *b, const char *name,
+                          struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_model_template_one(b, name, out);
+    pthread_mutex_unlock(&one);
+    return r;
+}
+
 /* a key of the model's file as text into the card (when it has it) */
 static void card_str(struct janas_buf *o, const struct janas_jns *j,
                      const char *key, const char *as)
@@ -278,7 +313,8 @@ static void card_str(struct janas_buf *o, const struct janas_jns *j,
  * address, the model it was made from, who quantized it, its repository,
  * its tags, its description. {"name": ...}, or {"error": ...}.
  */
-int brebus_model_card(struct brebus *b, const char *name, struct janas_buf *out)
+static int brebus_model_card_one(struct brebus *b, const char *name,
+                                 struct janas_buf *out)
 {
     static struct janas_model_file m[JANAS_MODELS_MAX];
     int n = janas_models_scan(b->models_dir, m, JANAS_MODELS_MAX), at = -1;
@@ -341,6 +377,17 @@ int brebus_model_card(struct brebus *b, const char *name, struct janas_buf *out)
     janas_buf_puts(out, "}");
     janas_jns_close(&j);
     return 200;
+}
+
+int brebus_model_card(struct brebus *b, const char *name, struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_model_card_one(b, name, out);
+    pthread_mutex_unlock(&one);
+    return r;
 }
 
 int brebus_api(struct brebus *b, const char *what, struct janas_buf *out)

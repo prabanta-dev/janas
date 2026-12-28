@@ -135,6 +135,11 @@ int main(void)
         printf("test_jmath: %d failures\n", failures);
         return 1;
     }
+    /* past e^x's range the softplus is x, never infinite (review of 15
+       Dec 2026, #10) */
+    CHECK(janas_softplusf(710.0f) == 710.0f &&
+              janas_softplusf(1e30f) == 1e30f,
+          "softplus(710) = %.9g", janas_softplusf(710.0f));
     printf("test_jmath: ok (expf within %lld ulp)\n", (long long)worst);
     return 0;
 }

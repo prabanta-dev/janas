@@ -847,6 +847,10 @@ static struct npu_entry *entry16(struct janas_llm_model *m,
             return NULL;
         if (e->w && e->w != w)
             continue;
+        /* the same weights asked with another number of rows: the graph of
+           the old one dropped before the slot is made again (review of 15
+           Dec 2026, M17: it was left live and counted) */
+        drop(n, e);
         double t_setup = now();
         e->w = w, e->bad = 1, e->in_arena = 0, e->rows = rows;
         e->plane[0] = e->plane[1] = NULL;
@@ -1322,7 +1326,13 @@ static void qkv_part(struct npu_ir *ir, struct janas_llm_model *m,
     if (mode == 2) {
         float *wm = calloc(d, sizeof(float));
         s = malloc(sizeof(float) * d);
-        for (int i = 0; wm && i < 3; i++)
+        if (!wm || !s) {
+            /* out of memory: no smoothing, no INT8 (s was used unset) */
+            free(s);
+            s = NULL;
+            mode = 0;
+        }
+        for (int i = 0; wm && s && i < 3; i++)
             col_max(f[i], rows[i], cols[i], wm);
         range = wm && s ? smooth(amax(n, lq, SITE_QKV), wm, d, s) : 0;
         for (size_t c = 0; s && c < d; c++)
@@ -1442,15 +1452,22 @@ static int layer_graph(struct janas_llm_model *m, struct janas_m_npu *n,
         float *wm = calloc(ocol, sizeof(float)),
               *inv = malloc(sizeof(float) * ocol);
         so = malloc(sizeof(float) * ocol);
-        col_max(fo, orow, ocol, wm);
-        ro = wm && so && inv ? smooth(amax(n, l, SITE_ATT), wm, ocol, so) : 0;
-        for (size_t c = 0; inv && so && c < ocol; c++)
-            inv[c] = 1.0f / so[c];
-        int one = (int)ocol;
-        if (inv)
+        if (!wm || !inv || !so) {
+            /* out of memory: the attention's output left unquantized (so
+               was passed on unset; review of 15 Dec 2026, M17) */
+            free(so);
+            so = NULL;
+            q_att = 0;
+        } else {
+            col_max(fo, orow, ocol, wm);
+            ro = smooth(amax(n, l, SITE_ATT), wm, ocol, so);
+            for (size_t c = 0; c < ocol; c++)
+                inv[c] = 1.0f / so[c];
+            int one = (int)ocol;
             la = npu_ir_binary(&ir, "att_s", "Multiply", la,
                                npu_ir_const(&ir, "att_inv", "f32", 1, &one, inv,
                                             sizeof(float) * ocol));
+        }
         free(wm), free(inv);
     }
     int a16 = npu_ir_convert(&ir, "a16", la, "f16");
@@ -1872,7 +1889,7 @@ static void npu_gate_worker(void *arg, int tid, int n_threads)
         float *a = g->att + (size_t)j * g->qd;
         const float *q = g->m->qgate + (size_t)j * g->qd;
         for (uint32_t i = 0; i < g->qd; i++)
-            a[i] *= sigmoid(q[i]);
+            a[i] = janas_gate_det(a[i], q[i]);
     }
 }
 

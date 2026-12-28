@@ -4,7 +4,8 @@
    canvas in Web Mercator, nothing fetched from anywhere; or, when the user
    asks and the host is Brebus, a map of OpenStreetMap's data over it (the
    layers' menu: OpenStreetMap, OpenTopoMap), whose tiles Brebus
-   fetches and keeps (/brebus/tile/<layer>/z/x/y.png, its own address: the view
+   fetches and keeps (/brebus/tile/<key>/<layer>/z/x/y.png, its own address and
+   the key it gives the view: the view
    still reaches nothing else), with their attribution. Dragged to move;
    the wheel or the buttons to zoom; the lens (or Shift and a drag) zooms
    to a box drawn; a grip under it makes it taller or shorter. Points on
@@ -25,6 +26,12 @@ const MAP_W = {
   grip: {en: "Drag to make the map taller or shorter", it: "Trascina per allungare o accorciare la mappa", fr: "Glisser pour agrandir ou réduire la carte", es: "Arrastra para alargar o acortar el mapa", de: "Ziehen, um die Karte höher oder niedriger zu machen", pt: "Arrasta para aumentar ou diminuir a altura do mapa"},
 };
 const mapT = (k) => typeof App !== "undefined" ? App.t(MAP_W[k]) : MAP_W[k].en;
+/* Brebus's tiles, by the path with its key that Brebus puts in the view
+   (a meta, brebus-tiles): its tiles answer nobody without it */
+const mapTiles = () => {
+  const m = document.querySelector('meta[name="brebus-tiles"]');
+  return m && m.content ? m.content : "/brebus/tile/";
+};
 /* a view's credit line as true for the map shown: "drawn here, nothing
    fetched" said of the plain map alone (the views' credits end so, in
    their six languages) */
@@ -264,7 +271,7 @@ function MapView(box, opts) {
           im.crossOrigin = "anonymous"; /* Brebus says any may read it: the map can be saved */
           im.onload = later;
           im.onerror = () => { im.bad = true; };
-          im.src = "/brebus/tile/" + key + ".png";
+          im.src = mapTiles() + key + ".png";
           tiles.set(key, im);
           /* the oldest let go */
           if (tiles.size > 400) tiles.delete(tiles.keys().next().value);

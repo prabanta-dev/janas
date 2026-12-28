@@ -399,6 +399,14 @@ double janas_json_num(const struct janas_json *v, double def)
     return v && v->type == JANAS_JSON_NUMBER ? janas_strtod(v->s, NULL) : def;
 }
 
+int janas_json_int(const struct janas_json *v, int def, int lo, int hi)
+{
+    double x = janas_json_num(v, (double)def);
+    if (!(x == x))
+        return def;
+    return x < lo ? lo : x > hi ? hi : (int)x;
+}
+
 /* ---- the writer ---- */
 
 void janas_buf_put(struct janas_buf *b, const char *s, size_t n)

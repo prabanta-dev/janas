@@ -148,7 +148,10 @@ const heavy = ["*a ".repeat(30000), "[".repeat(30000) + "a" + "]".repeat(30000),
   "*_".repeat(30000), "www.a.com".repeat(20000) + ")".repeat(20000),
   "|a|\n|-|\n" + "|b|\n".repeat(20000), "&#x" + "1".repeat(50000),
   "` `` ".repeat(10000), "<".repeat(50000), "![".repeat(30000), "_a ".repeat(30000),
-  "a\n".repeat(50000), "\\".repeat(50000), "<sup>".repeat(20000) + "</sup>".repeat(20000)];
+  "a\n".repeat(50000), "\\".repeat(50000), "<sup>".repeat(20000) + "</sup>".repeat(20000),
+  /* a line's trailing blanks and a table's delimiter row: 6 s each before
+     the lines were bounded (review of 15 Dec 2026, J1) */
+  "# x" + " ".repeat(100000) + "y", "a|b\n|-" + " ".repeat(100000) + "x"];
 for (const h of heavy) { render(h, {math: true}); draw(new El("div"), h, {}); }
 const ms = Date.now() - t0;
 const slow = ms > 8000;

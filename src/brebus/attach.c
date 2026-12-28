@@ -13,6 +13,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,11 +76,58 @@ static int fresh(const char *dir, const char *name, char *path, size_t cap)
             snprintf(path, cap, "%s/%s%s", dir, stem, ext);
         else
             snprintf(path, cap, "%s/%s (%d)%s", dir, stem, i, ext);
-        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (fd >= 0 || errno != EEXIST)
             return fd;
     }
     return -1;
+}
+
+/* a document's conversion: its errors read aside, and its time watched */
+#define TEXT_SECONDS 120
+
+struct text_watch {
+    struct janas_proc *p;
+    int err;
+    char eb[512];
+    size_t en;
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    int done, killed;
+};
+
+static void *text_errors(void *arg)
+{
+    struct text_watch *w = arg;
+    char b[4096];
+    ssize_t r;
+    while ((r = read(w->err, b, sizeof b)) > 0)
+        if (w->en < sizeof w->eb - 1) {
+            size_t k = (size_t)r < sizeof w->eb - 1 - w->en
+                           ? (size_t)r
+                           : sizeof w->eb - 1 - w->en;
+            memcpy(w->eb + w->en, b, k);
+            w->en += k;
+        }
+    return NULL;
+}
+
+static void *text_watchdog(void *arg)
+{
+    struct text_watch *w = arg;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += TEXT_SECONDS;
+    pthread_mutex_lock(&w->m);
+    while (!w->done)
+        if (pthread_cond_timedwait(&w->c, &w->m, &until) != 0)
+            break;
+    if (!w->done) {
+        w->killed = 1;
+        janas_proc_kill(w->p, 1); /* its pipes close: the reads end */
+    }
+    pthread_mutex_unlock(&w->m);
+    return NULL;
 }
 
 /* the text of path by janas-docs --text, at most MAX_TEXT bytes */
@@ -114,6 +162,16 @@ static int text_of(struct brebus *b, const char *path, struct janas_buf *t,
         close(err[0]);
         return -1;
     }
+    /* its errors read beside its text (more than a pipe holds blocked it,
+       and the read of its text with it), and the whole of it within
+       TEXT_SECONDS: a document it hangs on is ended, not waited for
+       (review of 15 Dec 2026, U2) */
+    struct text_watch w = {.p = &p, .err = err[0]};
+    pthread_mutex_init(&w.m, NULL);
+    pthread_cond_init(&w.c, NULL);
+    pthread_t et, wt;
+    int have_e = pthread_create(&et, NULL, text_errors, &w) == 0;
+    int have_w = pthread_create(&wt, NULL, text_watchdog, &w) == 0;
     char buf[65536];
     ssize_t r;
     int cut = 0;
@@ -124,11 +182,32 @@ static int text_of(struct brebus *b, const char *path, struct janas_buf *t,
         janas_buf_put(t, buf, (size_t)r < room ? (size_t)r : room);
     }
     close(fd[0]);
-    char eb[512];
-    ssize_t en = read(err[0], eb, sizeof eb - 1);
+    if (have_e)
+        pthread_join(et, NULL);
     close(err[0]);
+    /* its outputs closed: the watch ends here, the end itself waited for
+       10 s more at most (the watch never kills while this waits) */
+    pthread_mutex_lock(&w.m);
+    w.done = 1;
+    pthread_cond_signal(&w.c);
+    pthread_mutex_unlock(&w.m);
+    if (have_w)
+        pthread_join(wt, NULL);
     int code = -1;
-    janas_proc_wait(&p, -1, &code);
+    if (janas_proc_wait(&p, 10000, &code) == 0) {
+        janas_proc_kill(&p, 1);
+        janas_proc_wait(&p, -1, &code);
+        code = -1;
+    }
+    pthread_mutex_destroy(&w.m);
+    pthread_cond_destroy(&w.c);
+    char eb[512];
+    ssize_t en = (ssize_t)w.en;
+    memcpy(eb, w.eb, sizeof eb);
+    if (w.killed) {
+        snprintf(why, wn, "it took more than %d s", TEXT_SECONDS);
+        return -1;
+    }
     if (code != 0) {
         eb[en > 0 ? en : 0] = 0;
         char *nl = strchr(eb, '\n');
@@ -211,7 +290,7 @@ static void answer(struct brebus *b, const char *path, struct janas_buf *out)
 
 static int copy_file(const char *from, int to_fd)
 {
-    int in = open(from, O_RDONLY);
+    int in = open(from, O_RDONLY | O_CLOEXEC);
     if (in < 0)
         return -1;
     char buf[1 << 16];
@@ -420,6 +499,37 @@ int brebus_attach(struct brebus *b, const char *body, size_t n,
     if (bad) {
         remove(path);
         return fail(out, "it could not be copied (disk full?)");
+    }
+    answer(b, path, out);
+    return 0;
+}
+
+int brebus_upload_open(struct brebus *b, const char *name, char *path,
+                       size_t cap, struct janas_buf *out)
+{
+    char ws[4096], dir[4200], safe[300];
+    if (brebus_ws_path(b, ws, sizeof ws) != 0)
+        return fail(out, "no workspace");
+    const char *base = name ? strrchr(name, '/') : NULL;
+    base = base ? base + 1 : name;
+    const char *bs = base ? strrchr(base, '\\') : NULL;
+    base = bs ? bs + 1 : base;
+    safe_name(base && *base ? base : "upload", safe, sizeof safe);
+    snprintf(dir, sizeof dir, "%s/sources", ws);
+    if (janas_mkdirs(dir) != 0)
+        return fail(out, "cannot make sources/");
+    int fd = fresh(dir, safe, path, cap);
+    if (fd < 0)
+        return fail(out, "cannot write in sources/");
+    return fd;
+}
+
+int brebus_upload_done(struct brebus *b, const char *path, int ok,
+                       struct janas_buf *out)
+{
+    if (!ok) {
+        remove(path);
+        return fail(out, "it could not be written (disk full?)");
     }
     answer(b, path, out);
     return 0;

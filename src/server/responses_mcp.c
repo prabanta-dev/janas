@@ -637,15 +637,22 @@ void resp_web_annotate(yyjson_mut_doc *d, yyjson_mut_val *arr,
 /* The approval responses of the input: the calls they approve run now,
    their mcp_call items first in the output, their outputs kept on the job
    for the messages (resp_items_to_msgs). */
+/* the most tools of type mcp a request names, and approvals it answers */
+#define MAX_MCP_SERVERS 16
+#define MAX_MCP_APPROVALS 32
+
 static int approvals(struct resp *x, yyjson_val *ctx, yyjson_mut_doc *d,
                      yyjson_mut_val *out)
 {
     yyjson_doc *in = yyjson_read(x->input, strlen(x->input), 0);
     size_t idx, max;
     yyjson_val *it;
-    int rc = 0;
+    int rc = 0, run = 0;
     yyjson_arr_foreach(yyjson_doc_get_root(in), idx, max, it)
     {
+        /* each runs a call of up to 120 s: a bound on them (D21) */
+        if (run >= MAX_MCP_APPROVALS)
+            break;
         const char *type = yyjson_get_str(yyjson_obj_get(it, "type"));
         yyjson_val *ok = yyjson_obj_get(it, "approve");
         const char *rid =
@@ -673,6 +680,7 @@ static int approvals(struct resp *x, yyjson_val *ctx, yyjson_mut_doc *d,
             text = strdup("Error: the approved call is not known here (its "
                           "server is not among this request's tools).");
         } else {
+            run++;
             run_call(d, out, s, tool, args ? args : "{}", rid, &text);
         }
         struct srv_job *j = x->j;
@@ -784,6 +792,15 @@ int resp_mcp_read(struct srv_req *r, struct resp *x, yyjson_val *root, int *ret)
     }
     if (!count && !web && !files && !code)
         return 0;
+    /* each server is connected to in turn before any answer: thousands of
+       them held a connection for hours and sent the server to hosts of
+       the client's choice (review of 15 Dec 2026, D21) */
+    if (count > MAX_MCP_SERVERS) {
+        *ret = srv_reply_error(
+            r, 400, "invalid_request_error", "unsupported_value",
+            "At most %d tools of type mcp a request.", MAX_MCP_SERVERS);
+        return -1;
+    }
     if (code && srv_containers_off()) {
         *ret = srv_reply_error(r, 400, "invalid_request_error",
                                "unsupported_value", "%s", srv_containers_off());

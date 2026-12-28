@@ -516,6 +516,23 @@ static char *fill(const char *tpl, const struct janas_json *data)
     return b.oom ? NULL : b.p;
 }
 
+/* a layout's name, which names its cached translation: letters, digits,
+   '_' and '-', 64 at most (a long one failed to cache and was translated
+   at every call; C7) */
+static int layout_name_ok(const char *name)
+{
+    size_t n = strlen(name);
+    if (!n || n > 64)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
 int layout_take(const char *result, size_t n, char **user, char **model)
 {
     *user = *model = NULL;
@@ -529,7 +546,7 @@ int layout_take(const char *result, size_t n, char **user, char **model)
     const char *brief = janas_json_str(janas_json_get(meta, "brief"));
     int ok = 0;
     if (name && en && brief && data && data->type == JANAS_JSON_OBJECT &&
-        !strchr(name, '/') && name[0] != '.') {
+        layout_name_ok(name)) {
         char *mine = strcmp(lang, "en") != 0 ? translated(name, en) : NULL;
         *user = fill(mine ? mine : en, data);
         if (!*user && mine) /* a translation that does not fill: English */

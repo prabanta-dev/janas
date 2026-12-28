@@ -539,6 +539,28 @@ void janas_dot_multi_rows(int type, const void *w, size_t row_bytes,
 /* Float helpers, AVX2 when available: dot product and y += a * x. */
 float janas_dot_f32(const float *a, const float *b, size_t n);
 void janas_axpy_f32(float *y, float a, const float *x, size_t n);
+/* the same in portable code, the AVX2 kernels' computation: the same bits */
+float janas_dot_f32_ref(const float *a, const float *b, size_t n);
+/*
+ * 1 / sqrt(mean of x^2 + eps), in the order every device follows
+ * (norm_quant.comp, qk_rope.comp): each square as two floats, x x and its
+ * fma error, summed in 256 lanes (element i in lane i % 256, in order) as
+ * two floats each, the lanes joined by halving (lane t takes lane t + s,
+ * s = 128 ... 1), the mean q0 + (fma(-q0, n, hi) + lo) / n with q0 = hi /
+ * n, then the reciprocal of the square root, every division and the root
+ * correctly rounded (the GPU's div_cr and sqrt_cr, tests/test_det.c).
+ */
+float janas_rms_scale(const float *x, uint32_t n, float eps);
+/* the same in portable code, the same bits */
+float janas_rms_scale_ref(const float *x, uint32_t n, float eps);
+/* half-float weights w on x (the routers): AVX2 where there is, else the
+   portable version, the same bits */
+float janas_dot_f16(const uint16_t *w, const float *x, size_t n);
+float janas_dot_f16_ref(const uint16_t *w, const float *x, size_t n);
+void janas_axpy_f32_ref(float *y, float a, const float *x, size_t n);
+/* y[i] = fma(a, x[i], y[i]): rounded once, the same bits on every
+   instruction set and on a GPU's fma() */
+void janas_axpy_fma_f32(float *y, float a, const float *x, size_t n);
 
 float janas_fp16_to_fp32(uint16_t h);
 uint16_t janas_fp32_to_fp16(float f);

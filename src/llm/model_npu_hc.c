@@ -40,6 +40,7 @@
 #include "lamq.h"
 #include "model_npu_impl.h"
 #include "quant.h"
+#include "vmath.h"
 
 struct npu_hc {
     int hb;                         /* rows a half */
@@ -517,6 +518,10 @@ static int hc_make(struct janas_llm_model *m, struct janas_m_npu *n)
     h->g1 = calloc(L + 1, sizeof(*h->g1));
     h->g2 = calloc(L + 1, sizeof(*h->g2));
     if (!h->g1 || !h->g2) {
+        /* neither list has its end mark yet: not walked by the free
+           (review of 15 Dec 2026, M17) */
+        free(h->g1), free(h->g2);
+        h->g1 = h->g2 = NULL;
         janas_npu_hc_free(n);
         return -1;
     }
@@ -594,7 +599,7 @@ static void gate_worker(void *arg, int tid, int n_threads)
         float *a = g->att + (size_t)j * g->qd;
         const float *q = g->m->qgate + (size_t)j * g->qd;
         for (uint32_t i = 0; i < g->qd; i++)
-            a[i] *= sigmoidf(q[i]);
+            a[i] = janas_gate_det(a[i], q[i]);
     }
 }
 

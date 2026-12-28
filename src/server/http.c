@@ -8,6 +8,8 @@
  */
 #include "origin.h"
 #include "server.h"
+
+#include "common/proof.h"
 #include "server_monitor_html.h" /* made by build.sh from monitor.html */
 #include "server_test_html.h"    /* and test.html */
 #include "common/mhd_tls.h"
@@ -184,6 +186,24 @@ static size_t json_quote(char *buf, size_t cap, const char *s)
             buf[w++] = (char)ch;
         } else if (ch < 0x20) {
             w += (size_t)snprintf(buf + w, cap - w, "\\u%04x", ch);
+        } else if (ch >= 0x80) {
+            /* a whole UTF-8 sequence as it is, any other byte as U+FFFD (a
+               path's bytes need not be UTF-8, and strict clients refused
+               the body; review of 15 Dec 2026, M0-4) */
+            int len = ch >= 0xF0 && ch < 0xF5   ? 4
+                      : ch >= 0xE0              ? 3
+                      : ch >= 0xC2 && ch < 0xE0 ? 2
+                                                : 0;
+            int ok = len > 0;
+            for (int k = 1; ok && k < len; k++)
+                ok = ((unsigned char)s[k] & 0xC0) == 0x80;
+            if (ok && w + (size_t)len < cap) {
+                memcpy(buf + w, s, (size_t)len);
+                w += (size_t)len;
+                s += len - 1;
+            } else {
+                w += (size_t)snprintf(buf + w, cap - w, "\\ufffd");
+            }
         } else {
             buf[w++] = (char)ch;
         }
@@ -257,7 +277,10 @@ struct stream {
     srv_stream_next next;
     srv_stream_done done;
     void *ctx;
+    struct MHD_Connection *conn;
 };
+
+static int client_gone(struct MHD_Connection *conn);
 
 static ssize_t stream_reader(void *cls, uint64_t pos, char *buf, size_t max)
 {
@@ -269,6 +292,12 @@ static ssize_t stream_reader(void *cls, uint64_t pos, char *buf, size_t max)
             return MHD_CONTENT_READER_END_OF_STREAM;
         if (n > 0)
             return (ssize_t)n;
+        /* nothing to write yet (a prompt read, the queue): a client that
+           left is seen now, not at the first token (the NDJSON streams
+           have no comment to write meanwhile; review of 15 Dec 2026,
+           I0-2); the stream's end stops its job */
+        if (client_gone(s->conn))
+            return MHD_CONTENT_READER_END_WITH_ERROR;
     }
 }
 
@@ -293,7 +322,7 @@ int srv_reply_stream_as(struct srv_req *r, srv_stream_next next,
         done(ctx);
         return MHD_NO;
     }
-    *s = (struct stream){next, done, ctx};
+    *s = (struct stream){next, done, ctx, r->conn};
     if (r->cap) { /* the whole stream, kept, or handed on as it comes */
         char *all = NULL, buf[4096];
         size_t n = 0;
@@ -475,6 +504,19 @@ static enum MHD_Result dispatch(struct srv_req *r)
         MHD_add_response_header(resp, "Referrer-Policy", "no-referrer");
         MHD_add_response_header(resp, "Cache-Control", "no-store");
         return queue(r->conn, 200, resp, "text/html; charset=utf-8");
+    }
+    /* who answers on this port, proved to the program that started it
+       before it sends the key (proof.h); no key asked */
+    if (r->srv->cfg.proof[0] && strcmp(r->method, "GET") == 0 &&
+        strcmp(r->path, "/janas/proof") == 0) {
+        const char *ch = srv_query(r, "c");
+        if (!ch || strlen(ch) != 64)
+            return (enum MHD_Result)srv_reply_error(
+                r, 400, "invalid_request_error", NULL, "a challenge, c");
+        char ans[65], *j = malloc(96);
+        janas_proof_answer(r->srv->cfg.proof, ch, ans);
+        int n = j ? snprintf(j, 96, "{\"proof\": \"%s\"}", ans) : 0;
+        return (enum MHD_Result)srv_reply_json(r, 200, j, (size_t)n);
     }
     if (!key_ok(r))
         return (enum MHD_Result)srv_reply_error(
@@ -667,6 +709,11 @@ int srv_http_start(struct srv *s, const struct sockaddr *addr, char *err,
     /* on the network: no one address takes every connection (a quarter
        each, 8 at least); on this computer alone, no such count (Brebus
        and the like ask from 127.0.0.1 for all their users) */
+    /* a connection that sends nothing (or a header a byte at a time)
+       holds a place and a thread this long, no more: 600 s let 64 of them
+       stop the server (review of 15 Dec 2026, I0-9); a handler waiting for
+       the engine is not subject to it, and the streams write every 5 s */
+    enum { IDLE_SECONDS = 60 };
     unsigned per_ip = 0;
     if (!loopback_addr(addr)) {
         per_ip = (unsigned)s->cfg.max_connections / 4;
@@ -678,7 +725,7 @@ int srv_http_start(struct srv *s, const struct sockaddr *addr, char *err,
             flags | MHD_USE_NO_LISTEN_SOCKET | MHD_USE_ITC, 0, NULL, NULL,
             access_handler, s, MHD_OPTION_NOTIFY_COMPLETED, completed, NULL,
             MHD_OPTION_CONNECTION_LIMIT, (unsigned)s->cfg.max_connections,
-            MHD_OPTION_CONNECTION_TIMEOUT, (unsigned)600,
+            MHD_OPTION_CONNECTION_TIMEOUT, (unsigned)IDLE_SECONDS,
             MHD_OPTION_CONNECTION_MEMORY_LIMIT, (size_t)(256 * 1024),
             MHD_OPTION_PER_IP_CONNECTION_LIMIT, per_ip, MHD_OPTION_END);
     else
@@ -686,7 +733,7 @@ int srv_http_start(struct srv *s, const struct sockaddr *addr, char *err,
             flags, s->cfg.port, NULL, NULL, access_handler, s,
             MHD_OPTION_SOCK_ADDR, addr, MHD_OPTION_NOTIFY_COMPLETED, completed,
             NULL, MHD_OPTION_CONNECTION_LIMIT, (unsigned)s->cfg.max_connections,
-            MHD_OPTION_CONNECTION_TIMEOUT, (unsigned)600,
+            MHD_OPTION_CONNECTION_TIMEOUT, (unsigned)IDLE_SECONDS,
             MHD_OPTION_CONNECTION_MEMORY_LIMIT, (size_t)(256 * 1024),
             MHD_OPTION_PER_IP_CONNECTION_LIMIT, per_ip, MHD_OPTION_END);
     if (!s->mhd) {
@@ -739,6 +786,11 @@ static int client_gone(struct MHD_Connection *conn)
 #endif
 }
 
+int srv_req_gone(struct srv_req *r)
+{
+    return r && r->conn && client_gone(r->conn);
+}
+
 void srv_job_wait_done(struct srv_req *r, struct srv_job *j)
 {
     pthread_mutex_lock(&j->mu);
@@ -756,4 +808,18 @@ void srv_job_wait_done(struct srv_req *r, struct srv_job *j)
             j->cancel = 1;
     }
     pthread_mutex_unlock(&j->mu);
+}
+
+yyjson_val **srv_arr_all(yyjson_val *arr, size_t *n)
+{
+    *n = yyjson_is_arr(arr) ? yyjson_arr_size(arr) : 0;
+    yyjson_val **all = *n ? malloc(*n * sizeof(*all)) : NULL;
+    if (*n && !all) {
+        *n = 0;
+        return NULL;
+    }
+    size_t i, max;
+    yyjson_val *v;
+    yyjson_arr_foreach(arr, i, max, v) all[i] = v;
+    return all;
 }

@@ -23,6 +23,7 @@
 #include "expert_cache.h"
 #include "gpu.h"
 #include "gpu_token.h"
+#include "lamq.h" /* JANAS_LAMQ: a mix on the floats themselves */
 #include "quant.h"
 
 #include "model_impl.h"
@@ -45,6 +46,25 @@ int janas_m_gpu_tier(const struct janas_llm_model *m)
 }
 
 /* Why a model is not for the token on the GPU, NULL if it is. */
+/* How the GPU computes one of qwen4exp's mixes, as the CPU's product in
+   model_hc.c does: 1 bf16 on the inputs at bf16; 2 a bf16 matrix
+   rewritten as Q8_0 at load (model_hc_quant.c), on them too; 0 quantized
+   in the file, on the inputs in Q8_K - its rows a whole number of groups
+   of 256, as the GPU quantizes them (no padded last group); -1 none of
+   these (LookAtMyQuant's, a missing matrix). */
+static int mix_kind(const struct janas_jns_tensor *t)
+{
+    if (!t)
+        return -1;
+    if (t->type == 30)
+        return 1;
+    if (t->type == JANAS_Q8_0 && t->reserved == JANAS_TENSOR_FLOAT_IN)
+        return 2;
+    if (t->type == JANAS_LAMQ || t->dims[0] % JANAS_QK)
+        return -1;
+    return 0;
+}
+
 static const char *not_for_gpu(const struct janas_llm_model *m)
 {
     if (!m->gpu || m->gpu_off)
@@ -53,6 +73,12 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
        four widths (hd_rot.comp) */
     if (m->hd.block && m->hd.n_width > 4)
         return "weights in a rotated basis with more than four widths";
+    /* ... and a mixture in a rotated basis: the feed-forward's norm writes
+       the experts' input elsewhere (XNF) while the rotation turns HDX, and
+       the experts' activation is not turned on that path (review of 15 Dec
+       2026, I10): on the CPU until both are done */
+    if (m->hd.block && m->n_expert > 1)
+        return "a mixture of experts in a rotated basis";
     /* a card with memory of its own: the state copied there and back
        (sync_state), qwen4exp's n-gram ring and indexer's keys with it, and
        between a block's pieces the attention's inputs the GPU kept and the
@@ -64,9 +90,9 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
        ba_split) */
     int q35 = (m->a->rec == JANAS_REC_Q35 || m->a->rec == JANAS_REC_NEXT) &&
               m->a->attn_gate;
-    /* qwen4exp: qwen3.5's layers inside its streams (model_hc.c), with its
-       mixes in bf16 as the file has them, or their down and up rewritten
-       as Q8_0 (JANAS_HC_MIX=q8) */
+    /* qwen4exp: qwen3.5's layers inside its streams (model_hc.c), each mix
+       as the file has it - bf16 or quantized - or rewritten as Q8_0
+       (JANAS_HC_MIX=q8) */
     /* Gemma 4's dense layers (sliding windows, sandwich norms, GELU,
        sixteen-bit keys and values, the soft cap on the CPU after); not yet
        its per-layer embeddings (E2B, E4B) */
@@ -79,7 +105,8 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
             return "per-layer embeddings of a type the token's shaders do "
                    "not take";
     if (m->a->hc) {
-        int mt = m->hc_quant[0] ? JANAS_Q8_0 : 30; /* down and up's */
+        /* each mix of its own kind (mix_kind): ggml-org's Q4_K_M has its
+           attention's mixes in Q8_0 and its feed-forward's in bf16 */
         for (uint32_t l = 0; l <= m->n_layer; l++)
             for (int k = 0; k < (l < m->n_layer ? 2 : 1); k++) {
                 const struct layer *ly = l < m->n_layer ? &m->layers[l] : NULL;
@@ -88,8 +115,7 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
                     ly ? ly->hc_up[k] : m->hco_up,
                     ly ? ly->hc_inject[k] : NULL};
                 for (int i = 0; i < 3; i++)
-                    if ((i < 2 || ly) &&
-                        (!t[i] || (int)t[i]->type != (i < 2 ? mt : 30)))
+                    if ((i < 2 || ly) && mix_kind(t[i]) < 0)
                         return "mixes of the streams of a type the GPU does "
                                "not take";
             }
@@ -219,6 +245,18 @@ static struct janas_matvec_task task_of(const struct janas_llm_model *m,
 {
     return (struct janas_matvec_task){
         .type = (int)t->type, .w = data(m, t), .rows = rows, .cols = cols};
+}
+
+/* one of qwen4exp's mixes for the GPU (mix_kind): rows x cols */
+static struct janas_gpu_tok_mix mix_of(const struct janas_llm_model *m,
+                                       const struct janas_jns_tensor *t,
+                                       uint32_t rows, uint32_t cols)
+{
+    int kind = mix_kind(t);
+    struct janas_gpu_tok_mix x = {.w = data(m, t), .kind = kind};
+    if (kind == 0)
+        x.q = task_of(m, t, rows, cols);
+    return x;
 }
 
 /* Whether a product goes to the aligned copy: Q6_K, or Q6_K in planes with
@@ -394,7 +432,9 @@ static void gtok_routed(void *ctx, uint32_t layer, uint32_t n, uint32_t k,
     if (m->use_count && !m->calibrating) { /* not the calibration's text */
         uint8_t seen[4096] = {0}; /* n_expert <= 4096, checked at load */
         for (uint32_t p = 0; p < n * k; p++)
-            if (!seen[ids[p]]) {
+            /* ids read back from the card: one past the experts (a device
+               lost, a driver's fault) counted nowhere (review, M2) */
+            if (ids[p] < m->n_expert && !seen[ids[p]]) {
                 seen[ids[p]] = 1;
                 m->use_count[(size_t)layer * m->n_expert + ids[p]]++;
             }
@@ -459,10 +499,17 @@ static int hc_build(struct janas_llm_model *m, char *err, size_t len)
     size_t hd = (size_t)m->hc_n * m->d_model;
     md->hc = m->hc_n;
     md->hc_rank = m->hc_rank;
-    md->hc_q8 = m->hc_quant[0] != 0;
     md->hco_norm = f32(m, m->hco_norm);
-    md->hco_down = data(m, m->hco_down);
-    md->hco_up = data(m, m->hco_up);
+    md->hco_down = mix_of(m, m->hco_down, m->hc_rank, (uint32_t)hd);
+    md->hco_up = mix_of(m, m->hco_up, (uint32_t)hd, m->hc_rank);
+    md->hc_qin = !md->hco_down.kind || !md->hco_up.kind;
+    for (uint32_t l = 0; l < m->n_layer; l++)
+        for (int k = 0; k < 2; k++) {
+            const struct layer *ly = &m->layers[l];
+            md->hc_qin |= mix_kind(ly->hc_down[k]) == 0 ||
+                          mix_kind(ly->hc_up[k]) == 0 ||
+                          mix_kind(ly->hc_inject[k]) == 0;
+        }
     if (m->ng_layer < m->n_layer) {
         size_t hb = ((size_t)m->ng_cap * hd * 4 + 4095) & ~(size_t)4095;
         if (!m->gtok_ng_in) {
@@ -835,9 +882,10 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         } else {
             for (int k = 0; k < 2; k++) {
                 g->hc_norm[k] = f32(m, ly->hc_norm[k]);
-                g->hc_down[k] = data(m, ly->hc_down[k]);
-                g->hc_up[k] = data(m, ly->hc_up[k]);
-                g->hc_inject[k] = data(m, ly->hc_inject[k]);
+                uint32_t hd = m->hc_n * dm;
+                g->hc_down[k] = mix_of(m, ly->hc_down[k], m->hc_rank, hd);
+                g->hc_up[k] = mix_of(m, ly->hc_up[k], hd, m->hc_rank);
+                g->hc_inject[k] = mix_of(m, ly->hc_inject[k], m->hc_n, hd);
             }
             if (l == m->ng_layer) {
                 g->ng_key = task_of(m, ly->ng_key, m->hc_n * dm, dm);

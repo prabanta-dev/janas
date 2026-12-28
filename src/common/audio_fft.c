@@ -47,6 +47,13 @@ struct afft *afft_new(int n)
             if (p * p > m)
                 p = m;
         }
+        /* the generic radix keeps 64 inputs on its stack: a larger prime
+           factor read past them (no caller asks one today; review of 15
+           Dec 2026, O3) */
+        if (p > 64 && p != 2 && p != 4) {
+            afft_free(f);
+            return NULL;
+        }
         m /= p;
         f->fac[2 * f->nf] = p;
         f->fac[2 * f->nf + 1] = m;

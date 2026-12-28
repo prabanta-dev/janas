@@ -60,7 +60,7 @@ struct pending { /* a password right, its second factor being set up */
 };
 
 struct fails {
-    char key[96]; /* "ip:..." or "user:..." */
+    char key[128]; /* "ip:..." or "user:..." */
     int n;
     time_t until;
     time_t last; /* the last failure */
@@ -196,33 +196,48 @@ static void ip_key(const char *ip, char *out, size_t n)
 /* the names being tried now, and how many tries each */
 #define BUSY 64
 static struct {
-    char key[96];
+    char key[128];
     int n;
 } busy[BUSY];
+
+/*
+ * The keys of a try (review of 15 Dec 2026, M14): its address; its name
+ * from that address, locked after five failures as before; and its name
+ * from anywhere, with a slower limit of its own - counted by name alone,
+ * five wrong passwords for admin from anywhere locked admin out for
+ * everyone, as long as someone kept trying.
+ */
+static void try_keys(const char *ip, const char *user, char k[3][128])
+{
+    char ik[80];
+    ip_key(ip, ik, sizeof ik);
+    snprintf(k[0], 128, "ip:%s", ik);
+    snprintf(k[1], 128, "user:%.40s@%s", user ? user : "", ik);
+    snprintf(k[2], 128, "name:%.60s", user ? user : "");
+}
 
 /* seconds to wait before another try for this address and name: 0, or
    more (0: the try counted as one under way, ended by try_end) */
 static long wait_for(const char *ip, const char *user)
 {
-    char k1[96], k2[96], ik[80];
-    ip_key(ip, ik, sizeof ik);
-    snprintf(k1, sizeof k1, "ip:%s", ik);
-    snprintf(k2, sizeof k2, "user:%.60s", user ? user : "");
+    char k[3][128];
+    try_keys(ip, user, k);
     pthread_mutex_lock(&mu);
     time_t now = time(NULL);
     long w = 0;
     /* looked up, not made: a try that does not fail takes no room */
-    struct fails *a = fail_find(k1), *b = fail_find(k2);
-    if (a && a->until > now)
-        w = (long)(a->until - now);
-    if (b && b->until > now && (long)(b->until - now) > w)
-        w = (long)(b->until - now);
+    for (int i = 0; i < 3; i++) {
+        struct fails *f = fail_find(k[i]);
+        if (f && f->until > now && (long)(f->until - now) > w)
+            w = (long)(f->until - now);
+    }
+    struct fails *b = fail_find(k[1]);
     /* tries of one name at once count as failures until they end: five
        sent together are five, not one each */
     if (!w) {
         int at = -1, room = -1;
         for (int i = 0; i < BUSY && at < 0; i++) {
-            if (!strcmp(busy[i].key, k2))
+            if (!strcmp(busy[i].key, k[1]))
                 at = i;
             else if (!busy[i].n && room < 0)
                 room = i;
@@ -233,7 +248,7 @@ static long wait_for(const char *ip, const char *user)
         } else {
             if (at < 0) {
                 at = room;
-                snprintf(busy[at].key, sizeof busy[at].key, "%s", k2);
+                snprintf(busy[at].key, sizeof busy[at].key, "%s", k[1]);
             }
             busy[at].n++;
         }
@@ -243,13 +258,13 @@ static long wait_for(const char *ip, const char *user)
 }
 
 /* a try let in by wait_for (it returned 0) is over */
-static void try_end(const char *user)
+static void try_end(const char *ip, const char *user)
 {
-    char k2[96];
-    snprintf(k2, sizeof k2, "user:%.60s", user ? user : "");
+    char k[3][128];
+    try_keys(ip, user, k);
     pthread_mutex_lock(&mu);
     for (int i = 0; i < BUSY; i++)
-        if (busy[i].n && !strcmp(busy[i].key, k2)) {
+        if (busy[i].n && !strcmp(busy[i].key, k[1])) {
             busy[i].n--;
             break;
         }
@@ -258,19 +273,21 @@ static void try_end(const char *user)
 
 static void failed(const char *ip, const char *user)
 {
-    char keys[2][96], ik[80];
-    ip_key(ip, ik, sizeof ik);
-    snprintf(keys[0], sizeof keys[0], "ip:%s", ik);
-    snprintf(keys[1], sizeof keys[1], "user:%.60s", user ? user : "");
+    char k[3][128];
+    try_keys(ip, user, k);
     pthread_mutex_lock(&mu);
     time_t now = time(NULL);
-    for (int i = 0; i < 2; i++) {
-        struct fails *f = fail_of(keys[i]);
+    for (int i = 0; i < 3; i++) {
+        struct fails *f = fail_of(k[i]);
         f->n++;
         f->last = now;
-        if (f->n >= 5) {
-            long w = 1L << (f->n - 5 < 12 ? f->n - 5 : 12);
-            f->until = now + (w < 3600 ? w : 3600);
+        /* address and name from it: from the fifth, doubling to an hour;
+           the name from anywhere: from the fiftieth, a minute at most */
+        int from = i == 2 ? 50 : 5;
+        long most = i == 2 ? 60 : 3600;
+        if (f->n >= from) {
+            long w = 1L << (f->n - from < 12 ? f->n - from : 12);
+            f->until = now + (w < most ? w : most);
         }
     }
     pthread_mutex_unlock(&mu);
@@ -278,13 +295,11 @@ static void failed(const char *ip, const char *user)
 
 static void succeeded(const char *ip, const char *user)
 {
-    char keys[2][96], ik[80];
-    ip_key(ip, ik, sizeof ik);
-    snprintf(keys[0], sizeof keys[0], "ip:%s", ik);
-    snprintf(keys[1], sizeof keys[1], "user:%.60s", user);
+    char k[3][128];
+    try_keys(ip, user, k);
     pthread_mutex_lock(&mu);
-    for (int i = 0; i < 2; i++) {
-        struct fails *f = fail_find(keys[i]);
+    for (int i = 0; i < 3; i++) {
+        struct fails *f = fail_find(k[i]);
         if (f)
             memset(f, 0, sizeof *f);
     }
@@ -488,9 +503,12 @@ int brebus_auth_login(struct brebus *b, struct MHD_Connection *conn,
         log_line(b, ip, name, "failed: second factor");
         janas_buf_puts(out, "{\"error\": \"wrong code\"}");
         status = 401;
-    } else if (!u.totp_on && b->need_2fa && !loopback_ip(ip)) {
+    } else if (!u.totp_on && b->need_2fa &&
+               (!loopback_ip(ip) || b->sys_users)) {
         /* from afar a password alone does not choose the second factor:
-           whoever had stolen it would choose it */
+           whoever had stolen it would choose it; nor from this computer
+           when its users are the accounts (--users system): every one of
+           them comes from 127.0.0.1 (review of 15 Dec 2026, M1) */
         log_line(b, ip, u.name, "password right: no second factor yet");
         janas_buf_puts(out, "{\"error\": \"no second factor set up yet: "
                             "set it up on this computer, in a browser at "
@@ -550,7 +568,7 @@ int brebus_auth_login(struct brebus *b, struct MHD_Connection *conn,
         }
     }
     if (w == 0)
-        try_end(name);
+        try_end(ip, name);
     janas_json_free(d);
     return status;
 }
@@ -628,7 +646,7 @@ int brebus_auth_setup(struct brebus *b, struct MHD_Connection *conn,
         }
     }
     if (w == 0)
-        try_end(p.user);
+        try_end(ip, p.user);
     janas_json_free(d);
     return status;
 }
@@ -702,7 +720,7 @@ int brebus_auth_password(struct brebus *b, struct MHD_Connection *conn,
         janas_buf_puts(out, "{}");
     }
     if (w == 0)
-        try_end(user);
+        try_end(ip, user);
     janas_json_free(d);
     return status;
 }

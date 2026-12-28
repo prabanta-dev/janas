@@ -34,7 +34,8 @@ void srv_store_free(struct srv_store *st);
 size_t srv_store_count(struct srv_store *st);
 
 /* Keeps a copy (replacing one of the same kind and id); aux may be NULL.
-   0, -1 on memory, -3 larger than SRV_STORE_DOC_MAX. */
+   0, -1 on memory, -3 larger than SRV_STORE_DOC_MAX, -4 the store full of
+   other kinds (then not kept). */
 int srv_store_put(struct srv_store *st, const char *kind, const char *id,
                   int64_t created, const char *json, const char *aux);
 /* Copies of the document (json, aux: either may be NULL, and *aux is NULL
@@ -42,7 +43,8 @@ int srv_store_put(struct srv_store *st, const char *kind, const char *id,
 int srv_store_get(struct srv_store *st, const char *kind, const char *id,
                   char **json, char **aux);
 /* New texts for a document (NULL: unchanged): 0, -1 not found, -2 memory,
-   -3 larger than SRV_STORE_DOC_MAX. */
+   -3 larger than SRV_STORE_DOC_MAX, -4 the store full of other kinds (the
+   document then gone). */
 int srv_store_update(struct srv_store *st, const char *kind, const char *id,
                      const char *json, const char *aux);
 /* 0, or -1 not found. */

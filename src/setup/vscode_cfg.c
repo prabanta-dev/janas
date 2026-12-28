@@ -3,12 +3,15 @@
 /*
  * vscode_cfg.c - Janas in the extensions' JSON settings (see
  * vscode_cfg.h). What a write replaced goes to editor-undo.conf beside the
- * plan, one line each - "K", the file, the path's keys joined by |, and
- * the old value on one line, or "-" when there was none; "A", the file,
+ * plan, one line each - "V", the file, the path's keys joined by |, and
+ * the old value on one line, its line breaks, tabs and backslashes escaped,
+ * or "-" when there was none ("K", from before, the value with its line
+ * breaks made spaces); "A", the file,
  * for Janas's item of an array - the first time only, so that running
  * janas-setup again never takes Janas's own value for the user's.
  */
 #include "vscode_cfg.h"
+#include "replace.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -48,31 +51,9 @@ static char *slurp(const char *file, size_t *n)
 }
 
 /* written whole or not at all: a file beside it, then renamed over it */
-static int spill(const char *file, const char *text, size_t n)
+static int spill(const char *path, const char *text, size_t n)
 {
-    char dir[4096], tmp[4200];
-    snprintf(dir, sizeof dir, "%s", file);
-    char *slash = strrchr(dir, '/');
-    if (slash) {
-        *slash = 0;
-        if (janas_mkdirs(dir) != 0)
-            return -1;
-    }
-    snprintf(tmp, sizeof tmp, "%s.janas-tmp", file);
-    FILE *f = fopen(tmp, "wb");
-    if (!f)
-        return -1;
-    int bad = fwrite(text, 1, n, f) != n;
-    if (fclose(f) != 0 || bad) {
-        remove(tmp);
-        return -1;
-    }
-    remove(file); /* Windows does not rename over a file */
-    if (rename(tmp, file) != 0) {
-        remove(tmp);
-        return -1;
-    }
-    return 0;
+    return janas_setup_replace(path, text, n);
 }
 
 static int undo_file(char *buf, size_t len)
@@ -97,7 +78,10 @@ static int logged(const char *kind, const char *file, const char *keys)
     snprintf(want, sizeof want, "%s\t%s\t%s\t", kind, file, keys);
     int found = 0;
     for (char *l = t; l && *l;) {
-        if (strncmp(l, want, strlen(want)) == 0)
+        /* "V" is "K" with its value escaped */
+        if (strncmp(l, want, strlen(want)) == 0 ||
+            (!strcmp(kind, "K") && l[0] == 'V' &&
+             strncmp(l + 1, want + 1, strlen(want) - 1) == 0))
             found = 1;
         l = strchr(l, '\n');
         if (l)
@@ -121,11 +105,34 @@ static int note(const char *kind, const char *file, const char *keys,
     fprintf(f, "%s\t%s\t%s\t", kind, file, keys);
     if (!old)
         fputc('-', f);
-    /* a value's line breaks are spaces between its tokens: one line */
-    for (size_t i = 0; old && i < old_n; i++)
-        fputc(old[i] == '\n' || old[i] == '\r' ? ' ' : old[i], f);
+    /* the value on one line as it was: its line breaks, tabs and
+       backslashes escaped ("V"), put back by --undo. Flattened to spaces, a
+       // comment in it swallowed the rest of the value (review of 15 Dec
+       2026, S5) */
+    for (size_t i = 0; old && i < old_n; i++) {
+        char c = old[i];
+        if (c == '\\' || c == '\n' || c == '\r' || c == '\t') {
+            fputc('\\', f);
+            fputc(c == '\n' ? 'n' : c == '\r' ? 'r' : c == '\t' ? 't' : c, f);
+        } else
+            fputc(c, f);
+    }
     fputc('\n', f);
     return fclose(f) == 0 ? 0 : -1;
+}
+
+/* a "V" line's value back as note() found it, in place */
+static void unescape(char *s)
+{
+    char *o = s;
+    for (; *s; s++) {
+        if (*s == '\\' && s[1]) {
+            s++;
+            *o++ = *s == 'n' ? '\n' : *s == 'r' ? '\r' : *s == 't' ? '\t' : *s;
+        } else
+            *o++ = *s;
+    }
+    *o = 0;
 }
 
 /* keys "a|b" split into path (pointers into buf) */
@@ -171,7 +178,7 @@ static int set_member(const char *file, const char *keys, const char *value)
     size_t out_n;
     int rc = janas_jsonc_set(t ? t : "", n, path, np, value, &out, &out_n);
     if (rc == 0 &&
-        note("K", file, keys, had ? t + at : NULL, had ? len : 0) != 0)
+        note("V", file, keys, had ? t + at : NULL, had ? len : 0) != 0)
         rc = -1;
     if (rc == 0)
         rc = spill(file, out, out_n);
@@ -376,6 +383,8 @@ int setup_vscode_undo(void)
             const char *path[8];
             snprintf(kb, sizeof kb, "%s", f[2]);
             int np = split(kb, path, 8);
+            if (!strcmp(f[0], "V"))
+                unescape(f[3]);
             if (!strcmp(f[3], "-"))
                 r = janas_jsonc_remove(text, fn, path, np, &out, &out_n);
             else

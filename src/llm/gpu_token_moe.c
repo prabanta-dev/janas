@@ -306,6 +306,30 @@ void janas_gt_tier_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
     free(t->cps);
 }
 
+/* The tier forgotten, every slot free: after a failure between taking
+   slots and their copies being run (tier_take records the new owners at
+   once), slot_of would name slots that still hold the experts before
+   them, and later passes would compute with those weights (review of 15
+   Dec 2026, I11). The next passes read them again. */
+static void tier_forget(struct janas_gpu_tok *t,
+                        const struct janas_gpu_tok_model *md)
+{
+    if (!t->n_slot || !t->slot_of)
+        return;
+    size_t all = (size_t)md->n_layer * md->n_expert;
+    for (size_t i = 0; i < all; i++)
+        t->slot_of[i] = -1;
+    for (uint32_t i = 0; i < t->n_slot; i++) {
+        t->owner[i] = UINT32_MAX;
+        t->stamp[i] = 0;
+    }
+    t->n_free = t->n_slot;
+    t->scan = 0;
+    t->cp_pending = 0;
+    if (getenv("JANAS_GPU_VERBOSE"))
+        fprintf(stderr, "gpu tier: forgotten after a failure\n");
+}
+
 /* A slot of the tier for expert key (layer * n_expert + e): a free one,
    or among TIER_SCAN the one of the expert used least, if less than key
    and no expert of this plan's (stamp); -1 if none. */
@@ -341,6 +365,21 @@ static int tier_load(struct janas_gpu *g, struct janas_gpu_tok *t,
                      const uint8_t *const *slots, const int32_t *dst,
                      uint32_t n, size_t bytes)
 {
+    /* JANAS_GPU_TIER_FAIL_AT=k: the k-th load since the variable was set
+       fails before its copies, its slots taken (a read or copy that
+       failed, for gpu_tier_fail_check) */
+    static long loads;
+    static char was[32];
+    const char *fa = getenv("JANAS_GPU_TIER_FAIL_AT");
+    if (fa) {
+        if (strncmp(fa, was, sizeof was - 1)) {
+            snprintf(was, sizeof was, "%s", fa);
+            loads = 0;
+        }
+        if (++loads == atol(fa))
+            return -1;
+    } else
+        was[0] = 0;
     uint32_t c = 0;
     for (uint32_t i0 = 0; i0 < n; i0 += UP_SLOTS) {
         c = n - i0 < UP_SLOTS ? n - i0 : UP_SLOTS;
@@ -404,13 +443,17 @@ int janas_gt_tier_fill(struct janas_gpu *g, struct janas_gpu_tok *t,
                 uint32_t key = l * ne + ids[i];
                 if (t->slot_of[key] >= 0)
                     continue; /* there from an earlier plan */
-                if ((dst[m] = tier_take(t, key)) < 0)
+                if ((dst[m] = tier_take(t, key)) < 0) {
+                    tier_forget(t, md);
                     return -1;
+                }
                 keep[m++] = src[i];
             }
             int ncp = m ? tier_load(g, t, keep, dst, m, md->slot_bytes) : 0;
-            if (ncp < 0 || (ncp && janas_g_copies(g, t->cps, (uint32_t)ncp)))
+            if (ncp < 0 || (ncp && janas_g_copies(g, t->cps, (uint32_t)ncp))) {
+                tier_forget(t, md);
                 return -1;
+            }
         }
     }
     /* the addresses, through the stage */
@@ -603,8 +646,10 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
                 t->cpu_slots[nc++] = t->cpu_slots[i];
             }
         }
-        if (nl && (ncp = tier_load(g, t, src, dst, nl, md->slot_bytes)) < 0)
+        if (nl && (ncp = tier_load(g, t, src, dst, nl, md->slot_bytes)) < 0) {
+            tier_forget(t, md);
             return -1;
+        }
         /* once on the card the cache's copies go first: JANAS_GPU_DEMOTE=0
            keeps them where they were */
         if (nl && md->demote)
@@ -688,8 +733,10 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* the last experts read into the tier, in the next segment's
        submission: a submission of their own, waited for, cost a round trip
        a layer; the CPU's experts left for cpu_part */
-    if (ncp && janas_g_record_copies(g, t->cps, (uint32_t)ncp, 1) != 0)
+    if (ncp && janas_g_record_copies(g, t->cps, (uint32_t)ncp, 1) != 0) {
+        tier_forget(t, md);
         return -1;
+    }
     t->cp_pending = ncp != 0;
     t->pend_nc = nc;
     return 0;
@@ -839,8 +886,11 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
     if ((!*a && janas_gt_make_cb(g, t, md, a, n, first, hi, nch, (int)s,
                                  split) != 0) ||
         (split && !*b &&
-         janas_gt_make_cb(g, t, md, b, n, first, hi, nch, (int)s, 2) != 0))
+         janas_gt_make_cb(g, t, md, b, n, first, hi, nch, (int)s, 2) != 0)) {
+        if (t->cp_pending) /* the copies recorded, never submitted */
+            tier_forget(t, md);
         return -1;
+    }
     VkCommandBuffer pre = t->cp_pending ? g->cb : VK_NULL_HANDLE;
     t->cp_pending = 0;
     if (!split) {
@@ -852,9 +902,15 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
             return -1;
     } else {
         VkCommandBuffer l2[2] = {pre, *a};
-        if (janas_gt_submit_list(g, l2, 2, 0) != 0 ||
-            cpu_part(g, t, md, s - 1, n) != 0)
+        if (janas_gt_submit_list(g, l2, 2, 0) != 0)
             return -1;
+        if (cpu_part(g, t, md, s - 1, n) != 0) {
+            /* the two command buffers still pending: waited for (an empty
+               submission's fence comes after them) before the CPU's
+               fallback records into g->cb again (review, M12) */
+            janas_gt_submit_list(g, NULL, 0, 1);
+            return -1;
+        }
         VkCommandBuffer r2[2] = {t->cb_rows, *b};
         if (janas_gt_submit_list(g, r2, 2, 1) != 0)
             return -1;
@@ -931,6 +987,8 @@ int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* a block whose tokens choose some 4 times each expert or more: those
        few that no token takes are under 2% (e^-4) */
     int ahead = md->prefetch && (size_t)n * md->k >= 4 * (size_t)md->n_expert;
+    if (t->cp_pending) /* a run before failed with its copies unsubmitted */
+        tier_forget(t, md);
     t->cp_pending = 0, t->pend_nc = 0;
     for (uint32_t s = 0; s < t->n_seg; s++)
         if (seg_step(g, t, md, seg, s, n, first, hi, nch, ahead) != 0)
@@ -1082,15 +1140,17 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
         if (len[b] < 1 || len[b] > t->nb ||
             !(seg[b] = group_segments(g, t, len[b], b + 1 < nbk ? 2 : 0, hi,
                                       nch[b], start)))
-            return -1;
+            return 1; /* nothing submitted: the CPU's (review, M15) */
     }
     int ahead =
         md->prefetch && (size_t)len[0] * md->k >= 4 * (size_t)md->n_expert;
+    if (t->cp_pending) /* a run before failed with its copies unsubmitted */
+        tier_forget(t, md);
     t->cp_pending = 0, t->pend_nc = 0;
     for (uint32_t s = 0; s < t->n_seg; s++)
         for (uint32_t b = 0; b < nbk; b++) {
             if (!s && in(ctx, b) != 0)
-                return -1;
+                return !b ? 1 : -1; /* block 0: nothing submitted yet */
             uint32_t first = b + 1 < nbk ? len[b] : len[b] - 1;
             if (seg_step(g, t, md, seg[b], s, len[b], first, hi, nch[b],
                          ahead && !b) != 0)
@@ -1113,6 +1173,33 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
                 return -1;
         }
     return 0;
+}
+
+uint32_t janas_gpu_tok_group_tokens(const struct janas_gpu_tok *t,
+                                    const struct janas_gpu_tok_model *md,
+                                    uint32_t pos, uint32_t blk)
+{
+    /* the models janas_gpu_tok_group takes, a mixture's segments */
+    if (!t || !md->n_expert || md->hc || md->ix_heads || md->ple_dim ||
+        md->n_rot_swa || md->hd_block || t->qp || t->gplan || !blk)
+        return 0;
+    /* what a token carries, from a block of 256 (the ranges' alignment
+       shared out) */
+    size_t off[GT_CARRY], len[GT_CARRY], per;
+    carry(t, md, 256, off, len, &per);
+    per = (per + 255) / 256;
+    uint64_t n = ((uint64_t)TIER_AFTER_MB << 20) / per;
+    /* each of the CPU's blocks in pieces of at most block_at tokens, there
+       at the group's far end (the shortest): the pieces of n tokens n /
+       piece + n / blk + 1 at most */
+    for (int k = 0; k < 8 && n > 0; k++) {
+        uint64_t b = janas_gpu_tok_block_at(t, md, pos + (uint32_t)n);
+        uint64_t fit = (uint64_t)(JANAS_GT_GROUP_MAX - 1) * b * blk / (b + blk);
+        if (n <= fit)
+            break;
+        n = fit;
+    }
+    return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
 }
 
 #endif

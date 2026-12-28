@@ -2,6 +2,7 @@
    Copyright (C) 2026 Maurizio Cammalleri */
 /* What Brebus's updates read of a release (update_rel.h). */
 #include "common/update_rel.h"
+#include "common/sha256.h"
 
 #include "llm/json.h"
 
@@ -100,6 +101,44 @@ int janas_rel_parse(const char *json, size_t len, char *tag, size_t tag_len,
     }
     janas_json_free(d);
     return rc;
+}
+
+int janas_rel_signed_version(const char *sums, size_t sums_len,
+                             const char *text, size_t len, const char *tag,
+                             const char *running, char *err, size_t err_len)
+{
+    char want[65], got[65], v[64];
+    if (janas_rel_sum(sums, sums_len, "brebus-version", want) != 0) {
+        snprintf(err, err_len, "SHA256SUMS does not list brebus-version");
+        return -1;
+    }
+    struct janas_sha256 h;
+    janas_sha256_init(&h);
+    janas_sha256_update(&h, text, len);
+    janas_sha256_hex(&h, got);
+    if (strcmp(want, got)) {
+        snprintf(err, err_len, "brebus-version is not the signed one");
+        return -1;
+    }
+    size_t n = len < sizeof v - 1 ? len : sizeof v - 1;
+    memcpy(v, text, n);
+    v[n] = 0;
+    while (n && (v[n - 1] == '\n' || v[n - 1] == '\r' || v[n - 1] == ' '))
+        v[--n] = 0;
+    int a[4], b[4];
+    if (janas_rel_version(v, a) != 0 || janas_rel_version(tag, b) != 0 ||
+        memcmp(a, b, sizeof a)) {
+        snprintf(err, err_len, "the signed version %.30s is not %.30s", v, tag);
+        return -1;
+    }
+    if (!janas_rel_newer(v, running)) {
+        snprintf(err, err_len,
+                 "the signed version %.30s is not newer than "
+                 "this one",
+                 v);
+        return -1;
+    }
+    return 0;
 }
 
 int janas_rel_sum(const char *sums, size_t len, const char *name, char sha[65])

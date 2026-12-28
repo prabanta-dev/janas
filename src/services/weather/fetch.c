@@ -20,6 +20,7 @@
 #endif
 
 #define N_KEPT 32
+#define KEPT_MAX (2u << 20) /* real answers are 5-150 KiB, at most ~1 MiB */
 
 static struct {
     char *url;
@@ -53,7 +54,9 @@ int wx_fetch(const char *url, int keep_s, int with_agent, struct janas_buf *out,
         "User-Agent: janas-weather/" JANAS_VERSION
         " (+https://github.com/prabanta-dev/janas)"};
     int status = janas_https_get(url, agent, 1, out, err, err_len);
-    if (status == 200 && keep_s > 0 && !out->oom) {
+    /* kept only when of a real answer's size: 32 bodies at the limit
+       stayed in memory for the service's life (review of 15 Dec 2026, X8) */
+    if (status == 200 && keep_s > 0 && !out->oom && out->n <= KEPT_MAX) {
         free(kept[slot].url);
         janas_buf_free(&kept[slot].body);
         kept[slot].url = strdup(url);

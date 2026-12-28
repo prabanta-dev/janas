@@ -24,6 +24,7 @@
 
 #include <pwd.h>
 
+#include "services/common/private.h"
 #include "system.h"
 
 const char *sy_home(void)
@@ -40,6 +41,9 @@ struct walk {
     double end; /* ms, monotonic */
     int cut;
     long files, unread;
+    unsigned tick; /* entries seen, the clock read every 64 of them in all
+                      (per folder, a forest of small folders never read
+                      it; review of 15 Dec 2026, S1) */
 };
 
 static double now_ms(void)
@@ -65,9 +69,8 @@ static uint64_t sum(struct walk *w, int fd, int depth, long *files)
     }
     uint64_t total = 0;
     struct dirent *e;
-    unsigned tick = 0;
     while ((e = readdir(d))) {
-        if ((++tick & 255) == 0 && now_ms() > w->end)
+        if ((++w->tick & 63) == 0 && now_ms() > w->end)
             w->cut = 1;
         if (w->cut)
             break;
@@ -114,6 +117,19 @@ int sy_get_usage(const char *path, struct sy_usage *u, char *err,
         snprintf(u->path, sizeof u->path, "%s%s", home, path + 1);
     else
         sy_put(u->path, sizeof u->path, path);
+    /* the private folders the other services refuse: not listed either
+       (review of 15 Dec 2026, S2) */
+    {
+        char real[4096];
+        if (janas_private_path(home, u->path) ||
+            (realpath(u->path, real) && janas_private_path(home, real))) {
+            snprintf(err, err_len,
+                     "%s is private: its contents are not "
+                     "listed",
+                     u->path);
+            return -1;
+        }
+    }
     int fd = open(u->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0) {
@@ -140,11 +156,25 @@ int sy_get_usage(const char *path, struct sy_usage *u, char *err,
     struct sy_entry *all = malloc((size_t)cap * sizeof *all);
     struct dirent *e;
     while (all && (e = readdir(d))) {
+        if ((++w.tick & 63) == 0 && now_ms() > w.end)
+            w.cut = 1;
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
             continue;
+        /* a private entry's name and size are not told (S2) */
+        {
+            char full[sizeof u->path + 300];
+            snprintf(full, sizeof full, "%s/%s", u->path, e->d_name);
+            if (janas_private_path(home, full))
+                continue;
+        }
         if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
             continue;
         if (n == cap) {
+            /* a folder of millions of names: the rest counted, not kept */
+            if (cap >= 65536) {
+                w.cut = 1;
+                break;
+            }
             struct sy_entry *m = realloc(all, (size_t)(cap *= 2) * sizeof *m);
             if (!m)
                 break;

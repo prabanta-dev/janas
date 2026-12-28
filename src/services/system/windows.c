@@ -644,6 +644,15 @@ struct walk {
     long unread;
 };
 
+/* dir\\name into sub (1100 units): 0 when it does not fit whole - one
+   that filled it exactly was left without its end and read past (review
+   of 15 Dec 2026, P12) */
+static int sub_path(wchar_t *sub, const wchar_t *dir, const wchar_t *name)
+{
+    int n = _snwprintf(sub, 1100, L"%ls\\%ls", dir, name);
+    return n > 0 && n < 1100;
+}
+
 /* the bytes under dir (UTF-16, without the final \); reparse points (links,
    junctions, mounted volumes) are not followed */
 static uint64_t sum(struct walk *w, const wchar_t *dir, int depth, long *files)
@@ -677,7 +686,7 @@ static uint64_t sum(struct walk *w, const wchar_t *dir, int depth, long *files)
         if (depth >= SY_USAGE_DEPTH)
             continue;
         wchar_t sub[1100];
-        if (_snwprintf(sub, 1100, L"%ls\\%ls", dir, f.cFileName) > 0)
+        if (sub_path(sub, dir, f.cFileName))
             total += sum(w, sub, depth + 1, files);
     } while (FindNextFileW(h, &f));
     FindClose(h);
@@ -756,7 +765,7 @@ int sy_get_usage(const char *path, struct sy_usage *u, char *err,
         if ((f.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || w.cut)
             continue;
         wchar_t sub[1100];
-        if (_snwprintf(sub, 1100, L"%ls\\%ls", dir, f.cFileName) > 0)
+        if (sub_path(sub, dir, f.cFileName))
             x->bytes = sum(&w, sub, 1, &x->files);
     } while (FindNextFileW(h, &f));
     FindClose(h);

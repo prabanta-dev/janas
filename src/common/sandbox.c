@@ -109,7 +109,10 @@ static void make_file(const char *path)
    in a user namespace (nosuid, nodev, noexec, atime) kept. */
 static void bind(const char *src, const char *dst, int rw)
 {
-    if (mount(src, dst, NULL, MS_BIND | MS_REC, NULL) != 0)
+    /* a read-only path without the mounts inside it: the remount below is
+       not recursive, and one of them writable on the host stayed writable
+       here (review of 15 Dec 2026, A13) */
+    if (mount(src, dst, NULL, rw ? MS_BIND | MS_REC : MS_BIND, NULL) != 0)
         die(dst);
     struct statvfs v;
     unsigned long fl = MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV;
@@ -232,6 +235,9 @@ static void seccomp_on(void)
         DENY(SYS_linkat),
         DENY(SYS_mknodat),
         DENY(SYS_ptrace),
+        /* no sockets but the pairs: a Unix socket by its path in a bound
+           folder was reachable whatever the network namespace (A13) */
+        DENY(SYS_socket),
         DENY(SYS_mount),
         DENY(SYS_umount2),
         DENY(SYS_pivot_root),
@@ -550,6 +556,11 @@ void janas_sandbox_main(int argc, char **argv)
     /* processes and threads: counted in the cage's own user namespace
        (Linux 5.14 and later), so the cage's alone */
     limit(RLIMIT_NPROC, 512);
+    /* behind the model and the rest of the machine: code that leaves
+       threads spinning after its cell took every core from them for as
+       long as its container lived (review of 15 Dec 2026, D9) */
+    if (setpriority(PRIO_PROCESS, 0, 10) != 0)
+        die("setpriority");
     limit(RLIMIT_CORE, 0);
     seccomp_on();
     execve(prog[0], prog, environ);
@@ -736,5 +747,82 @@ void janas_sandbox_kill(struct janas_sandbox *sb)
 void janas_sandbox_forget(void)
 {
     /* the Linux cage is built anew each time and leaves nothing */
+}
+#endif
+
+/*
+ * A cage that lives as long as the process: on Linux it is started from a
+ * thread of the process's own, made once and never ended, since the cage
+ * dies with the thread that started it (PR_SET_PDEATHSIG) - janas-server's
+ * containers died with the connection that ran their first cell (review of
+ * 15 Dec 2026, I0-6). Elsewhere janas_sandbox_spawn itself.
+ */
+#if defined(__linux__)
+#include <pthread.h>
+
+static pthread_mutex_t lasting_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t lasting_one = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lasting_cv = PTHREAD_COND_INITIALIZER;
+static int lasting_asked, lasting_answered, lasting_started;
+static const struct janas_sandbox_cfg *lasting_cfg;
+static char *const *lasting_argv, *const *lasting_envp;
+static struct janas_sandbox *lasting_sb;
+static int lasting_rc;
+static char lasting_why[400];
+
+static void *lasting_spawner(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&lasting_mu);
+    for (;;) {
+        while (!lasting_asked)
+            pthread_cond_wait(&lasting_cv, &lasting_mu);
+        lasting_asked = 0;
+        lasting_rc =
+            janas_sandbox_spawn(lasting_cfg, lasting_argv, lasting_envp,
+                                lasting_sb, lasting_why, sizeof lasting_why);
+        lasting_answered = 1;
+        pthread_cond_broadcast(&lasting_cv);
+    }
+    return NULL;
+}
+
+int janas_sandbox_spawn_lasting(const struct janas_sandbox_cfg *c,
+                                char *const argv[], char *const envp[],
+                                struct janas_sandbox *sb, char *why, size_t n)
+{
+    pthread_mutex_lock(&lasting_one); /* one request at a time */
+    pthread_mutex_lock(&lasting_mu);
+    if (!lasting_started) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, lasting_spawner, NULL) != 0) {
+            pthread_mutex_unlock(&lasting_mu);
+            pthread_mutex_unlock(&lasting_one);
+            snprintf(why, n, "no thread for the cages");
+            return -1;
+        }
+        pthread_detach(t);
+        lasting_started = 1;
+    }
+    lasting_cfg = c, lasting_argv = argv, lasting_envp = envp;
+    lasting_sb = sb;
+    lasting_answered = 0;
+    lasting_asked = 1;
+    pthread_cond_broadcast(&lasting_cv);
+    while (!lasting_answered)
+        pthread_cond_wait(&lasting_cv, &lasting_mu);
+    int rc = lasting_rc;
+    if (rc != 0)
+        snprintf(why, n, "%s", lasting_why);
+    pthread_mutex_unlock(&lasting_mu);
+    pthread_mutex_unlock(&lasting_one);
+    return rc;
+}
+#else
+int janas_sandbox_spawn_lasting(const struct janas_sandbox_cfg *c,
+                                char *const argv[], char *const envp[],
+                                struct janas_sandbox *sb, char *why, size_t n)
+{
+    return janas_sandbox_spawn(c, argv, envp, sb, why, n);
 }
 #endif

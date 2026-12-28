@@ -727,10 +727,7 @@ static inline void trace_row(const struct janas_llm_model *m, const char *label,
 static inline void rms_norm(float *out, const float *x, const float *w,
                             uint32_t n, float eps)
 {
-    double ss = 0.0;
-    for (uint32_t i = 0; i < n; i++)
-        ss += (double)x[i] * x[i];
-    float scale = 1.0f / sqrtf((float)(ss / n) + eps);
+    float scale = janas_rms_scale(x, n, eps);
     for (uint32_t i = 0; i < n; i++)
         out[i] = x[i] * scale * w[i];
 }

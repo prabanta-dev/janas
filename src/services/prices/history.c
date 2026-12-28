@@ -26,7 +26,7 @@ int pr_history_days(const struct janas_json *args)
     int asked = v && v->type == JANAS_JSON_NUMBER;
     if (!asked && !janas_mcps_client_views())
         return 0;
-    int d = asked ? (int)janas_json_num(v, 30) : 30;
+    int d = asked ? janas_json_int(v, 30, -100000, 100000) : 30;
     return d < 7 ? 7 : d > 365 ? 365 : d;
 }
 

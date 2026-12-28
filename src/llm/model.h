@@ -50,7 +50,8 @@ struct janas_llm_options {
                         in cache_bytes, four otherwise (environment
                         JANAS_EXPERT_BITS overrides) */
     int min_quality; /* JANAS_LLM_QUALITY_*: the lowest the engine's own
-                        choices go (expert bits, experts left out) */
+                        choices go (expert bits; experts left out at
+                        LOWEST only) */
     int head_bits;   /* 4: the output head, if the file holds it at six bits
                         (Q6_K), requantized to four (Q4_K) at load - faster, a
                         little less accurate; 0 or 6: as in the file
@@ -263,8 +264,10 @@ uint32_t janas_llm_main_layers(const struct janas_jns *j);
 uint32_t janas_llm_model_max_block(const struct janas_llm_model *m);
 /*
  * A prompt of several blocks layer by layer (JANAS_PREFILL_GROUP=G): the
- * most tokens one call takes (0: none here - the experts all fit, or the
- * model's layers are not of the kinds it knows). The call: n tokens from
+ * most tokens one call from position pos takes - as many as the memory
+ * free holds, and a card's whole pass takes from there (0: none here -
+ * the experts all fit, or the model's layers are not of the kinds it
+ * knows). The call: n tokens from
  * pos0 (more than a block), every layer over all their blocks before the
  * next, then block by block its end - the last token's logits into logits
  * for the last one, the hidden states janas_llm_model_hidden gives for
@@ -272,7 +275,8 @@ uint32_t janas_llm_model_max_block(const struct janas_llm_model *m);
  * fails). 0, -1 failed (the state written: no way back), 1 not taken -
  * the pass would be a device's - nothing done: block by block instead.
  */
-uint32_t janas_llm_model_group_max(const struct janas_llm_model *m);
+uint32_t janas_llm_model_group_max(const struct janas_llm_model *m,
+                                   uint32_t pos);
 int janas_llm_model_forward_group(
     struct janas_llm_model *m, const int32_t *tokens, uint32_t n, uint32_t pos0,
     float *logits, int (*cb)(void *ctx, uint32_t row0, uint32_t nb), void *ctx);

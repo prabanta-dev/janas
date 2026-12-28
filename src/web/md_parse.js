@@ -1189,6 +1189,25 @@ function mdAutolinks(root) {
   }
 }
 
+/* a line's most characters: past them it is cut, an ellipsis said. Some
+   patterns cost the square of a line's length (a heading's trailing
+   blanks, a table's delimiter row, a run of "<!--" or of "$_"), and a
+   line of a hundred thousand of them held the page for minutes (review of
+   15 Dec 2026, J1); a paragraph is bounded the same way */
+const MD_LINE_MAX = 10000, MD_PARA_MAX = 200000;
+
+function mdBound(text) {
+  const s = String(text);
+  if (s.length <= MD_LINE_MAX && s.indexOf("\n") < 0) return s;
+  let out = "", para = 0;
+  for (const line of s.split("\n")) {
+    const l = line.length > MD_LINE_MAX ? line.slice(0, MD_LINE_MAX) + "\u2026" : line;
+    para = l.trim() === "" ? 0 : para + l.length;
+    out += (out ? "\n" : "") + (para > MD_PARA_MAX ? "" : l);
+  }
+  return out;
+}
+
 function mdParse(text, opts) {
-  return new MdParser(opts).parse(text);
+  return new MdParser(opts).parse(mdBound(text));
 }

@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "llm/jinja.h"
@@ -125,6 +126,13 @@ static const struct {
 };
 
 /* renders t with DATA; 0 and the text and marks, or -1 and err */
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
 static int render(const char *t, const char *json, struct janas_buf *out,
                   struct janas_buf *marks, char *err, size_t len)
 {
@@ -271,6 +279,65 @@ int main(void)
                  "{% set ns.s = ns.s ~ ns.s %}{% endfor %}{{ ns.s|length }}",
                  "{}", &out, &marks, err, sizeof err) != 0,
           "a string of 2^40 bytes");
+
+    /* a role the engine wrote is the template's text: a special token built
+       around it is one, unmarked; another value of role, or the content,
+       stays marked (review of 15 Dec 2026, J13) */
+    CHECK(render("{% for m in messages %}{{ '<|' + m['role'] + '|>' + "
+                 "m['content'] }}{% endfor %}",
+                 "{\"data\": {\"messages\": [{\"role\": \"user\", "
+                 "\"content\": \"hi\"}, {\"role\": \"<|x|>\", "
+                 "\"content\": \"\"}]}}",
+                 &out, &marks, err, sizeof err) == 0 &&
+              out.n == 19 && !memcmp(out.p, "<|user|>hi<|<|x|>|>", 19) &&
+              !marks.p[2] && !marks.p[7] && marks.p[8] && marks.p[12],
+          "a role's marks: %.*s\n", (int)out.n, out.p);
+
+    /* processor time: one expression cannot run for ever (an insertion sort
+       of a million items, unique of a hundred thousand, a request with
+       300000 keys in one object: hours before; review of 15 Dec 2026, J9) */
+    {
+        /* a sanitizer's own slowness is not the template's: 8.86 s for the
+           300000 keys under ThreadSanitizer here, under 1 in a release
+           build, hours before the bound */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        const double most = 60;
+#else
+        const double most = 5;
+#endif
+        double t0 = now_s();
+        int rc = render("{{ range(1000000)|sort(reverse=true)|first }}", "{}",
+                        &out, &marks, err, sizeof err);
+        CHECK(rc == 0 && out.n == 6 && !memcmp(out.p, "999999", 6) &&
+                  now_s() - t0 < most,
+              "a million items sorted: rc %d, %.2f s\n", rc, now_s() - t0);
+        t0 = now_s();
+        CHECK(render("{{ range(100000)|unique|length }}", "{}", &out, &marks,
+                     err, sizeof err) != 0 &&
+                  now_s() - t0 < most,
+              "unique of 100000 not bounded: %.2f s\n", now_s() - t0);
+        size_t cap = 300000 * 16 + 64, at = 0;
+        char *big = malloc(cap);
+        at += (size_t)snprintf(big, cap, "{\"data\": {\"o\": {");
+        for (int i = 0; i < 300000; i++)
+            at += (size_t)snprintf(big + at, cap - at, "%s\"k%d\": 1",
+                                   i ? ", " : "", i);
+        snprintf(big + at, cap - at, "}}}");
+        t0 = now_s();
+        CHECK(render("{{ o|length }}", big, &out, &marks, err, sizeof err) !=
+                      0 &&
+                  now_s() - t0 < most,
+              "300000 keys in one object not bounded: %.2f s\n", now_s() - t0);
+        free(big);
+        /* the sorts stay stable, reversed too, as Python's sorted */
+        CHECK(render("{{ ([{'k':1,'n':'a'},{'k':0,'n':'b'},{'k':1,'n':'c'}]"
+                     "|sort(attribute='k',reverse=true)|map(attribute='n')"
+                     "|join) ~ ({'b':1,'A':2,'a':1}|dictsort(by='value')"
+                     "|map('first')|join) }}",
+                     "{}", &out, &marks, err, sizeof err) == 0 &&
+                  out.n == 6 && !memcmp(out.p, "acbbaA", 6),
+              "a stable sort: %.*s\n", (int)out.n, out.p);
+    }
 
     janas_buf_free(&out);
     janas_buf_free(&marks);

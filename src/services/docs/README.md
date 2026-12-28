@@ -53,7 +53,7 @@ The text of each document is cut into passages of about 1,200 bytes (some 300 to
 
 The vectors come, in this order, from:
 
-1. **A server** (`server = http://127.0.0.1:8080` in `~/.config/janas/docs.conf`, or `--server URL`): a `janas-server` started with `--embedding-model`, or any server that speaks OpenAI's `/v1/embeddings`; `server_key =` (or `--key`) when it wants an API key. A server not answering yet is asked again at every round; meanwhile the search goes by the words.
+1. **A server** (`server = http://127.0.0.1:8080` in `~/.config/janas/docs.conf`, or `--server URL`): a `janas-server` started with `--embedding-model`, or any server that speaks OpenAI's `/v1/embeddings`; `server_key =` (or `--key`, or `--key @FILE` for a file's first line: a key on the command line is readable by every user of the machine) when it wants an API key. A server not answering yet is asked again at every round; meanwhile the search goes by the words.
 2. **A model of its own** (`embedding_model = ~/models/qwen3-embedding-0.6b-q8.jns`, or `--embedding-model FILE`), opened by `janas-docs` itself through the engine: `janas-get qwen3-embedding-0.6b` fetches one.
 3. **Neither:** the words alone.
 

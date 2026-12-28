@@ -132,6 +132,12 @@ static int launch_path(char *exe, size_t n)
         exe[dl] == '/' && stat(img, &st) == 0 && S_ISREG(st.st_mode) &&
         !strpbrk(img, "\"\\`$\n") && strlen(img) < n)
         snprintf(exe, n, "%s", img);
+    /* the program's path goes between quotes in Exec=: one holding what
+       the Desktop Entry spec would read otherwise (a quote, a backtick, a
+       dollar, a backslash, a percent, a line's end) is refused rather than
+       written as a broken or other command (review of 15 Dec 2026, M4) */
+    if (strpbrk(exe, "\"\\`$%\n\r"))
+        return -1;
     return 0;
 }
 

@@ -96,7 +96,13 @@ int janas_remove(const char *path);
 /* EEXIST for whatever is already a directory, as POSIX's says it of "C:"
    and "C:/Users" too */
 int janas_mkdir(const char *path);
-#define mkdir(path, mode) janas_mkdir(path)
+/* the same, a mode without the group's and others' bits making it the
+   owner's alone */
+int janas_mkdir_mode(const char *path, int mode);
+#define mkdir(path, mode) janas_mkdir_mode(path, mode)
+/* path's access list made the user's alone, nothing inherited (dir: handed
+   on to what it holds): 0, or -1 */
+int janas_private_acl(const char *path, int dir);
 /* no symbolic links to follow: lstat is stat, and nothing is one */
 #define lstat stat
 #ifndef S_ISLNK
@@ -134,16 +140,6 @@ ssize_t janas_getline(char **line, size_t *cap, FILE *f);
 /* a directory made under a name of its own (the template's XXXXXX) */
 char *janas_mkdtemp(char *tmpl);
 #define mkdtemp janas_mkdtemp
-
-/* A stream written into memory: a temporary file the system deletes on
-   closing, whose content fflush and fclose hand to *ptr and *size as
-   glibc's open_memstream does (the buffer the caller frees). */
-FILE *janas_open_memstream(char **ptr, size_t *size);
-int janas_fflush(FILE *f);
-int janas_fclose(FILE *f);
-#define open_memstream janas_open_memstream
-#define fflush janas_fflush
-#define fclose janas_fclose
 
 /* a watchdog for the tests: ends the process after seconds */
 unsigned janas_alarm(unsigned seconds);

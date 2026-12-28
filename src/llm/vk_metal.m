@@ -112,6 +112,7 @@ struct vkm_cmd {
 struct vkm_cb {
     struct vkm_cmd *c;
     size_t n, cap;
+    int failed; /* a command not recorded (out of memory): not submitted */
     struct vkm_pipeline *bound;
     uint8_t push[PUSH_BYTES];
 };
@@ -135,6 +136,7 @@ struct vkm_device {
     __unsafe_unretained id<MTLResource> *res;
     size_t cap_res;
     int res_dirty;
+    int live_fail; /* memory not made resident: submissions refused */
 };
 
 /* one physical device: the system's default GPU */
@@ -432,6 +434,8 @@ static void live_add(struct vkm_device *d, struct vkm_mem *m)
     }
     if (d->n_live < d->cap_live)
         d->live[d->n_live++] = m;
+    else
+        d->live_fail = 1; /* not made resident: every submission refused */
     d->res_dirty = 1;
     pthread_mutex_unlock(&d->lock);
 }
@@ -800,6 +804,7 @@ static void cb_clear(struct vkm_cb *c)
         free(c->c[i].regions);
     c->n = 0;
     c->bound = NULL;
+    c->failed = 0;
 }
 
 static VkResult
@@ -849,8 +854,10 @@ static VkResult vkm_BeginCommandBuffer(VkCommandBuffer cb,
 
 static VkResult vkm_EndCommandBuffer(VkCommandBuffer cb)
 {
-    (void)cb;
-    return VK_SUCCESS;
+    /* a command dropped for want of memory: said here, and the buffer
+       refused at submission (review of 15 Dec 2026, M16) */
+    return ((struct vkm_cb *)cb)->failed ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                         : VK_SUCCESS;
 }
 
 static struct vkm_cmd *cmd_new(struct vkm_cb *c, int kind)
@@ -858,8 +865,10 @@ static struct vkm_cmd *cmd_new(struct vkm_cb *c, int kind)
     if (c->n == c->cap) {
         size_t cap = c->cap ? c->cap * 2 : 256;
         struct vkm_cmd *n = realloc(c->c, cap * sizeof(*n));
-        if (!n)
+        if (!n) {
+            c->failed = 1;
             return NULL;
+        }
         c->c = n;
         c->cap = cap;
     }
@@ -931,7 +940,7 @@ static void vkm_CmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags src,
     (void)bb;
     (void)ni;
     (void)ib;
-    cmd_new((struct vkm_cb *)cb, C_BARRIER);
+    cmd_new((struct vkm_cb *)cb, C_BARRIER); /* NULL: c->failed set */
 }
 
 static void vkm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst,
@@ -946,7 +955,8 @@ static void vkm_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst,
     if (k->regions) {
         memcpy(k->regions, r, n * sizeof(*r));
         k->n_regions = n;
-    }
+    } else
+        ((struct vkm_cb *)cb)->failed = 1;
 }
 
 /* ---- fences and submission ---- */
@@ -1045,8 +1055,11 @@ static VkResult vkm_WaitForFences(VkDevice dv, uint32_t n, const VkFence *fs,
         while (!f->signaled && !f->lost && rc == 0)
             rc = forever ? pthread_cond_wait(&f->c, &f->m)
                          : pthread_cond_timedwait(&f->c, &f->m, &until);
+        /* signalled as the time ran out: done, not a timeout (review, M16:
+           it marked the GPU hung in the check) */
+        int done = f->signaled || f->lost;
         pthread_mutex_unlock(&f->m);
-        if (rc != 0)
+        if (rc != 0 && !done)
             return VK_TIMEOUT;
     }
 }
@@ -1068,6 +1081,8 @@ static void resident(struct vkm_device *d, id<MTLComputeCommandEncoder> ce)
         for (size_t i = 0; i < n && i < d->cap_res; i++)
             d->res[i] = OBJ(d->live[i]->buf);
         d->res_dirty = n > d->cap_res;
+        if (n > d->cap_res)
+            d->live_fail = 1; /* some memory not resident: refused */
     }
     if (d->res && n && n <= d->cap_res)
         [ce useResources:d->res
@@ -1092,6 +1107,14 @@ static VkResult vkm_QueueSubmit(VkQueue qq, uint32_t n, const VkSubmitInfo *si,
     struct vkm_queue *q = (struct vkm_queue *)qq;
     struct vkm_device *d = q->d;
     struct vkm_fence *f = (struct vkm_fence *)ff;
+    /* a buffer with a command dropped, or memory never made resident: not
+       run as if whole (review, M16) */
+    if (d->live_fail)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t s = 0; s < n; s++)
+        for (uint32_t i = 0; i < si[s].commandBufferCount; i++)
+            if (((struct vkm_cb *)si[s].pCommandBuffers[i])->failed)
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
     @autoreleasepool {
         id<MTLCommandQueue> mq = OBJ(d->queue);
         id<MTLFence> order = OBJ(d->order);

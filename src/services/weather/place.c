@@ -290,6 +290,10 @@ static int find_named(const char *query, double near_lat, double near_lon,
         }
     }
     int ok = 0;
+    if (best &&
+        !wx_point_ok(janas_json_num(janas_json_get(best, "latitude"), NAN),
+                     janas_json_num(janas_json_get(best, "longitude"), NAN)))
+        best = NULL; /* a place with no point on the Earth: none (X5) */
     if (best) {
         memset(p, 0, sizeof *p);
         copy(p->name, sizeof p->name,

@@ -631,11 +631,12 @@ static void q_run(struct qsa_query *t)
  * 4,600 tokens the most likely token was llama.cpp's (Q8_0) as often
  * either way: 86.6% of the 2,552 positions past the budget, 67 right with
  * one only and 67 with the other (6 Dec 2026).
- * Whether here: the way the dense attention takes at this position
- * (janas_attn_int16_at) - the user's (JANAS_ATTN=float or int16), or what
- * the engine measured on this machine - so that one choice, asked or
- * measured, holds for both; JANAS_QSA_INT16=0 or 1 for this attention
- * alone. qsa_k16: whether the kernels run here at all.
+ * Whether here: only when asked (JANAS_QSA_INT16=1). A token alone takes
+ * the float stages on all the threads (q_worker), whose bits q_run gives in
+ * a block; the sixteen-bit way in blocks gave a position past the budget
+ * other numbers inside a block than alone, so the drafts could change the
+ * text (review of 15 Dec 2026, D5). Until 16 Dec 2026 it followed the
+ * dense attention's choice. qsa_k16: whether the kernels run here at all.
  */
 static int qsa_k16(const struct janas_llm_model *m)
 {
@@ -649,9 +650,10 @@ static int qsa_int16_at(const struct janas_llm_model *m, uint32_t pos)
         const char *e = getenv("JANAS_QSA_INT16");
         v = e && *e ? atoi(e) > 0 : -1;
     }
+    (void)pos;
     if (!qsa_k16(m))
         return 0;
-    return v >= 0 ? v : janas_attn_int16_at(m->attn, pos, 2);
+    return v > 0;
 }
 
 /* the end of the run of contiguous positions from i (at most lim long) */

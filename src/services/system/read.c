@@ -199,6 +199,10 @@ int sy_read_mountinfo(const char *t, struct sy_disks *d)
             d->more++;
             continue;
         }
+        /* a mount point longer than its field: cut, statvfs would ask
+           another path (review of 15 Dec 2026, S5-S9) */
+        if (strlen(mount) >= sizeof d->d[0].mount)
+            continue;
         struct sy_disk *k = &d->d[d->n++];
         sy_put(k->mount, sizeof k->mount, mount);
         sy_put(k->dev, sizeof k->dev, source);

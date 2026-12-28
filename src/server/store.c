@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "store_disk.h"
 
@@ -23,6 +24,7 @@ struct entry {
     int64_t created;
     size_t size;  /* of json and aux */
     uint64_t seq; /* the order it was made in, across restarts */
+    uint64_t ver; /* its version, to tell which write of it is the last */
     struct entry *prev, *next;
 };
 
@@ -31,13 +33,15 @@ struct srv_store {
     struct entry *head, *tail; /* oldest first */
     size_t cap;
     struct srv_disk *disk; /* or NULL: memory only */
-    uint64_t seq;
+    uint64_t seq, ver;
     size_t bytes; /* of every document's texts */
     int warned;   /* a write failed, and it was said */
 };
 
 static void trim(struct srv_store *st, const char *kind);
-static void trim_bytes(struct srv_store *st, const struct entry *keep);
+static struct entry *find(struct srv_store *st, const char *kind,
+                          const char *id);
+static int trim_bytes(struct srv_store *st, struct entry *keep);
 
 static size_t doc_size(const char *json, const char *aux)
 {
@@ -67,19 +71,34 @@ struct srv_store *srv_store_new(size_t cap)
 
 /* Under st->mu. A document that cannot be written stays in memory; the
    first failure is said, not every one. */
-static void save(struct srv_store *st, const struct entry *e)
+
+/* A document written to the disk out of st->mu, then put in place under
+   it if it is still the document's last version: a document of 64 MiB
+   written and synced under the lock stalled every request on the store
+   (review of 15 Dec 2026, D15). Called without st->mu. */
+static void save_outside(struct srv_store *st, const char *kind, const char *id,
+                         uint64_t ver, uint64_t seq, int64_t created,
+                         const char *json, const char *aux)
 {
-    if (!st->disk || !srv_disk_name_ok(e->kind) || !srv_disk_name_ok(e->id))
+    if (!st->disk || !srv_disk_name_ok(kind) || !srv_disk_name_ok(id))
         return;
-    if (srv_disk_write(st->disk, e->kind, e->id, e->seq, e->created, e->json,
-                       e->aux) != 0 &&
-        !st->warned) {
+    char tmp[4096];
+    int ok = srv_disk_stage(st->disk, kind, id, ver, seq, created, json, aux,
+                            tmp, sizeof tmp) == 0;
+    pthread_mutex_lock(&st->mu);
+    struct entry *e = ok ? find(st, kind, id) : NULL;
+    if (e && e->ver == ver)
+        ok = srv_disk_commit(st->disk, kind, id, tmp) == 0;
+    else if (ok)
+        unlink(tmp); /* a later version, or deleted meanwhile */
+    if (!ok && !st->warned) {
         st->warned = 1;
         fprintf(stderr,
-                "janas-server: cannot write %s %s to the store's "
-                "directory: kept in memory only\n",
-                e->kind, e->id);
+                "janas-server: cannot write %s %s to the store's directory: "
+                "kept in memory only\n",
+                kind, id);
     }
+    pthread_mutex_unlock(&st->mu);
 }
 
 static void unsave(struct srv_store *st, const struct entry *e)
@@ -261,18 +280,28 @@ static void trim(struct srv_store *st, const char *kind)
     }
 }
 
-/* Past SRV_STORE_MAX bytes, the oldest go but keep. Under st->mu. */
-static void trim_bytes(struct srv_store *st, const struct entry *keep)
+/* Past SRV_STORE_MAX bytes, the oldest go but keep - of keep's own kind
+   only: a client storing responses dropped everyone's assistants, threads
+   and batches (review of 15 Dec 2026, D16). Still past it, keep goes too:
+   -1. Without keep (the load), the oldest of any kind. Under st->mu. */
+static int trim_bytes(struct srv_store *st, struct entry *keep)
 {
     for (struct entry *x = st->head; x && st->bytes > SRV_STORE_MAX;) {
         struct entry *nx = x->next;
-        if (x != keep) {
+        if (x != keep && (!keep || !strcmp(x->kind, keep->kind))) {
             unlink_entry(st, x);
             unsave(st, x);
             entry_free(x);
         }
         x = nx;
     }
+    if (keep && st->bytes > SRV_STORE_MAX) {
+        unlink_entry(st, keep);
+        unsave(st, keep);
+        entry_free(keep);
+        return -1;
+    }
+    return 0;
 }
 
 static struct entry *find(struct srv_store *st, const char *kind,
@@ -309,12 +338,15 @@ int srv_store_put(struct srv_store *st, const char *kind, const char *id,
         entry_free(old);
     }
     e->seq = ++st->seq;
+    e->ver = ++st->ver;
+    uint64_t seq = e->seq, ver = e->ver;
     link_entry(st, e);
-    save(st, e);
     trim(st, kind);
-    trim_bytes(st, e);
+    int full = trim_bytes(st, e);
     pthread_mutex_unlock(&st->mu);
-    return 0;
+    if (!full) /* the caller's texts, the entry's own may change meanwhile */
+        save_outside(st, kind, id, ver, seq, created, json, aux);
+    return full ? -4 : 0;
 }
 
 int srv_store_get(struct srv_store *st, const char *kind, const char *id,
@@ -352,6 +384,9 @@ int srv_store_update(struct srv_store *st, const char *kind, const char *id,
         free(a);
         return -2;
     }
+    char *sj = NULL, *sa = NULL;
+    uint64_t ver = 0, seq = 0;
+    int64_t created = 0;
     pthread_mutex_lock(&st->mu);
     struct entry *e = find(st, kind, id);
     if (e && doc_size(j ? j : e->json, a ? a : e->aux) > SRV_STORE_DOC_MAX)
@@ -370,11 +405,21 @@ int srv_store_update(struct srv_store *st, const char *kind, const char *id,
         }
         e->size = doc_size(e->json, e->aux);
         st->bytes += e->size;
-        save(st, e);
-        trim_bytes(st, e);
-        rc = 0;
+        e->ver = ++st->ver;
+        ver = e->ver;
+        seq = e->seq;
+        created = e->created;
+        rc = trim_bytes(st, e) ? -4 : 0;
+        if (rc == 0) { /* copies, written below out of the lock */
+            sj = str_dup(e->json);
+            sa = str_dup(e->aux);
+        }
     }
     pthread_mutex_unlock(&st->mu);
+    if (rc == 0 && sj)
+        save_outside(st, kind, id, ver, seq, created, sj, sa);
+    free(sj);
+    free(sa);
     free(j);
     free(a);
     return rc;

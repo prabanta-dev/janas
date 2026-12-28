@@ -21,6 +21,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -147,6 +148,20 @@ int janas_mxfp4_to_q8_0(const uint8_t *in, struct janas_block_q8_0 *out,
 
 /* set by float_helpers_init, further down; read by the x86 code alone */
 static int use_avx2_fma __attribute__((unused));
+static int use_f16c __attribute__((unused));
+
+/* v rounded to the nearest integer and kept within lo..hi, a value with
+   no integer (NaN, an infinity, past 2^31) taken to lo - as the x86
+   conversion does (INT_MIN, then the clamp): the reference, ARM and x86
+   give one result for a block that holds one (review of 15 Dec 2026, #5,
+   #6; file 7 #2) */
+static inline int sat_round(float v, int lo, int hi)
+{
+    if (!(v > -2147483648.0f && v < 2147483648.0f))
+        return lo;
+    long q = lrintf(v);
+    return q < lo ? lo : q > hi ? hi : (int)q;
+}
 
 /* The eight blocks of 32 (d32, qs32, bsums32) of one block, as the 256
    are made: det, the division-free scale of the _det variant */
@@ -160,11 +175,8 @@ static void q8_32_ref(const float *x, struct janas_block_q8k *y, int det)
         float d = det ? amax * 0.007874015718698502f : amax / 127.0f;
         float id = d > 0.0f ? (det ? janas_recip_det(d) : 1.0f / d) : 0.0f;
         y->d32[k] = d;
-        for (int i = 0; i < 32; i++) {
-            float q = nearbyintf(xk[i] * id);
-            y->qs32[32 * k + i] =
-                (int8_t)(q > 127.0f ? 127 : (q < -127.0f ? -127 : q));
-        }
+        for (int i = 0; i < 32; i++)
+            y->qs32[32 * k + i] = (int8_t)sat_round(xk[i] * id, -127, 127);
     }
     for (int g = 0; g < JANAS_QK / 16; g++) {
         int s = 0;
@@ -185,10 +197,8 @@ static void q8k_quantize_ref(const float *x, struct janas_block_q8k *y,
         float d = amax / 127.0f;
         float id = d > 0.0f ? 1.0f / d : 0.0f;
         y[b].d = d;
-        for (int i = 0; i < JANAS_QK; i++) {
-            int q = (int)lrintf(x[i] * id);
-            y[b].qs[i] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
-        }
+        for (int i = 0; i < JANAS_QK; i++)
+            y[b].qs[i] = (int8_t)sat_round(x[i] * id, -127, 127);
         for (int g = 0; g < JANAS_QK / 16; g++) {
             int s = 0;
             for (int i = 0; i < 16; i++)
@@ -213,10 +223,8 @@ static void q8k_quantize_det_ref(const float *x, struct janas_block_q8k *y,
         float d = amax * 0.007874015718698502f;
         float id = d > 0.0f ? janas_recip_det(d) : 0.0f;
         y[b].d = d;
-        for (int i = 0; i < JANAS_QK; i++) {
-            float q = nearbyintf(x[i] * id);
-            y[b].qs[i] = (int8_t)(q > 127.0f ? 127 : (q < -127.0f ? -127 : q));
-        }
+        for (int i = 0; i < JANAS_QK; i++)
+            y[b].qs[i] = (int8_t)sat_round(x[i] * id, -127, 127);
         for (int g = 0; g < JANAS_QK / 16; g++) {
             int s = 0;
             for (int i = 0; i < 16; i++)
@@ -245,8 +253,10 @@ __attribute__((target("avx2,fma"))) static float q8k_amax(const float *x)
 {
     const __m256 mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     __m256 a = _mm256_setzero_ps();
+    /* the value first: max takes its second operand on a NaN, so a NaN is
+       skipped as the reference's comparison skips it (#5) */
     for (int i = 0; i < JANAS_QK; i += 8)
-        a = _mm256_max_ps(a, _mm256_and_ps(_mm256_loadu_ps(x + i), mask));
+        a = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + i), mask), a);
     __m128 m =
         _mm_max_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
     m = _mm_max_ps(m, _mm_movehl_ps(m, m));
@@ -812,8 +822,13 @@ void janas_q8_0_quantize(const float *x, struct janas_block_q8_0 *y, size_t n)
         }
         float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
         y[b].d = janas_fp32_to_fp16(d);
-        for (int j = 0; j < 32; j++)
-            y[b].qs[j] = (int8_t)round_away(x[j] * id);
+        /* a NaN or an infinity -128 as on x86 (file 7 #2): round_away
+           cast it to int32_t, undefined, 0 on AArch64 */
+        for (int j = 0; j < 32; j++) {
+            float v = x[j] * id;
+            y[b].qs[j] = v > -129.0f && v < 128.0f ? (int8_t)round_away(v)
+                                                   : (int8_t)-128;
+        }
     }
 }
 #endif
@@ -1750,6 +1765,22 @@ static inline void iq2_sub_mask(int type, const void *blk, int l,
     }
 }
 
+/* IQ3_XXS's and IQ3_S's grid read by one vpgatherdd (1) or by eight
+   scalar loads (0) in quant_dotn.h's iq3_grid8: the same words, the
+   faster way for each thread, measured by the thread itself on its first
+   such product (iq_gather_measure) - so while its neighbours compute
+   theirs, as they will from then on. On the hybrid Core Ultra 7 155H the
+   gather wins on a performance core and loses by 30-45% on efficiency
+   cores busy together; on Zen 2 it loses everywhere (issue #102).
+   JANAS_IQ_GATHER=0 or 1 (iq_gather_forced) says instead. */
+#if defined(__x86_64__)
+static int iq_gather_forced = -1;
+static _Thread_local int iq_gather_mine = -1;
+static int iq_gather_measure(void);
+#define janas_iq_gather                                                        \
+    (iq_gather_mine >= 0 ? iq_gather_mine : iq_gather_measure())
+#endif
+
 /* The kernels proper: quant_dotn.h, once for AVX2, once for AVX-VNNI and
    once for AVX-512 VNNI, the same instructions in their EVEX form on 256
    bits, for the processors that have them but not AVX-VNNI (Zen 4, Intel
@@ -1921,6 +1952,62 @@ static int use_tiles __attribute__((unused)) = 1; /* x86's tiles alone */
    types ahead (IQ3_S 8.8 against 6.4); on 64 1.6 to 2.6 times as fast */
 #define TILES_MIN_NV_IQK 12
 
+#if defined(__x86_64__)
+/* the blocks every thread measures on: random grid indices, scales 1 */
+enum { IQ_PROBE_NB = 64, IQ_PROBE_REPS = 16, IQ_PROBE_ROUNDS = 5 };
+static struct janas_block_iq3xxs iq_probe_w[IQ_PROBE_NB];
+static struct janas_block_q8k iq_probe_x[IQ_PROBE_NB];
+static pthread_once_t iq_probe_once = PTHREAD_ONCE_INIT;
+
+static void iq_probe_init(void)
+{
+    uint32_t r = 12345u;
+    for (size_t b = 0; b < IQ_PROBE_NB; b++) {
+        iq_probe_w[b].d = 0x3c00; /* 1.0 */
+        for (size_t i = 0; i < sizeof(iq_probe_w[b].qs); i++)
+            iq_probe_w[b].qs[i] =
+                (uint8_t)((r = r * 1664525u + 1013904223u) >> 24);
+        iq_probe_x[b].d = 1.0f;
+        for (size_t i = 0; i < JANAS_QK; i++)
+            iq_probe_x[b].qs[i] =
+                (int8_t)((r = r * 1664525u + 1013904223u) >> 25);
+    }
+}
+
+/* ns of IQ_PROBE_REPS IQ3_XXS products of the probe's blocks, this thread
+   reading the grid the given way */
+static double iq_gather_time(int gather)
+{
+    iq_gather_mine = gather;
+    volatile float sink = 0.0f;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int r = 0; r < IQ_PROBE_REPS; r++)
+        sink += dotx3_impl(iq_probe_w, iq_probe_x, IQ_PROBE_NB);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    (void)sink;
+    return (double)(b.tv_sec - a.tv_sec) * 1e9 +
+           (double)(b.tv_nsec - a.tv_nsec);
+}
+
+/* This thread's way, chosen once, on its first IQ3 product: the gather
+   unless the loads are faster by 2% or more, each way's best of five
+   short runs alternated (some 0.3 ms). */
+static __attribute__((noinline, cold)) int iq_gather_measure(void)
+{
+    if (iq_gather_forced >= 0)
+        return iq_gather_mine = iq_gather_forced;
+    pthread_once(&iq_probe_once, iq_probe_init);
+    double best[2] = {1e30, 1e30};
+    for (int k = 0; k < IQ_PROBE_ROUNDS; k++)
+        for (int g = 0; g < 2; g++) {
+            double t = iq_gather_time(g);
+            best[g] = t < best[g] ? t : best[g];
+        }
+    return iq_gather_mine = best[0] * 1.02 <= best[1] ? 0 : 1;
+}
+#endif
+
 /* Resolved before main: the kernels are first called from pool threads. */
 __attribute__((constructor)) static void dot_kernels_init(void)
 {
@@ -2039,6 +2126,9 @@ __attribute__((constructor)) static void dot_kernels_init(void)
             dot_name = "avx2 (VNNI left out: JANAS_KERNELS=avx2)";
         }
         use_z = z && use_vnni;
+        const char *ig = getenv("JANAS_IQ_GATHER");
+        if (ig)
+            iq_gather_forced = atoi(ig) != 0;
     }
 #elif defined(__aarch64__)
     /* Advanced SIMD is every ARMv8-A processor's: no check needed; the dot
@@ -2737,17 +2827,33 @@ float janas_dot(int type, const void *w, const struct janas_block_q8k *x,
     }
 }
 
-static float dot_f32_ref(const float *a, const float *b, size_t n)
+/* The AVX2 kernels' computation in portable code, the same bits: element
+   i of the whole sixteens in lane i % 8 of accumulator (i / 8) % 2 by
+   fused multiply-adds, the two accumulators added lane by lane, the eight
+   lanes as janas_hsum8, then the rest multiplied and added one at a time
+   (as janas_dot_f16 and the GPU's dense_lanes.comp). */
+float janas_dot_f32_ref(const float *a, const float *b, size_t n)
 {
-    float s = 0.0f;
-    for (size_t i = 0; i < n; i++)
+    float acc[16] = {0}, l[8];
+    size_t i = 0;
+    for (; i < n / 16 * 16; i++)
+        acc[(i / 8) % 2 * 8 + i % 8] =
+            fmaf(a[i], b[i], acc[(i / 8) % 2 * 8 + i % 8]);
+    for (int k = 0; k < 8; k++)
+        l[k] = acc[k] + acc[8 + k];
+    float s = ((l[0] + l[4]) + (l[2] + l[6])) + ((l[1] + l[5]) + (l[3] + l[7]));
+    for (; i < n; i++)
         s += a[i] * b[i];
     return s;
 }
 
-static void axpy_f32_ref(float *y, float a, const float *x, size_t n)
+/* the whole eights fused, the rest multiplied and added: axpy_f32_avx2 */
+void janas_axpy_f32_ref(float *y, float a, const float *x, size_t n)
 {
-    for (size_t i = 0; i < n; i++)
+    size_t i = 0;
+    for (; i < n / 8 * 8; i++)
+        y[i] = fmaf(a, x[i], y[i]);
+    for (; i < n; i++)
         y[i] += a * x[i];
 }
 
@@ -2763,9 +2869,6 @@ dot_f32_avx2(const float *a, const float *b, size_t n)
         s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8),
                              _mm256_loadu_ps(b + i + 8), s1);
     }
-    for (; i + 8 <= n; i += 8)
-        s0 =
-            _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
     s0 = _mm256_add_ps(s0, s1);
     __m128 s =
         _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
@@ -2788,6 +2891,18 @@ axpy_f32_avx2(float *y, float a, const float *x, size_t n)
     for (; i < n; i++)
         y[i] += a * x[i];
 }
+
+__attribute__((target("avx2,fma"))) static void
+axpy_fma_f32_avx2(float *y, float a, const float *x, size_t n)
+{
+    __m256 va = _mm256_set1_ps(a);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i),
+                                                _mm256_loadu_ps(y + i)));
+    for (; i < n; i++)
+        y[i] = fmaf(a, x[i], y[i]);
+}
 #endif
 
 /* Resolved before main, so the float helpers never race on it. */
@@ -2797,6 +2912,7 @@ __attribute__((constructor)) static void float_helpers_init(void)
     __builtin_cpu_init();
     use_avx2_fma =
         __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    use_f16c = __builtin_cpu_supports("f16c");
 #endif
 }
 
@@ -2806,7 +2922,7 @@ float janas_dot_f32(const float *a, const float *b, size_t n)
     if (use_avx2_fma)
         return dot_f32_avx2(a, b, n);
 #endif
-    return dot_f32_ref(a, b, n);
+    return janas_dot_f32_ref(a, b, n);
 }
 
 void janas_axpy_f32(float *y, float a, const float *x, size_t n)
@@ -2817,7 +2933,148 @@ void janas_axpy_f32(float *y, float a, const float *x, size_t n)
         return;
     }
 #endif
-    axpy_f32_ref(y, a, x, n);
+    janas_axpy_f32_ref(y, a, x, n);
+}
+
+void janas_axpy_fma_f32(float *y, float a, const float *x, size_t n)
+{
+#if defined(__x86_64__)
+    if (use_avx2_fma) {
+        axpy_fma_f32_avx2(y, a, x, n);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; i++)
+        y[i] = fmaf(a, x[i], y[i]);
+}
+
+/* hi + lo plus b, the sum's rounding error carried into lo exactly */
+static void two_sum(float *hi, float *lo, float b)
+{
+    float s = *hi + b, bb = s - *hi;
+    float e = (*hi - (s - bb)) + (b - bb);
+    *hi = s;
+    *lo = *lo + e;
+}
+
+/* the squares of x[b ..] for the lanes from l, in order, into each lane's
+   two floats */
+static void rms_lanes(const float *x, uint32_t n, uint32_t b, uint32_t l,
+                      float *hi, float *lo)
+{
+    for (; l < 256 && b + l < n; l++) {
+        float v = x[b + l], sq = v * v, se = fmaf(v, v, -sq);
+        two_sum(&hi[l], &lo[l], sq);
+        lo[l] = lo[l] + se;
+    }
+}
+
+#if defined(__x86_64__)
+/* the whole runs of 256, eight lanes a register: the same operations */
+__attribute__((target("avx2,fma"))) static void
+rms_lanes_avx2(const float *x, uint32_t full, float *hi, float *lo)
+{
+    for (uint32_t l = 0; l < 256; l += 8) {
+        __m256 h = _mm256_setzero_ps(), o = _mm256_setzero_ps();
+        for (uint32_t b = 0; b < full; b += 256) {
+            __m256 v = _mm256_loadu_ps(x + b + l), sq = _mm256_mul_ps(v, v);
+            __m256 se = _mm256_fmsub_ps(v, v, sq);
+            __m256 s = _mm256_add_ps(h, sq), bb = _mm256_sub_ps(s, h);
+            __m256 e = _mm256_add_ps(_mm256_sub_ps(h, _mm256_sub_ps(s, bb)),
+                                     _mm256_sub_ps(sq, bb));
+            h = s;
+            o = _mm256_add_ps(_mm256_add_ps(o, e), se);
+        }
+        _mm256_storeu_ps(hi + l, h);
+        _mm256_storeu_ps(lo + l, o);
+    }
+}
+#endif
+
+/* the lanes joined, the mean and the scale (janas_rms_scale) */
+static float rms_finish(float *hi, float *lo, uint32_t n, float eps)
+{
+    for (uint32_t s = 128; s > 0; s >>= 1)
+        for (uint32_t t = 0; t < s; t++) {
+            float l = lo[t];
+            two_sum(&hi[t], &l, hi[t + s]);
+            lo[t] = l + lo[t + s];
+        }
+    float fn = (float)n, q0 = hi[0] / fn;
+    float rem = fmaf(-q0, fn, hi[0]) + lo[0];
+    return 1.0f / sqrtf((q0 + rem / fn) + eps);
+}
+
+float janas_rms_scale_ref(const float *x, uint32_t n, float eps)
+{
+    float hi[256] = {0}, lo[256] = {0};
+    for (uint32_t b = 0; b < n; b += 256)
+        rms_lanes(x, n, b, 0, hi, lo);
+    return rms_finish(hi, lo, n, eps);
+}
+
+float janas_rms_scale(const float *x, uint32_t n, float eps)
+{
+    float hi[256] = {0}, lo[256] = {0};
+    uint32_t b = 0;
+#if defined(__x86_64__)
+    if (use_avx2_fma) {
+        b = n / 256 * 256;
+        rms_lanes_avx2(x, b, hi, lo);
+    }
+#endif
+    for (; b < n; b += 256)
+        rms_lanes(x, n, b, 0, hi, lo);
+    return rms_finish(hi, lo, n, eps);
+}
+
+/* Half-float weights on a float vector (the routers' rows): the whole
+   sixteens in lane i % 8 of accumulator (i / 8) % 2 by fused
+   multiply-adds, the two added lane by lane, the eight as janas_hsum8,
+   the rest multiplied and added one at a time. */
+float janas_dot_f16_ref(const uint16_t *w, const float *x, size_t n)
+{
+    float acc[16] = {0}, l[8];
+    size_t i = 0;
+    for (; i < n / 16 * 16; i++)
+        acc[(i / 8) % 2 * 8 + i % 8] =
+            fmaf(janas_fp16_to_fp32(w[i]), x[i], acc[(i / 8) % 2 * 8 + i % 8]);
+    for (int k = 0; k < 8; k++)
+        l[k] = acc[k] + acc[8 + k];
+    float s = ((l[0] + l[4]) + (l[2] + l[6])) + ((l[1] + l[5]) + (l[3] + l[7]));
+    for (; i < n; i++)
+        s += janas_fp16_to_fp32(w[i]) * x[i];
+    return s;
+}
+
+#if defined(__x86_64__)
+__attribute__((target("avx2,fma,f16c"))) static float
+dot_f16_avx2(const uint16_t *w, const float *x, size_t n)
+{
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        a0 = _mm256_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i))),
+            _mm256_loadu_ps(x + i), a0);
+        a1 = _mm256_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 8))),
+            _mm256_loadu_ps(x + i + 8), a1);
+    }
+    float s = janas_hsum8(_mm256_add_ps(a0, a1));
+    for (; i < n; i++)
+        s += janas_fp16_to_fp32(w[i]) * x[i];
+    return s;
+}
+#endif
+
+float janas_dot_f16(const uint16_t *w, const float *x, size_t n)
+{
+#if defined(__x86_64__)
+    if (use_avx2_fma && use_f16c)
+        return dot_f16_avx2(w, x, n);
+#endif
+    return janas_dot_f16_ref(w, x, n);
 }
 
 /* PTQ1_P where no kernel of the machine's reads the panels (ARM, macOS, an

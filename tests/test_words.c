@@ -140,6 +140,21 @@ static void settings(void)
                          sizeof why);
     CHECK(got == 1 && strcmp(val, "KEY2KEY2") == 0 && !why[0],
           "without =: %s / %s", val, why);
+    /* a line longer than the reader's buffer: dropped whole, its tail
+       (part of a key, maybe) never quoted (review of 15 Dec 2026) */
+    f = fopen(path, "w");
+    if (f) {
+        fputs("aviationstack_key = ", f);
+        for (int i = 0; i < 600; i++)
+            fputc(i < 500 ? 'A' : 'S', f);
+        fputs("\naviationstack_key = GOOD\n", f);
+        fclose(f);
+    }
+    got = janas_conf_get(path, names, 1, names[0], val, sizeof val, why,
+                         sizeof why);
+    CHECK(got == 1 && strcmp(val, "GOOD") == 0 && !strstr(why, "SSS") &&
+              strstr(why, "too long"),
+          "a long line: %s / %s", val, why);
     unlink(path);
     CHECK(janas_conf_get(path, names, 1, names[0], val, sizeof val, why,
                          sizeof why) == 0 &&

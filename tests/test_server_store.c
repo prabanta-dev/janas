@@ -169,6 +169,30 @@ int main(void)
     free(big);
     srv_store_free(st);
 
+    /* a client filling the store's bytes with one kind takes the oldest of
+       that kind only, never another kind's documents (review of 15 Dec
+       2026, D16); memory only */
+    st = srv_store_new(0);
+    if (st) {
+        size_t sz = (SRV_STORE_DOC_MAX >> 1) - 16;
+        char *doc = malloc(sz + 1);
+        if (doc) {
+            memset(doc, ' ', sz);
+            doc[0] = '{', doc[sz - 1] = '}', doc[sz] = 0;
+        }
+        srv_store_put(st, "assistant", "asst_1", 1, "{\"keep\":1}", NULL);
+        int rc = 0;
+        for (int i = 0; doc && i < 40; i++) {
+            char id[32];
+            snprintf(id, sizeof id, "resp_%d", i);
+            rc |= srv_store_put(st, "response", id, 2 + i, doc, NULL);
+        }
+        expect(st, "assistant", "asst_1", "{\"keep\":1}", NULL);
+        CHECK(rc == 0, "a kind filling the store refused its own: %d", rc);
+        free(doc);
+        srv_store_free(st);
+    }
+
     nftw(dir, rm_one, 16, FTW_DEPTH | FTW_PHYS);
     if (!failed)
         printf("test_server_store: ok\n");

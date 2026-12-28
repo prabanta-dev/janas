@@ -195,6 +195,11 @@ window.addEventListener("message", async (e) => {
   case "ui/open-link": {
     const u = String((q.params || {}).url || "");
     if (!/^https?:\/\//i.test(u)) { no(-32000, "Invalid URL"); break; }
+    /* asked, as a link the model writes is: a view opened pages with no
+       click and no question (review of 15 Dec 2026) */
+    if (!await yes(u, T("A link {name}'s view asks to open", {name: m.view.server}), T("Open it"))) {
+      no(-32000, "The user did not open it"); break;
+    }
     window.open(u, "_blank", "noopener");
     ok({});
     break;
@@ -230,6 +235,10 @@ window.addEventListener("message", async (e) => {
       catch (e) { no(-32602, "Invalid params"); break; }
     }
     const name = (String(p.name || "data").replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_").replace(/\.[a-z0-9]{1,5}$/i, "").slice(0, 100) || "data") + "." + ext;
+    /* asked: a view saved files with no click (review of 15 Dec 2026) */
+    if (!await yes(name, T("{name}'s view asks to save {file}", {name: m.view.server, file: name}), T("Save it"))) {
+      no(-32000, "The user did not save it"); break;
+    }
     const u = URL.createObjectURL(new Blob([body], {type: p.mimeType}));
     const l = document.createElement("a");
     l.href = u; l.download = name;

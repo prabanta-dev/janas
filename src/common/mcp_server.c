@@ -5,6 +5,7 @@
  * taken out of janas-mcp so that every program offering tools speaks it the
  * same way.
  */
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -374,6 +375,12 @@ static void take(struct janas_mcps *s, const char *line, size_t n)
 
 int janas_mcps_open(struct janas_mcps *s)
 {
+#ifndef _WIN32
+    /* a pipe whose reader went (a script that did not read its input) is
+       an error to the write, not the service's end (review of 15 Dec
+       2026, A14) */
+    signal(SIGPIPE, SIG_IGN);
+#endif
     /* standard output carries the protocol and nothing else: whatever else
        would be written there goes to standard error */
     int fd = dup(STDOUT_FILENO);

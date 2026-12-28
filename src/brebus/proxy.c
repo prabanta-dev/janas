@@ -221,7 +221,9 @@ int brebus_proxy(struct brebus *b, struct MHD_Connection *conn,
     int tls = 0;
     unsigned short port =
         brebus_server_route(b, model[0] ? model : NULL, &tls, key, sizeof key);
-    if (!port || !brebus_port_mine(port))
+    /* the port's owner proved, not only seen (I12) */
+    if (!port || !brebus_port_mine(port) ||
+        !brebus_server_trusted(b, port, tls))
         return -1;
     return brebus_proxy_to(b, conn, method, url, body, n, port, tls, key, NULL,
                            resp, status);

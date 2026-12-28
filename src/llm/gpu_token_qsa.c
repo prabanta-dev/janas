@@ -4,7 +4,7 @@
  * gpu_token_qsa.c - Qwen3.8-Flash-Next's sparse attention in the whole token
  * on the GPU (gpu_token_impl.h), as model_qsa.c computes it: in each
  * attention layer the indexer's keys and queries from the layer's input at
- * bf16 (dense_mm.comp), the queries normalized and turned and the raw keys
+ * bf16 (dense_lanes.comp), the queries normalized and turned and the raw keys
  * kept (ix_prep.comp), the blocks the run completes pooled (ix_pool.comp),
  * each token's scores of the blocks before it (ix_score.comp) and the
  * positions it attends to (ix_select.comp): every one while its blocks are

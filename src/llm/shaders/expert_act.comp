@@ -65,7 +65,9 @@ float exp_det(float x)
     precise float rr = r * r;
     y = fma(y, rr, r);
     y = y + 1.0;
-    return y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    /* precise does not cross a return (review of 15 Dec 2026, M3) */
+    precise float e = y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    return e;
 }
 
 float recip_det(float d)
@@ -80,7 +82,11 @@ float recip_det(float d)
 
 void main()
 {
-    uint blk = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    /* the invocation's index from its subgroup and lane, not the local
+       index: the clusters of 8 and 4 below are lanes, and Vulkan does not
+       say how local indices map to lanes (review of 15 Dec 2026, I5) */
+    uint blk = gl_WorkGroupID.x,
+         t = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
     if (blk >= p.blocks)
         return;
     F G = F(p.g), Uu = F(p.u);

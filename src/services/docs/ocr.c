@@ -132,15 +132,22 @@ void dz_ocr_rest(void)
 
 static uint32_t crc_table[256];
 
+/* the table made once, the indexer's thread and a tool's racing for it
+   no more (P6) */
+static void crc_make(void)
+{
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t v = i;
+        for (int k = 0; k < 8; k++)
+            v = v & 1 ? 0xedb88320u ^ (v >> 1) : v >> 1;
+        crc_table[i] = v;
+    }
+}
+
 static uint32_t crc(uint32_t c, const uint8_t *p, size_t n)
 {
-    if (!crc_table[1])
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t v = i;
-            for (int k = 0; k < 8; k++)
-                v = v & 1 ? 0xedb88320u ^ (v >> 1) : v >> 1;
-            crc_table[i] = v;
-        }
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, crc_make);
     c = ~c;
     while (n--)
         c = crc_table[(c ^ *p++) & 0xff] ^ (c >> 8);

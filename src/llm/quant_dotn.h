@@ -26,6 +26,36 @@
  * (for Q4_K also identical to the scalar reference and the GPU kernels).
  */
 
+/* The eight grid entries of one of IQ3_XXS's or IQ3_S's groups: entry
+   q[k] (IQ3_S: with bit k of qh as its ninth, s9 1) for lane k. By one
+   vpgatherdd, or by eight scalar loads where that is faster: on Zen 2 the
+   gather is microcoded, the loads 30-65% faster on these products (issue
+   #102). The same words either way; gather says which: janas_iq_gather
+   (quant.c), each thread's own, read once a call by the caller (it is a
+   thread-local, a function call where the TLS is emulated). */
+static inline DOTN_TARGET __attribute__((always_inline)) __m256i
+DOTN(iq3_grid8)(const int gather, const uint32_t *grid, const uint8_t *q,
+                uint32_t qh, const int s9)
+{
+    if (gather) {
+        __m256i idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)q));
+        if (s9)
+            idx = _mm256_or_si256(
+                idx, _mm256_slli_epi32(
+                         _mm256_and_si256(
+                             _mm256_srlv_epi32(
+                                 _mm256_set1_epi32((int)qh),
+                                 _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)),
+                             _mm256_set1_epi32(1)),
+                         8));
+        return _mm256_i32gather_epi32((const int *)grid, idx, 4);
+    }
+#define G9(k) ((int)grid[q[k] | (s9 ? (qh >> (k) & 1u) << 8 : 0u)])
+    return _mm256_setr_epi32(G9(0), G9(1), G9(2), G9(3), G9(4), G9(5), G9(6),
+                             G9(7));
+#undef G9
+}
+
 /* The eight lanes of v summed (exact). */
 static inline DOTN_TARGET __attribute__((always_inline)) int
 DOTN(hsum_epi32)(__m256i v)
@@ -2131,25 +2161,18 @@ DOTN(iqkg_size)(const int TY)
 /* weights 32 g to 32 g + 31 of an IQ block as signed bytes, the scales of
    its two groups of 16 into s[2 g] and s[2 g + 1] */
 static inline DOTN_TARGET __attribute__((always_inline)) __m256i
-DOTN(iqkg_group)(const int TY, const uint8_t *blk, int g, int8_t *s)
+DOTN(iqkg_group)(const int TY, const int gather, const uint8_t *blk, int g,
+                 int8_t *s)
 {
     if (TY == JANAS_IQ3_S) {
         const struct janas_block_iq3s *w = (const void *)blk;
-        const __m256i shifts = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
         const __m256i sel =
             _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2,
                              2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
         const __m256i bit =
             _mm256_set1_epi64x((long long)0x8040201008040201ull);
-        __m128i q8 = _mm_loadl_epi64((const __m128i *)(w->qs + 8 * g));
-        __m256i nine = _mm256_slli_epi32(
-            _mm256_and_si256(
-                _mm256_srlv_epi32(_mm256_set1_epi32(w->qh[g]), shifts),
-                _mm256_set1_epi32(1)),
-            8);
-        __m256i lv = _mm256_i32gather_epi32(
-            (const int *)iq3s_grid,
-            _mm256_or_si256(_mm256_cvtepu8_epi32(q8), nine), 4);
+        __m256i lv =
+            DOTN(iq3_grid8)(gather, iq3s_grid, w->qs + 8 * g, w->qh[g], 1);
         uint32_t sb;
         memcpy(&sb, w->signs + 4 * g, 4);
         __m256i m = _mm256_shuffle_epi8(_mm256_set1_epi32((int)sb), sel);
@@ -2159,9 +2182,7 @@ DOTN(iqkg_group)(const int TY, const uint8_t *blk, int g, int8_t *s)
     }
     if (TY == JANAS_IQ3_XXS) {
         const struct janas_block_iq3xxs *w = (const void *)blk;
-        __m128i q8 = _mm_loadl_epi64((const __m128i *)(w->qs + 8 * g));
-        __m256i lv = _mm256_i32gather_epi32((const int *)iq3xxs_grid,
-                                            _mm256_cvtepu8_epi32(q8), 4);
+        __m256i lv = DOTN(iq3_grid8)(gather, iq3xxs_grid, w->qs + 8 * g, 0, 0);
         uint32_t aux = iq3xxs_aux(w, g);
         s[2 * g] = s[2 * g + 1] = (int8_t)(1 + 2 * (aux >> 28));
         return _mm256_sign_epi8(
@@ -2269,6 +2290,8 @@ DOTN(iqkg_fill)(const int TY, const uint8_t *const *w, size_t b0, int n,
                 struct q6kg_blk *bk)
 {
     const size_t size = DOTN(iqkg_size)(TY);
+    const int gather =
+        TY == JANAS_IQ3_S || TY == JANAS_IQ3_XXS ? janas_iq_gather : 0;
     for (int i = 0; i < n; i++) {
         struct q6kg_blk *k = bk + i;
         size_t b = b0 + (size_t)i;
@@ -2306,7 +2329,7 @@ DOTN(iqkg_fill)(const int TY, const uint8_t *const *w, size_t b0, int n,
             __m256i u[8];
             _Pragma("GCC unroll 8") for (int r = 0; r < 8; r++)
             {
-                u[r] = DOTN(iqkg_group)(TY, w[r] + b * size, kk, s[r]);
+                u[r] = DOTN(iqkg_group)(TY, gather, w[r] + b * size, kk, s[r]);
 #ifdef DOTN_HAS_VNNI
                 u[r] = _mm256_xor_si256(u[r], _mm256_set1_epi8((char)0x80));
 #endif
@@ -5554,7 +5577,7 @@ DOTN(iq3s_dotn_body)(const struct janas_block_iq3s *w,
                      const struct janas_block_q8k *x, size_t xs, size_t nb,
                      float *out, const int nv)
 {
-    const __m256i shifts = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const int gather = janas_iq_gather;
     const __m256i sel =
         _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2,
                          2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
@@ -5567,14 +5590,8 @@ DOTN(iq3s_dotn_body)(const struct janas_block_iq3s *w,
         __m256i lv[8], sg[8], sc[8];
         _Pragma("GCC unroll 8") for (int g = 0; g < 8; g++)
         {
-            __m128i q8 = _mm_loadl_epi64((const __m128i *)(w[b].qs + 8 * g));
-            __m256i nine = _mm256_slli_epi32(
-                _mm256_and_si256(
-                    _mm256_srlv_epi32(_mm256_set1_epi32(w[b].qh[g]), shifts),
-                    _mm256_set1_epi32(1)),
-                8);
-            __m256i idx = _mm256_or_si256(_mm256_cvtepu8_epi32(q8), nine);
-            lv[g] = _mm256_i32gather_epi32((const int *)iq3s_grid, idx, 4);
+            lv[g] = DOTN(iq3_grid8)(gather, iq3s_grid, w[b].qs + 8 * g,
+                                    w[b].qh[g], 1);
             uint32_t sb;
             memcpy(&sb, w[b].signs + 4 * g, 4);
             __m256i m = _mm256_shuffle_epi8(_mm256_set1_epi32((int)sb), sel);
@@ -6329,6 +6346,7 @@ DOTN(iq3xxs_dotn_body)(const struct janas_block_iq3xxs *w,
                        const struct janas_block_q8k *x, size_t xs, size_t nb,
                        float *out, const int nv)
 {
+    const int gather = janas_iq_gather;
     float acc[8] = {0};
     for (size_t b = 0; b < nb; b++) {
         if (nv <= 2)
@@ -6336,9 +6354,7 @@ DOTN(iq3xxs_dotn_body)(const struct janas_block_iq3xxs *w,
         __m256i lv[8], sg[8], sc[8];
         _Pragma("GCC unroll 8") for (int g = 0; g < 8; g++)
         {
-            __m128i q8 = _mm_loadl_epi64((const __m128i *)(w[b].qs + 8 * g));
-            lv[g] = _mm256_i32gather_epi32((const int *)iq3xxs_grid,
-                                           _mm256_cvtepu8_epi32(q8), 4);
+            lv[g] = DOTN(iq3_grid8)(gather, iq3xxs_grid, w[b].qs + 8 * g, 0, 0);
             uint32_t aux = iq3xxs_aux(&w[b], g);
             sg[g] = _mm256_setr_epi64x((long long)iq_sign64[aux & 127],
                                        (long long)iq_sign64[aux >> 7 & 127],

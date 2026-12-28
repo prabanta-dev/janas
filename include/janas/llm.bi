@@ -42,8 +42,10 @@ const JANAS_LLM_MODE_ECO  = 1
 const JANAS_LLM_MODE_MAX  = 2
 
 '' the lowest quality the engine may choose on its own to be faster where
-'' memory is short (min_quality): low lowers the experts' bits and leaves
-'' out light ones not in memory, medium only the bits, high neither
+'' memory is short (min_quality): low lowers the experts' bits, lowest also
+'' leaves out light ones not in memory (the same prompt may then give
+'' another text), medium only the bits, high neither
+const JANAS_LLM_QUALITY_LOWEST = -1
 const JANAS_LLM_QUALITY_LOW    = 0
 const JANAS_LLM_QUALITY_MEDIUM = 1
 const JANAS_LLM_QUALITY_HIGH   = 2

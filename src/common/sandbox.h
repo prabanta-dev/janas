@@ -36,6 +36,9 @@ struct janas_sandbox_cfg {
     uint64_t data_quota;   /* the most the cage's code writes to the data's
                               disk while it lives (the disk's free space
                               watched from outside); 0: 4 GiB */
+    const char *kin;       /* Windows: what the cage's AppContainer is named
+                              after, cages of the same kin sharing one;
+                              NULL: data_dir (one per workspace) */
 };
 
 struct janas_sandbox {
@@ -55,6 +58,19 @@ int janas_sandbox_available(char *why, size_t n);
 int janas_sandbox_spawn(const struct janas_sandbox_cfg *c, char *const argv[],
                         char *const envp[], struct janas_sandbox *sb, char *why,
                         size_t n);
+
+/* The same, the cage started from a thread that lasts as long as the
+   process (Linux: the cage dies with the thread that started it), so that
+   it outlives the caller's own thread. */
+int janas_sandbox_spawn_lasting(const struct janas_sandbox_cfg *c,
+                                char *const argv[], char *const envp[],
+                                struct janas_sandbox *sb, char *why, size_t n);
+
+#ifdef _WIN32
+/* The temporary folder the cage of kin (its cfg's kin, or its data_dir)
+   is given, made if needed: -1 when it cannot be named */
+int janas_sandbox_tmp_dir(const char *data_dir, char *out, size_t cap);
+#endif
 
 /* The cage killed (and its pipes closed). */
 void janas_sandbox_kill(struct janas_sandbox *sb);

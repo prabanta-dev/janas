@@ -41,4 +41,15 @@ int janas_rel_parse(const char *json, size_t len, char *tag, size_t tag_len,
    hex digits and a NUL. 0, or -1 when the name is not there, or twice. */
 int janas_rel_sum(const char *sums, size_t len, const char *name, char sha[65]);
 
+/* The version a release's signature covers (review of 15 Dec 2026): the
+   tag comes from the releases' feed, which is not signed, and the files'
+   names carry no version, so an old signed release could be served under
+   a newer tag. text (len bytes) is the release's brebus-version file: it
+   must hash to the line of SHA256SUMS (already verified against its
+   signature) for that name, name the tag, and be newer than running. 0, or
+   -1 with the reason in err. */
+int janas_rel_signed_version(const char *sums, size_t sums_len,
+                             const char *text, size_t len, const char *tag,
+                             const char *running, char *err, size_t err_len);
+
 #endif

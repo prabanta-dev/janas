@@ -3,7 +3,8 @@
 /*
  * bf16.c - products of bf16 weights with float vectors (bf16.h): Gemma 4's
  * per-layer projection (model_ple.c) and Qwen3.8-Flash-Next's mixes of the
- * streams and n-gram embeddings (model_hc.c).
+ * streams and n-gram embeddings (model_hc.c); the same eight lanes for f32
+ * weights (Gemma 4's per-layer gates and projections) and Q8_0 ones.
  */
 #include "bf16.h"
 
@@ -13,6 +14,17 @@
 
 #include "quant.h"
 #include "vmath.h"
+
+/* the processor's AVX2 and FMA: the kernels below, the same bits as the
+   portable ones (janas_bf16_dot_ref) */
+static int avx2_fma(void)
+{
+#if defined(__x86_64__)
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+    return 0;
+#endif
+}
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -126,6 +138,87 @@ dot4r_ahead_avx2(const uint16_t *w, size_t row, const float *x, uint32_t n,
                  float out[4])
 {
     dot4r_body(w, row, x, n, out, SHORT_ROW_AHEAD);
+}
+#endif
+
+/* ------------------------------------------------- f32 x float */
+#if defined(__x86_64__)
+
+/* As the bf16 kernels above, the weights read as they are: one chain of
+   fused multiply-adds a lane, so that the GPU's tiles hold eight sums an
+   output, not quant.c janas_dot_f32's sixteen (two chains a lane) */
+__attribute__((target("avx2,fma"))) static float
+f32w_dot_avx2(const float *w, const float *x, uint32_t n)
+{
+    __m256 acc = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i),
+                              acc);
+    __m128 s =
+        _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_movehdup_ps(s));
+    float r = _mm_cvtss_f32(s);
+    for (; i < n; i++)
+        r += w[i] * x[i];
+    return r;
+}
+
+/* four tokens against one row: for each the order of f32w_dot_avx2 */
+__attribute__((target("avx2,fma"))) static void
+f32w_dot4_avx2(const float *w, const float *const x[4], uint32_t n,
+               float out[4])
+{
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
+                     _mm256_setzero_ps(), _mm256_setzero_ps()};
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 wf = _mm256_loadu_ps(w + i);
+#pragma GCC unroll 4
+        for (int t = 0; t < 4; t++)
+            acc[t] = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x[t] + i), acc[t]);
+    }
+#pragma GCC unroll 4
+    for (int t = 0; t < 4; t++) {
+        __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc[t]),
+                              _mm256_extractf128_ps(acc[t], 1));
+        s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        s = _mm_add_ss(s, _mm_movehdup_ps(s));
+        float r = _mm_cvtss_f32(s);
+        for (uint32_t k = i; k < n; k++)
+            r += w[k] * x[t][k];
+        out[t] = r;
+    }
+}
+
+/* four rows, row elements apart, against one vector: the four chains side
+   by side, each row the order of f32w_dot_avx2 */
+__attribute__((target("avx2,fma"))) static void
+f32w_dot4r_avx2(const float *w, size_t row, const float *x, uint32_t n,
+                float out[4])
+{
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
+                     _mm256_setzero_ps(), _mm256_setzero_ps()};
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 xv = _mm256_loadu_ps(x + i);
+#pragma GCC unroll 4
+        for (int r = 0; r < 4; r++)
+            acc[r] =
+                _mm256_fmadd_ps(_mm256_loadu_ps(w + r * row + i), xv, acc[r]);
+    }
+#pragma GCC unroll 4
+    for (int r = 0; r < 4; r++) {
+        __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc[r]),
+                              _mm256_extractf128_ps(acc[r], 1));
+        s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        s = _mm_add_ss(s, _mm_movehdup_ps(s));
+        float v = _mm_cvtss_f32(s);
+        for (uint32_t k = i; k < n; k++)
+            v += w[r * row + k] * x[k];
+        out[r] = v;
+    }
 }
 #endif
 
@@ -265,7 +358,7 @@ static int q8w_lanes(void)
     static atomic_int lanes = -1;
     int l = atomic_load_explicit(&lanes, memory_order_relaxed);
     if (l < 0) {
-        l = janas_bf16_lanes() && __builtin_cpu_supports("f16c");
+        l = avx2_fma() && __builtin_cpu_supports("f16c");
         atomic_store_explicit(&lanes, l, memory_order_relaxed);
     }
     return l;
@@ -354,30 +447,85 @@ void janas_round_bf16_n(const float *x, float *xb, size_t n)
 
 int janas_bf16_lanes(void)
 {
+    return 1; /* the portable products too (janas_bf16_dot_ref) */
+}
+
+float janas_bf16_dot_ref(const uint16_t *w, const float *x, uint32_t n)
+{
+    float acc[8] = {0};
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        for (int k = 0; k < 8; k++)
+            acc[k] =
+                fmaf(janas_u2f((uint32_t)w[i + k] << 16), x[i + k], acc[k]);
+    float r = sum8(acc);
+    for (; i < n; i++)
+        r += janas_u2f((uint32_t)w[i] << 16) * x[i];
+    return r;
+}
+
+float janas_f32w_dot_ref(const float *w, const float *x, uint32_t n)
+{
+    float acc[8] = {0};
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        for (int k = 0; k < 8; k++)
+            acc[k] = fmaf(w[i + k], x[i + k], acc[k]);
+    float r = sum8(acc);
+    for (; i < n; i++)
+        r += w[i] * x[i];
+    return r;
+}
+
+float janas_f32w_dot(const float *w, const float *x, uint32_t n)
+{
 #if defined(__x86_64__)
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#else
-    return 0;
+    if (avx2_fma())
+        return f32w_dot_avx2(w, x, n);
 #endif
+    return janas_f32w_dot_ref(w, x, n);
+}
+
+void janas_f32w_dot4(const float *w, const float *const x[4], uint32_t n,
+                     float out[4])
+{
+#if defined(__x86_64__)
+    if (avx2_fma()) {
+        f32w_dot4_avx2(w, x, n, out);
+        return;
+    }
+#endif
+    for (int t = 0; t < 4; t++)
+        out[t] = janas_f32w_dot_ref(w, x[t], n);
+}
+
+void janas_f32w_dot4r(const float *w, size_t row, const float *x, uint32_t n,
+                      float out[4])
+{
+#if defined(__x86_64__)
+    if (avx2_fma()) {
+        f32w_dot4r_avx2(w, row, x, n, out);
+        return;
+    }
+#endif
+    for (int r = 0; r < 4; r++)
+        out[r] = janas_f32w_dot_ref(w + r * row, x, n);
 }
 
 float janas_bf16_dot(const uint16_t *w, const float *x, uint32_t n)
 {
 #if defined(__x86_64__)
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+    if (avx2_fma())
         return dot_avx2(w, x, n);
 #endif
-    float r = 0.0f;
-    for (uint32_t i = 0; i < n; i++)
-        r += janas_u2f((uint32_t)w[i] << 16) * x[i];
-    return r;
+    return janas_bf16_dot_ref(w, x, n);
 }
 
 void janas_bf16_dot4r(const uint16_t *w, size_t row, const float *x, uint32_t n,
                       float out[4])
 {
 #if defined(__x86_64__)
-    if (janas_bf16_lanes()) {
+    if (avx2_fma()) {
         if (row * sizeof(uint16_t) < SHORT_ROW_AHEAD)
             dot4r_ahead_avx2(w, row, x, n, out);
         else
@@ -393,7 +541,7 @@ void janas_bf16_dot4(const uint16_t *w, const float *const x[4], uint32_t n,
                      float out[4])
 {
 #if defined(__x86_64__)
-    if (janas_bf16_lanes()) {
+    if (avx2_fma()) {
         dot4_avx2(w, x, n, out);
         return;
     }

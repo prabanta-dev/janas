@@ -15,6 +15,7 @@
 #include "common/cache_dir.h"
 #include "common/devices.h"
 #include "common/mhd_tls.h"
+#include "common/model_pick.h"
 #include "common/sandbox.h"
 #include "common/env_names.h"
 #include "common/sock.h"
@@ -37,7 +38,7 @@ static void usage(FILE *f)
 {
     fprintf(
         f,
-        "usage: janas-server <model.jns> [options]\n"
+        "usage: janas-server <model> [options]\n"
         "\n"
         "Serves the model through an HTTP API that follows OpenAI's: models,\n"
         "chat completions (tools, JSON schemas, log-probabilities, stored\n"
@@ -46,10 +47,20 @@ static void usage(FILE *f)
         "transcriptions and translations; moderations ask the model.\n"
         "Every other operation of OpenAI's API answers 501 and says why.\n"
         "\n"
+        "  model             a .jns or .gguf file; or a name of the catalog\n"
+        "                    (qwen4-35b-a3b-iq1m), or of a file of the\n"
+        "                    models' folder, found there as janas-get left\n"
+        "                    it; --embed and --speech take the same\n"
+        "  --models DIR      the models' folder (default: JANAS_MODELS, or\n"
+        "                    ~/.local/share/janas/models)\n"
         "  --host ADDR       address to listen on (default 127.0.0.1: this\n"
         "                    machine only; 0.0.0.0 opens it to the network)\n"
         "  --port N          default 8080\n"
-        "  --api-key KEY     ask clients for this key (also JANAS_API_KEY)\n"
+        "  --api-key KEY     ask clients for this key (also JANAS_API_KEY;\n"
+        "                    @FILE reads it from FILE's first line)\n"
+        "  --no-key          on an address other than this machine's,\n"
+        "                    start without a key all the same (refused\n"
+        "                    otherwise: anyone reaching it would use it)\n"
         "  --name ID         the model's name for clients (default: the\n"
         "                    file's name)\n"
         "  --ctx N           context in tokens (default 16384)\n"
@@ -67,8 +78,9 @@ static void usage(FILE *f)
         "  --mode M          max (auto, the default, is the same) or eco\n"
         "  --quality Q       the lowest quality the engine may choose to be\n"
         "                    faster where memory is short: low (default)\n"
-        "                    the experts at four bits and the light ones not\n"
-        "                    in memory left out, medium four bits only,\n"
+        "                    the experts at four bits, lowest also the light\n"
+        "                    ones not in memory left out (the same prompt may\n"
+        "                    then give another text), medium four bits only,\n"
         "                    high nothing lowered\n"
         "  --kv K            the numbers of the KV cache: auto (default: 16\n"
         "                    for Gemma 4, k8v4 where the memory does not\n"
@@ -223,6 +235,7 @@ static const char *const OPTIONS[] = {"--help",
                                       "--host",
                                       "--port",
                                       "--api-key",
+                                      "--no-key",
                                       "--name",
                                       "--ctx",
                                       "--reserve",
@@ -253,6 +266,7 @@ static const char *const OPTIONS[] = {"--help",
                                       "--keep-memory",
                                       "--keep-disk",
                                       "--cache-dir",
+                                      "--models",
                                       "--keep-disk-day",
                                       "--store",
                                       "--no-store",
@@ -350,6 +364,27 @@ static char *model_name(const char *path)
     return n;
 }
 
+/* A model as the command line names it - a file, a name of the catalog or
+   of a file of the models' folder (janas_model_find) - made the path of
+   its file, kept for as long as the server runs; NULL stays NULL. A model
+   that is not found is left as given and the reason kept in
+   model_missing, said by main once the options themselves are checked:
+   nothing is downloaded here, a server has no one to ask (issue #97). */
+static char model_missing[4600];
+/* the paths found: the model's, the embedding model's, the speech model's */
+static char model_found[3][4400];
+
+static void find_model(const char **path, int which)
+{
+    if (!*path || model_missing[0])
+        return;
+    struct janas_model_pick mp;
+    if (janas_model_find(*path, &mp, model_missing, sizeof model_missing) != 0)
+        return;
+    snprintf(model_found[which], sizeof model_found[which], "%s", mp.path);
+    *path = model_found[which];
+}
+
 #ifdef __linux__
 /* the program that started it gone: SIGTERM to itself, the same ending as
    Ctrl+C. Watched rather than asked of the kernel (PR_SET_PDEATHSIG): that
@@ -407,10 +442,16 @@ int main(int argc, char **argv)
     c->fim_prefix = 2048;
     c->fim_suffix = 8;
     c->fim_max = 256;
-    int no_store = 0;
+    int no_store = 0, no_key = 0;
     c->max_body = (size_t)32 << 20;
     c->max_connections = 64;
     c->api_key = getenv("JANAS_API_KEY");
+    /* the starter's secret, kept from the programs this one starts */
+    const char *proof = getenv("JANAS_PROOF");
+    if (proof && strlen(proof) < sizeof c->proof) {
+        snprintf(c->proof, sizeof c->proof, "%s", proof);
+        unsetenv("JANAS_PROOF");
+    }
     c->thinking = -1;
     c->reasoning_budget = -1;
     c->mcp_policy.public_only = 1;
@@ -430,6 +471,23 @@ int main(int argc, char **argv)
             c->port = (uint16_t)num(argc, argv, &i, 1, 65535);
         } else if (!strcmp(a, "--api-key")) {
             c->api_key = arg(argc, argv, &i);
+            /* @FILE: the key from a file's first line, not on the command
+               line every user of the machine can read (/proc/<pid>/
+               cmdline, ps; review of 15 Dec 2026, M0-1) */
+            if (c->api_key[0] == '@') {
+                static char kb[512];
+                FILE *kf = fopen(c->api_key + 1, "r");
+                if (!kf || !fgets(kb, sizeof kb, kf)) {
+                    fprintf(stderr, "janas-server: --api-key: %s not read\n",
+                            c->api_key + 1);
+                    return 2;
+                }
+                fclose(kf);
+                kb[strcspn(kb, "\r\n")] = 0;
+                c->api_key = kb;
+            }
+        } else if (!strcmp(a, "--no-key")) {
+            no_key = 1;
         } else if (!strcmp(a, "--name")) {
             c->model_id = arg(argc, argv, &i);
         } else if (!strcmp(a, "--ctx")) {
@@ -453,8 +511,10 @@ int main(int argc, char **argv)
         } else if (!strcmp(a, "--specialist-gate")) {
             c->specialist_gate = arg(argc, argv, &i);
         } else if (!strcmp(a, "--quality")) {
-            static const char *const levels[] = {"low", "medium", "high"};
-            c->llm.min_quality = choice(argc, argv, &i, levels, 3);
+            /* JANAS_LLM_QUALITY_*, from LOWEST (-1) */
+            static const char *const levels[] = {"lowest", "low", "medium",
+                                                 "high"};
+            c->llm.min_quality = choice(argc, argv, &i, levels, 4) - 1;
         } else if (!strcmp(a, "--kv")) {
             /* in the order of JANAS_LLM_KV_* */
             static const char *const kv[] = {"auto", "8",    "16",
@@ -516,6 +576,9 @@ int main(int argc, char **argv)
         } else if (!strcmp(a, "--keep-disk")) {
             c->keep_disk =
                 (uint64_t)(real(argc, argv, &i, 0, 1 << 20) * (1 << 30));
+        } else if (!strcmp(a, "--models")) {
+            /* read when the models are found (janas_models_dir) */
+            setenv("JANAS_MODELS", arg(argc, argv, &i), 1);
         } else if (!strcmp(a, "--cache-dir")) {
             const char *d = arg(argc, argv, &i);
             if (janas_cache_dir_set(d) != 0) {
@@ -623,7 +686,13 @@ int main(int argc, char **argv)
     }
     if (c->api_key && !*c->api_key)
         c->api_key = NULL;
-    char *name = NULL, *embed_name = NULL, *speech_name = NULL;
+    find_model(&c->model_path, 0);
+    find_model(&c->embed_path, 1);
+    find_model(&c->speech_path, 2);
+    /* static: the starts refused below return without freeing them, and
+       a sanitizer then counted them lost and turned the refusal's status 2
+       into its own 1 (test_server_nokey under asan) */
+    static char *name, *embed_name, *speech_name;
     if (!c->model_id)
         c->model_id = name = model_name(c->model_path);
     if (c->embed_path)
@@ -666,12 +735,31 @@ int main(int argc, char **argv)
     }
     int local = !strcmp(c->host, "127.0.0.1") || !strcmp(c->host, "::1") ||
                 !strcmp(c->host, "localhost");
+    /* on the network without a key: refused unless asked in so many words
+       (it only warned: anyone reaching the port read every stored
+       conversation and file, ran the model and the code interpreter;
+       review of 15 Dec 2026, I0-8) */
+    if (!local && !c->api_key && !no_key) {
+        fprintf(stderr,
+                "janas-server: listening on %s with no API key: anyone who "
+                "can reach this machine could use the model, its stored "
+                "conversations and files. Set one with --api-key (or "
+                "JANAS_API_KEY), or start it so with --no-key.\n",
+                c->host);
+        freeaddrinfo(ai);
+        return 2;
+    }
     if (!local && !c->api_key)
         fprintf(stderr,
-                "janas-server: warning: listening on %s with no API key: "
-                "anyone who can reach this machine can use the model. "
-                "Set one with --api-key.\n",
+                "janas-server: warning: listening on %s with no API key "
+                "(--no-key): anyone who can reach this machine can use the "
+                "model.\n",
                 c->host);
+    if (model_missing[0]) {
+        fprintf(stderr, "janas-server: %s\n", model_missing);
+        freeaddrinfo(ai);
+        return 1; /* as a model that does not open: the options were right */
+    }
 
     /* the requests to stop, held back from every thread and awaited here */
     janas_stop_prepare();

@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define LEFT_OUT_MAX 96 /* "[a block of type ..., ...]" */
+
 /* The text of a string, or of the text blocks of an array, joined. */
 static int text_of(yyjson_mut_doc *q, yyjson_val *v, yyjson_mut_val **out)
 {
@@ -33,13 +35,15 @@ static int text_of(yyjson_mut_doc *q, yyjson_val *v, yyjson_mut_val **out)
     }
     if (!yyjson_is_arr(v))
         return -1;
+    /* a block that is not text (a tool's screenshot) said in its place:
+       dropped, the model got an empty message and nobody knew (review of
+       15 Dec 2026, S11) */
     size_t total = 0, idx, max;
     yyjson_val *b;
     yyjson_arr_foreach(v, idx, max, b)
     {
         yyjson_val *t = yyjson_obj_get(b, "text");
-        if (yyjson_is_str(t))
-            total += yyjson_get_len(t) + 2;
+        total += (yyjson_is_str(t) ? yyjson_get_len(t) : LEFT_OUT_MAX) + 2;
     }
     char *s = malloc(total + 1), *w = s;
     if (!s)
@@ -47,10 +51,17 @@ static int text_of(yyjson_mut_doc *q, yyjson_val *v, yyjson_mut_val **out)
     yyjson_arr_foreach(v, idx, max, b)
     {
         yyjson_val *t = yyjson_obj_get(b, "text");
-        if (!yyjson_is_str(t))
-            continue;
         if (w > s)
             memcpy(w, "\n\n", 2), w += 2;
+        if (!yyjson_is_str(t)) {
+            const char *type = yyjson_get_str(yyjson_obj_get(b, "type"));
+            int n = snprintf(w, LEFT_OUT_MAX + 1,
+                             "[a block of type %.32s, not "
+                             "read here, was left out]",
+                             type ? type : "unknown");
+            w += n > 0 && n <= LEFT_OUT_MAX ? n : 0;
+            continue;
+        }
         memcpy(w, yyjson_get_str(t), yyjson_get_len(t));
         w += yyjson_get_len(t);
     }

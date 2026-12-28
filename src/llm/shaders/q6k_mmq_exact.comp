@@ -116,9 +116,11 @@ void main()
                 }
             }
         }
-        // activations: 2 invocations a vector, each half a group's quants
-        {
-            uint iqs = id % 2u, c = (id / 2u) % BN; /* 256 invocations: twice */
+        // activations: 2 invocations a vector, each half a group's quants,
+        // written once (the other 128 invocations wrote the same members
+        // again: a race by the letter, review of 15 Dec 2026, M5)
+        if (id < 2u * BN) {
+            uint iqs = id % 2u, c = id / 2u;
             uint v = min(v0 + c, p.nv - 1u);
             [[unroll]] for (uint k = 0; k < KS; k++) {
                 uint g = g0 + k, b = g / 8u, G = g % 8u;

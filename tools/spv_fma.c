@@ -50,10 +50,14 @@ int main(int argc, char **argv)
         perror(argv[1]);
         return 1;
     }
-    fseek(f, 0, SEEK_END);
-    long bytes = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    size_t n = bytes > 0 ? (size_t)bytes / 4 : 0;
+    long bytes = -1;
+    if (fseek(f, 0, SEEK_END) == 0)
+        bytes = ftell(f);
+    if (bytes < 0 || fseek(f, 0, SEEK_SET) != 0 || bytes % 4) {
+        fprintf(stderr, "%s: not a whole number of SPIR-V words\n", argv[1]);
+        return 1;
+    }
+    size_t n = (size_t)bytes / 4;
     uint32_t *w = malloc((n ? n : 1) * 4);
     if (!w || fread(w, 4, n, f) != n || n < 5 || w[0] != 0x07230203u) {
         fprintf(stderr, "%s: not SPIR-V\n", argv[1]);
@@ -73,13 +77,20 @@ int main(int argc, char **argv)
             fprintf(stderr, "%s: bad instruction at word %zu\n", argv[1], i);
             return 1;
         }
-        if (op == OP_EXT_INST_IMPORT && wc >= 3 &&
-            strncmp((const char *)&w[i + 2], "GLSL.std.450", 13) == 0)
+        /* the name within the instruction's own words */
+        if (op == OP_EXT_INST_IMPORT && wc >= 6 &&
+            memcmp(&w[i + 2], "GLSL.std.450", 13) == 0)
             glsl = w[i + 1];
         if ((op == OP_EXT_INST && wc >= 5 && w[i + 3] == glsl &&
              w[i + 4] == GLSL_FMA) ||
-            (op == OP_FCONVERT && wc == 4))
+            (op == OP_FCONVERT && wc == 4)) {
+            if (w[i + 2] >= w[3]) {
+                fprintf(stderr, "%s: id %u past the bound %u\n", argv[1],
+                        (unsigned)w[i + 2], (unsigned)w[3]);
+                return 1;
+            }
             fma[nf++] = w[i + 2];
+        }
         if (op == OP_DECORATE && wc >= 3 && w[i + 2] == DEC_NO_CONTRACTION &&
             w[i + 1] < w[3])
             done[w[i + 1]] = 1;

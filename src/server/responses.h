@@ -51,6 +51,8 @@ struct resp {
     char *done_items;
     int consumed, items_told, round_checked;
     int cancelled; /* /responses/{id}/cancel came: no next round (bg_mu) */
+    _Atomic int deleted; /* DELETE came while it ran: never kept again
+                            (review of 15 Dec 2026, fork 2 #6) */
     uint32_t prev_in, prev_cached, prev_out, prev_reason;
 };
 

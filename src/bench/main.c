@@ -50,12 +50,14 @@
  * the plain rate on Qwen3.5-2B (95% of the drafts kept) where its chat got
  * a tenth more (40% kept).
  */
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/utsname.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "share.h"
 #include "common/cache_dir.h"
@@ -229,6 +231,22 @@ static int measure_chat(janas_llm *llm, uint32_t n_gen,
     return 0;
 }
 
+/* the report, a file made new: never one planted under the coming name
+   in a folder others can write, nor a link followed (S10). NULL: not
+   written */
+static FILE *report_open(const char *path)
+{
+#ifdef O_NOFOLLOW
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+#endif
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (fd >= 0 && !f)
+        close(fd);
+    return f;
+}
+
 int main(int argc, char **argv)
 {
     janas_env_check("janas-bench");
@@ -366,13 +384,15 @@ int main(int argc, char **argv)
     /* the generated tokens twice (the drafts' rounds after the plain
        ones) and 64 for the chat's turns: issue #27 met it without
        knowing why */
-    if (n_prompt + 2 * n_gen + 64 > p.n_ctx) {
+    /* in 64 bits: --prompt 4294967295 wrapped the sum to a small one and
+       the check passed (review of 15 Dec 2026, S9) */
+    if ((uint64_t)n_prompt + 2 * (uint64_t)n_gen + 64 > p.n_ctx) {
         fprintf(stderr,
                 "janas-bench: --ctx %u is too small for --prompt %u and "
-                "--gen %u: it needs %u tokens (the prompt, the generated "
+                "--gen %u: it needs %llu tokens (the prompt, the generated "
                 "tokens twice, 64 more)\n",
                 (unsigned)p.n_ctx, (unsigned)n_prompt, (unsigned)n_gen,
-                (unsigned)(n_prompt + 2 * n_gen + 64));
+                (unsigned long long)n_prompt + 2ull * n_gen + 64);
         return 2;
     }
     if (no_mtp && p.mtp_path) {
@@ -406,7 +426,7 @@ int main(int argc, char **argv)
     time_t tt = time(NULL);
     strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&tt));
     snprintf(path, sizeof(path), "janas-bench-%s.txt", stamp);
-    report = fopen(path, "w");
+    report = report_open(path);
 
     /* the machine */
     char cpu[128];
@@ -470,10 +490,16 @@ int main(int argc, char **argv)
     int32_t once[1024];
     long n_once = janas_tokenizer_encode(tok, TEXT, tl, 0, once, 1024);
     char *text = malloc(tl * reps + 1);
+    int32_t *prompt = malloc((tl * reps + 1) * sizeof(int32_t));
+    if (!text || !prompt) {
+        out("out of memory for a prompt of %u tokens\n", n_prompt);
+        free(text);
+        free(prompt);
+        return 1;
+    }
     for (size_t r = 0; r < reps; r++)
         memcpy(text + r * tl, TEXT, tl);
     text[tl * reps] = 0;
-    int32_t *prompt = malloc((tl * reps + 1) * sizeof(int32_t));
     long nt =
         janas_tokenizer_encode(tok, text, tl * reps, 0, prompt, tl * reps + 1);
     if (nt < (long)n_prompt) {

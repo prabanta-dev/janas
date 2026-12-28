@@ -175,7 +175,9 @@ int janas_m_hc_load(struct janas_llm_model *m, char *err, size_t err_len)
         m->ng_len < 2 || m->ng_len > JANAS_NG_MAX_LEN || m->ng_per == 0 ||
         /* in 64 bits: 0x80000001 heads wrapped to 2 and passed */
         (uint64_t)(m->ng_len - 1) * m->ng_per > JANAS_NG_MAX_HEADS ||
-        m->ng_kernel == 0 || m->ng_kernel > 8 ||
+        /* a kernel of 1 keeps no history, while the n-grams read ng_len - 1
+           earlier tokens: wrong after a state load or a shift (D) */
+        m->ng_kernel < 2 || m->ng_kernel > 8 ||
         (uint64_t)(m->ng_len - 1) * m->ng_per * m->ng_dim != dm) {
         snprintf(err, err_len, "n-gram embeddings: inconsistent sizes");
         return -1;

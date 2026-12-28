@@ -656,7 +656,9 @@ KATTR static float K(iq2t_dot)(const struct janas_block_iq2t *w,
 KATTR static float K(iq1t_dot)(const struct janas_block_iq1t *w,
                                const struct janas_block_q8k *x, size_t nb)
 {
-    static const int8_t val[16] = {-8, 0, 8};
+    /* code 3 as the reference and the x86 paths read it: 8 * (3 - 1)
+       (file 7 #1) */
+    static const int8_t val[16] = {-8, 0, 8, 16};
     static const uint32_t b4[4] = {1, 2, 4, 8};
     const int8x16_t lut = vld1q_s8(val), one = vdupq_n_s8(1);
     const uint8x16_t m3 = vdupq_n_u8(3);

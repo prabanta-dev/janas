@@ -108,7 +108,7 @@ int wx_om_parse(const char *text, size_t n, struct wx_forecast *f, char *err,
         w->wind_dir = num(c, "wind_direction_10m");
         w->gust = num(c, "wind_gusts_10m");
         double code = num(c, "weather_code");
-        w->code = isnan(code) ? -1 : (int)code;
+        w->code = wx_code_of(code);
         w->is_day = num(c, "is_day") == 1;
         f->has_now = 1;
     }
@@ -134,7 +134,7 @@ int wx_om_parse(const char *text, size_t n, struct wx_forecast *f, char *err,
         for (int i = 0; i < nd; i++) {
             struct wx_day *y = &f->day[i];
             str_at(janas_json_get(dl, "time"), i, y->date, sizeof y->date);
-            y->code = isnan(v[0][i]) ? -1 : (int)v[0][i];
+            y->code = wx_code_of(v[0][i]);
             y->tmin = v[1][i];
             y->tmax = v[2][i];
             y->rain = v[3][i];
@@ -166,7 +166,7 @@ int wx_om_parse(const char *text, size_t n, struct wx_forecast *f, char *err,
         for (int i = 0; i < nh; i++) {
             struct wx_hour *h = &f->hour[i];
             str_at(janas_json_get(hl, "time"), i, h->time, sizeof h->time);
-            h->code = isnan(v[0][i]) ? -1 : (int)v[0][i];
+            h->code = wx_code_of(v[0][i]);
             h->temp = v[1][i];
             h->rain = v[2][i];
             h->rain_prob = v[3][i];
@@ -328,13 +328,19 @@ int wx_om_wind_parse(const char *text, size_t len, struct wx_sea *s, int n,
     return 0;
 }
 
+/* a zone into a query: anything but letters, digits, '_', '-' and '+'
+   escaped ('&' and '=' in a geocoder's zone added parameters; review of
+   15 Dec 2026, X6/B-4) */
 static void url_tz(struct janas_buf *u, const char *tz)
 {
-    for (const char *c = tz && *tz ? tz : "GMT"; *c; c++)
-        if (*c == '/')
-            janas_buf_puts(u, "%2F");
-        else
+    for (const char *c = tz && *tz ? tz : "GMT"; *c; c++) {
+        unsigned char x = (unsigned char)*c;
+        if ((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') ||
+            (x >= '0' && x <= '9') || x == '_' || x == '-' || x == '+')
             janas_buf_put(u, c, 1);
+        else
+            janas_buf_printf(u, "%%%02X", x);
+    }
 }
 
 int wx_om_marine(struct wx_sea *s, int n, int days, const char *tz, char *err,

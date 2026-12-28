@@ -24,6 +24,7 @@
 #include "audio_clips.h"
 #include "common/audio.h"
 #include "common/audio_aac.h"
+#include "common/audio_fft.h"
 #include "common/audio_ogg.h"
 #include "llm/api_speech.h"
 
@@ -704,6 +705,40 @@ static void hostile(void)
             h[6] = 0xFC | 3; /* 4 blocks */
             struct janas_audio a;
             if (janas_audio_decode(d, n, &a, why, sizeof why) == 0)
+                janas_audio_free(&a);
+            free(d);
+        }
+    }
+    /* an FFT whose length has a prime factor above 64 refused: its radix
+       read past the 64 inputs it keeps (review of 15 Dec 2026, O3); the
+       lengths the codecs use made */
+    {
+        struct afft *f67 = afft_new(67 * 4), *f960 = afft_new(960);
+        CHECK(!f67 && f960, "FFT lengths: 268 %s, 960 %s",
+              f67 ? "made" : "refused", f960 ? "made" : "refused");
+        afft_free(f67);
+        afft_free(f960);
+    }
+    /* ADTS: the clip, then 100000 bare 7-byte headers: no frames, not
+       100 million samples of silence (review of 15 Dec 2026, AAC-1) */
+    {
+        size_t heads = 100000, n = sizeof CLIP12 + 7 * heads;
+        uint8_t *d = malloc(n);
+        if (d) {
+            memcpy(d, CLIP12, sizeof CLIP12);
+            for (size_t k = 0; k < heads; k++) {
+                uint8_t *h = d + sizeof CLIP12 + 7 * k;
+                h[0] = 0xFF, h[1] = 0xF1, h[2] = CLIP12[2];
+                h[3] = (uint8_t)(CLIP12[3] & 0xFC);
+                h[4] = 7 >> 3;
+                h[5] = (uint8_t)((7 & 7) << 5 | 0x1F);
+                h[6] = 0xFC;
+            }
+            struct janas_audio a = {0};
+            int r2 = janas_audio_decode(d, n, &a, why, sizeof why);
+            CHECK(r2 != 0 || a.n < 10 * 48000,
+                  "bare ADTS headers made %zu samples", r2 == 0 ? a.n : 0);
+            if (r2 == 0)
                 janas_audio_free(&a);
             free(d);
         }

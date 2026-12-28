@@ -152,6 +152,42 @@ static int attributes_ok(yyjson_val *a)
     return 1;
 }
 
+/* the stores at most, and the files of one (OpenAI's own limit): nothing
+   bounded either, and each file attached writes its text again (I5) */
+#define VS_MAX 1000
+#define VS_FILES_MAX 10000
+
+/* how many entries a folder holds (the store's files, or the stores) */
+static size_t entries(const char *dir)
+{
+    DIR *d = opendir(dir);
+    size_t n = 0;
+    struct dirent *e;
+    while (d && (e = readdir(d)))
+        n += e->d_name[0] != '.';
+    if (d)
+        closedir(d);
+    return n;
+}
+
+/* the files attached to vs, counted by their JSON */
+static size_t store_files(const char *vs)
+{
+    char p[4600];
+    srv_vectors_dir(p, sizeof p, vs);
+    snprintf(p + strlen(p), sizeof p - strlen(p), "/files");
+    DIR *d = opendir(p);
+    size_t n = 0;
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        n += l > 5 && !strcmp(e->d_name + l - 5, ".json");
+    }
+    if (d)
+        closedir(d);
+    return n;
+}
+
 /* A file attached: its JSON written, the indexer woken. 0, -1 no such
    file (why), -2 the disk. */
 static int attach(const char *vs, const char *file_id, yyjson_val *cs,
@@ -160,6 +196,16 @@ static int attach(const char *vs, const char *file_id, yyjson_val *cs,
     struct srv_file f;
     if (srv_files_get(srv->files, file_id, &f) != 0) {
         *why = "a file_id names no file uploaded here";
+        return -1;
+    }
+    char p[4600];
+    srv_vectors_dir(p, sizeof p, vs);
+    if (srv_disk_low(p)) {
+        *why = "the server's disk is nearly full";
+        return -2;
+    }
+    if (store_files(vs) >= VS_FILES_MAX) {
+        *why = "a vector store holds 10,000 files at most";
         return -1;
     }
     if (!attributes_ok(attrs)) {
@@ -187,8 +233,6 @@ static int attach(const char *vs, const char *file_id, yyjson_val *cs,
                                yyjson_val_mut_copy(d, attrs));
     else
         yyjson_mut_obj_add_obj(d, o, "attributes");
-    char p[4600];
-    srv_vectors_dir(p, sizeof p, vs);
     snprintf(p + strlen(p), sizeof p - strlen(p), "/files/%s.json", file_id);
     int rc = write_json(p, d, o) == 0 ? 0 : -2;
     yyjson_mut_doc_free(d);
@@ -354,6 +398,15 @@ int srv_vs_create(struct srv_req *r)
     }
     char dir[4500], p[4700];
     srv_vectors_dir(dir, sizeof dir, id);
+    snprintf(p, sizeof p, "%s", dir);
+    *strrchr(p, '/') = 0; /* the stores' folder */
+    if (srv_disk_low(p) || entries(p) >= VS_MAX) {
+        yyjson_mut_doc_free(d);
+        yyjson_doc_free(doc);
+        return srv_reply_error(r, 507, "server_error", NULL,
+                               "no room for another vector store (1000 at "
+                               "most, and 1 GiB of the disk kept free)");
+    }
     snprintf(p, sizeof p, "%s/files", dir);
     int ok = mkdir(dir, 0700) == 0 && mkdir(p, 0700) == 0;
     snprintf(p, sizeof p, "%s/meta.json", dir);

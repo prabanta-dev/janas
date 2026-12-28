@@ -14,6 +14,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/utsname.h>
@@ -32,6 +33,7 @@
 #include "brebus_frame_html.h"   /* and from frame.html */
 #include "brebus_login_html.h"   /* and from login.html */
 #include "server_monitor_html.h" /* janas-server's monitor page */
+#include "common/proof.h"
 #include "common/mhd_tls.h"
 
 static const char CSP[] =
@@ -155,9 +157,20 @@ static enum MHD_Result reply(struct MHD_Connection *conn, unsigned status,
 /* a request's body, gathered as it comes */
 struct req {
     struct janas_buf body;
-    int too_big;
-    size_t cap; /* the most of a body taken */
+    int too_big; /* 1: past cap; 2: past what all requests may hold */
+    size_t cap;  /* the most of a body taken */
+    /* an upload: written to its file as it comes, never held whole in
+       memory - 512 MiB a connection, 64 of them (review of 15 Dec 2026,
+       M13) */
+    int fd;
+    size_t wrote;
+    char path[4600];
+    struct janas_buf err; /* its file's opening failed: the answer */
 };
+
+/* the bodies held in memory by every connection, MAX_HELD at most */
+#define MAX_HELD ((size_t)256 << 20)
+static _Atomic size_t held;
 
 /* before a login, a body as large as a login's (a request of no one is
    not kept in memory by the megabyte) */
@@ -169,7 +182,13 @@ static void completed(void *cls, struct MHD_Connection *conn, void **state,
     (void)cls, (void)conn, (void)why;
     struct req *r = *state;
     if (r) {
+        atomic_fetch_sub(&held, r->body.n);
+        if (r->fd >= 0) { /* an upload left half: not kept */
+            close(r->fd);
+            remove(r->path);
+        }
         janas_buf_free(&r->body);
+        janas_buf_free(&r->err);
         free(r);
         *state = NULL;
     }
@@ -226,10 +245,11 @@ static int desk_carried(const struct brebus *b, struct MHD_Connection *conn)
 static enum MHD_Result json(struct MHD_Connection *conn, unsigned status,
                             struct janas_buf *o)
 {
-    enum MHD_Result r = o->oom ? reply(conn, 500, "application/json",
-                                       "{\"error\": \"out of memory\"}", 27, 1)
-                               : reply(conn, status, "application/json",
-                                       o->p ? o->p : "", o->n, 0);
+    static const char oom[] = "{\"error\": \"out of memory\"}";
+    enum MHD_Result r =
+        o->oom ? reply(conn, 500, "application/json", oom, sizeof oom - 1, 1)
+               : reply(conn, status, "application/json", o->p ? o->p : "", o->n,
+                       0);
     janas_buf_free(o);
     return r;
 }
@@ -271,6 +291,21 @@ static enum MHD_Result handler(void *cls, struct MHD_Connection *conn,
                 d |= (uint8_t)(ct[k] ^ b->child_token[k]);
             child_ok = !d;
         }
+        /* who answers on this port proves it knows the token, before the
+           front sends it (proof.h; review of 15 Dec 2026, I12) */
+        if (b->child && !strcmp(method, "GET") &&
+            !strcmp(url, "/brebus/proof")) {
+            const char *ch =
+                MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "c");
+            struct janas_buf o = {0};
+            if (ch && strlen(ch) == 64) {
+                char ans[65];
+                janas_proof_answer(b->child_token, ch, ans);
+                janas_buf_printf(&o, "{\"proof\": \"%s\"}", ans);
+            }
+            return o.n ? json(conn, 200, &o)
+                       : reply(conn, 400, "application/json", "{}", 2, 1);
+        }
         if (b->child && !child_ok) {
             static const char no[] = "{\"error\": \"not this Brebus's\"}";
             return reply(conn, 403, "application/json", no, sizeof no - 1, 1);
@@ -281,9 +316,26 @@ static enum MHD_Result handler(void *cls, struct MHD_Connection *conn,
             static const char no[] = "{\"error\": \"not this page's\"}";
             return reply(conn, 403, "application/json", no, sizeof no - 1, 1);
         }
+        /* a GET carries no Origin from another site (a picture, a frame, a
+           link followed), and some of Brebus's start servers or fetch
+           (/brebus/view starts the MCP server it names, /brebus/hf/ and
+           /brebus/ext/ fetch and keep): a browser's request another site
+           made is refused, as its POST is (review of 15 Dec 2026, I10).
+           The page's own and a typed address pass; the libraries and the
+           tiles (their key) are asked from the sandboxes */
+        const char *sfs = MHD_lookup_connection_value(conn, MHD_HEADER_KIND,
+                                                      "Sec-Fetch-Site");
+        if (!b->child && !strcmp(method, "GET") &&
+            !strncmp(url, "/brebus/", 8) && !lib &&
+            strcmp(url, "/brebus/lang.js") && sfs &&
+            strcmp(sfs, "same-origin") && strcmp(sfs, "none")) {
+            static const char no[] = "{\"error\": \"asked by another site\"}";
+            return reply(conn, 403, "application/json", no, sizeof no - 1, 1);
+        }
         struct req *r = calloc(1, sizeof(*r));
         if (!r)
             return MHD_NO;
+        r->fd = -1;
         r->cap = !strcmp(url, "/brebus/upload") ? MAX_UPLOAD : MAX_BODY;
         if (b->serve && !b->child) {
             char who[128];
@@ -297,16 +349,50 @@ static enum MHD_Result handler(void *cls, struct MHD_Connection *conn,
     }
     struct req *r = *state;
     if (*upload_n) { /* more of the body */
-        if (r->body.n + *upload_n > r->cap)
-            r->too_big = 1;
-        else
-            janas_buf_put(&r->body, upload, *upload_n);
+        size_t got = *upload_n;
         *upload_n = 0;
+        if (r->too_big || r->err.n)
+            return MHD_YES;
+        if (r->body.n + r->wrote + got > r->cap) {
+            r->too_big = 1;
+        } else if (!strcmp(method, "POST") && !strcmp(url, "/brebus/upload")) {
+            if (r->fd < 0 && !r->wrote) {
+                const char *nm = MHD_lookup_connection_value(
+                    conn, MHD_GET_ARGUMENT_KIND, "name");
+                r->fd =
+                    brebus_upload_open(b, nm, r->path, sizeof r->path, &r->err);
+            }
+            for (size_t at = 0; r->fd >= 0 && at < got;) {
+                ssize_t w = write(r->fd, upload + at, got - at);
+                if (w <= 0) {
+                    close(r->fd);
+                    remove(r->path);
+                    r->fd = -1;
+                    janas_buf_puts(&r->err, "{\"error\": \"it could not be "
+                                            "written (disk full?)\"}");
+                    break;
+                }
+                at += (size_t)w;
+            }
+            r->wrote += got;
+        } else if (atomic_fetch_add(&held, got) + got > MAX_HELD) {
+            atomic_fetch_sub(&held, got);
+            r->too_big = 2; /* the others' bodies fill the room */
+        } else {
+            size_t before = r->body.n;
+            janas_buf_put(&r->body, upload, got);
+            atomic_fetch_sub(&held, got - (r->body.n - before));
+        }
         return MHD_YES;
     }
     if (r->too_big) {
-        static const char no[] = "{\"error\": \"the body is too large\"}";
-        return reply(conn, 413, "application/json", no, sizeof no - 1, 1);
+        static const char no[] = "{\"error\": \"the body is too large\"}",
+                          busy[] = "{\"error\": \"too much being sent at "
+                                   "once: try again\"}";
+        return r->too_big == 2
+                   ? reply(conn, 503, "application/json", busy, sizeof busy - 1,
+                           1)
+                   : reply(conn, 413, "application/json", no, sizeof no - 1, 1);
     }
     int get = !strcmp(method, "GET"), post = !strcmp(method, "POST");
     /* the page's language (lang.c), anyone's: the login's page asks for
@@ -738,10 +824,19 @@ routes:
                      sizeof no - 1, 1);
     }
     if (post && !strcmp(url, "/brebus/upload")) {
-        const char *nm =
-            MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "name");
-        int rc =
-            brebus_upload(b, nm, r->body.p ? r->body.p : "", r->body.n, &o);
+        if (r->err.n) { /* its file could not be opened or written */
+            janas_buf_put(&o, r->err.p, r->err.n);
+            return json(conn, 400, &o);
+        }
+        if (r->fd < 0) { /* an empty file */
+            const char *nm = MHD_lookup_connection_value(
+                conn, MHD_GET_ARGUMENT_KIND, "name");
+            int rc = brebus_upload(b, nm, "", 0, &o);
+            return json(conn, rc ? 400 : 200, &o);
+        }
+        int ok = close(r->fd) == 0;
+        r->fd = -1;
+        int rc = brebus_upload_done(b, r->path, ok, &o);
         return json(conn, rc ? 400 : 200, &o);
     }
     if (get && !strcmp(url, "/brebus/dirs")) {
@@ -831,6 +926,14 @@ routes:
     if (post && (!strcmp(url, "/brebus/models-dir") ||
                  !strcmp(url, "/brebus/autostart"))) {
         char err[160];
+        /* a user's own Brebus: the models' folder is the front's, its
+           administrator's to choose (review of 15 Dec 2026, M2: a user
+           pointed it at any folder the service could read) */
+        if (b->child) {
+            static const char no[] =
+                "{\"error\": \"an administrator's to choose\"}";
+            return reply(conn, 403, "application/json", no, sizeof no - 1, 1);
+        }
         struct janas_json_doc *d =
             r->body.n ? janas_json_parse(r->body.p, r->body.n, err, sizeof err)
                       : NULL;
@@ -1131,8 +1234,26 @@ routes:
         return reply(conn, 400, "application/json", no, sizeof no - 1, 1);
     }
     if (get && !strncmp(url, "/brebus/tile/", 13)) {
-        char why[200];
-        if (brebus_tile(b, url, &o, why, sizeof why) != 0) {
+        char why[200], path[160];
+        /* its key first (brebus.h tile_key): this Brebus's, or a user's
+           Brebus's that this front started */
+        const char *k = url + 13, *rest = strchr(k, '/');
+        char key[33] = "";
+        if (rest && rest - k == 32) {
+            memcpy(key, k, 32);
+            key[32] = 0;
+        }
+        uint8_t d = 0;
+        for (int i = 0; i < 32; i++)
+            d |= (uint8_t)(key[i] ^ b->tile_key[i]);
+        int ok = key[0] && (!d || (b->serve && brebus_child_tile_ok(key)));
+        if (!ok || strlen(rest) >= sizeof path - 14) {
+            static const char no[] = "not this Brebus's tiles";
+            return reply(conn, 403, "text/plain; charset=utf-8", no,
+                         sizeof no - 1, 1);
+        }
+        snprintf(path, sizeof path, "/brebus/tile%s", rest);
+        if (brebus_tile(b, path, &o, why, sizeof why) != 0) {
             janas_buf_free(&o);
             return reply(conn, 404, "text/plain; charset=utf-8", why,
                          strlen(why), 0);
@@ -1168,9 +1289,9 @@ routes:
         if (fh && *fh && strlen(fh) < 256 && !strpbrk(fh, " /\\;,\"'<>"))
             host = fh;
         if (host && strlen(host) < 256 && !strpbrk(host, " /\\;,\"'<>"))
-            snprintf(tiles, sizeof tiles, "%s://%s/brebus/tile/",
+            snprintf(tiles, sizeof tiles, "%s://%s/brebus/tile/%s/",
                      b->tls || (b->child && b->front_tls) ? "https" : "http",
-                     host);
+                     host, b->tile_key);
         if (brebus_view(
                 b,
                 MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND,

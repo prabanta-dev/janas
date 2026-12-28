@@ -55,7 +55,10 @@ function draw(hover) {
   g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, Wd, H);
   if (hours.length < 2) return;
   const css = (n, d) => getComputedStyle(document.documentElement).getPropertyValue(n).trim() || d;
-  const temps = hours.map((h) => h.temp).filter((x) => x !== undefined);
+  const temps = hours.map((h) => h.temp).filter((x) => Number.isFinite(x) && Math.abs(x) < 1000);
+  /* no temperature to draw, or none of a sane size: the loop over the scale
+     below never ended (review of 15 Dec 2026, X2) */
+  if (!temps.length) return;
   /* the scale in whole steps, four of them at least */
   const step = Math.max(1, Math.ceil((Math.max(...temps) - Math.min(...temps) + 2) / 4));
   let lo = Math.floor(Math.min(...temps) / step) * step - step, hi = lo + 4 * step;
@@ -79,7 +82,7 @@ function draw(hover) {
   g.fillStyle = css("--color-text-secondary", "#777"); g.textAlign = "right";
   for (let v = lo; v <= hi; v += step) g.fillText(n1(v) + "°", L - 5, Y(v));
   g.strokeStyle = "#e76f51"; g.lineWidth = 2.2; g.beginPath();
-  hours.forEach((h, i) => { if (h.temp === undefined) return; i ? g.lineTo(X(i), Y(h.temp)) : g.moveTo(X(i), Y(h.temp)); });
+  hours.forEach((h, i) => { if (!(Math.abs(h.temp) < 1000)) return; i ? g.lineTo(X(i), Y(h.temp)) : g.moveTo(X(i), Y(h.temp)); });
   g.stroke();
   /* the hours: each sixth, and each day's start */
   g.textAlign = "center"; g.textBaseline = "top"; g.fillStyle = css("--color-text-secondary", "#777");

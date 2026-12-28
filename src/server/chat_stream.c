@@ -183,11 +183,19 @@ static int produce(struct out *o)
         yyjson_mut_obj_add_null(d, e, "code");
         char *t = yyjson_mut_val_write(root, 0, NULL);
         yyjson_mut_doc_free(d);
-        char msg[600];
-        snprintf(msg, sizeof(msg), "data: %s\n\n",
-                 t ? t : "{\"error\":{\"message\":\"generation failed\"}}");
+        /* the event whole, however long its message (cut at 600 bytes it
+           lost its closing braces and the blank line; M0-3) */
+        const char *body =
+            t ? t : "{\"error\":{\"message\":\"generation failed\"}}";
+        size_t ml = strlen(body) + 9;
+        char *msg = malloc(ml);
+        if (msg) {
+            snprintf(msg, ml, "data: %s\n\n", body);
+            bad |= raw_event(o, msg);
+            free(msg);
+        } else
+            bad = 1;
         free(t);
-        bad |= raw_event(o, msg);
     } else if (o->include_usage) {
         yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
         yyjson_mut_val *root = out_head(

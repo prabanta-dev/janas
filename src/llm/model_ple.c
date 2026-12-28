@@ -38,12 +38,7 @@ static float round_bf16(float f)
     return janas_u2f(u);
 }
 
-/* rows claimed a few at a time from a shared counter, as the quantized
-   products do: equal shares left the performance cores waiting for the
-   efficiency cores */
-#define PLE_CHUNK 16
-
-/* the bf16 and Q8_0 products' rows: a share of those left, as matvec.c
+/* the f32, bf16 and Q8_0 products' rows: a share of those left, as matvec.c
    claims them - 4 to 256, a multiple of 4 for the four rows a single
    token's kernels take at once - so that a matrix of a few hundred rows
    (a mix's down, 320) does not end on threads left waiting for the last
@@ -72,19 +67,6 @@ struct bf16_job {
     uint32_t rows, cols, n;
     float scale;
 };
-
-#if defined(__x86_64__)
-#include <immintrin.h>
-#endif
-
-static int have_avx2(void)
-{
-#if defined(__x86_64__)
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#else
-    return 0;
-#endif
-}
 
 /* rows claimed by the threads, each row read once for all the tokens:
    four tokens at a time against a row, those left (a reply's one) against
@@ -246,92 +228,40 @@ struct f32_job {
     uint32_t rows, cols, n;
 };
 
-#if defined(__x86_64__)
-__attribute__((target("avx2,fma"))) static float
-dot_f32_avx2(const float *w, const float *x, uint32_t n)
-{
-    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-    uint32_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        a0 =
-            _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), a0);
-        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8),
-                             _mm256_loadu_ps(x + i + 8), a1);
-    }
-    float r = janas_hsum8(_mm256_add_ps(a0, a1));
-    for (; i < n; i++)
-        r += w[i] * x[i];
-    return r;
-}
-
-/* four tokens against one row, as dot_f32_avx2 for each: the same bits */
-__attribute__((target("avx2,fma"))) static void
-dot4_f32_avx2(const float *w, const float *const x[4], uint32_t n, float out[4])
-{
-    __m256 a0[4], a1[4];
-    for (int t = 0; t < 4; t++)
-        a0[t] = a1[t] = _mm256_setzero_ps();
-    uint32_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        __m256 w0 = _mm256_loadu_ps(w + i), w1 = _mm256_loadu_ps(w + i + 8);
-        for (int t = 0; t < 4; t++) {
-            a0[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x[t] + i), a0[t]);
-            a1[t] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x[t] + i + 8), a1[t]);
-        }
-    }
-    for (int t = 0; t < 4; t++) {
-        float r = janas_hsum8(_mm256_add_ps(a0[t], a1[t]));
-        for (uint32_t k = i; k < n; k++)
-            r += w[k] * x[t][k];
-        out[t] = r;
-    }
-}
-#endif
-
-/* one dot product, the same for a row and a token whatever the pass */
-static float dot_f32(const float *w, const float *x, uint32_t n)
-{
-#if defined(__x86_64__)
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
-        return dot_f32_avx2(w, x, n);
-#endif
-    float r = 0.0f;
-    for (uint32_t i = 0; i < n; i++)
-        r += w[i] * x[i];
-    return r;
-}
-
-/* rows in equal runs, each read once for all the tokens: the f32
-   matrices of E2B's and E4B's branches are 2.6 MB a layer */
+/* rows claimed by the threads, each read once for all the tokens, as
+   bf16_worker: the f32 matrices of E2B's and E4B's branches are 2.6 MB a
+   layer. Each product janas_f32w_dot's eight lanes, one chain a lane, as
+   the GPU's dense_tile.comp KIND 3 */
 static void f32_worker(void *arg, int tid, int n_threads)
 {
     (void)tid;
-    (void)n_threads;
     struct f32_job *b = arg;
-    int v = have_avx2();
-    (void)v; /* x86's choice alone */
+    uint32_t n4 = b->n / 4 * 4;
     for (;;) {
-        uint32_t r0 = atomic_fetch_add(&b->next, PLE_CHUNK);
+        uint32_t r1, r0 = claim_rows(&b->next, b->rows, n_threads, &r1);
         if (r0 >= b->rows)
             break;
-        uint32_t r1 = r0 + PLE_CHUNK < b->rows ? r0 + PLE_CHUNK : b->rows;
         for (uint32_t r = r0; r < r1; r++) {
             const float *w = b->w + (size_t)r * b->cols;
-            uint32_t j = 0;
-#if defined(__x86_64__)
-            for (; v && j + 4 <= b->n; j += 4) {
+            for (uint32_t j = 0; j < n4; j += 4) {
                 const float *x[4];
                 float o[4];
                 for (int t = 0; t < 4; t++)
                     x[t] = b->x + (size_t)(j + t) * b->cols;
-                dot4_f32_avx2(w, x, b->cols, o);
+                janas_f32w_dot4(w, x, b->cols, o);
                 for (int t = 0; t < 4; t++)
                     b->y[(size_t)(j + t) * b->rows + r] = o[t];
             }
-#endif
-            for (; j < b->n; j++)
-                b->y[(size_t)j * b->rows + r] =
-                    dot_f32(w, b->x + (size_t)j * b->cols, b->cols);
+        }
+        for (uint32_t j = n4; j < b->n; j++) {
+            const float *x = b->x + (size_t)j * b->cols;
+            float *y = b->y + (size_t)j * b->rows;
+            uint32_t r = r0;
+            for (; r + 4 <= r1; r += 4)
+                janas_f32w_dot4r(b->w + (size_t)r * b->cols, b->cols, x,
+                                 b->cols, y + r);
+            for (; r < r1; r++)
+                y[r] = janas_f32w_dot(b->w + (size_t)r * b->cols, x, b->cols);
         }
     }
 }
@@ -344,7 +274,7 @@ static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
 {
     uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
     if (t->type == 0) {
-        if (janas_gpu_dense_mm(janas_m_gpu(m, 0), 0, f32(m, t), x, y, rows,
+        if (janas_gpu_dense_mm(janas_m_gpu(m, 0), 3, f32(m, t), x, y, rows,
                                cols, n, 1.0f) == 0)
             return;
         struct f32_job b = {

@@ -190,6 +190,7 @@ $("#addproj").onclick = () => wsShow(true);
 
 /* a chat of a project (or of the free chats) opened; "new": a new one */
 async function goChat(where, id) {
+  if (!await leaveChat()) return;
   show("chat");
   if (where !== ws.path) { await wsOpen(where, where === tree.free ? "free" : false, id); return; }
   if (id === "new") newConv(); else await openConv(id);

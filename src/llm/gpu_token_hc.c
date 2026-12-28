@@ -5,9 +5,11 @@
  * GPU (gpu_token_impl.h): the mixes that make each sublayer's input from
  * the four streams of the residual, the combines that add its output back,
  * and the n-gram embeddings of its second layer, as model_hc.c computes
- * them. The mixes' products are bf16 (or Q8_0, JANAS_HC_MIX=q8) on inputs
- * rounded to bf16, in dense_mm.comp's tiles; the norms and sums in the GPU's
- * order, NOT bit for bit with the CPU.
+ * them. Each mix's products as model_hc.c's product computes them: bf16
+ * (or bf16 rewritten as Q8_0, JANAS_HC_MIX=q8) on inputs rounded to bf16,
+ * by dense_lanes.comp; quantized in the file (ggml-org's Q4_K_M has its
+ * attention's mixes in Q8_0) on inputs in Q8_K, by the products' shaders;
+ * the norms and sums in the GPU's order, NOT bit for bit with the CPU.
  */
 #include "gpu_token_impl.h"
 
@@ -40,23 +42,26 @@ void janas_gt_rec_dense(struct janas_gpu *g, VkPipeline *bound, int kind,
     janas_g_push_addr(pd.w, w);
     janas_g_push_addr(pd.x, x);
     janas_g_push_addr(pd.y, y);
-    /* a workgroup a row on a few vectors (dense_mv.comp), tiles else */
-    int mv = n <= DENSE_MV_MAX && g->pipe_dv[kind];
-    janas_gt_bind(g, bound, mv ? g->pipe_dv[kind] : g->pipe_dm[kind]);
+    /* a few vectors by dense_lanes.comp, eight rows a workgroup; more by
+       dense_tile.comp's tiles - the same bits */
+    janas_gt_bind(g, bound,
+                  n <= DENSE_MV_MAX ? g->pipe_dv[kind] : g->pipe_dm[kind]);
     janas_gt_push(g, &pd, sizeof(pd));
-    if (mv)
-        g->vkCmdDispatch(g->cb, rows, (n + 3) / 4, 1);
+    if (n <= DENSE_MV_MAX)
+        g->vkCmdDispatch(g->cb, (n + DENSE_NV_FEW - 1) / DENSE_NV_FEW,
+                         (rows + 7) / 8, 1);
     else
-        g->vkCmdDispatch(g->cb, (rows + 63) / 64, (n + 63) / 64, 1);
+        janas_g_dense_dispatch(g, g->cb, (uint32_t)kind, rows, n);
 }
 
 /* x rounded to bf16 into xb (silu 0), or SiLU(x) in place and that into
-   xb (silu 1): n floats */
+   xb (silu 1): n floats; x first times scale where it is not 0 (a
+   quantized down's 1 / hc, which the product's shader does not take) */
 static void rec_act(struct janas_gpu *g, struct janas_gpu_tok *t,
                     VkPipeline *bound, VkDeviceAddress x, VkDeviceAddress xb,
-                    uint32_t n, int silu)
+                    uint32_t n, int silu, float scale)
 {
-    struct push_ha pa = {.n = n, .silu = (uint32_t)silu};
+    struct push_ha pa = {.n = n, .silu = (uint32_t)silu, .scale = scale};
     janas_g_push_addr(pa.x, x);
     janas_g_push_addr(pa.xb, xb);
     janas_gt_bind(g, bound, t->p_ha);
@@ -64,17 +69,44 @@ static void rec_act(struct janas_gpu *g, struct janas_gpu_tok *t,
     g->vkCmdDispatch(g->cb, (n + 255) / 256, 1, 1);
 }
 
-void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
-                         const struct janas_gpu_tok_model *md,
-                         const struct janas_gpu_tok_layer *ly, int k,
-                         VkPipeline *bound, VkDeviceAddress xnf, uint32_t n)
+/* x's Q8_K blocks (janas_q8k_quantize, as model_hc.c's product makes
+   them for a quantized mix) into q256 / q32: n rows of d floats */
+static void hc_quant_in(struct janas_gpu *g, struct janas_gpu_tok *t,
+                        VkPipeline *bound, VkDeviceAddress x, uint32_t d,
+                        uint32_t n)
+{
+    janas_gt_rec_norm_quant(g, t, bound, x, 0, 0, 0, 0, d, 0.0f, n);
+}
+
+/* y (n rows of rows) = mix x: a quantized mix on the inputs hc_quant_in
+   put in q256 / q32 (its scale the caller's), the others on xb at bf16
+   times scale. 0, or -1. */
+static int mix_product(struct janas_gpu *g, struct janas_gpu_tok *t,
+                       VkPipeline *bound, const struct janas_gpu_tok_mix *x,
+                       VkDeviceAddress xb, VkDeviceAddress y, uint32_t rows,
+                       uint32_t cols, uint32_t n, float scale)
+{
+    if (x->kind == 0)
+        return janas_gt_rec_product(g, t, bound, &x->q, 0, y, n, rows);
+    janas_gt_rec_dense(
+        g, bound, x->kind,
+        janas_gt_addr_of(g, x->w, janas_gt_mix_bytes(x, rows, cols)), xb, y,
+        rows, cols, rows, n, scale);
+    return 0;
+}
+
+int janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
+                        const struct janas_gpu_tok_model *md,
+                        const struct janas_gpu_tok_layer *ly, int k,
+                        VkPipeline *bound, VkDeviceAddress xnf, uint32_t n)
 {
     VkDeviceAddress B = t->buf.addr;
     uint32_t dm = md->dm, hc = md->hc, hd = hc * dm, r = md->hc_rank;
     const float *norm = k < 2 ? ly->hc_norm[k] : md->hco_norm;
-    const uint16_t *down = k < 2 ? ly->hc_down[k] : md->hco_down,
-                   *up = k < 2 ? ly->hc_up[k] : md->hco_up,
-                   *inject = k < 2 ? ly->hc_inject[k] : NULL;
+    const struct janas_gpu_tok_mix *down =
+        k < 2 ? &ly->hc_down[k] : &md->hco_down;
+    const struct janas_gpu_tok_mix *up = k < 2 ? &ly->hc_up[k] : &md->hco_up;
+    const struct janas_gpu_tok_mix *inject = k < 2 ? &ly->hc_inject[k] : NULL;
     /* each stream normalized, and at bf16 */
     struct push_hn pn = {.d = dm, .hc = hc, .eps = md->eps};
     janas_g_push_addr(pn.res, B + t->o_res);
@@ -86,21 +118,24 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     g->vkCmdDispatch(g->cb, hc, n, 1);
     janas_g_compute_barrier(g);
     /* the gates' low rank: down / hc, its SiLU and bf16; up; and inject
-       beside them, on the same input. Down and up bf16, or Q8_0 (hc_q8) */
-    int kind = md->hc_q8 ? 2 : 1;
-    size_t mb = md->hc_q8 ? (size_t)r * hd / 32 * 34 : (size_t)r * hd * 2;
-    janas_gt_rec_dense(g, bound, kind, janas_gt_addr_of(g, down, mb),
-                       B + t->o_hxb, B + t->o_lo, r, hd, r, n,
-                       1.0f / (float)hc);
-    if (inject)
-        janas_gt_rec_bf16(g, bound,
-                          janas_gt_addr_of(g, inject, (size_t)hc * hd * 2),
-                          B + t->o_hxb, B + t->o_inj, hc, hd, hc, n, 1.0f);
+       beside them, on the same input - in Q8_K for a quantized mix */
+    if (!down->kind || (inject && !inject->kind))
+        hc_quant_in(g, t, bound, B + t->o_hxn, hd, n);
+    float ds = 1.0f / (float)hc;
+    if (mix_product(g, t, bound, down, B + t->o_hxb, B + t->o_lo, r, hd, n,
+                    ds) != 0 ||
+        (inject && mix_product(g, t, bound, inject, B + t->o_hxb, B + t->o_inj,
+                               hc, hd, n, 1.0f) != 0))
+        return -1;
     janas_g_compute_barrier(g);
-    rec_act(g, t, bound, B + t->o_lo, B + t->o_lob, n * r, 1);
+    rec_act(g, t, bound, B + t->o_lo, B + t->o_lob, n * r, 1,
+            down->kind ? 0.0f : ds);
     janas_g_compute_barrier(g);
-    janas_gt_rec_dense(g, bound, kind, janas_gt_addr_of(g, up, mb),
-                       B + t->o_lob, B + t->o_hg, hd, r, hd, n, 1.0f);
+    if (!up->kind) /* its input SiLU(lo) in Q8_K: q256 free again */
+        hc_quant_in(g, t, bound, B + t->o_lo, r, n);
+    if (mix_product(g, t, bound, up, B + t->o_lob, B + t->o_hg, hd, r, n,
+                    1.0f) != 0)
+        return -1;
     janas_g_compute_barrier(g);
     /* the input: the streams' mean, each times sigmoid(its gate) */
     struct push_hm pm = {.d = dm, .hc = hc};
@@ -114,6 +149,7 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* quantized for the products, and as floats */
     janas_gt_rec_norm_quant(g, t, bound, B + t->o_hmean, 0, 0, 0, xnf, dm,
                             md->eps, n);
+    return 0;
 }
 
 void janas_gt_rec_hc_combine(struct janas_gpu *g, struct janas_gpu_tok *t,
@@ -158,7 +194,7 @@ int janas_gt_rec_ng(struct janas_gpu *g, struct janas_gpu_tok *t,
                                  n, dm) != 0)
             return -1;
     } else {
-        rec_act(g, t, bound, B + t->o_ngemb, B + t->o_ngeb, n * dm, 0);
+        rec_act(g, t, bound, B + t->o_ngemb, B + t->o_ngeb, n * dm, 0, 0.0f);
         janas_g_compute_barrier(g);
         janas_gt_rec_bf16(
             g, bound, janas_gt_addr_of(g, ly->ng_value, (size_t)dm * dm * 2),

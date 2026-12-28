@@ -38,19 +38,6 @@ static int forecast(const struct wx_place *p, int days, struct wx_forecast *f,
 
 /* ---- the data ---- */
 
-void wx_jstr(struct janas_buf *b, const char *key, const char *v)
-{
-    janas_buf_printf(b, ", \"%s\": ", key);
-    janas_json_write_str(b, v, strlen(v));
-}
-
-/* a number, when there is one */
-void wx_jnum(struct janas_buf *b, const char *key, double v, int decimals)
-{
-    if (!isnan(v))
-        janas_buf_printf(b, ", \"%s\": %.*f", key, decimals, v);
-}
-
 /* the sky: a WMO code with words in the layout, or MET Norway's symbol
    in words */
 static void jsky(struct janas_buf *b, int code, const char *symbol)
@@ -71,27 +58,10 @@ void wx_jwind(struct janas_buf *b, double kmh, double deg)
     wx_jnum(b, "wind", kmh, 0);
     if (!isnan(kmh))
         janas_buf_printf(b, ", \"bft\": %d", wx_beaufort(kmh));
-    if (!isnan(deg)) {
+    if (isfinite(deg)) { /* an infinite one made geo_compass undefined */
         wx_jstr(b, "wind_from", geo_compass(deg));
         wx_jnum(b, "wind_deg", deg, 0);
     }
-}
-
-/* "2026-10-02": its weekday (0 Sunday), day and month */
-void wx_jdate(struct janas_buf *b, const char *date)
-{
-    struct tm tm = {0};
-    if (sscanf(date, "%d-%d-%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday) != 3)
-        return;
-    int day = tm.tm_mday, mon = tm.tm_mon;
-    tm.tm_year -= 1900;
-    tm.tm_mon -= 1;
-    tm.tm_hour = 12;
-    time_t t = timegm(&tm);
-    struct tm g;
-    gmtime_r(&t, &g);
-    janas_buf_printf(b, "\"wd\": %d, \"day\": %d, \"mon\": %d", g.tm_wday, day,
-                     mon);
 }
 
 /* the place, and where the user is when it was not named */
@@ -259,10 +229,10 @@ int wx_tool_now(const struct janas_json *args, struct janas_buf *b)
     if (!p.tz[0])
         snprintf(p.tz, sizeof p.tz, "%s", f->tz);
     const struct wx_now *w = &f->now;
-    const char *T = strchr(w->time, 'T');
     struct janas_buf d = {0};
     wx_jplace(&d, &p);
-    janas_buf_printf(&d, ", \"time\": \"%.5s\"", T ? T + 1 : w->time);
+    janas_buf_puts(&d, ", ");
+    wx_jtime(&d, w->time);
     wx_jstr(&d, "tz", f->tz_abbr);
     jsky(&d, w->code, w->symbol);
     wx_jnum(&d, "cloud", w->cloud, 0);
@@ -279,7 +249,9 @@ int wx_tool_now(const struct janas_json *args, struct janas_buf *b)
     if (f->n_day) {
         const struct wx_day *y = &f->day[0];
         janas_buf_puts(&d, ", \"today\": {\"tmin\": ");
-        janas_buf_printf(&d, "%.1f, \"tmax\": %.1f", y->tmin, y->tmax);
+        wx_jval(&d, y->tmin, 1);
+        janas_buf_puts(&d, ", \"tmax\": ");
+        wx_jval(&d, y->tmax, 1);
         if (!isnan(y->rain_prob)) {
             janas_buf_puts(&d, ", \"has_prob\": true");
             wx_jnum(&d, "rain_prob", y->rain_prob, 0);
@@ -325,7 +297,8 @@ int wx_tool_forecast(const struct janas_json *args, struct janas_buf *b)
     struct wx_place p;
     if (wx_arg_place(args, &p, b) != 0)
         return 0;
-    int days = (int)wx_arg_num(args, "days", 3);
+    double asked = wx_arg_num(args, "days", 3);
+    int days = asked >= 1 && asked <= 16 ? (int)asked : asked > 16 ? 16 : 3;
     if (days < 1)
         days = 1;
     if (days > WX_DAYS)
@@ -379,9 +352,8 @@ int wx_tool_forecast(const struct janas_json *args, struct janas_buf *b)
     char prev[11] = "";
     for (int i = 0; i < f->n_hour && i < last; i += step) {
         const struct wx_hour *h = &f->hour[i];
-        const char *T = strchr(h->time, 'T');
-        janas_buf_printf(&d, "%s{\"time\": \"%.5s\"", i ? ", " : "",
-                         T ? T + 1 : h->time);
+        janas_buf_puts(&d, i ? ", {" : "{");
+        wx_jtime(&d, h->time);
         if (strncmp(prev, h->time, 10) != 0) {
             char date[11];
             snprintf(date, sizeof date, "%.10s", h->time);

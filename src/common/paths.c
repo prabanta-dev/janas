@@ -36,11 +36,12 @@ int janas_path_abs(const char *p)
     if (!p)
         return 0;
 #ifdef _WIN32
-    /* a drive's ("C:/", "C:\"), or a share's ("//server/x", "\\server\x") */
-    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
-        p[1] == ':' && (p[2] == '/' || p[2] == '\\'))
-        return 1;
-    return (p[0] == '/' || p[0] == '\\') && (p[1] == '/' || p[1] == '\\');
+    /* a drive's ("C:/", "C:\") alone: a share's ("//server/x",
+       "\\server\x", "//?/", "//./") is refused before anything asks
+       Windows about it - asking made it connect to the server and sign in
+       as the user, the model's choice of host (review of 15 Dec 2026, P2) */
+    return ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+           p[1] == ':' && (p[2] == '/' || p[2] == '\\');
 #else
     return p[0] == '/';
 #endif

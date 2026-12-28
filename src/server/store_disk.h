@@ -25,6 +25,15 @@ int srv_disk_name_ok(const char *s);
 int srv_disk_write(struct srv_disk *d, const char *kind, const char *id,
                    uint64_t seq, int64_t created, const char *json,
                    const char *aux);
+/* The same in two steps, the first one out of any lock: written to a file
+   of its own (ver tells writers of one document apart), its path into tmp
+   (4096 bytes at least), then put in place. 0 or -1 (the file
+   then removed). */
+int srv_disk_stage(struct srv_disk *d, const char *kind, const char *id,
+                   uint64_t ver, uint64_t seq, int64_t created,
+                   const char *json, const char *aux, char *tmp, size_t cap);
+int srv_disk_commit(struct srv_disk *d, const char *kind, const char *id,
+                    const char *tmp);
 void srv_disk_remove(struct srv_disk *d, const char *kind, const char *id);
 
 /* Calls fn for every document found, in no order; fn takes json and aux

@@ -452,6 +452,18 @@ int main(int argc, char **argv)
             snprintf(b.desk_key + 2 * i, 3, "%02x", r[i]);
         brebus_desk_key_set(b.desk_key);
     }
+    /* the map's tiles' key (brebus.h tile_key) */
+    if (b.child) {
+        brebus_tile_key_of(b.child_token, b.tile_key);
+    } else {
+        uint8_t r[16];
+        if (getrandom(r, sizeof r, 0) != (ssize_t)sizeof r) {
+            fprintf(stderr, "brebus: no random bytes for the tiles' key\n");
+            return 1;
+        }
+        for (int i = 0; i < 16; i++)
+            snprintf(b.tile_key + 2 * i, 3, "%02x", r[i]);
+    }
     pthread_mutex_init(&b.mu, NULL);
     brebus_users_load(&b);
     if (add_user)
@@ -523,6 +535,17 @@ int main(int argc, char **argv)
         janas_json_free(d);
         janas_buf_free(&f);
     }
+    /* the stop's signals before anything starts: one at logout while a
+       model's server started (up to two minutes) ended Brebus with its
+       children, downloads and services left behind (review of 15 Dec
+       2026, M5) */
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+#ifndef _WIN32
+    /* a pipe whose reader went (a helper, a child) is an error, not the
+       end of Brebus (review of 15 Dec 2026, U1) */
+    signal(SIGPIPE, SIG_IGN);
+#endif
     if (brebus_http_start(&b, why, sizeof why) != 0 && b.serve) {
         fprintf(stderr, "brebus: %s\n", why);
         return 1;
@@ -612,8 +635,6 @@ int main(int argc, char **argv)
         if (pthread_create(&lt, NULL, stdin_life, NULL) == 0)
             pthread_detach(lt);
     }
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
     closing_b = &b;
     brebus_window_set_closer(close_steps);
     if (open && !browser && brebus_window(url, &quit, why, sizeof why) == 0)

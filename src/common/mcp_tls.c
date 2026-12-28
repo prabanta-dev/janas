@@ -331,39 +331,9 @@ void janas_tls_close(struct janas_tls *t)
 /* ---- a file for its owner alone (janas_tls_private) ---- */
 
 #ifdef _WIN32
-#include <aclapi.h>
-
 int janas_tls_private(const char *path)
 {
-    /* the user's SID, from the process's token */
-    HANDLE tok = NULL;
-    union {
-        TOKEN_USER tu;
-        unsigned char b[256];
-    } u;
-    DWORD n = 0;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
-        return -1;
-    BOOL ok = GetTokenInformation(tok, TokenUser, &u, sizeof u, &n);
-    CloseHandle(tok);
-    if (!ok)
-        return -1;
-    /* full control to the user, nobody else, nothing inherited */
-    EXPLICIT_ACCESS_A ea = {.grfAccessPermissions = GENERIC_ALL,
-                            .grfAccessMode = SET_ACCESS,
-                            .grfInheritance = NO_INHERITANCE,
-                            .Trustee = {.TrusteeForm = TRUSTEE_IS_SID,
-                                        .TrusteeType = TRUSTEE_IS_USER,
-                                        .ptstrName = (LPSTR)u.tu.User.Sid}};
-    PACL acl = NULL;
-    if (SetEntriesInAclA(1, &ea, NULL, &acl) != ERROR_SUCCESS)
-        return -1;
-    DWORD r = SetNamedSecurityInfoA((LPSTR)path, SE_FILE_OBJECT,
-                                    DACL_SECURITY_INFORMATION |
-                                        PROTECTED_DACL_SECURITY_INFORMATION,
-                                    NULL, NULL, acl, NULL);
-    LocalFree(acl);
-    return r == ERROR_SUCCESS ? 0 : -1;
+    return janas_private_acl(path, 0); /* win_compat.c */
 }
 #else
 #include <sys/stat.h>

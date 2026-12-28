@@ -109,12 +109,21 @@ static void perr(struct parser *p, const char *fmt, ...)
     snprintf(p->err, p->err_len, "template, line %d: %s", p->line, m);
 }
 
-static int line_at(const char *s, size_t pos)
+/* the line of a position, counted on from the last one asked (from the
+   start at every tag it was quadratic in the template's length; review of
+   15 Dec 2026, J9) */
+struct line_count {
+    size_t pos;
+    int line;
+};
+
+static int line_at(const char *s, struct line_count *lc, size_t pos)
 {
-    int l = 1;
-    for (size_t i = 0; i < pos; i++)
-        l += s[i] == '\n';
-    return l;
+    if (pos < lc->pos)
+        lc->pos = 0, lc->line = 1;
+    for (; lc->pos < pos; lc->pos++)
+        lc->line += s[lc->pos] == '\n';
+    return lc->line;
 }
 
 /* the end of a tag's inside: its closing, past the strings in it */
@@ -172,6 +181,7 @@ static int cut(struct parser *p)
 {
     const char *s = p->src;
     size_t n = p->n, i = 0, text = 0;
+    struct line_count lc = {.pos = 0, .line = 1};
     while (i < n) {
         if (s[i] != '{' || i + 1 >= n ||
             (s[i + 1] != '{' && s[i + 1] != '%' && s[i + 1] != '#')) {
@@ -184,7 +194,7 @@ static int cut(struct parser *p)
         struct seg g = {.kind = open == '{'   ? SG_VAR
                                 : open == '%' ? SG_BLOCK
                                               : SG_COMMENT,
-                        .line = line_at(s, i)};
+                        .line = line_at(s, &lc, i)};
         if (in < n && s[in] == '-')
             g.minus_open = 1, in++;
         else if (in < n && s[in] == '+' && open != '{')
@@ -213,7 +223,7 @@ static int cut(struct parser *p)
         if (add_seg(p, (struct seg){.kind = SG_TEXT,
                                     .a = text,
                                     .b = i,
-                                    .line = line_at(s, text)}) != 0 ||
+                                    .line = line_at(s, &lc, text)}) != 0 ||
             add_seg(p, g) != 0)
             return -1;
         i = e + 2;
@@ -227,7 +237,9 @@ static int cut(struct parser *p)
                     if (q < n && s[q] == '-')
                         q++, mo = 1;
                     size_t ee = tag_end(s, n, q, '%');
-                    if (ee != (size_t)-1) {
+                    if (ee == (size_t)-1)
+                        break; /* no closing left: no endraw either */
+                    {
                         size_t be = ee;
                         if (be > q && s[be - 1] == '-')
                             be--;
@@ -259,9 +271,10 @@ static int cut(struct parser *p)
             i = text = after;
         }
     }
-    return add_seg(
-        p, (struct seg){
-               .kind = SG_TEXT, .a = text, .b = n, .line = line_at(s, text)});
+    return add_seg(p, (struct seg){.kind = SG_TEXT,
+                                   .a = text,
+                                   .b = n,
+                                   .line = line_at(s, &lc, text)});
 }
 
 /* Whitespace: the tags' "-", then trim_blocks and lstrip_blocks. A text

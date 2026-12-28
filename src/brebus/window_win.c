@@ -117,7 +117,13 @@ static HRESULT STDMETHODCALLTYPE new_window(
     if (ICoreWebView2NewWindowRequestedEventArgs_get_Uri(args, &uri) == S_OK &&
         !ours(uri)) {
         ICoreWebView2NewWindowRequestedEventArgs_put_Handled(args, TRUE);
-        open_outside(uri);
+        /* a click alone opens the browser: a window a script asked for
+           did it with no gesture (review of 15 Dec 2026, M3) */
+        BOOL user = FALSE;
+        if (ICoreWebView2NewWindowRequestedEventArgs_get_IsUserInitiated(
+                args, &user) == S_OK &&
+            user)
+            open_outside(uri);
     }
     CoTaskMemFree(uri);
     return S_OK;

@@ -94,19 +94,60 @@ float recip_det(float d)
 
 float div_cr(float a, float b)
 {
-    precise float r = recip_det(b);
-    precise float q = a * r;
-    precise float e = fma(-q, b, a);
-    return fma(e, r, q);
+    /* the mantissas' quotient (both in [0.5, 1)) by the reciprocal and its
+       remainder, then its neighbour on the side of the exact remainder if
+       that is nearer; the exponents put back exactly. Without the last
+       step 1 / b was one ulp off for b's largest mantissa, and quotients
+       or remainders out of the normal range lost bits (review of 15 Dec
+       2026, I1; checked over every mantissa: tests/test_det.c) */
+    int ea, eb;
+    float ma = frexp(a, ea), mb = frexp(b, eb);
+    precise float r = recip_det(mb);
+    precise float q = ma * r;
+    precise float e = fma(-q, mb, ma);
+    precise float d = fma(e, r, q);
+    precise float e2 = fma(-d, mb, ma);
+    precise float dn = uintBitsToFloat(floatBitsToUint(d) + (e2 > 0.0 ? 1u : 0xffffffffu));
+    precise float en = fma(-dn, mb, ma);
+    float c = e2 != 0.0 && abs(en) < abs(e2) ? dn : d;
+    return ldexp(c, ea - eb);
+}
+
+/* 1 / sqrt(a) to about a float's precision, without the driver's
+   inversesqrt (whose error Vulkan leaves to the driver) */
+float rsqrt_det(float a)
+{
+    precise float y = uintBitsToFloat(0x5f3759dfu - (floatBitsToUint(a) >> 1));
+    for (int i = 0; i < 4; i++) {
+        precise float h = 0.5 * a;
+        precise float t = fma(-h * y, y, 1.5);
+        y = y * t;
+    }
+    return y;
 }
 
 float sqrt_cr(float a)
 {
-    precise float y = inversesqrt(a);
-    precise float s = a * y;
+    /* the mantissa (times 2 for an odd exponent) by rsqrt_det and one
+       correction, then its neighbour on the side of the exact remainder
+       if that is nearer; the exponent's half put back exactly (checked
+       over every normal float: tests/test_det.c) */
+    int e;
+    float m = frexp(a, e);
+    if ((e & 1) != 0) {
+        m = m * 2.0;
+        e = e - 1;
+    }
+    precise float y = rsqrt_det(m);
+    precise float s0 = m * y;
     precise float h = 0.5 * y;
-    precise float r = fma(-s, s, a);
-    return fma(r, h, s);
+    precise float r = fma(-s0, s0, m);
+    precise float s = fma(r, h, s0);
+    precise float e2 = fma(-s, s, m);
+    precise float sn = uintBitsToFloat(floatBitsToUint(s) + (e2 > 0.0 ? 1u : 0xffffffffu));
+    precise float en = fma(-sn, sn, m);
+    float c = e2 != 0.0 && abs(en) < abs(e2) ? sn : s;
+    return ldexp(c, e / 2);
 }
 
 void two_sum(inout float hi, inout float lo, float b)
@@ -120,21 +161,46 @@ void two_sum(inout float hi, inout float lo, float b)
 
 shared float ss_hi[128], ss_lo[128];
 
+/* 1 / sqrt(the mean of hi + lo, n numbers, + eps) as the CPU's
+   janas_rms_scale: q0 = hi / n, the remainder's share by a correctly
+   rounded division of its magnitude */
+float rms_of(float hi, float lo, float fn)
+{
+    precise float q0 = div_cr(hi, fn);
+    precise float rem = fma(-q0, fn, hi) + lo;
+    precise float c = rem < 0.0 ? -div_cr(-rem, fn) : div_cr(rem, fn);
+    precise float mean = q0 + c;
+    precise float sc = div_cr(1.0, sqrt_cr(mean + p.eps));
+    return sc;
+}
+
+
 /* 1 / sqrtf((float)(ss / n) + eps) of the head in sv (n numbers), as
    rms_norm: the whole workgroup */
 float rms_scale(uint n)
 {
+    /* the CPU's 256 lanes (janas_rms_scale): this thread's t and t + 128,
+       then the tree's first level here, the rest below */
     uint t = gl_LocalInvocationID.x;
-    float hi = 0.0, lo = 0.0;
-    for (uint i = t; i < n; i += 128u) {
+    float hi = 0.0, lo = 0.0, h1 = 0.0, l1 = 0.0;
+    for (uint i = t; i < n; i += 256u) {
         precise float v = sv[i];
         precise float sq = v * v;
         precise float se = fma(v, v, -sq);
         two_sum(hi, lo, sq);
         lo = lo + se;
     }
+    for (uint i = t + 128u; i < n; i += 256u) {
+        precise float v = sv[i];
+        precise float sq = v * v;
+        precise float se = fma(v, v, -sq);
+        two_sum(h1, l1, sq);
+        l1 = l1 + se;
+    }
+    two_sum(hi, lo, h1);
+    precise float lw = lo + l1;
     ss_hi[t] = hi;
-    ss_lo[t] = lo;
+    ss_lo[t] = lw;
     barrier();
     /* the threads' two floats added in a tree, two floats all the way */
     for (uint s = 64u; s > 0u; s >>= 1) {
@@ -149,11 +215,7 @@ float rms_scale(uint n)
     hi = ss_hi[0];
     lo = ss_lo[0];
     barrier();
-    precise float fn = float(n);
-    precise float q0 = div_cr(hi, fn);
-    precise float rem = fma(-q0, fn, hi) + lo;
-    precise float mean = q0 + rem / fn;
-    return div_cr(1.0, sqrt_cr(mean + p.eps));
+    return rms_of(hi, lo, float(n));
 }
 float head_max(float s) { return wg_max(s); }
 
@@ -268,8 +330,9 @@ void main()
         U QW = U(p.qkv);
         if ((p.flags & 4u) != 0u) {
             /* the largest magnitude becomes 127 x 256 + 127, so that hi =
-               floor((q + 128) / 256) and lo = q - 256 hi stay in a byte */
-            float d = mq / 32639.0, id = d > 0.0 ? 1.0 / d : 0.0;
+               floor((q + 128) / 256) and lo = q - 256 hi stay in a byte;
+               scale and inverse divided as the CPU's janas_attn_q16 does */
+            float d = div_cr(mq, 32639.0), id = mq > 0.0 ? div_cr(32639.0, mq) : 0.0;
             uint nw = hd / 4u;
             for (uint w = t; w < nw; w += 128u) {
                 uint wh = 0u, wl = 0u;

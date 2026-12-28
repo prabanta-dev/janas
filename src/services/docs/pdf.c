@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "common/image.h"
 #include "common/inflate.h"
@@ -118,6 +119,10 @@ struct lx {
     const uint8_t *p;
     size_t n, at;
     struct arena *a;
+    /* the last comment's start and end, kept across the lexers of one scan
+       (NULL: none): "1 0 obj%" again and again on one line walked the line
+       to its end each time (review of 15 Dec 2026, P2) */
+    size_t *cmt;
 };
 
 static int ws(uint8_t c)
@@ -138,8 +143,15 @@ static void skip(struct lx *l)
         if (ws(l->p[l->at])) {
             l->at++;
         } else if (l->p[l->at] == '%') {
+            if (l->cmt && l->at >= l->cmt[0] && l->at < l->cmt[1]) {
+                l->at = l->cmt[1]; /* inside the comment met before */
+                continue;
+            }
+            size_t from = l->at;
             while (l->at < l->n && l->p[l->at] != '\n' && l->p[l->at] != '\r')
                 l->at++;
+            if (l->cmt)
+                l->cmt[0] = from, l->cmt[1] = l->at;
         } else {
             break;
         }
@@ -497,7 +509,26 @@ struct doc {
     struct font *fonts;
     int ocr_pages; /* pages read from their pictures (ocr.c) */
     size_t spent;  /* bytes the streams gave, PDF_SPEND at most */
+    /* the document's time, PDF_SECONDS: one file held the indexer and the
+       service for hours (P2); past it the rest is not read */
+    struct timespec until;
+    int late;
 };
+
+#define PDF_SECONDS 60
+
+/* the document's time over: what was read so far is kept */
+static int late(struct doc *d)
+{
+    if (d->late)
+        return 1;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec > d->until.tv_sec ||
+        (now.tv_sec == d->until.tv_sec && now.tv_nsec >= d->until.tv_nsec))
+        d->late = d->cut = 1;
+    return d->late;
+}
 
 static struct obj *slot(struct doc *d, double num)
 {
@@ -526,10 +557,17 @@ static double num_of(struct doc *d, struct pv *v, double def)
     return v->t == PV_NUM ? v->num : def;
 }
 
+/* a reference's object number, UINT32_MAX when it is none a file can have
+   (a number of 1e15 was cast to 32 bits; P7) */
+static uint32_t ref_num(const struct pv *v)
+{
+    return v->num >= 0 && v->num < PDF_OBJ ? (uint32_t)v->num : UINT32_MAX;
+}
+
 static struct pv *resolve(struct doc *d, struct pv *v)
 {
     for (int k = 0; v && v->t == PV_REF && k < 8; k++) {
-        uint32_t n = (uint32_t)v->num;
+        uint32_t n = ref_num(v);
         v = n < d->n_obj && d->o[n].v ? d->o[n].v : &NUL;
     }
     return v ? v : &NUL;
@@ -539,7 +577,7 @@ static struct obj *obj_of(struct doc *d, struct pv *ref)
 {
     if (!ref || ref->t != PV_REF)
         return NULL;
-    uint32_t n = (uint32_t)ref->num;
+    uint32_t n = ref_num(ref);
     return n < d->n_obj && d->o[n].v ? &d->o[n] : NULL;
 }
 
@@ -548,7 +586,11 @@ static void scan(struct doc *d)
 {
     const uint8_t *p = d->p;
     size_t n = d->n;
-    for (size_t i = 0; i + 3 <= n; i++) {
+    size_t cmt[2] = {0, 0};
+    /* the last "endstream" search: from where, and what it found (n:
+       none) - from every object to the file's end, each time (P2) */
+    size_t es_from = n + 1, es_at = n;
+    for (size_t i = 0; i + 3 <= n && !late(d); i++) {
         const uint8_t *f = memchr(p + i, 'o', n - i);
         if (!f)
             break;
@@ -578,7 +620,7 @@ static void scan(struct doc *d)
         double num = 0;
         for (size_t k = nb; k < ne; k++)
             num = num * 10 + (p[k] - '0');
-        struct lx l = {.p = p, .n = n, .at = i + 3, .a = &d->a};
+        struct lx l = {.p = p, .n = n, .at = i + 3, .a = &d->a, .cmt = cmt};
         struct pv *v = value(&l, 0);
         struct obj *o = slot(d, num);
         if (!v || !o)
@@ -612,15 +654,21 @@ static void scan(struct doc *d)
             }
             if (!ok) {
                 const uint8_t *e = NULL;
-                for (size_t k = s; k + 9 <= n; k++) {
-                    const uint8_t *q = memchr(p + k, 'e', n - k);
-                    if (!q || (size_t)(q - p) + 9 > n)
-                        break;
-                    k = (size_t)(q - p);
-                    if (!memcmp(q, "endstream", 9)) {
-                        e = q;
-                        break;
+                if (s >= es_from && s <= es_at) {
+                    e = es_at < n ? p + es_at : NULL; /* the same answer */
+                } else {
+                    for (size_t k = s; k + 9 <= n; k++) {
+                        const uint8_t *q = memchr(p + k, 'e', n - k);
+                        if (!q || (size_t)(q - p) + 9 > n)
+                            break;
+                        k = (size_t)(q - p);
+                        if (!memcmp(q, "endstream", 9)) {
+                            e = q;
+                            break;
+                        }
                     }
+                    es_from = s;
+                    es_at = e ? (size_t)(e - p) : n;
                 }
                 if (!e)
                     continue;
@@ -712,8 +760,19 @@ static void objstms(struct doc *d)
         free(b);
         struct lx h = {.p = keep, .n = (size_t)bn, .a = &d->a};
         size_t first = (size_t)F->num;
+        /* the pairs first: each object then read up to the next one's
+           start, never on to the stream's end (100000 of them each walked
+           to the end; P2) */
+        size_t cnt = (size_t)N->num, got = 0; /* 100000 at most */
+        double *nums = malloc(cnt * sizeof *nums);
+        size_t *offs = malloc((cnt + 1) * sizeof *offs);
+        if (!nums || !offs) {
+            free(nums);
+            free(offs);
+            return;
+        }
         double last = -1;
-        for (int k = 0; k < (int)N->num; k++) {
+        for (size_t k = 0; k < cnt && !late(d); k++) {
             struct pv *num = value(&h, 0), *off = value(&h, 0);
             /* the objects in order, one after another: offsets that only
                grow (one place named again and again is no object each) */
@@ -721,22 +780,27 @@ static void objstms(struct doc *d)
                 off->num <= last || first + off->num >= (double)bn)
                 break;
             last = off->num;
-            struct obj *t = slot(d, num->num);
+            nums[got] = num->num;
+            offs[got++] = first + (size_t)off->num;
+        }
+        offs[got] = (size_t)bn;
+        for (size_t k = 0; k < got && !late(d); k++) {
+            struct obj *t = slot(d, nums[k]);
             if (!t)
-                return;
+                break;
             o = &d->o[i]; /* slot may have moved the table */
             if (t->v && t->at >= 0)
                 continue; /* the file's own wins */
-            struct lx l = {.p = keep,
-                           .n = (size_t)bn,
-                           .at = first + (size_t)off->num,
-                           .a = &d->a};
+            struct lx l = {
+                .p = keep, .n = offs[k + 1], .at = offs[k], .a = &d->a};
             struct pv *v = value(&l, 0);
             if (v && v->t != PV_END) {
                 t->v = v;
                 t->at = -1;
             }
         }
+        free(nums);
+        free(offs);
         n = d->n_obj < n ? d->n_obj : n;
     }
 }
@@ -771,7 +835,59 @@ struct font {
     struct wrange *wr;
     size_t nwr;
     float dw;
+    /* code -> its range, made at the first look when there are many: the
+       ranges walked one by one for every character were 2e6 steps each
+       (review of 15 Dec 2026, P2) */
+    int32_t *r_of, *w_of;
 };
+
+/* ranges [lo, hi] of n laid over the codes 0..CODES-1: each code the index
+   of the range that wins it - the last or the first (last_wins) - or -1.
+   Filled from the winner down, each code once (the next code not yet
+   filled followed through skip[]): linear in the codes and the ranges */
+#define CODES 65536u
+#define MANY_RANGES 16
+
+static int32_t *code_table(struct arena *a, const void *ranges, size_t n,
+                           size_t size, int last_wins)
+{
+    int32_t *t = alloc(a, CODES * sizeof *t);
+    uint32_t *skip = malloc((CODES + 1) * sizeof *skip);
+    if (!t || !skip) {
+        free(skip);
+        return NULL;
+    }
+    for (uint32_t c = 0; c < CODES; c++)
+        t[c] = -1, skip[c] = c;
+    skip[CODES] = CODES;
+    for (size_t k = 0; k < n; k++) {
+        size_t i = last_wins ? n - 1 - k : k;
+        const uint32_t *lohi =
+            (const uint32_t *)((const char *)ranges + i * size);
+        uint32_t lo = lohi[0], hi = lohi[1] < CODES ? lohi[1] : CODES - 1;
+        if (lo > hi)
+            continue;
+        /* the next unfilled code from lo, the path shortened as it goes */
+        uint32_t c = lo;
+        while (c <= hi) {
+            uint32_t r = c;
+            while (skip[r] != r)
+                r = skip[r];
+            for (uint32_t x = c; skip[x] != r;) {
+                uint32_t nx = skip[x];
+                skip[x] = r;
+                x = nx;
+            }
+            if (r > hi || r == CODES)
+                break;
+            t[r] = (int32_t)i;
+            skip[r] = r + 1;
+            c = r + 1;
+        }
+    }
+    free(skip);
+    return t;
+}
 
 static float width(const struct font *f, uint32_t code)
 {
@@ -779,6 +895,8 @@ static float width(const struct font *f, uint32_t code)
         return 500;
     if (f->w && code >= f->first && code - f->first < f->nw)
         return f->w[code - f->first];
+    if (f->w_of && code < CODES)
+        return f->w_of[code] >= 0 ? f->wr[f->w_of[code]].w : f->dw;
     for (size_t i = 0; i < f->nwr; i++)
         if (code >= f->wr[i].lo && code <= f->wr[i].hi)
             return f->wr[i].w;
@@ -797,7 +915,8 @@ static void widths(struct doc *d, struct font *f, struct pv *fd)
         f->w = alloc(&d->a, ws->n * sizeof(float));
         if (!f->w)
             return;
-        f->first = (uint32_t)num_of(d, get(fd, "FirstChar"), 0);
+        double first = num_of(d, get(fd, "FirstChar"), 0);
+        f->first = first >= 0 && first < 65536 ? (uint32_t)first : 0;
         f->nw = (uint32_t)ws->n;
         for (size_t i = 0; i < ws->n; i++)
             f->w[i] = (float)num_of(d, ws->items[i], 500);
@@ -817,7 +936,9 @@ static void widths(struct doc *d, struct font *f, struct pv *fd)
         struct pv *nx = resolve(d, w->items[i + 1]);
         struct wrange r[64];
         size_t nr = 0;
-        if (c < 0)
+        /* codes are 16 bits: a number past them is no code, and casting
+           one past 32 bits was undefined (review of 15 Dec 2026, P7) */
+        if (c < 0 || c >= 65536)
             break;
         if (nx->t == PV_ARR) { /* c [w1 w2 ...] */
             for (size_t k = 0; k < nx->n && nr < 64; k++)
@@ -830,6 +951,8 @@ static void widths(struct doc *d, struct font *f, struct pv *fd)
             double c2 = num_of(d, w->items[i + 1], -1);
             if (c2 < c)
                 break;
+            if (c2 >= 65536)
+                c2 = 65535;
             r[nr++] =
                 (struct wrange){.lo = (uint32_t)c,
                                 .hi = (uint32_t)c2,
@@ -964,7 +1087,7 @@ static void cmap(struct doc *d, struct font *f, const uint8_t *b, size_t n)
 static struct font *font_of(struct doc *d, struct pv *ref)
 {
     struct obj *o = obj_of(d, ref);
-    uint32_t num = ref && ref->t == PV_REF ? (uint32_t)ref->num : 0;
+    uint32_t num = ref && ref->t == PV_REF ? ref_num(ref) : 0;
     struct pv *fd = o ? o->v : resolve(d, ref);
     /* known by its object, or by its dictionary when it has none: each
        font's map read once, however often a page names it */
@@ -992,6 +1115,10 @@ static struct font *font_of(struct doc *d, struct pv *ref)
     }
     f->unread = f->two && !f->nr;
     widths(d, f, fd);
+    if (f->nr > MANY_RANGES) /* the map's last range wins */
+        f->r_of = code_table(&d->a, f->r, f->nr, sizeof *f->r, 1);
+    if (f->nwr > MANY_RANGES) /* the widths' first */
+        f->w_of = code_table(&d->a, f->wr, f->nwr, sizeof *f->wr, 0);
     return f;
 }
 
@@ -1072,6 +1199,19 @@ static void text_space(struct tx *t)
 
 static int lookup(const struct font *f, uint32_t code, struct doc *d)
 {
+    if (f->r_of && code < CODES) {
+        if (f->r_of[code] < 0)
+            return 0;
+        const struct range *r = &f->r[f->r_of[code]];
+        if (r->arr)
+            put_cp(d, r->arr[code - r->lo]);
+        else {
+            put_cp(d, r->dst + (code - r->lo));
+            for (int k = 0; k < r->n_extra; k++)
+                put_cp(d, r->extra[k]);
+        }
+        return 1;
+    }
     for (size_t i = 0; i < f->nr; i++) { /* the last match wins */
         const struct range *r = &f->r[f->nr - 1 - i];
         if (code < r->lo || code > r->hi)
@@ -1179,9 +1319,9 @@ static void content(struct doc *d, const uint8_t *b, size_t n, struct pv *res,
     int ns = 0;
     struct tx t = {.d = d, .size = 10, .sc = 1, .psc = 1};
     struct pv *fonts = resolve(d, get(res, "Font"));
-    for (;;) {
+    for (unsigned ops = 0;; ops++) {
         struct pv *v = value(&l, 0);
-        if (!v || v->t == PV_END || d->cut)
+        if (!v || v->t == PV_END || d->cut || (!(ops & 1023) && late(d)))
             break;
         if (v->t != PV_KW) {
             if (ns == 16)
@@ -1277,8 +1417,15 @@ static int components(struct doc *d, struct pv *cs)
    pictures (ocr.c), its text the page's. A JPEG is given as it is; raw
    samples of 8 bits, gray or RGB, as a PNG; other pictures (fax, JBIG2,
    CMYK) are not read. */
+/* pages read from their pictures in one document at most: each asks the
+   model for up to 3000 tokens, and 20000 such pages could be asked for
+   (review of 15 Dec 2026, P8) */
+#define PDF_OCR_PAGES 200
+
 static void page_picture(struct doc *d, struct pv *res)
 {
+    if (d->ocr_pages >= PDF_OCR_PAGES || late(d))
+        return;
     struct pv *dict = resolve(d, get(res, "XObject"));
     struct obj *best = NULL;
     double area = 200.0 * 200.0; /* smaller: an ornament, not a page */
@@ -1374,11 +1521,17 @@ static void pages(struct doc *d, struct pv *ref, struct pv *res, int depth,
     }
     /* the streams of a page make one content: joined, then read */
     struct janas_buf all = {0};
-    for (size_t i = 0; i < nl; i++) {
+    for (size_t i = 0; i < nl && !late(d); i++) {
         uint8_t *b;
         long bn = stream_bytes(d, obj_of(d, list[i]), &b);
         if (bn < 0)
             continue;
+        /* a page's content at most PDF_STREAM, joined: one stream named
+           sixteen times asked for 2 GiB from a file of tens of KiB (P3) */
+        if (all.n + (size_t)bn + 1 > PDF_STREAM) {
+            free(b);
+            break;
+        }
         janas_buf_put(&all, (const char *)b, (size_t)bn);
         janas_buf_put(&all, "\n", 1);
         free(b);
@@ -1410,6 +1563,8 @@ int dz_pdf_text(const uint8_t *p, size_t n, struct janas_buf *out, char *why,
         return -1;
     }
     struct doc d = {.p = p, .n = n, .out = out};
+    clock_gettime(CLOCK_MONOTONIC, &d.until);
+    d.until.tv_sec += PDF_SECONDS;
     scan(&d);
     objstms(&d);
     int rc = 0;

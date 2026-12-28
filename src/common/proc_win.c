@@ -122,10 +122,31 @@ static int find_program(const char *name, char *out, size_t len)
         }
         return -1;
     }
-    for (int i = 0; i < 3; i++) {
-        DWORD n = SearchPathA(NULL, name, ext[i], (DWORD)len, out, NULL);
-        if (n > 0 && n < len)
-            return 0;
+    /* PATH's folders alone, each absolute: SearchPath's own order looks in
+       the current folder first, and a repository's git.bat ran there
+       (review of 15 Dec 2026, P3) */
+    const char *path = getenv("PATH");
+    for (const char *s = path; s && *s;) {
+        const char *e = strchr(s, ';');
+        size_t n = e ? (size_t)(e - s) : strlen(s);
+        char dir[MAX_PATH];
+        if (n && n < sizeof dir) {
+            memcpy(dir, s, n);
+            dir[n] = 0;
+            int abs = ((dir[0] >= 'A' && dir[0] <= 'Z') ||
+                       (dir[0] >= 'a' && dir[0] <= 'z')) &&
+                      dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/');
+            for (int i = 0; abs && i < 3; i++) {
+                int w = snprintf(out, len, "%s\\%s%s", dir, name, ext[i]);
+                if (w <= 0 || (size_t)w >= len)
+                    continue;
+                DWORD a = GetFileAttributesA(out);
+                if (a != INVALID_FILE_ATTRIBUTES &&
+                    !(a & FILE_ATTRIBUTE_DIRECTORY))
+                    return 0;
+            }
+        }
+        s = e ? e + 1 : NULL;
     }
     return -1;
 }
@@ -171,6 +192,23 @@ static HANDLE inheritable(int fd, DWORD std)
                          TRUE, DUPLICATE_SAME_ACCESS))
         return NULL;
     return dup;
+}
+
+/* a job whose processes end when its last handle closes, as this
+   process's do; NULL when it cannot be made so */
+static HANDLE ending_job(void)
+{
+    HANDLE job = CreateJobObjectA(NULL, NULL);
+    if (!job)
+        return NULL;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {0};
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li,
+                                 sizeof li)) {
+        CloseHandle(job);
+        return NULL;
+    }
+    return job;
 }
 
 int janas_proc_start(struct janas_proc *p, const char *const argv[],
@@ -270,29 +308,38 @@ int janas_proc_start(struct janas_proc *p, const char *const argv[],
         how |= CREATE_NO_WINDOW;
     /* outliving this process: no job of its, and out of the one this
        process may be in, where that job lets it go */
-    job = flags & JANAS_PROC_OUTLIVE ? NULL : CreateJobObjectA(NULL, NULL);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {0};
-        li.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li,
-                                sizeof li);
+    /* a child that cannot be in its job does not start: "nothing Janas
+       starts outlives Janas" held no longer for it, and a kill ended its
+       first process alone (review of 15 Dec 2026, P10) */
+    if (!(flags & JANAS_PROC_OUTLIVE) && !(job = ending_job())) {
+        snprintf(err, err_len, "cannot make a job for %s: error %lu", argv[0],
+                 (unsigned long)GetLastError());
+        errno = ENOMEM;
+        goto out;
     }
-    BOOL made = FALSE;
+    /* handles inherited only when there are some to give, and then those
+       alone: with none, every inheritable handle of this process went to
+       the child - logs, a download's .part, another thread's pipes (P7) */
+    BOOL made = FALSE, inherit = n_list > 0;
     if (flags & JANAS_PROC_OUTLIVE)
-        made = CreateProcessA(NULL, cmd.p, NULL, NULL, TRUE,
+        made = CreateProcessA(NULL, cmd.p, NULL, NULL, inherit,
                               how | CREATE_BREAKAWAY_FROM_JOB, envp, dir,
                               &si.StartupInfo, &pi);
-    if (!made && !CreateProcessA(NULL, cmd.p, NULL, NULL, TRUE, how, envp, dir,
-                                 &si.StartupInfo, &pi)) {
+    if (!made && !CreateProcessA(NULL, cmd.p, NULL, NULL, inherit, how, envp,
+                                 dir, &si.StartupInfo, &pi)) {
         snprintf(err, err_len, "cannot start %s: error %lu", argv[0],
                  (unsigned long)GetLastError());
         errno = ENOEXEC;
         goto out;
     }
     if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
-        CloseHandle(job); /* runs on its own: still a program that works */
-        job = NULL;
+        snprintf(err, err_len, "cannot put %s in its job: error %lu", argv[0],
+                 (unsigned long)GetLastError());
+        TerminateProcess(pi.hProcess, 1); /* still suspended: never ran */
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        errno = EPERM;
+        goto out;
     }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);

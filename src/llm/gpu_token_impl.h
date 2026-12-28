@@ -61,6 +61,7 @@ struct push_am {
     uint32_t list[2];    /* as push_at's */
     uint32_t ls, window; /* window: as push_at's, the runs before it left */
     uint32_t xf[2];      /* the outputs as floats too, if set */
+    uint32_t turn;       /* 1: values of four bits, the sums left turned */
 };
 /* the Gated DeltaNet shaders (gdn_*.comp) */
 struct push_gconv {
@@ -103,7 +104,7 @@ struct push_hd { /* hd_rot.comp */
     float scale;
     uint32_t phd, pnk, prep;
 };
-struct push_dm { /* gpu.c's dense_mm.comp */
+struct push_dm { /* dense_lanes.comp */
     uint32_t w[2], x[2], y[2];
     uint32_t rows, cols, nv, ys;
     float scale;
@@ -144,6 +145,7 @@ struct push_hn {
 struct push_ha {
     uint32_t x[2], xb[2];
     uint32_t n, silu;
+    float scale;
 };
 struct push_hm {
     uint32_t xn[2], g[2], out[2];
@@ -183,10 +185,11 @@ struct push_ixc {
 };
 _Static_assert(sizeof(struct push_ngg) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
-/* The attention's positions a run (attn_decode.comp C), and the shapes its
-   shared memory takes: the query heads of a KV head times hd, and times a
-   run. */
-#define ATT_RUN 128
+/* The attention's positions a run (attn_decode.comp C, the CPU's chunk:
+   attention.c ATT_CHUNK, the same boundaries for the same bits), and the
+   shapes its shared memory takes: the query heads of a KV head times hd,
+   and times a run. */
+#define ATT_RUN 256
 /* the shortest block attn_tile.comp takes: below, a tile is mostly
    empty (Qwen3-4B, 37 tokens: the same time as attn_decode.comp) */
 #define ATT_TILE_MIN 64
@@ -201,7 +204,7 @@ _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
    a KV head of hd numbers: all of them, or (Gemma 4's full layers, 16 of
    512) the most of a divisor of gt that its shared memory holds, at most
    16 (the query scales' array, sqs); 0: none */
-/* JANAS_GPU_Q16=1 and a head of hd numbers: q at sixteen bits
+/* q at sixteen bits for a head of hd numbers, unless JANAS_GPU_Q16=0
    (gpu_token_rec.c) */
 int janas_gt_q16_on(uint32_t hd);
 /* attn_decode.comp's constant 2: its G query heads, 256 with q at
@@ -244,7 +247,7 @@ _Static_assert(sizeof(struct push_grec) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(sizeof(struct push_ggate) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(sizeof(struct push_cb) <= JANAS_G_PUSH_BYTES, "push size");
 /* The most tokens of a block whose beta and alpha gdn_ba.comp makes (more:
-   dense_mm.comp's tiles) */
+   dense_lanes.comp) */
 #define GBA_MAX_N 16
 #define GBA_RW 4 /* its rows a workgroup (gdn_ba.comp RW) */
 /* The most tokens a block takes (the model's own blocks: model.h
@@ -566,10 +569,17 @@ int janas_gt_rec_ffn(struct janas_gpu *g, struct janas_gpu_tok *t,
    inject (none for the output's) into o_inj; a combine of the sublayer's
    output (out) into the streams; the n-gram layer; the streams set to the
    embeddings at x. */
-void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
-                         const struct janas_gpu_tok_model *md,
-                         const struct janas_gpu_tok_layer *ly, int k,
-                         VkPipeline *bound, VkDeviceAddress xnf, uint32_t n);
+int janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
+                        const struct janas_gpu_tok_model *md,
+                        const struct janas_gpu_tok_layer *ly, int k,
+                        VkPipeline *bound, VkDeviceAddress xnf, uint32_t n);
+/* the bytes dense_lanes.comp reads of a mix of kind 1 (bf16) or 2 (Q8_0),
+   rows x cols */
+static inline size_t janas_gt_mix_bytes(const struct janas_gpu_tok_mix *x,
+                                        size_t rows, size_t cols)
+{
+    return x->kind == 2 ? rows * cols / 32 * 34 : rows * cols * 2;
+}
 void janas_gt_rec_hc_combine(struct janas_gpu *g, struct janas_gpu_tok *t,
                              const struct janas_gpu_tok_model *md,
                              VkPipeline *bound, VkDeviceAddress out, int init,
@@ -582,13 +592,14 @@ int janas_gt_hc_create(struct janas_gpu *g, struct janas_gpu_tok *t,
                        const struct janas_gpu_tok_model *md);
 void janas_gt_hc_destroy(struct janas_gpu *g, struct janas_gpu_tok *t);
 /* y (n rows of ys) = scale w x (n rows of cols floats): w bf16, rows x
-   cols, in dense_mm.comp's tiles */
+   cols, by dense_lanes.comp in the CPU's order */
 void janas_gt_rec_bf16(struct janas_gpu *g, VkPipeline *bound,
                        VkDeviceAddress w, VkDeviceAddress x, VkDeviceAddress y,
                        uint32_t rows, uint32_t cols, uint32_t ys, uint32_t n,
                        float scale);
-/* the same for w of dense_mm.comp's kind: 0 f32, 1 bf16, 2 Q8_0; on
-   DENSE_MV_MAX vectors or fewer a workgroup a row (dense_mv.comp) */
+/* the same for w of kind 0 f32, 1 bf16, 2 Q8_0, in the CPU's order;
+   DENSE_MV_MAX vectors or fewer by dense_lanes.comp (pipe_dv), more by
+   dense_tile.comp's tiles (pipe_dm) */
 #define DENSE_MV_MAX 8
 void janas_gt_rec_dense(struct janas_gpu *g, VkPipeline *bound, int kind,
                         VkDeviceAddress w, VkDeviceAddress x, VkDeviceAddress y,
@@ -651,7 +662,8 @@ int janas_gt_stash_make(struct janas_gpu *g, struct janas_gpu_tok *t,
    own pass would have): in(b)
    puts block b's inputs in place before its first segment, out(b) reads
    its outputs after its last (the last block's logits, every block's
-   hidden states with hi). 0, or -1. */
+   hidden states with hi). 0; 1 refused before anything was submitted;
+   -1. */
 int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
                        const struct janas_gpu_tok_model *md, uint32_t nbk,
                        const uint32_t *len, const uint32_t *nch, int hi,

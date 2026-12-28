@@ -23,6 +23,8 @@
 #include "weather.h"
 #include "services/common/tz.h"
 
+#define WX_ALERTS_KEPT 512
+
 #define KEEP_ALARM 900   /* MeteoAlarm's feed */
 #define KEEP_LATEST 1800 /* which bulletin is the latest */
 #define KEEP_DPC 3600    /* a bulletin */
@@ -83,9 +85,12 @@ time_t wx_iso_time(const char *s)
     struct tm tm = {0};
     int oh = 0, om = 0;
     char sign = '+';
-    if (!s || sscanf(s, "%d-%d-%dT%d:%d:%d%c%d:%d", &tm.tm_year, &tm.tm_mon,
-                     &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &sign,
-                     &oh, &om) < 6)
+    if (!s ||
+        sscanf(s, "%d-%d-%dT%d:%d:%d%c%d:%d", &tm.tm_year, &tm.tm_mon,
+               &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &sign, &oh,
+               &om) < 6 ||
+        tm.tm_year < 1970 || tm.tm_year > 2100 || oh < 0 || oh > 23 || om < 0 ||
+        om > 59) /* remote digits: no overflow (X6) */
         return 0;
     tm.tm_year -= 1900;
     tm.tm_mon -= 1;
@@ -141,7 +146,13 @@ int wx_meteoalarm_parse(const char *text, size_t len, const char *region,
         return -1;
     const struct janas_json *ws =
         janas_json_get(janas_json_root(d), "warnings");
+    /* a country has tens of warnings, a few hundred at most: 512 kept (an
+       answer of 8 million items asked for 7 GB, and the duplicate test and
+       the reordering below were quadratic in them; review of 15 Dec 2026,
+       X4) */
     size_t cap = ws && ws->type == JANAS_JSON_ARRAY ? ws->n : 0;
+    if (cap > WX_ALERTS_KEPT)
+        cap = WX_ALERTS_KEPT;
     struct wx_alert *out = cap ? calloc(cap, sizeof *out) : NULL;
     size_t got = 0;
     for (const struct janas_json *w = cap ? ws->child : NULL; w && out;
@@ -405,6 +416,12 @@ static int latest(char stamp[16], char *err, size_t err_len)
                  "GitHub did not say which bulletin is the "
                  "latest%s%s",
                  status < 0 ? ": " : "", status < 0 ? why : "");
+        janas_buf_free(&b);
+        return -1;
+    }
+    /* a commit's id: forty hex digits, nothing else into the path (X6) */
+    if (strlen(sha) != 40 || strspn(sha, "0123456789abcdef") != 40) {
+        snprintf(err, err_len, "GitHub's answer named no commit");
         janas_buf_free(&b);
         return -1;
     }

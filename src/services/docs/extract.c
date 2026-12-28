@@ -83,6 +83,11 @@ int dz_is_text(const char *t, size_t n)
 int dz_extract_mem(const uint8_t *p, size_t n, int kind, struct janas_buf *text,
                    char *why, size_t wn)
 {
+    /* the reason starts empty: an EPUB without a rootfile tested and
+       copied stale stack bytes into the answer (review of 15 Dec 2026,
+       P1) */
+    if (wn)
+        why[0] = 0;
     if (kind == DZ_TEXT) {
         if (n >= 3 && !memcmp(p, "\xef\xbb\xbf", 3)) /* a byte order mark */
             p += 3, n -= 3;
@@ -128,6 +133,8 @@ int dz_extract_mem(const uint8_t *p, size_t n, int kind, struct janas_buf *text,
 
 int dz_extract(const char *path, struct janas_buf *text, char *why, size_t wn)
 {
+    if (wn)
+        why[0] = 0;
     int kind = dz_kind(path);
     if (kind == DZ_NONE) {
         snprintf(why, wn, "not a kind of document read here");

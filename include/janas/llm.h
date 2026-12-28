@@ -61,6 +61,7 @@ extern "C" {
 #define JANAS_LLM_MODE_MAX 2
 
 /* The lowest quality the engine may choose on its own (min_quality) */
+#define JANAS_LLM_QUALITY_LOWEST (-1)
 #define JANAS_LLM_QUALITY_LOW 0
 #define JANAS_LLM_QUALITY_MEDIUM 1
 #define JANAS_LLM_QUALITY_HIGH 2
@@ -124,14 +125,17 @@ struct janas_llm_params {
     /*
      * The lowest quality the engine may go down to on its own, where the
      * machine is short of memory for the experts and would wait for the disk
-     * at every token: JANAS_LLM_QUALITY_*. LOW (default): whatever reads
-     * fastest there - the experts at four bits when they do not all fit in
-     * memory (5 to 7 positions of 400 where the most likely token differs
-     * from all six), and with less than a fifth of them in memory the light
-     * ones not in RAM left out (Nemotron 3.5 Bolt with 2.7 GB: 391 of 400
-     * against llama.cpp where 396, 6% faster). MEDIUM: four bits, no expert
-     * left out. HIGH: neither, every bit of every expert the router chose.
-     * With the memory to hold them all, all three read the same. The levers
+     * at every token: JANAS_LLM_QUALITY_*. LOW (default): the experts at four
+     * bits when they do not all fit in memory (5 to 7 positions of 400 where
+     * the most likely token differs from all six). LOWEST: that, and with
+     * less than a fifth of them in memory the light ones not in RAM left out
+     * (Nemotron 3.5 Bolt with 2.7 GB: 391 of 400 against llama.cpp where 396,
+     * 6% faster); the reply then depends on what happens to be in memory, on
+     * the block a token is computed in and on the drafts, so the same prompt
+     * can give another text - which is why it is no longer the default
+     * (until December 2026 LOW did it). MEDIUM: four bits. HIGH: every bit of
+     * every expert the router chose. With the memory to hold them all, all
+     * four read the same. The levers
      * a caller sets (expert_bits, head_bits, janas_llm_set_experts) are its
      * own choice and stand whatever this says.
      */
@@ -176,12 +180,14 @@ struct janas_llm_params {
  * relative 3e-5, against the 4e-3 the eight-bit keys and values already
  * carry. FAST also weighs the values with sixteen-bit integers, whose
  * rounding adds at most a few 1e-4 to an output (no difference measured on
- * a model's logits). AUTO takes FAST when the machine has the arithmetic for it
- * and the caller asked for more than the usual 16384 tokens of context, where
- * attention is the greater part of a token; below that it takes EXACT, since
- * a conversation that stays short would pay the quantization for a gain it
- * never sees. The environment variable JANAS_ATTN (float, int16, auto)
- * overrides whatever the program asks for.
+ * a model's logits). AUTO is FAST wherever the keys and values are
+ * eight-bit integers and the heads' width a multiple of sixteen: the same
+ * bits on every instruction set, for a token alone or in any block, and
+ * faster than EXACT at every length measured (until 16 December 2026 the
+ * engine timed the two and switched between them, so the same token could
+ * take one way alone and the other in a block). EXACT is for comparison.
+ * The environment variable JANAS_ATTN (float, int16, auto) overrides
+ * whatever the program asks for.
  */
 #define JANAS_LLM_ATTN_AUTO 0
 #define JANAS_LLM_ATTN_EXACT 1
@@ -358,9 +364,10 @@ JANAS_LLM_API int32_t janas_llm_hardware_accept(const janas_llm *llm);
  * out are those the router weights least. With Qwen3-Next-80B-A3B, eight of
  * its ten keep the most likely token in 387 positions of 400 against 394 for
  * all ten. n of 0 restores the model's own count; the change applies from the
- * next reply. Where the cache holds less than a fifth of the experts, the
- * engine leaves out on its own the light experts that are not in RAM rather
- * than read them; setting a number here, 0 included, turns that off.
+ * next reply. Where the cache holds less than a fifth of the experts and the
+ * caller asked for JANAS_LLM_QUALITY_LOWEST, the engine leaves out the light
+ * experts that are not in RAM rather than read them; setting a number here,
+ * 0 included, turns that off.
  */
 JANAS_LLM_API int32_t janas_llm_experts(const janas_llm *llm, int32_t *used,
                                         int32_t *most);

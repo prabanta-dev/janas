@@ -4,7 +4,9 @@
  * test_model_pick.c - the models janas-chat's menu lists (issue #62): the
  * ones here first, then the catalog's to download, each chat model of the
  * catalog once; a prediction file, a test model or a file that is no model
- * is not offered. In a directory of its own under $TMPDIR (else /tmp).
+ * is not offered; and a model found by its name with no one to ask
+ * (janas_model_find: janas-server, issues #97 and #101). In a directory of
+ * its own under $TMPDIR (else /tmp).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,6 +96,40 @@ int main(void)
         CHECK(i == 0 || it[i].entry != q, "qwen3-0.6b listed twice");
     }
     free(it);
+
+    /* a model named with no one to ask (janas-server; issues #97, #101):
+       the catalog's name finds its file in the models' folder, a file of
+       no catalog is found by its name with or without the ending, a path
+       stays a path; a model of the catalog that is not here says how to
+       get it, a name of nothing says so */
+    setenv("JANAS_MODELS", dir, 1);
+    struct janas_model_pick mp;
+    char why[4600];
+    CHECK(janas_model_find("qwen3-0.6b", &mp, why, sizeof why) == 0 &&
+              strcmp(mp.path, made[0]) == 0 && mp.entry == q,
+          "the catalog's name: %s (%s)", mp.path, why);
+    CHECK(janas_model_find("other", &mp, why, sizeof why) == 0 &&
+              strcmp(mp.path, made[2]) == 0 && mp.entry == NULL,
+          "a file's name without its ending: %s (%s)", mp.path, why);
+    CHECK(janas_model_find("other.jns", &mp, why, sizeof why) == 0 &&
+              strcmp(mp.path, made[2]) == 0,
+          "a file's name: %s (%s)", mp.path, why);
+    CHECK(janas_model_find(made[2], &mp, why, sizeof why) == 0 &&
+              strcmp(mp.path, made[2]) == 0 && strcmp(mp.dir, dir) == 0,
+          "a path: %s in %s (%s)", mp.path, mp.dir, why);
+    CHECK(janas_model_find("qwen3-4b", &mp, why, sizeof why) == 1 &&
+              strstr(why, "janas-get qwen3-4b") != NULL,
+          "a model of the catalog not here: %s", why);
+    CHECK(janas_model_find("no-such-model", &mp, why, sizeof why) == -1 &&
+              strstr(why, "no-such-model") != NULL,
+          "a name of nothing: %s", why);
+    CHECK(janas_model_find("gone/other.jns", &mp, why, sizeof why) == -1 &&
+              strstr(why, "there is no file") != NULL,
+          "a path of nothing: %s", why);
+    /* the chat's and the bench's own way takes a file by its name too */
+    CHECK(janas_model_pick("test", "other", &mp) == 0 &&
+              strcmp(mp.path, made[2]) == 0,
+          "janas_model_pick, a file's name: %s", mp.path);
 
     for (int i = 0; i < 3; i++)
         unlink(made[i]);

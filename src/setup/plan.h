@@ -36,6 +36,11 @@ struct setup_choice {
 
 /* What the machine's memory and the models installed suggest, around what
    the user named (c, or NULL); the reasons printed. */
+/* a model whose name can be written into the editors' settings as it is;
+   the models left out of m when not, each said: the count kept */
+int setup_name_safe(const struct janas_model_file *f);
+int setup_only_safe_names(struct janas_model_file *m, int n);
+
 void setup_plan_propose(struct setup_plan *p, const struct janas_model_file *m,
                         int n, uint64_t mem_total,
                         const struct setup_choice *c);

@@ -187,7 +187,7 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_gt_stamp(g, t, PH_SSM_PROD);
     /* the betas and decays, per token, from the normalized input at f32:
        a short block a row a workgroup (gdn_ba.comp), a longer one in
-       dense_mm.comp's tiles, made betas and decays by gdn_act.comp; into
+       dense_lanes.comp, made betas and decays by gdn_act.comp; into
        BD either way */
     if (n <= GBA_MAX_N) {
         struct push_gba pb = {
@@ -301,16 +301,18 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     return 0;
 }
 
-/* JANAS_GPU_Q16=1: the attention's q at sixteen bits, two eight-bit halves
-   (q = 256 hi + lo), its scores two integer products; the CPU takes q in
-   float, the eight-bit q's relative error some 4e-3 against 3e-5; heads
-   up to 256 only: 256 hi k summed over a longer head could pass 2^31 */
+/* The attention's q at sixteen bits, two eight-bit halves (q = 256 hi +
+   lo), its scores two integer products: with eight-bit keys and values
+   the CPU's bits (attn_decode.comp EXACT), the default; JANAS_GPU_Q16=0
+   takes q at eight bits, a relative error some 4e-3 against 3e-5, not the
+   CPU's. Heads up to 256 only (the exact way's sums in the shared memory
+   of the scores, hd x G of G x 256) */
 int janas_gt_q16_on(uint32_t hd)
 {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("JANAS_GPU_Q16");
-        on = e && atoi(e) > 0;
+        on = !e || atoi(e) > 0;
     }
     return on && hd <= 256;
 }
@@ -435,7 +437,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* a long block in tiles of att_t tokens (attn_tile.comp), where this
        layer is of the kind it was made for */
     if (t->p_att && n >= ATT_TILE_MIN && !k2 && ga == t->at_g[0] && ga == gt &&
-        hd == t->at_hd[0] && !q16 && !wide && !v4 && !md->ix_heads) {
+        hd == t->at_hd[0] && q16 && !wide && !v4 && !md->ix_heads) {
         pa.nt = n;
         janas_gt_bind(g, bound, t->p_att);
         janas_gt_push(g, &pa, sizeof(pa));
@@ -455,7 +457,8 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                          .ps = (uint32_t)janas_gt_part_tok(t, md, t->rec_nch),
                          .gs = qd,
                          .ls = t->ix_ls,
-                         .window = ly->window};
+                         .window = ly->window,
+                         .turn = (uint32_t)v4};
     janas_g_push_addr(pm.gate, md->gated_q ? B + t->o_gate : 0);
     if (md->ix_heads)
         janas_g_push_addr(pm.list, B + t->o_ixlist);
@@ -496,7 +499,7 @@ void janas_gt_rec_ple(struct janas_gpu *g, struct janas_gpu_tok *t,
 {
     uint32_t P = md->ple_dim, dm = md->dm;
     VkDeviceAddress B = t->buf.addr;
-    janas_gt_rec_dense(g, bound, 0,
+    janas_gt_rec_dense(g, bound, 3,
                        janas_gt_addr_of(g, ly->ple_gate, (size_t)P * dm * 4), x,
                        B + t->o_pg, P, dm, P, n, 1.0f);
     janas_g_compute_barrier(g);
@@ -508,7 +511,7 @@ void janas_gt_rec_ple(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_gt_push(g, &pa, sizeof(pa));
     g->vkCmdDispatch(g->cb, (n * P + 255) / 256, 1, 1);
     janas_g_compute_barrier(g);
-    janas_gt_rec_dense(g, bound, 0,
+    janas_gt_rec_dense(g, bound, 3,
                        janas_gt_addr_of(g, ly->ple_proj, (size_t)dm * P * 4),
                        B + t->o_ph, y, dm, P, dm, n, 1.0f);
     janas_g_compute_barrier(g);

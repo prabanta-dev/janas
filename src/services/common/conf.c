@@ -28,6 +28,17 @@ int janas_conf_get(const char *path, const char *const *names, size_t n,
     int found = 0, at = 0;
     while (fgets(line, sizeof line, f)) {
         at++;
+        /* a line longer than the buffer: discarded whole, never its tail
+           read as a setting of its own nor quoted, a key's part maybe
+           (S5-S9) */
+        if (!strchr(line, '\n') && !feof(f)) {
+            int c;
+            while ((c = fgetc(f)) != EOF && c != '\n')
+                ;
+            if (why_len && !why[0])
+                snprintf(why, why_len, "%s, line %d: too long", base, at);
+            continue;
+        }
         char *a = line + strspn(line, " \t");
         size_t len = strlen(a);
         while (len && isspace((unsigned char)a[len - 1]))

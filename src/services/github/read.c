@@ -28,7 +28,8 @@ static const char *str(const struct janas_json *o, const char *key)
 
 static long num(const struct janas_json *o, const char *key)
 {
-    return (long)janas_json_num(janas_json_get(o, key), 0);
+    double x = janas_json_num(janas_json_get(o, key), 0);
+    return x >= -2e9 && x <= 2e9 ? (long)x : 0; /* a long on every system */
 }
 
 static int truth(const struct janas_json *o, const char *key)

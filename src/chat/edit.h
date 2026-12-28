@@ -202,12 +202,27 @@ static size_t ed_complete(struct janas_term *t, const char *const *cmds,
  * then draws its line again, the cursor with it.
  */
 static int (*line_idle)(void);
+/* 1 when a Ctrl-C came as a signal since it was last asked (and it is taken
+   then): the line is given up as for the key. Not asked, the signal stayed
+   pending and stopped the next wait or answered the next question "no"
+   (review of 15 Dec 2026, C8) */
+static int (*line_interrupted)(void);
+/* set by line_read when a paste went into the line; cleared by its reader */
+static int line_pasted;
 
 /*
  * One line from the user. Returns 1 with the line in buf, 0 at the end of
  * the input (Ctrl-D on an empty line), -1 when the line was given up
  * (Ctrl-C), which leaves buf empty.
  */
+/* raw mode left, the terminal's marking of pastes with it */
+static void ed_raw_off(struct janas_term *t)
+{
+    printf("\033[?2004l");
+    fflush(stdout);
+    term_raw(t, 0);
+}
+
 static int line_read(struct janas_term *t, const char *prompt, char *buf,
                      size_t cap, struct janas_hist *h, const char *const *cmds)
 {
@@ -225,14 +240,22 @@ static int line_read(struct janas_term *t, const char *prompt, char *buf,
     int hi = h->n; /* h->n: the line being written */
     char *saved = NULL;
     buf[0] = 0;
+    /* a paste: its newlines put in the message, never Enter (a pasted
+       text's first line went at once and ran as a command when it was
+       one, the rest thrown away; review of 15 Dec 2026, C5) */
+    int pasting = 0;
     term_raw(t, 1);
-    printf("\0337"); /* where the conversation is, to come back to */
+    printf("\033[?2004h"); /* the terminal marks what is pasted */
+    printf("\0337");       /* where the conversation is, to come back to */
     ed_draw(t, prompt, buf, len, pos, ed_command(cmds, buf, len));
     for (;;) {
-        unsigned char c;
+        unsigned char c = 0;
         if (line_idle) {
             int pr = tty_wait(500);
-            if (pr < 0 && errno == EINTR) { /* the window changed size */
+            if (pr < 0 && errno == EINTR && line_interrupted &&
+                line_interrupted())
+                pr = 1, c = 3;                   /* Ctrl-C: below, as the key */
+            else if (pr < 0 && errno == EINTR) { /* the window changed size */
                 term_size(t);
                 ed_draw(t, prompt, buf, len, pos, ed_command(cmds, buf, len));
                 fflush(stdout);
@@ -251,8 +274,10 @@ static int line_read(struct janas_term *t, const char *prompt, char *buf,
             }
             /* a key: read() below takes it */
         }
-        int r = tty_byte(&c);
-        if (r < 0 && errno == EINTR) { /* the window changed size */
+        int r = c == 3 ? 1 : tty_byte(&c);
+        if (r < 0 && errno == EINTR && line_interrupted && line_interrupted())
+            r = 1, c = 3;
+        else if (r < 0 && errno == EINTR) { /* the window changed size */
             term_size(t);
             ed_draw(t, prompt, buf, len, pos, ed_command(cmds, buf, len));
             continue;
@@ -260,9 +285,19 @@ static int line_read(struct janas_term *t, const char *prompt, char *buf,
         if (r <= 0) {
             term_box_clear(t);
             printf("\0338");
-            term_raw(t, 0);
+            ed_raw_off(t);
             free(saved);
             return 0;
+        }
+        if ((c == '\r' || c == '\n') && pasting) {
+            if (len + 1 < cap) {
+                memmove(buf + pos + 1, buf + pos, len - pos);
+                buf[pos++] = '\n';
+                len++;
+            }
+            buf[len] = 0;
+            ed_draw(t, prompt, buf, len, pos, ed_command(cmds, buf, len));
+            continue;
         }
         if (c == '\r' || c == '\n') {
             /*
@@ -300,7 +335,7 @@ static int line_read(struct janas_term *t, const char *prompt, char *buf,
             term_gap(t);
             term_echo(t, prompt, buf, ed_command(cmds, buf, len));
             fflush(stdout);
-            term_raw(t, 0);
+            ed_raw_off(t);
             free(saved);
             hist_add(h, buf);
             return 1;
@@ -308,7 +343,7 @@ static int line_read(struct janas_term *t, const char *prompt, char *buf,
         if (c == 3) { /* Ctrl-C: give up this line */
             term_box_clear(t);
             printf("\0338");
-            term_raw(t, 0);
+            ed_raw_off(t);
             free(saved);
             buf[0] = 0;
             return -1;
@@ -316,7 +351,7 @@ static int line_read(struct janas_term *t, const char *prompt, char *buf,
         if (c == 4 && len == 0) { /* Ctrl-D on an empty line */
             term_box_clear(t);
             printf("\0338");
-            term_raw(t, 0);
+            ed_raw_off(t);
             free(saved);
             return 0;
         }
@@ -381,6 +416,11 @@ static int line_read(struct janas_term *t, const char *prompt, char *buf,
             par[pn] = 0;
             if (!final)
                 continue;
+            if (final == '~' && (!strcmp(par, "200") || !strcmp(par, "201"))) {
+                pasting = par[2] == '0'; /* 200 starts it, 201 ends it */
+                line_pasted |= pasting;
+                continue;
+            }
             struct janas_scroll *st = ed_store(t);
             int page = t->rows - t->footer_rows - 1;
             int ctrl = strstr(par, ";5") != NULL;

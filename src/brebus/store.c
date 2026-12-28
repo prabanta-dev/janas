@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "brebus.h"
+#include "common/mcp_tls.h"
 #include "common/catalog.h"
 
 #define MAX_FILE (32u << 20)
@@ -57,6 +58,62 @@ static int slurp(const char *path, struct janas_buf *out)
     return bad ? -1 : 0;
 }
 
+/* one lock for every read-change-write of Brebus's own files: two at once
+   lost each other's change, an MCP entry or a setting gone (review of 15
+   Dec 2026, M15); recursive, a change may write through another */
+static pthread_mutex_t files_mu;
+static pthread_once_t files_once = PTHREAD_ONCE_INIT;
+
+static void files_mu_make(void)
+{
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&files_mu, &a);
+    pthread_mutexattr_destroy(&a);
+}
+
+void brebus_files_lock(void)
+{
+    pthread_once(&files_once, files_mu_make);
+    pthread_mutex_lock(&files_mu);
+}
+
+void brebus_files_unlock(void)
+{
+    pthread_mutex_unlock(&files_mu);
+}
+
+int brebus_write_file(const char *path, const void *body, size_t n)
+{
+    /* a name of its own beside path, made new: a fixed ".new" was
+       truncated by the other of two writers (M15) */
+    char tmp[4300];
+    int k = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    if (k <= 0 || (size_t)k >= sizeof tmp)
+        return -1;
+    int fd = mkstemp(tmp); /* 0600, the user's alone */
+    if (fd < 0)
+        return -1;
+    const char *p = body;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = write(fd, p + done, n - done);
+        if (w <= 0)
+            break;
+        done += (size_t)w;
+    }
+    int bad = done != n || fsync(fd) != 0;
+    bad |= close(fd) != 0;
+    if (!bad)
+        janas_tls_private(tmp); /* Windows: the access list too */
+    if (bad || rename(tmp, path) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 /* a JSON object, written aside and renamed over path */
 static int put(const char *path, const char *body, size_t n)
 {
@@ -66,25 +123,9 @@ static int put(const char *path, const char *body, size_t n)
     janas_json_free(d);
     if (!object)
         return -1;
-    char tmp[4300];
-    snprintf(tmp, sizeof tmp, "%s.new", path);
     /* the user's alone: settings.json holds the servers' key, the chats
-       what was said (0644 under the usual umask before) */
-    remove(tmp); /* not a link or a file of other modes left there */
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
-    if (!f) {
-        if (fd >= 0)
-            close(fd);
-        return -1;
-    }
-    int bad = fwrite(body, 1, n, f) != n;
-    bad |= fclose(f) != 0;
-    if (bad || rename(tmp, path) != 0) {
-        remove(tmp);
-        return -1;
-    }
-    return 0;
+       what was said */
+    return brebus_write_file(path, body, n);
 }
 
 /* the workspace's conversations' folder: 0, or -1 with no workspace */
@@ -297,7 +338,10 @@ int brebus_settings_put(struct brebus *b, const char *body, size_t n)
 {
     char p[4200];
     snprintf(p, sizeof p, "%s/settings.json", b->data_dir);
-    return put(p, body, n);
+    brebus_files_lock(); /* not between another's read and write */
+    int rc = put(p, body, n);
+    brebus_files_unlock();
+    return rc;
 }
 
 /* the downloads folder: user-dirs.dirs's, ~/Downloads, or the home */

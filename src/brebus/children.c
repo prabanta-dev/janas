@@ -15,9 +15,12 @@
  * one's, shared: the child passes /v1, /api and the models' server back
  * here, with the same token.
  */
+#include "common/sha256.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,9 +43,10 @@ static struct child {
     unsigned short port;
     struct janas_proc proc;
     int on;
-    int life;     /* a user of the system's: its input, closed to end it */
-    unsigned uid; /* whom its port must be listened on by */
-    time_t used;  /* its user's last request */
+    int life;      /* a user of the system's: its input, closed to end it */
+    unsigned uid;  /* whom its port must be listened on by */
+    time_t used;   /* its user's last request */
+    time_t proved; /* when it last proved it knows its token (mu) */
 } kids[CHILDREN];
 
 /* the port listened on by uid alone, on this machine (Linux: the kernel's
@@ -132,7 +136,9 @@ static int token(char out[65])
 /* the child answers: ready */
 static int answers(unsigned short port, const char *tok, unsigned uid)
 {
-    if (!port_owned(port, uid))
+    /* the token goes only to what proves it knows it (I12) */
+    if (!port_owned(port, uid) ||
+        !brebus_proved_at(port, "/brebus/proof", tok, 0))
         return 0;
     char url[64], err[128], hv[128];
     snprintf(url, sizeof url, "http://127.0.0.1:%u/brebus/workspace", port);
@@ -195,7 +201,7 @@ static int start_as_user(struct brebus *b, struct child *c, int at,
     int life[2];
     char err[300], log[4400];
     snprintf(log, sizeof log, "%s/users-%s.log", b->data_dir, user);
-    int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     int rc = janas_pipe(life);
     if (rc == 0)
         rc = janas_proc_start(&c->proc, argv, env, NULL, life[0], fd, fd,
@@ -292,7 +298,20 @@ int brebus_child_for(struct brebus *b, const char *user, unsigned short *port,
     if (c->on) {
         *port = c->port;
         snprintf(tok, 65, "%s", c->token);
+        time_t proved = c->proved;
         pthread_mutex_unlock(&mu);
+        /* proved again past 10 s: a port taken after its Brebus ended got
+           the token with the next request (I12) */
+        if (time(NULL) - proved >= 10) {
+            if (!brebus_proved_at(*port, "/brebus/proof", tok, 0)) {
+                snprintf(why, wn, "%s's Brebus does not prove itself", user);
+                return -1;
+            }
+            pthread_mutex_lock(&mu);
+            if (!strcmp(c->token, tok))
+                c->proved = time(NULL);
+            pthread_mutex_unlock(&mu);
+        }
         return 0;
     }
     if (b->sys_users)
@@ -319,7 +338,7 @@ int brebus_child_for(struct brebus *b, const char *user, unsigned short *port,
     snprintf(exe, sizeof exe, "%s/brebus%s", b->bin_dir, b->suffix);
     snprintf(ps, sizeof ps, "%u", c->port);
     snprintf(fp, sizeof fp, "%u", b->port);
-    static char e[12][4500];
+    static char e[13][4500];
     snprintf(e[0], sizeof e[0], "XDG_DATA_HOME=%s", data);
     snprintf(e[1], sizeof e[1], "XDG_CONFIG_HOME=%s", cfg);
     snprintf(e[2], sizeof e[2], "XDG_CACHE_HOME=%s", cache);
@@ -337,23 +356,37 @@ int brebus_child_for(struct brebus *b, const char *user, unsigned short *port,
     /* its cache under its own folder (XDG_CACHE_HOME above), not the
        front's: a cache's folder the front was given is not the user's */
     snprintf(e[11], sizeof e[11], "JANAS_CACHE_DIR=");
-    const char *env[] = {e[0], e[1], e[2], e[3],  e[4],  e[5], e[6],
-                         e[7], e[8], e[9], e[10], e[11], NULL};
+    /* its life on a pipe from here, as a system user's: it ends when this
+       front does, whatever ended it, instead of keeping its port and
+       blocking that user's next Brebus (review of 15 Dec 2026, I14) */
+    snprintf(e[12], sizeof e[12], "BREBUS_STDIN_LIFE=1");
+    const char *env[] = {e[0], e[1], e[2], e[3],  e[4],  e[5],  e[6],
+                         e[7], e[8], e[9], e[10], e[11], e[12], NULL};
     const char *argv[] = {exe, "--child", "--port", ps, NULL};
     char log[4500], err[300];
     snprintf(log, sizeof log, "%s/brebus.log", base);
-    int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    int rc =
-        janas_proc_start(&c->proc, argv, env, NULL, -1, fd, fd,
-                         JANAS_PROC_GROUP | BREBUS_NO_CONSOLE, err, sizeof err);
+    int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int life[2] = {-1, -1};
+    int rc = janas_pipe(life);
+    if (rc == 0)
+        rc = janas_proc_start(&c->proc, argv, env, NULL, life[0], fd, fd,
+                              JANAS_PROC_GROUP | BREBUS_NO_CONSOLE, err,
+                              sizeof err);
+    else
+        snprintf(err, sizeof err, "no pipe");
     if (fd >= 0)
         close(fd);
+    if (life[0] >= 0)
+        close(life[0]);
     if (rc != 0) {
+        if (life[1] >= 0)
+            close(life[1]);
         c->user[0] = 0;
         pthread_mutex_unlock(&mu);
         snprintf(why, wn, "%s's Brebus did not start: %s", user, err);
         return -1;
     }
+    c->life = life[1];
     c->on = 1;
     unsigned short p = c->port;
     char t[65];
@@ -364,6 +397,38 @@ int brebus_child_for(struct brebus *b, const char *user, unsigned short *port,
     *port = p;
     snprintf(tok, 65, "%s", t);
     return 0;
+}
+
+void brebus_tile_key_of(const char *token, char out[33])
+{
+    struct janas_sha256 h;
+    char hex[65];
+    janas_sha256_init(&h);
+    janas_sha256_update(&h, "brebus tiles ", 13);
+    janas_sha256_update(&h, token, strlen(token));
+    janas_sha256_hex(&h, hex);
+    memcpy(out, hex, 32);
+    out[32] = 0;
+}
+
+int brebus_child_tile_ok(const char *key)
+{
+    if (!key || strlen(key) != 32)
+        return 0;
+    pthread_mutex_lock(&mu);
+    int ok = 0;
+    for (int i = 0; i < CHILDREN && !ok; i++) {
+        if (!kids[i].on)
+            continue;
+        char k[33];
+        brebus_tile_key_of(kids[i].token, k);
+        uint8_t d = 0;
+        for (int j = 0; j < 32; j++)
+            d |= (uint8_t)(k[j] ^ key[j]);
+        ok = !d;
+    }
+    pthread_mutex_unlock(&mu);
+    return ok;
 }
 
 int brebus_child_token_ok(const char *tok)
@@ -431,8 +496,8 @@ int brebus_confined(const struct brebus *b, const char *path)
            (!strcmp(real, d) || janas_path_in(real, d));
 }
 
-void brebus_dirs(const struct brebus *b, const char *path, int files,
-                 struct janas_buf *out)
+static void brebus_dirs_one(const struct brebus *b, const char *path, int files,
+                            struct janas_buf *out)
 {
     char real[4096], start[4300];
     /* where to start: the one asked, else the user's folder (a user's
@@ -496,4 +561,15 @@ void brebus_dirs(const struct brebus *b, const char *path, int files,
         }
     }
     janas_buf_puts(out, "]}");
+}
+
+void brebus_dirs(const struct brebus *b, const char *path, int files,
+                 struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    brebus_dirs_one(b, path, files, out);
+    pthread_mutex_unlock(&one);
 }

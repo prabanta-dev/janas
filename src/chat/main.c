@@ -14,9 +14,7 @@
  * more than a line: a backslash and Enter add one, and the backslash is not
  * part of what is sent. Ctrl-C stops a reply, Ctrl-D quits.
  */
-#define _XOPEN_SOURCE 700 /* wcwidth, for the width of what is printed */
 #include <errno.h>
-#include <locale.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
@@ -322,14 +320,15 @@ static void usage(void)
         "  model            a .jns file, or a name of the catalog (none: the\n"
         "                   list, to choose one; a model not here yet is\n"
         "                   downloaded, after asking)\n"
-        "  --quality <high|medium|low>\n"
+        "  --quality <high|medium|low|lowest>\n"
         "                   the lowest quality the engine may choose to\n"
         "                   be faster where memory is short: low (the\n"
-        "                   default) the experts at four bits, the light\n"
-        "                   ones not in memory left out; medium: four\n"
-        "                   bits, nothing left out; high: nothing\n"
-        "                   lowered. With memory for every expert all\n"
-        "                   three read alike. Asked for, low also takes\n"
+        "                   default) the experts at four bits; lowest\n"
+        "                   also leaves out the light ones not in\n"
+        "                   memory (the same prompt may then give\n"
+        "                   another text); medium: four bits; high:\n"
+        "                   nothing lowered. With memory for every\n"
+        "                   expert all read alike. Asked for, low also takes\n"
         "                   what was measured faster on this model at a\n"
         "                   small cost (the head at four bits). The\n"
         "                   levers below (--bits, --head...) win over it\n"
@@ -385,7 +384,7 @@ static void usage(void)
         "                   the attention scores: the query as it is, or\n"
         "                   to sixteen bits with an exact integer sum,\n"
         "                   twice as fast for an error of 3e-5\n"
-        "                   (default: fast above 16384 tokens of context)\n"
+        "                   (default: fast)\n"
         "  --kv <auto|8|16|k8v4|fp16|bf16>\n"
         "                   the numbers of the KV cache: 8 or 16 bits with\n"
         "                   a scale, k8v4 (values at four bits, 22%% less\n"
@@ -941,6 +940,16 @@ static void prep_start(janas_llm_chat *c)
 
 /* The reading ahead, waited for in plain sight (the chat is the thread's
    until then); stop: the rest is left to the first reply. */
+/* line_read's question: a Ctrl-C taken as a signal while a line was
+   written, cleared */
+static int took_interrupt(void)
+{
+    if (!interrupted)
+        return 0;
+    interrupted = 0;
+    return 1;
+}
+
 static void prep_wait(const janas_llm *llm, int stop)
 {
     if (!prep.on)
@@ -1178,6 +1187,7 @@ static long read_message(char **buf, size_t *cap, int tty)
     size_t n = 0;
     char *line = NULL;
     size_t lcap = 0;
+    line_pasted = 0;
     for (;;) {
         ssize_t l;
         if (tty) { /* our own editor, with the previous prompts */
@@ -1452,7 +1462,7 @@ static int take_options(int n, char **w, struct chat_opts *o, char *why,
     static const char *const BITS[] = {"2", "4", "6"};
     static const char *const HEAD[] = {"4", "6"};
     static const char *const PROFILES[] = {"quality", "fast"};
-    static const char *const QUALITY[] = {"high", "medium", "low"};
+    static const char *const QUALITY[] = {"high", "medium", "low", "lowest"};
     /* the first --dry-sequence-breaker of a command line or of a file
        starts the list afresh, the others add to it, as in llama.cpp */
     int breakers_new = 1;
@@ -1584,10 +1594,10 @@ static int take_options(int n, char **w, struct chat_opts *o, char *why,
                 return -1;
             o->mp->expert_bits = 2 + 2 * k;
         } else if (strcmp(a, "--quality") == 0) {
-            if ((k = opt_choice(a, v, QUALITY, 3, why, why_len)) < 0)
+            if ((k = opt_choice(a, v, QUALITY, 4, why, why_len)) < 0)
                 return -1;
             o->mp->min_quality = 2 - k; /* JANAS_LLM_QUALITY_* */
-            *o->profile = k == 2;       /* the catalog's choices: low */
+            *o->profile = k >= 2;       /* the catalog's choices: low, lowest */
         } else if (strcmp(a, "--profile") == 0) {
             /* the older name: quality is high, fast is low */
             if ((k = opt_choice(a, v, PROFILES, 2, why, why_len)) < 0)
@@ -2046,7 +2056,9 @@ static void conf_write(const char *path, const struct chat_opts *o)
         fprintf(f, "--approvals %s\n",
                 age_word(*o->approvals, age, sizeof age));
     }
-    if (m->min_quality == JANAS_LLM_QUALITY_HIGH)
+    if (m->min_quality == JANAS_LLM_QUALITY_LOWEST)
+        fprintf(f, "--quality lowest\n");
+    else if (m->min_quality == JANAS_LLM_QUALITY_HIGH)
         fprintf(f, "--quality high\n");
     else if (m->min_quality == JANAS_LLM_QUALITY_MEDIUM)
         fprintf(f, "--quality medium\n");
@@ -2487,15 +2499,10 @@ static int show_reply(const janas_llm *llm, janas_llm_chat *c, int markdown,
 int main(int argc, char **argv)
 {
     janas_env_check("janas-chat");
-    /* wcwidth() answers for the locale's character set, and in the C locale
-       it answers -1 to everything past ASCII: ask for the user's own. Not on
-       Windows, where wcwidth() is not used (term.h) and the user's locale
-       did harm: msvcrt then translated what was written to the console from
-       that locale's code page, so the UTF-8 came out as CP1251 under a
-       Ukrainian one, "в–„" for "▄" (issue #44) */
-#ifndef _WIN32
-    setlocale(LC_CTYPE, "");
-#endif
+    /* the C locale kept: the widths of what is printed are the chat's own
+       tables (term.h), not the locale's, and on Windows the user's locale
+       did harm - msvcrt translated what was written to the console from
+       its code page, "в–„" for "▄" under a Ukrainian one (issue #44) */
     for (int i = 1; i < argc; i++)
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage();
@@ -2895,6 +2902,7 @@ int main(int argc, char **argv)
         idle_llm = llm;
         idle_chat = c;
         line_idle = footer_idle;
+        line_interrupted = took_interrupt;
         watch_start(llm);
     } else
         fprintf(stderr, "%s\n/help for the commands%s\n", desc,
@@ -2937,6 +2945,16 @@ int main(int argc, char **argv)
             strcmp(msg, "/monitor") != 0)
             prep_wait(llm,
                       strcmp(msg, "/quit") == 0 || strcmp(msg, "/exit") == 0);
+        if (msg[0] == '/' && line_pasted) {
+            /* a command is typed, never pasted: a pasted text could turn
+               tools on or write files (review of 15 Dec 2026, C5); the
+               line stays in the history, Up brings it back */
+            term_printf(&term,
+                        "%sA pasted command is not run: type it, or edit "
+                        "it with Up.%s\n\n",
+                        T_DIM(&term), T_RESET(&term));
+            continue;
+        }
         if (msg[0] == '/') {
             term_gap(&term); /* what a command answers is one block */
             char *arg = strchr(msg, ' ');

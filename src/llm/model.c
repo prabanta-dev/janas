@@ -224,10 +224,7 @@ static void prep2_worker(void *arg, int tid, int n_threads)
         janas_q8k_quantize(xn, m->xq + j * (dm / JANAS_QK), dm);
         /* the router's: the residual normalized without weights, scaled
            by 1 / sqrt(d_model) and per dimension */
-        double ss = 0.0;
-        for (uint32_t i = 0; i < dm; i++)
-            ss += (double)r[i] * r[i];
-        float sc = 1.0f / sqrtf((float)(ss / dm) + m->eps);
+        float sc = janas_rms_scale(r, dm, m->eps);
         for (uint32_t i = 0; i < dm; i++)
             xn[i] = r[i] * sc * sd * rs[i];
     }
@@ -1051,36 +1048,72 @@ static int forward_output(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
  * runs over all the group's blocks, in order, before the next layer: its
  * experts are read about once for the group, and each block is computed
  * as it would be alone - the same operations on the same data in the same
- * order, so the same bits as block by block. The pass on the CPU (the
- * GPU's whole pass and the NPU's layers keep their own blocks), one
- * sequence, the plain layers and qwen4exp's. Groups of up to 4,096
- * tokens by default - 16 blocks of 256, 8 of 512: a prompt's step takes
- * no longer, its states (qwen4exp's streams, 40 KB a token) stay at a few
- * hundred MB - JANAS_PREFILL_GROUP=G the blocks of a group (0 or 1: none).
- * Qwen4-35B-A3B Q4_K_M with a cache of 8 GiB, on the CPU, a prompt of
- * 4,096 tokens: 258 GB read and 68.1 tokens/s block by block, 54.4 GB and
- * 79.6 in one group; 2,048 tokens: 122 GB and 72.5, 56.4 GB and 81.1 in
- * groups of 8 (12 Dec 2026). The logits the same to the bit.
+ * order, so the same bits as block by block. On the CPU, on the NPU's
+ * layers (model_npu_hc.c) and on a card's whole pass (gpu_token_moe.c),
+ * one sequence, the plain layers and qwen4exp's. Qwen4-35B-A3B Q4_K_M with a
+ * cache of 8 GiB, on the CPU, a prompt of 4,096 tokens: 258 GB read and
+ * 68.1 tokens/s block by block, 54.4 GB and 79.6 in one group; 2,048
+ * tokens: 122 GB and 72.5, 56.4 GB and 81.1 in groups of 8 (12 Dec 2026).
+ * The logits the same to the bit. How long a group is: group_tokens.
  */
-static uint32_t group_blocks(const struct janas_llm_model *m)
+
+/* the bytes a token of a group holds besides a block's own buffers: its
+   embeddings (X), qwen4exp's streams (R), the NPU's copies of both and of
+   its injects, the GPU's hidden states for an MTP block */
+static size_t group_token_bytes(const struct janas_llm_model *m)
+{
+    size_t dm = m->d_model, hd = (size_t)m->hc_n * dm;
+    return 4 * (2 * dm + 2 * hd + m->hc_n);
+}
+
+#define GROUP_FLOOR 4096u /* tokens: what a group took before 20 Dec */
+#define GROUP_CEIL 65536u /* tokens */
+
+/*
+ * The most tokens a group from position pos takes (0: none here). Each
+ * one costs memory (group_token_bytes: qwen4exp 40 KB, Qwen3-Next 16 KB),
+ * so as many as a quarter of the memory free now holds, never fewer than
+ * GROUP_FLOOR (the 4,096 groups had, some hundred MB) - a long prompt's
+ * experts read once for more of it: groups of 4,096 left the reads of a
+ * 9,900-token prompt at 2 to 3 times one group's, where a fast card waits
+ * on a slower disk (issue #93, Jeferson-Schmidt's measurements). Where a
+ * card's whole pass takes the group, no more than it takes from there
+ * (janas_gpu_tok_group_tokens: the room its tier leaves, its pieces),
+ * or it would fall back to the CPU's loop. JANAS_PREFILL_GROUP=G: G
+ * blocks, as asked (0 or 1: none).
+ */
+static uint32_t group_tokens(const struct janas_llm_model *m, uint32_t pos)
 {
     static int asked = -2; /* -1: not asked, the default */
     if (asked == -2) {
         const char *e = getenv("JANAS_PREFILL_GROUP");
         asked = e ? (atoi(e) < 0 ? 0 : atoi(e)) : -1;
     }
-    int g = asked >= 0 ? asked : (int)(4096 / m->blk);
-    g = g > 64 ? 64 : g;
-    if (g < 2 || !m->cache || m->a->ds4 || m->a->ink || m->a->nh || m->a->swa ||
-        m->ple_dim || m->n_obs || m->pred_fn || m->lfx ||
+    if (asked == 0 || asked == 1 || !m->cache || m->a->ds4 || m->a->ink ||
+        m->a->nh || m->a->swa || m->ple_dim || m->n_obs ||
+        m->pred_fn || m->lfx ||
         janas_expert_cache_holds_all(m->cache, NULL, NULL))
         return 0;
-    return (uint32_t)g;
+    if (asked > 1)
+        return (uint32_t)asked * m->blk;
+    uint64_t room = janas_mem_available() / 4 / group_token_bytes(m);
+    uint64_t n = room < GROUP_FLOOR ? GROUP_FLOOR : room;
+    if (n > GROUP_CEIL)
+        n = GROUP_CEIL;
+    if (m->gtok) {
+        uint32_t g =
+            janas_gpu_tok_group_tokens(m->gtok, &m->gtok_md, pos, m->blk);
+        if (g >= 2 * m->blk && g < n)
+            n = g;
+    }
+    n = n / m->blk * m->blk;
+    return n < 2 * m->blk ? 0 : (uint32_t)n;
 }
 
-uint32_t janas_llm_model_group_max(const struct janas_llm_model *m)
+uint32_t janas_llm_model_group_max(const struct janas_llm_model *m,
+                                   uint32_t pos)
 {
-    return group_blocks(m) * m->blk;
+    return group_tokens(m, pos);
 }
 
 /* janas_m_gpu_group's rows: the embeddings X's, their RoPE tables made */
@@ -1169,7 +1202,7 @@ int janas_llm_model_forward_group(
     uint32_t B = m->blk, dm = m->d_model;
     /* an EAGLE-3 head keeps layers' inputs of a block's rows: block by
        block */
-    if (n <= B || n > group_blocks(m) * B || pos0 + n > m->n_ctx ||
+    if (n <= B || n > group_tokens(m, pos0) || pos0 + n > m->n_ctx ||
         (m->cur && m->cur->n_media) || m->eg ||
         (m->a->rec && rec_check(m->cur, pos0)))
         return 1;

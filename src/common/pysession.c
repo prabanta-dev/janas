@@ -17,6 +17,8 @@
 #if (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) ||   \
     defined(_WIN32)
 
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,19 +110,55 @@ const char JANAS_PY_DRIVER[] =
 #define PY_ANSWER_MAX (4L << 20)
 #define PY_RAW_MAX (64 << 10)
 
+/* all of n bytes to fd before end, without blocking past it (a session
+   that no longer read held its request for ever on a piece larger than
+   the pipe; review of 15 Dec 2026, D18): 0, or -1 */
+static int put_until(int fd, const char *p, size_t n, time_t end)
+{
+#ifdef _WIN32
+    (void)end; /* Windows' pipes: written as before */
+    return write(fd, p, (unsigned)n) == (int)n ? 0 : -1;
+#else
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && !(fl & O_NONBLOCK))
+        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int rc = 0;
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w > 0) {
+            p += w, n -= (size_t)w;
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EINTR)) {
+            int left = (int)(end - time(NULL));
+            struct pollfd pf = {fd, POLLOUT, 0};
+            if (left > 0 && poll(&pf, 1, left * 1000) >= 0 &&
+                !(pf.revents & (POLLERR | POLLHUP)))
+                continue;
+        }
+        rc = -1;
+        break;
+    }
+    if (fl >= 0 && !(fl & O_NONBLOCK))
+        fcntl(fd, F_SETFL, fl);
+    return rc;
+#endif
+}
+
 char *janas_py_exchange(struct janas_sandbox *sb, const char *code, int seconds,
                         struct janas_buf *raw, char *why, size_t n)
 {
     char head[32];
     size_t len = strlen(code);
     int hl = snprintf(head, sizeof head, "%zu\n", len);
-    if (write(sb->in, head, (size_t)hl) != hl ||
-        write(sb->in, code, len) != (ssize_t)len) {
-        snprintf(why, n, "the Python session is gone");
+    time_t end = time(NULL) + seconds;
+    if (put_until(sb->in, head, (size_t)hl, end) != 0 ||
+        put_until(sb->in, code, len, end) != 0) {
+        snprintf(why, n, "the Python session is gone, or no longer reads");
         return NULL;
     }
     struct janas_buf out = {0};
-    time_t end = time(NULL) + seconds;
+    int err_open = 1; /* its error stream not yet at its end */
     long want = -1;
     for (;;) {
         /* the answer: its length, a newline, its bytes */
@@ -157,7 +195,10 @@ char *janas_py_exchange(struct janas_sandbox *sb, const char *code, int seconds,
             janas_buf_free(&out);
             return NULL;
         }
-        struct pollfd p[2] = {{sb->out, POLLIN, 0}, {sb->err, POLLIN, 0}};
+        /* an error stream at its end is polled no more: its POLLHUP came
+           back at once and the loop spun a core for the whole time (D19) */
+        struct pollfd p[2] = {{sb->out, POLLIN, 0},
+                              {err_open ? sb->err : -1, POLLIN, 0}};
         if (poll(p, 2, left * 1000) <= 0)
             continue;
         for (int i = 0; i < 2; i++) {
@@ -186,6 +227,7 @@ char *janas_py_exchange(struct janas_sandbox *sb, const char *code, int seconds,
                     janas_buf_free(&out);
                     return NULL;
                 }
+                err_open = 0;
                 continue;
             }
             if (i) {

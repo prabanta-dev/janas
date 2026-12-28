@@ -28,9 +28,17 @@
 // (flags' bit 1) with q in float, the scores float products: integers with
 // their scales, or half floats or bfloat16 (KIND); values at four bits
 // (kv_format.h Q4R: groups of 32 at a half-float scale, the row turned),
-// whose weighted sums are turned back here before they are written. The
-// GPU's own order of the sums: not the CPU's bits (attention.c), the same
-// result to rounding.
+// whose weighted sums are written turned, as the CPU's partials
+// (attn_merge.comp turns them back). Keys and values of sixteen bits, and
+// values of four, give the CPU's bits too (attention.c f32_body16,
+// values_body16 and values_body_q4: scores16, values16 and values4 below).
+// q at sixteen bits over keys and values at eight (EXACT below) gives the
+// CPU's bits (attention.c attn_item): runs of 256 positions as its chunks,
+// the scores' three products in its order, its weights (janas_exp_det,
+// nothing below e^-80, the sum in eight lanes of every eighth position
+// and its tree), the weights times the values' scales to sixteen bits
+// (att_wquant_ref) and the values summed as integers. Only q at eight bits
+// (JANAS_GPU_Q16=0) sums in the GPU's own order.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -52,11 +60,16 @@ const bool KV16 = (KIND & 512u) != 0u;
 const uint WK = (KIND >> 10u) & 3u; /* sixteen bits: 0 integers, 1 half
                                        floats, 2 bfloat16 */
 const bool V4 = (KIND & 4096u) != 0u; /* values of four bits */
-const uint C = 128u;       /* positions a run: gpu_token.c ATT_RUN */
-/* G x hd and G x C: 2048 and 1024, or G x 256 and G x 128 where G is
-   larger than 8 (Qwen3.8-Flash-Next's 12; gpu_token.c att_maxq) */
-const uint MAXQ = G * 256u > 2048u ? G * 256u : 2048u;
-const uint MAXS = G * C > 1024u ? G * C : 1024u;
+const bool EXACT = Q16 && !KV16 && !V4; /* the CPU's bits */
+/* positions a run: gpu_token_impl.h ATT_RUN, attention.c ATT_CHUNK; the
+   workgroup's size, so that a head's run is a thread a position */
+const uint C = 256u;
+/* G x hd: 2048, or G x 256 where G is larger than 8 (Qwen3.8-Flash-Next's
+   12; gpu_token_impl.h ATT_MAXQ_G); none for the exact way, whose sums are
+   integers in sc. G x C for the scores */
+const uint MAXH = G * 256u > 2048u ? G * 256u : 2048u;
+const uint MAXQ = EXACT ? 4u : MAXH;
+const uint MAXS = G * C;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer B4 { uvec4 v[]; };
@@ -75,15 +88,23 @@ layout(push_constant) uniform P {
     uint hg, window;
 } p;
 
-shared float sq[MAXQ];  /* the G query heads */
-shared float sc[MAXS];  /* scores, then weights: head g at g C */
-shared float r8[MAXS / 8u];  /* the maxima of eight scores */
-shared float r8s[MAXS / 8u]; /* and the sums of eight weights */
-shared uint sqw[MAXQ / (4u - 2u * ((KIND >> 8u) & 1u))]; /* the query heads at eight bits, four a word
-                               (with q16 their two halves, a head's high
-                               words then its low ones) */
+shared float sq[MAXQ]; /* the G query heads; the eight-bit values' slices */
+/* scores, then weights (head g at g C), as bits; the exact way's integer
+   sums of the values after (head g at g hd) */
+shared uint sc[MAXS];
+shared float r8[MAXS / 8u]; /* the maxima of eight scores, then weights */
+shared float lane[G * 8u];  /* a head's weights summed in eight lanes */
+shared float hm[G];         /* a head's largest score */
+shared float swi[G], sws[G]; /* the exact way: 32767 / the largest weight,
+                                and its inverse, the weights' scale */
+/* the query heads at eight bits, four a word (with q16 their two halves,
+   a head's high words then its low ones); then the exact way's weights,
+   two a word (head g at g C / 2) */
+shared uint sqw[MAXH / (4u - 2u * ((KIND >> 8u) & 1u))];
 shared float sqs[16];       /* and their scales */
 shared uint spos[C];        /* the run's positions in the cache */
+
+float scf(uint k) { return uintBitsToFloat(sc[k]); }
 
 int byte_of(uint w, uint i) { return bitfieldExtract(int(w), int(8u * i), 8); }
 
@@ -101,17 +122,155 @@ float wide_of(uint w, uint hh)
     return float(bitfieldExtract(int(w), int(16u * hh), 16));
 }
 
-/* the turn's fixed signs (kv_format.c sign_of) */
-float sign_of(uint i)
+/* e^x as vmath.h janas_exp_det: the CPU's bits */
+float exp_det(float x)
 {
-    uint h = i * 2654435761u;
-    h ^= h >> 15;
-    return ((h >> 7) & 1u) != 0u ? -1.0 : 1.0;
+    precise float xc = clamp(x, -88.0, 88.0);
+    precise float n = roundEven(xc * 1.44269504088896341);
+    precise float r = fma(-n, 0.693359375, xc);
+    r = fma(-n, -2.12194440e-4, r);
+    precise float y = 1.9875691500e-4;
+    y = fma(y, r, 1.3981999507e-3);
+    y = fma(y, r, 8.3334519073e-3);
+    y = fma(y, r, 4.1665795894e-2);
+    y = fma(y, r, 1.6666665459e-1);
+    y = fma(y, r, 5.0000001201e-1);
+    precise float rr = r * r;
+    y = fma(y, rr, r);
+    y = y + 1.0;
+    /* precise does not cross a return */
+    precise float e = y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    return e;
+}
+
+float recip_det(float d)
+{
+    precise float y = uintBitsToFloat(0x7EF311C3u - floatBitsToUint(d));
+    for (int i = 0; i < 3; i++)
+        y = fma(y, fma(-d, y, 1.0), y);
+    return y;
+}
+
+/* a / b correctly rounded (b normal, positive), as the CPU's division */
+float div_cr(float a, float b)
+{
+    /* the mantissas' quotient (both in [0.5, 1)) by the reciprocal and its
+       remainder, then its neighbour on the side of the exact remainder if
+       that is nearer; the exponents put back exactly. Without the last
+       step 1 / b was one ulp off for b's largest mantissa, and quotients
+       or remainders out of the normal range lost bits (review of 15 Dec
+       2026, I1; checked over every mantissa: tests/test_det.c) */
+    int ea, eb;
+    float ma = frexp(a, ea), mb = frexp(b, eb);
+    precise float r = recip_det(mb);
+    precise float q = ma * r;
+    precise float e = fma(-q, mb, ma);
+    precise float d = fma(e, r, q);
+    precise float e2 = fma(-d, mb, ma);
+    precise float dn = uintBitsToFloat(floatBitsToUint(d) + (e2 > 0.0 ? 1u : 0xffffffffu));
+    precise float en = fma(-dn, mb, ma);
+    float c = e2 != 0.0 && abs(en) < abs(e2) ? dn : d;
+    return ldexp(c, ea - eb);
+}
+
+/* head g's largest score and the sum of its weights at o, o + 1: the
+   eight lanes added as att_weights_ref's tree */
+void write_ml(W O, uint o, uint g)
+{
+    precise float l = ((lane[8u * g] + lane[8u * g + 4u]) + (lane[8u * g + 2u] + lane[8u * g + 6u])) +
+                      ((lane[8u * g + 1u] + lane[8u * g + 5u]) + (lane[8u * g + 3u] + lane[8u * g + 7u]));
+    O.v[o] = hm[g];
+    O.v[o + 1u] = l;
+}
+
+/* The scores over keys of sixteen bits in the CPU's order (attention.c
+   f32_body16, dot_lanes16): a thread a position (C is the workgroup's
+   size), the key read once for up to four heads at a time; for each head
+   eight lanes, lane l the products l, l + 8 ... chained by fused
+   multiply-adds, their tree, then times scale and times the key's scale.
+   Position t of the run, at sc[g C + t]: -inf before the window. */
+const uint GL = G < 4u ? G : 4u;
+
+void scores16(uint t, uint n, uint lo, uint p0, uint hd)
+{
+    uint jj = min(t, n - 1u), w8 = spos[jj] * hd / 8u;
+    B4 KC = B4(p.kc);
+    float kss = R(p.ks).v[spos[jj]];
+    bool seen = t < n && p0 + t >= lo;
+    for (uint g0 = 0; g0 < G; g0 += GL) {
+        precise float l[GL * 8u];
+        for (uint k = 0; k < GL * 8u; k++)
+            l[k] = 0.0;
+        for (uint w = 0; w < hd / 8u; w++) {
+            uvec4 k4 = KC.v[w8 + w];
+            for (uint e = 0; e < 8u; e++) {
+                float kv = wide_of(comp(k4, e / 2u), e % 2u);
+                for (uint gg = 0; gg < GL; gg++)
+                    if (g0 + gg < G)
+                        l[gg * 8u + e] = fma(sq[(g0 + gg) * hd + 8u * w + e], kv, l[gg * 8u + e]);
+            }
+        }
+        for (uint gg = 0; gg < GL; gg++) {
+            uint b = gg * 8u;
+            precise float d = ((l[b] + l[b + 4u]) + (l[b + 2u] + l[b + 6u])) +
+                              ((l[b + 1u] + l[b + 5u]) + (l[b + 3u] + l[b + 7u]));
+            precise float s1 = d * p.scale;
+            precise float s2 = s1 * kss;
+            if (g0 + gg < G && t < n)
+                sc[(g0 + gg) * C + t] = floatBitsToUint(seen ? s2 : -1.0 / 0.0);
+        }
+    }
+}
+
+/* The values of sixteen bits in the CPU's order (values_body16,
+   att_values_ref16): a thread a number of a head, one fused multiply-add
+   a position, in order; written to the run's part from o (head g at g nch
+   (hd + 2)). */
+void values16(uint t, uint n, uint hd, uint o)
+{
+    RP VW = RP(p.vc);
+    W O = W(p.part);
+    for (uint k = t; k < G * hd; k += 256u) {
+        uint g = k / hd, i = k % hd;
+        precise float a = 0.0;
+        for (uint j = 0; j < n; j++)
+            a = fma(scf(g * C + j), wide_of(VW.v[(spos[j] * hd + i) / 2u], i % 2u), a);
+        O.v[o + g * p.nch * (hd + 2u) + i] = a;
+    }
+}
+
+/* The values of four bits (kv_format.h Q4R) in the CPU's order
+   (values_body_q4, att_values_ref_q4): a thread a number of a head, the
+   number (its nibble - 8) times its group's half-float scale, then one
+   fused multiply-add a position, in order. The sums stay turned, as the
+   CPU's partials: attn_merge.comp turns them back once the runs are
+   joined (turn). */
+void values4(uint t, uint n, uint hd, uint o)
+{
+    RP VW = RP(p.vc);
+    W O = W(p.part);
+    uint vrow = (hd / 2u + hd / 16u + 7u) / 8u * 8u; /* bytes a row */
+    for (uint k = t; k < G * hd; k += 256u) {
+        uint g = k / hd, i = k % hd, gi = i / 32u, kk = i % 32u;
+        uint bo = gi * 16u + kk % 16u, sh = kk >= 16u ? 4u : 0u;
+        precise float a = 0.0;
+        for (uint j = 0; j < n; j++) {
+            uint rb = spos[j] * vrow; /* the row's first byte */
+            uint by = VW.v[(rb + bo) / 4u] >> (8u * ((rb + bo) % 4u) + sh);
+            vec2 hs = unpackHalf2x16(VW.v[(rb + hd / 2u) / 4u + gi / 2u]);
+            precise float v = float(int(by & 15u) - 8) * (gi % 2u == 0u ? hs.x : hs.y);
+            a = fma(scf(g * C + j), v, a);
+        }
+        O.v[o + g * p.nch * (hd + 2u) + i] = a;
+    }
 }
 
 void main()
 {
-    uint t = gl_LocalInvocationID.x, hd = p.hd;
+    /* the invocation's index from its subgroup and lane: the clusters
+       below are lanes, and Vulkan does not say how local indices map to
+       lanes (as attn_merge.comp) */
+    uint t = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID, hd = p.hd;
     /* consecutive workgroups take consecutive tokens of one run, which
        read the same keys and values while they are in the GPU's cache:
        Qwen3-4B, a block of 256 tokens at 4,096, 29-31 ms a layer instead
@@ -154,34 +313,14 @@ void main()
             sqs[t] = Q.v[qo + t * hd + hw];
     }
     barrier();
+    if (kv16)
+        scores16(t, n, lo, p0, hd);
     /* scores: four threads a position (256 threads: C / 64 rounds), each
        a quarter of the key for all G heads at once - the key read once -
        the quarters added across the cluster */
-    for (uint r0 = 0; r0 < C; r0 += 64u) {
+    for (uint r0 = 0; r0 < (kv16 ? 0u : C); r0 += 64u) {
         uint j = r0 + t / 4u, qq = t % 4u, jj = min(j, n - 1u);
         bool seen = j < n && p0 + j >= lo;
-        if (kv16) {
-            /* eight keys' numbers a load, float products */
-            uint w8 = spos[jj] * hd / 8u;
-            float df[G];
-            for (uint g = 0; g < G; g++)
-                df[g] = 0.0;
-            for (uint w = qq; w < hd / 8u; w += 4u) {
-                uvec4 k4 = KC.v[w8 + w];
-                for (uint e = 0; e < 8u; e++) {
-                    float kv = wide_of(comp(k4, e / 2u), e % 2u);
-                    for (uint g = 0; g < G; g++)
-                        df[g] += sq[g * hd + 8u * w + e] * kv;
-                }
-            }
-            float ksf = KS.v[spos[jj]] * p.scale;
-            for (uint g = 0; g < G; g++) {
-                float d = subgroupClusteredAdd(df[g], 4u);
-                if (qq == 0u && j < n)
-                    sc[g * C + j] = seen ? d * ksf : -1.0 / 0.0;
-            }
-            continue;
-        }
         uint w0 = spos[jj] * hd / 16u;
         int dg[G];
         for (uint g = 0; g < G; g++)
@@ -215,42 +354,127 @@ void main()
                              dotPacked4x8EXT(int(sqw[o + 3u]), int(k4.w));
                 }
             }
-        float ksc = KS.v[spos[jj]] * p.scale;
+        float kss = KS.v[spos[jj]];
         for (uint g = 0; g < G; g++) {
             int d = subgroupClusteredAdd(dg[g], 4u);
+            /* the CPU's order: sum x q's scale x scale x the key's scale */
+            precise float s0 = float(d) * sqs[g];
+            precise float s1 = s0 * p.scale;
+            precise float s2 = s1 * kss;
             if (qq == 0u && j < n)
-                sc[g * C + j] = seen ? float(d) * sqs[g] * ksc : -1.0 / 0.0;
+                sc[g * C + j] = floatBitsToUint(seen ? s2 : -1.0 / 0.0);
         }
     }
     barrier();
-    /* each head's maximum and sum: a thread a (head, position), the
-       eights by cluster, then a head's eight eights in order */
-    const uint IT = (G * C + 255u) / 256u;
-    for (uint it = 0; it < IT; it++) {
-        uint k = it * 256u + t, g = k / C, j = k % C;
-        float v = g < G && j < n ? sc[k] : -1.0 / 0.0;
+    /* a thread a position (C is the workgroup's size), head after head:
+       each head's largest score over its seen positions, the eights by
+       cluster; the order of a maximum changes nothing */
+    for (uint g = 0; g < G; g++) {
+        float v = t < n ? scf(g * C + t) : -1.0 / 0.0;
         float cm = subgroupClusteredMax(v, 8u);
-        if (t % 8u == 0u && g < G)
-            r8[k / 8u] = cm;
+        if (t % 8u == 0u)
+            r8[g * (C / 8u) + t / 8u] = cm;
     }
     barrier();
-    /* each thread its head's maximum from the eights, in the order the
-       table of maxima took (no barrier for it); the eights of the sums
-       in a table of their own, the maxima still being read */
-    for (uint it = 0; it < IT; it++) {
-        uint k = it * 256u + t, g = min(k / C, G - 1u), j = k % C;
-        bool in_g = k / C < G, on = in_g && j < n;
+    /* the weights, as att_weights_ref: e^(s - m), nothing past the token
+       nor below e^-80 of the largest (the positions before a window are
+       -inf) */
+    for (uint g = 0; g < G; g++) {
         float m = r8[g * (C / 8u)];
         for (uint q = 1u; q < C / 8u; q++)
             m = max(m, r8[g * (C / 8u) + q]);
-        float e = on ? exp(sc[k] - m) : 0.0;
-        if (in_g)
-            sc[k] = on ? e * VS.v[spos[j]] : 0.0;
-        float ce = subgroupClusteredAdd(e, 8u);
-        if (t % 8u == 0u && in_g)
-            r8s[k / 8u] = ce;
+        if (t == 0u)
+            hm[g] = m;
+        precise float d = scf(g * C + t) - m;
+        float e = t < n && d >= -80.0 ? exp_det(d) : 0.0;
+        sc[g * C + t] = floatBitsToUint(e);
     }
     barrier();
+    /* their sum in eight lanes, lane l every eighth position from l in
+       order (the positions past n weigh nothing, as the CPU's zeros) */
+    if (t < 8u * G) {
+        uint g = t / 8u;
+        precise float a = 0.0;
+        for (uint j = t % 8u; j < n; j += 8u)
+            a += scf(g * C + j);
+        lane[t] = a;
+    }
+    barrier();
+    /* the value's scale folded into its position's weight (the sum
+       stays the weights'); the exact way: the largest of them, by
+       cluster */
+    for (uint g = 0; g < G; g++) {
+        precise float w = scf(g * C + t) * VS.v[spos[t]];
+        w = t < n ? w : 0.0;
+        sc[g * C + t] = floatBitsToUint(w);
+        if (EXACT) {
+            float cm = subgroupClusteredMax(w, 8u);
+            if (t % 8u == 0u)
+                r8[g * (C / 8u) + t / 8u] = cm;
+        }
+    }
+    barrier();
+    if (EXACT) {
+        /* the weights to sixteen bits as att_wquant_ref: the largest to
+           32767, rounded to nearest even, two positions a word */
+        if (t < G) {
+            float mx = 0.0;
+            for (uint q = 0; q < C / 8u; q++)
+                mx = max(mx, r8[t * (C / 8u) + q]);
+            swi[t] = mx > 0.0 ? div_cr(32767.0, mx) : 0.0;
+            sws[t] = div_cr(mx, 32767.0);
+        }
+        barrier();
+        for (uint k = t; k < G * C / 2u; k += 256u) {
+            uint g = k / (C / 2u), j = 2u * (k % (C / 2u));
+            precise float a = scf(g * C + j) * swi[g];
+            precise float b = scf(g * C + j + 1u) * swi[g];
+            int qa = int(roundEven(a)), qb = int(roundEven(b));
+            sqw[k] = (uint(qa) & 0xffffu) | (uint(qb) << 16);
+        }
+        barrier();
+        for (uint k = t; k < G * hd; k += 256u)
+            sc[k] = 0u;
+        barrier();
+        /* the values: integer sums, exact in any order (256 x 32767 x
+           128 < 2^31): a thread 16 dimensions of one head and a slice of
+           the run's positions, the slices added in the shared memory */
+        uint U = G * hd / 16u, SH = max(256u / U, 1u);
+        for (uint k0 = t; k0 < U * SH; k0 += 256u) {
+            uint un = k0 % U, sl_ = k0 / U, g = un / (hd / 16u), d0 = (un % (hd / 16u)) * 16u;
+            int a[16];
+            for (uint k = 0; k < 16u; k++)
+                a[k] = 0;
+            for (uint j = sl_; j < n; j += SH) {
+                uvec4 v4 = VC.v[(spos[j] * hd + d0) / 16u];
+                int wq = bitfieldExtract(int(sqw[g * (C / 2u) + j / 2u]), int(16u * (j % 2u)), 16);
+                for (uint k = 0; k < 16u; k++)
+                    a[k] += wq * byte_of(comp(v4, k / 4u), k % 4u);
+            }
+            for (uint k = 0; k < 16u; k++)
+                atomicAdd(sc[g * hd + d0 + k], uint(a[k]));
+        }
+        barrier();
+        W O = W(p.part);
+        for (uint k = t; k < G * hd; k += 256u) {
+            uint g = k / hd, i = k % hd, h = u * G + g;
+            precise float v = float(int(sc[k])) * sws[g];
+            O.v[j0 * p.ps + (h * p.nch + c) * (hd + 2u) + i] = v;
+        }
+        if (t < G)
+            write_ml(O, j0 * p.ps + ((u * G + t) * p.nch + c) * (hd + 2u) + hd, t);
+        return;
+    }
+    if (kv16 || V4) {
+        uint o = j0 * p.ps + u * G * p.nch * (hd + 2u) + c * (hd + 2u);
+        if (V4)
+            values4(t, n, hd, o);
+        else
+            values16(t, n, hd, o);
+        if (t < G)
+            write_ml(W(p.part), j0 * p.ps + ((u * G + t) * p.nch + c) * (hd + 2u) + hd, t);
+        return;
+    }
     /* the weighted values, the slices' sums through the shared memory
        the query heads are done with, added in order. Up to four heads a
        KV head and runs of more than 64 positions: a thread 8 dimensions
@@ -260,54 +484,7 @@ void main()
        heads): a thread 16 dimensions of one head. SH: the slice sets left
        for the shared memory. */
     uint SH;
-    if (V4) {
-        /* four-bit values: a thread 8 dimensions of one head - eight
-           bytes a load, their low or high halves, and the group's scale
-           folded into the position's weight */
-        uint U = G * hd / 8u;
-        SH = min(256u / U, MAXQ / (G * hd));
-        if (t < U * SH) {
-            uint uu = t % U, sl_ = t / U, g = uu / (hd / 8u), d0 = (uu % (hd / 8u)) * 8u;
-            uint gi = d0 / 32u, kk = d0 % 32u, bo = gi * 16u + kk % 16u;
-            uint sh = kk >= 16u ? 4u : 0u, vrow = (hd / 2u + hd / 16u + 7u) / 8u * 8u;
-            B2 VC2 = B2(p.vc);
-            RP VW = RP(p.vc);
-            float a[8];
-            for (uint k = 0; k < 8u; k++)
-                a[k] = 0.0;
-            for (uint j = sl_; j < n; j += SH) {
-                uint rb = spos[j] * vrow; /* the row's first byte */
-                uvec2 b2 = VC2.v[(rb + bo) / 8u];
-                vec2 hs = unpackHalf2x16(VW.v[(rb + hd / 2u) / 4u + gi / 2u]);
-                float wj = sc[g * C + j] * (gi % 2u == 0u ? hs.x : hs.y);
-                for (uint k = 0; k < 8u; k++) {
-                    uint by = (k < 4u ? b2.x : b2.y) >> (8u * (k % 4u));
-                    a[k] += wj * float(int((by >> sh) & 15u) - 8);
-                }
-            }
-            for (uint k = 0; k < 8u; k++)
-                sq[sl_ * G * hd + g * hd + d0 + k] = a[k];
-        }
-    } else if (kv16) {
-        /* sixteen-bit values: a thread 8 dimensions of one head, eight
-           numbers a load */
-        uint U = G * hd / 8u;
-        SH = min(256u / U, MAXQ / (G * hd));
-        if (t < U * SH) {
-            uint uu = t % U, sl_ = t / U, g = uu / (hd / 8u), d0 = (uu % (hd / 8u)) * 8u;
-            float a[8];
-            for (uint k = 0; k < 8u; k++)
-                a[k] = 0.0;
-            for (uint j = sl_; j < n; j += SH) {
-                uvec4 v4 = VC.v[(spos[j] * hd + d0) / 8u];
-                float wj = sc[g * C + j];
-                for (uint k = 0; k < 8u; k++)
-                    a[k] += wj * wide_of(comp(v4, k / 2u), k % 2u);
-            }
-            for (uint k = 0; k < 8u; k++)
-                sq[sl_ * G * hd + g * hd + d0 + k] = a[k];
-        }
-    } else if (G <= 4u && n > 64u) {
+    if (G <= 4u && n > 64u) {
         uint U = hd / 8u;
         SH = min(256u / (4u * U), MAXQ / (G * hd));
         if (t < 4u * U * SH) {
@@ -321,7 +498,7 @@ void main()
                 for (uint k = 0; k < 8u; k++) {
                     float vb = float(byte_of(k < 4u ? v2.x : v2.y, k % 4u));
                     for (uint g = 0; g < G; g++)
-                        a[g * 8u + k] += sc[g * C + j] * vb;
+                        a[g * 8u + k] += scf(g * C + j) * vb;
                 }
             }
             for (uint g = 0; g < G; g++)
@@ -341,7 +518,7 @@ void main()
                 a[k] = 0.0;
             for (uint j = sl_; j < n; j += SH) {
                 uvec4 v4 = VC.v[(spos[j] * hd + d0) / 16u];
-                float wj = sc[g * C + j];
+                float wj = scf(g * C + j);
                 for (uint k = 0; k < 16u; k++)
                     a[k] += wj * float(byte_of(comp(v4, k / 4u), k % 4u));
             }
@@ -351,34 +528,7 @@ void main()
     }
     barrier();
     W O = W(p.part);
-    if (V4) {
-        /* the slices added, then each head's sum turned back: the
-           transform's stages in the shared memory, divided by hd, the
-           signs */
-        for (uint k = t; k < G * hd; k += 256u) {
-            float a = sq[k];
-            for (uint q = 1u; q < SH; q++)
-                a += sq[q * G * hd + k];
-            sq[k] = a;
-        }
-        barrier();
-        for (uint len = 1u; len < hd; len <<= 1) {
-            for (uint k = t; k < G * hd / 2u; k += 256u) {
-                uint g = k / (hd / 2u), kk = k % (hd / 2u);
-                uint i = g * hd + (kk / len) * 2u * len + kk % len;
-                float a = sq[i], b = sq[i + len];
-                sq[i] = a + b;
-                sq[i + len] = a - b;
-            }
-            barrier();
-        }
-        float inv = 1.0 / float(hd);
-        for (uint k = t; k < G * hd; k += 256u) {
-            uint g = k / hd, i = k % hd, h = u * G + g;
-            O.v[j0 * p.ps + (h * p.nch + c) * (hd + 2u) + i] = sq[k] * inv * sign_of(i);
-        }
-    } else
-        for (uint k = t; k < G * hd; k += 256u) {
+    for (uint k = t; k < G * hd; k += 256u) {
             uint g = k / hd, i = k % hd;
             float a = sq[k];
             for (uint q = 1u; q < SH; q++)
@@ -386,15 +536,6 @@ void main()
             uint h = u * G + g;
             O.v[j0 * p.ps + (h * p.nch + c) * (hd + 2u) + i] = a;
         }
-    if (t < G) {
-        /* the head's maximum and sum, from the eights in their order */
-        float m = r8[t * (C / 8u)], l = 0.0;
-        for (uint q = 1u; q < C / 8u; q++)
-            m = max(m, r8[t * (C / 8u) + q]);
-        for (uint q = 0; q < C / 8u; q++)
-            l += r8s[t * (C / 8u) + q];
-        uint h = u * G + t;
-        O.v[j0 * p.ps + (h * p.nch + c) * (hd + 2u) + hd] = m;
-        O.v[j0 * p.ps + (h * p.nch + c) * (hd + 2u) + hd + 1u] = l;
-    }
+    if (t < G)
+        write_ml(O, j0 * p.ps + ((u * G + t) * p.nch + c) * (hd + 2u) + hd, t);
 }

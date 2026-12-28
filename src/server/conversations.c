@@ -243,7 +243,8 @@ static int item_list(struct srv_req *r, yyjson_val *arr, int desc_default)
         return srv_reply_error(r, 400, "invalid_request_error", "invalid_value",
                                "'limit' is a number from 1 to 100.");
     int desc = o ? !strcmp(o, "desc") : desc_default;
-    size_t n = yyjson_is_arr(arr) ? yyjson_arr_size(arr) : 0;
+    size_t n;
+    yyjson_val **all = srv_arr_all(arr, &n);
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, root);
@@ -253,7 +254,7 @@ static int item_list(struct srv_req *r, yyjson_val *arr, int desc_default)
     long got = 0;
     const char *first = NULL, *last = NULL;
     for (size_t q = 0; q < n; q++) {
-        yyjson_val *it = yyjson_arr_get(arr, desc ? n - 1 - q : q);
+        yyjson_val *it = all[desc ? n - 1 - q : q];
         const char *id = yyjson_get_str(yyjson_obj_get(it, "id"));
         if (!started) {
             started = id && !strcmp(id, after);
@@ -268,6 +269,7 @@ static int item_list(struct srv_req *r, yyjson_val *arr, int desc_default)
         last = id;
         got++;
     }
+    free(all);
     if (first) {
         yyjson_mut_obj_add_strcpy(d, root, "first_id", first);
         yyjson_mut_obj_add_strcpy(d, root, "last_id", last);

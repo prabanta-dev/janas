@@ -242,12 +242,81 @@ static int take_file(const char *path, struct janas_model_pick *cm)
     return 0;
 }
 
+/* Whether a name is a path: it says where the file is. */
+static int has_dir(const char *name)
+{
+#ifdef _WIN32
+    if (strchr(name, '\\'))
+        return 1;
+#endif
+    return strchr(name, '/') != NULL;
+}
+
+/* A file of the models' folder by its name, with or without its ending:
+   0 and cm filled, or -1. */
+static int take_named(const char *name, struct janas_model_pick *cm)
+{
+    static const char *const ending[] = {"", ".jns", ".gguf"};
+    char dir[4096], p[4400];
+    if (janas_models_dir(dir, sizeof(dir)) != 0)
+        return -1;
+    for (size_t i = 0; i < sizeof(ending) / sizeof(ending[0]); i++) {
+        int n = snprintf(p, sizeof(p), "%s/%s%s", dir, name, ending[i]);
+        if (n > 0 && (size_t)n < sizeof(p) && is_file(p))
+            return take_file(p, cm);
+    }
+    return -1;
+}
+
+int janas_model_find(const char *arg, struct janas_model_pick *cm, char *why,
+                     size_t len)
+{
+    memset(cm, 0, sizeof(*cm));
+    if (len)
+        why[0] = 0;
+    if (is_file(arg))
+        return take_file(arg, cm);
+    if (has_dir(arg)) {
+        snprintf(why, len, "there is no file %s", arg);
+        return -1;
+    }
+    if (janas_models_dir(cm->dir, sizeof(cm->dir)) != 0) {
+        snprintf(why, len,
+                 "no folder for the models (JANAS_MODELS): give %s's path",
+                 arg);
+        return -1;
+    }
+    const struct janas_model_entry *m = janas_catalog_find(arg);
+    if (!m) {
+        if (take_named(arg, cm) == 0)
+            return 0;
+        snprintf(why, len,
+                 "no model called %s: no file of that name here or in %s, "
+                 "and no name of the catalog (janas-get lists them)",
+                 arg, cm->dir);
+        return -1;
+    }
+    cm->entry = m;
+    set_key(cm, m->name);
+    if (janas_catalog_here(m, cm->dir, cm->path, sizeof(cm->path)))
+        return 0;
+    snprintf(why, len, "%s is not in %s yet: janas-get %s", m->name, cm->dir,
+             m->name);
+    return 1;
+}
+
 int janas_model_pick(const char *prog, const char *arg,
                      struct janas_model_pick *cm)
 {
     memset(cm, 0, sizeof(*cm));
     if (arg && is_file(arg))
         return take_file(arg, cm);
+    /* a file of the models' folder that is no model of the catalog, by its
+       name alone (issue #101) */
+    if (arg && !has_dir(arg) && !janas_catalog_find(arg) &&
+        take_named(arg, cm) == 0)
+        return 0;
+    memset(cm, 0, sizeof(*cm));
     if (arg &&
         (strchr(arg, '/') || strstr(arg, ".jns") || strstr(arg, ".gguf"))) {
         fprintf(stderr, "%s: there is no file %s\n", prog, arg);

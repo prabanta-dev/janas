@@ -25,6 +25,17 @@
 #include "gpu.h"
 #include "matvec.h"
 
+/* One of qwen4exp's mixes of the streams, as the CPU computes it
+   (model_hc.c product): kind 1 bf16 (w) on the inputs at bf16; kind 2 a
+   bf16 matrix rewritten as Q8_0 at load (JANAS_HC_MIX=q8, w), on the
+   inputs at bf16 too; kind 0 quantized in the file (Q8_0, Q4_K...: q, a
+   product task) on the inputs in Q8_K. */
+struct janas_gpu_tok_mix {
+    const void *w;
+    int kind;
+    struct janas_matvec_task q;
+};
+
 /* One layer: host pointers, all in regions the GPU holds. The products'
    tasks give type, weights (and planes), rows and cols; their x, y and
    n_vec are the GPU's own. */
@@ -78,13 +89,13 @@ struct janas_gpu_tok_layer {
     /* qwen4exp (the model's hc): its mixes of the streams in place of the
        norms, [0] before the token mixer and [1] before the feed-forward:
        each stream's norm (hc x dm), down (rank x hc dm), up (hc dm x rank)
-       and inject (hc x hc dm), bf16; on its n-gram layer the key product
-       (hc dm x dm), the value (dm x dm: bf16 in ng_value, or quantized in
-       ng_value_q, its rows 0 where it is bf16), the key's, query's and
-       conv's norms (hc dm each) and the conv's taps (hc dm x kernel,
+       and inject (hc x hc dm), each of its own kind; on its n-gram layer the
+       key product (hc dm x dm), the value (dm x dm: bf16 in ng_value, or
+       quantized in ng_value_q, its rows 0 where it is bf16), the key's, query's
+       and conv's norms (hc dm each) and the conv's taps (hc dm x kernel,
        channel-major) */
     const float *hc_norm[2];
-    const uint16_t *hc_down[2], *hc_up[2], *hc_inject[2];
+    struct janas_gpu_tok_mix hc_down[2], hc_up[2], hc_inject[2];
     struct janas_matvec_task ng_key;
     const uint16_t *ng_value;
     struct janas_matvec_task ng_value_q;
@@ -212,11 +223,10 @@ struct janas_gpu_tok_model {
        feed-forwards' widths (eff, ff) may end inside a group of 256: then
        their buffers are padded to whole groups of zeros. */
     uint32_t hc, hc_rank;
-    /* the mixes' down and up rewritten as Q8_0 (JANAS_HC_MIX=q8: blocks
-       of 32, rows of a whole number of them), their injects still bf16 */
-    int hc_q8;
+    /* some mix quantized in the file: its inputs in Q8_K, hc dm wide */
+    int hc_qin;
     const float *hco_norm;
-    const uint16_t *hco_down, *hco_up;
+    struct janas_gpu_tok_mix hco_down, hco_up;
     uint32_t ng_layer, ng_kernel, ng_len, ng_cap;
     float *ng_hist;
     const float *ng_emb;
@@ -312,6 +322,14 @@ int janas_gpu_tok_run(struct janas_gpu *g, struct janas_gpu_tok *t,
  * runs, so that it gives the same bits. 0; 1 not for this model or group,
  * nothing done; -1 failed, -2 failed after the replay changed the base.
  */
+/* The most tokens janas_gpu_tok_group takes as one group from position
+   pos, the CPU's blocks of blk tokens: as many as the room the tier leaves
+   holds what they carry (janas_gt_stash_make), in JANAS_GT_GROUP_MAX
+   pieces at most; 0 where it takes no group (the CPU's loop then). */
+uint32_t janas_gpu_tok_group_tokens(const struct janas_gpu_tok *t,
+                                    const struct janas_gpu_tok_model *md,
+                                    uint32_t pos, uint32_t blk);
+
 int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
                         const struct janas_gpu_tok_model *md, uint32_t nbk,
                         const uint32_t *pos, const uint32_t *len,

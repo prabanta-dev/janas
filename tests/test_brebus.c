@@ -29,6 +29,7 @@ int main(void)
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "common/catalog.h"
@@ -262,6 +263,26 @@ int main(void)
           o.p);
     st = ask("GET", "/brebus/models", NULL, NULL, &o);
     CHECK(st == 200 && strstr(o.p, "\"models\": []"), "models: %d %s", st, o.p);
+    /* the map's tiles only with the key Brebus gives its views, in their
+       path: without it anyone reaching Brebus used it as a proxy to
+       OpenStreetMap and filled its cache (review of 15 Dec 2026, I10) */
+    st = ask("GET", "/brebus/tile/xx/0/0/0.png", NULL, NULL, &o);
+    CHECK(st == 403, "a tile without its key: %d", st);
+    st = ask("GET",
+             "/brebus/tile/0123456789abcdef0123456789abcdef/osm/0/0/0.png",
+             NULL, NULL, &o);
+    CHECK(st == 403, "a tile with a wrong key: %d", st);
+    /* a GET another site's page made (a picture, a frame) refused: some
+       start servers or fetch (/brebus/view starts its MCP server) */
+    cookie_hdr = "Sec-Fetch-Site: cross-site";
+    st = ask("GET", "/brebus/view?server=x&uri=ui://y", NULL, NULL, &o);
+    CHECK(st == 403, "a view asked by another site: %d", st);
+    st = ask("GET", "/brebus/models", NULL, NULL, &o);
+    CHECK(st == 403, "a route asked by another site: %d", st);
+    cookie_hdr = "Sec-Fetch-Site: same-origin";
+    st = ask("GET", "/brebus/models", NULL, NULL, &o);
+    CHECK(st == 200, "a route asked by the page itself: %d", st);
+    cookie_hdr = NULL;
     /* the page's language: the first of those asked there is, its texts
        as safe as their English alone */
     st = ask("GET", "/brebus/lang.js?want=pt-AO,en", NULL, NULL, &o);
@@ -304,6 +325,33 @@ int main(void)
           "a model that is not there: %d %s", st, o.p);
     st = ask("POST", "/brebus/server/start", "{}", own, &o);
     CHECK(st == 400, "no model named: %d", st);
+    /* a real model loaded: its server proves who it is before the key goes
+       to its port (review of 15 Dec 2026, I12), then answers - Qwen3-0.6B
+       from the models' folder when it is there */
+    {
+        char real[4400], link_to[4400], mdir[4096];
+        if (janas_models_dir(mdir, sizeof mdir) != 0)
+            mdir[0] = 0;
+        snprintf(real, sizeof real, "%s/qwen3-0.6b-q4km.jns", mdir);
+        snprintf(link_to, sizeof link_to, "%s/tiny.jns", models);
+        if (mdir[0] && access(real, R_OK) == 0 && symlink(real, link_to) == 0) {
+            st = ask("POST", "/brebus/server/start", "{\"model\": \"tiny\"}",
+                     own, &o);
+            int loaded = 0;
+            for (int i = 0; i < 600 && !loaded; i++) {
+                if (ask("GET", "/brebus/server", NULL, own, &o) == 200 &&
+                    strstr(o.p, "\"loaded\": [{\"model\": \"tiny\""))
+                    loaded = 1;
+                else
+                    usleep(200000);
+            }
+            CHECK(loaded, "a real model not loaded: %d %s", st, o.p);
+            ask("POST", "/brebus/server/stop", "{}", own, &o);
+        } else {
+            printf("test_brebus: no Qwen3-0.6B in the models' folder, a "
+                   "real model's loading skipped\n");
+        }
+    }
     /* the cache's folder: one chosen, made, said in the machine's answer;
        a relative one refused; empty, the default again */
     char cdir[4400], cbody[4500];
@@ -376,6 +424,25 @@ int main(void)
     snprintf(want, sizeof want, "\"path\": \"%s/work\"", dir);
     CHECK(st == 200 && strstr(o.p, want) && strstr(o.p, "\"recent\": [\""),
           "a workspace opened: %d %s", st, o.p);
+    /* a file sent from the page: written as it comes into sources/, never
+       held whole (review of 15 Dec 2026, M13) - 3 MiB, all of it there */
+    {
+        size_t big = (size_t)3 << 20;
+        char *data = malloc(big + 1);
+        if (data) {
+            for (size_t k = 0; k < big; k++)
+                data[k] = (char)('a' + k % 26);
+            data[big] = 0;
+            st = ask("POST", "/brebus/upload?name=big.txt", data, own, &o);
+            char up[4700];
+            struct stat us;
+            snprintf(up, sizeof up, "%s/work/sources/big.txt", dir);
+            CHECK(st == 200 && stat(up, &us) == 0 && (size_t)us.st_size == big,
+                  "an upload of 3 MiB: %d, %lld bytes kept", st,
+                  stat(up, &us) == 0 ? (long long)us.st_size : -1LL);
+            free(data);
+        }
+    }
     snprintf(want, sizeof want, "%s/work/.brebus/chats", dir);
     CHECK(access(want, W_OK) == 0, "no %s", want);
     /* the side bar's list: the free chats with theirs, the projects (never
@@ -624,6 +691,29 @@ int main(void)
     CHECK(st == 200 && strstr(o.p, want), "the models' folder: %s", o.p);
     st = ask("POST", "/brebus/models-dir", "{\"path\": \"/nowhere\"}", own, &o);
     CHECK(st == 400, "a folder not there taken for the models: %d", st);
+    /* two settings changed at once, fifty times each, by two clients: both
+       there at the end - a read-change-write lost the other's change, and
+       one ".new" was the other's too (review of 15 Dec 2026, M15) */
+    {
+        char cb[4500];
+        snprintf(cb, sizeof cb, "{\"path\": \"%s/cache/chosen\"}", dir);
+        pid_t kid = fork();
+        if (kid == 0) {
+            struct janas_buf ko = {0};
+            for (int i = 0; i < 50; i++)
+                ask("POST", "/brebus/cache-dir", cb, own, &ko);
+            _exit(0);
+        }
+        for (int i = 0; i < 50; i++)
+            ask("POST", "/brebus/models-dir", body, own, &o);
+        int kst;
+        if (kid > 0)
+            waitpid(kid, &kst, 0);
+        st = ask("GET", "/brebus/settings", NULL, NULL, &o);
+        CHECK(st == 200 && strstr(o.p, "\"_models_dir\"") &&
+                  strstr(o.p, "\"_cache_dir\""),
+              "a setting lost to another's change: %s", o.p);
+    }
     st = ask("POST", "/brebus/autostart", "{\"on\": true}", own, &o);
     snprintf(want, sizeof want, "%s/none/autostart/brebus.desktop", dir);
     CHECK(st == 200 && strstr(o.p, "\"autostart\": true") &&

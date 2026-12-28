@@ -215,13 +215,14 @@ int as_list_reply(struct srv_req *r, yyjson_val *items)
     if (o && strcmp(o, "asc") && strcmp(o, "desc"))
         return bad(r, "'order' is asc or desc.");
     int desc = !o || !strcmp(o, "desc");
-    size_t n = yyjson_arr_size(items);
+    size_t n;
+    yyjson_val **all = srv_arr_all(items, &n);
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(d), *data = yyjson_mut_arr(d);
     /* after and before: the items strictly between them, in this order */
     long from = 0, to = (long)n;
     for (size_t k = 0; k < n; k++) {
-        yyjson_val *v = yyjson_arr_get(items, desc ? n - 1 - k : k);
+        yyjson_val *v = all[desc ? n - 1 - k : k];
         yyjson_val *id = yyjson_obj_get(v, "id");
         if (after && yyjson_equals_str(id, after))
             from = (long)k + 1;
@@ -236,8 +237,7 @@ int as_list_reply(struct srv_req *r, yyjson_val *items)
             more = 1;
             break;
         }
-        yyjson_val *v =
-            yyjson_arr_get(items, desc ? n - 1 - (size_t)k : (size_t)k);
+        yyjson_val *v = all[desc ? n - 1 - (size_t)k : (size_t)k];
         yyjson_mut_arr_append(data, yyjson_val_mut_copy(d, v));
         const char *id = yyjson_get_str(yyjson_obj_get(v, "id"));
         if (!shown)
@@ -245,6 +245,7 @@ int as_list_reply(struct srv_req *r, yyjson_val *items)
         last = id;
         shown++;
     }
+    free(all);
     yyjson_mut_obj_add_str(d, root, "object", "list");
     yyjson_mut_obj_add_val(d, root, "data", data);
     if (first) {
@@ -303,7 +304,13 @@ int as_active_run(struct srv *s, const char *thread, char *id, size_t cap)
     yyjson_arr_foreach(yyjson_doc_get_root(d), i, n, v)
     {
         const char *st = yyjson_get_str(yyjson_obj_get(v, "status"));
-        if (st &&
+        /* one waiting for tool outputs past its time has expired, read or
+           not: it held the thread until somebody looked at it (review of
+           15 Dec 2026, fork 2 #12) */
+        int64_t exp = yyjson_get_sint(yyjson_obj_get(v, "expires_at"));
+        int expired = st && !strcmp(st, "requires_action") && exp &&
+                      (int64_t)time(NULL) > exp;
+        if (st && !expired &&
             (!strcmp(st, "queued") || !strcmp(st, "in_progress") ||
              !strcmp(st, "requires_action") || !strcmp(st, "cancelling"))) {
             snprintf(id, cap, "%s", yyjson_get_str(yyjson_obj_get(v, "id")));
@@ -431,9 +438,14 @@ int srv_assistants_get(struct srv_req *r)
 
 int srv_assistants_modify(struct srv_req *r)
 {
+    /* read, changed and kept under the lock: two at once lost one of the
+       changes (review of 15 Dec 2026, 17) */
+    as_lock();
     char *t = as_get(r->srv, AS_ASSISTANT, r->param[0], NULL);
-    if (!t)
+    if (!t) {
+        as_unlock();
         return not_found(r, "assistant", r->param[0]);
+    }
     yyjson_doc *cur = yyjson_read(t, strlen(t), 0);
     free(t);
     yyjson_doc *doc = yyjson_read(r->body, r->n_body, 0);
@@ -451,6 +463,7 @@ int srv_assistants_modify(struct srv_req *r)
                               "cannot keep the assistant");
     else
         ret = reply_val(r, o);
+    as_unlock();
     yyjson_mut_doc_free(d);
     yyjson_doc_free(doc);
     yyjson_doc_free(cur);
@@ -628,6 +641,25 @@ static yyjson_mut_val *arr_at(yyjson_mut_doc *d, yyjson_mut_val *o,
     return v;
 }
 
+/* the thread's own vector store, its id into id (cap may be 0): 1, or 0
+   when it has none yet (as_lock held) */
+static int thread_store(struct srv *s, const char *thread, char *id, size_t cap)
+{
+    char *tt = as_get(s, AS_THREAD, thread, NULL);
+    yyjson_doc *td = tt ? yyjson_read(tt, strlen(tt), 0) : NULL;
+    free(tt);
+    const char *vs = yyjson_get_str(yyjson_arr_get_first(
+        yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(td),
+                                                     "tool_resources"),
+                                      "file_search"),
+                       "vector_store_ids")));
+    int have = vs != NULL;
+    if (vs && cap)
+        snprintf(id, cap, "%s", vs);
+    yyjson_doc_free(td);
+    return have;
+}
+
 const char *as_attach(struct srv *s, const char *thread, yyjson_val *att)
 {
     if (!att || yyjson_is_null(att))
@@ -658,6 +690,21 @@ const char *as_attach(struct srv *s, const char *thread, yyjson_val *att)
         fs += attach_for(a, "file_search");
         ci += attach_for(a, "code_interpreter");
     }
+    /* the thread's own store made first, out of the lock: making it held
+       every other client's threads, messages and runs (review of 15 Dec
+       2026, fork 2 #13); the thread read after it */
+    char vsmade[64] = "";
+    if (fs && !thread_store(s, thread, NULL, 0)) {
+        static const char spec[] = "{\"name\":\"thread files\"}";
+        yyjson_doc *spd = yyjson_read(spec, sizeof spec - 1, 0);
+        as_unlock();
+        const char *mw =
+            make_store(s, yyjson_doc_get_root(spd), vsmade, sizeof vsmade);
+        as_lock();
+        yyjson_doc_free(spd);
+        if (mw)
+            return mw;
+    }
     char *tt = as_get(s, AS_THREAD, thread, NULL);
     yyjson_doc *td = tt ? yyjson_read(tt, strlen(tt), 0) : NULL;
     free(tt);
@@ -673,15 +720,13 @@ const char *as_attach(struct srv *s, const char *thread, yyjson_val *att)
         yyjson_mut_val *ids =
             arr_at(d, obj_at(d, res, "file_search"), "vector_store_ids");
         const char *vs = yyjson_mut_get_str(yyjson_mut_arr_get_first(ids));
-        if (vs) {
+        if (vs) { /* one made meanwhile by another wins: ours unused */
             snprintf(vsid, sizeof vsid, "%s", vs);
+        } else if (vsmade[0]) {
+            snprintf(vsid, sizeof vsid, "%s", vsmade);
+            yyjson_mut_arr_add_strcpy(d, ids, vsid);
         } else {
-            static const char spec[] = "{\"name\":\"thread files\"}";
-            yyjson_doc *spd = yyjson_read(spec, sizeof spec - 1, 0);
-            why = make_store(s, yyjson_doc_get_root(spd), vsid, sizeof vsid);
-            yyjson_doc_free(spd);
-            if (!why)
-                yyjson_mut_arr_add_strcpy(d, ids, vsid);
+            why = "a vector store of the files could not be made";
         }
     }
     if (ci && !why) { /* copied into the thread's container at its runs */
@@ -747,6 +792,11 @@ int srv_messages_create(struct srv_req *r)
     yyjson_val *att = yyjson_obj_get(root, "attachments");
     if (!why)
         why = as_attach(r->srv, thread, att);
+    /* as_attach let the lock go while it made the store: a run started
+       meanwhile still keeps messages out */
+    if (!why && as_active_run(r->srv, thread, run, sizeof run))
+        why = "The thread has a run going: messages are added once it "
+              "ends.";
     int ret;
     if (why) {
         ret = bad(r, why);
@@ -1054,12 +1104,41 @@ int srv_threads_modify(struct srv_req *r)
     return ret;
 }
 
+/* what a deleted thread left (as_lock held): its runs, still served under
+   its id, and its code_interpreter container with the document naming it
+   (review of 15 Dec 2026, fork 2 #14). Its vector stores are not taken:
+   one may be the user's own, named in tool_resources */
+static void drop_thread_leftovers(struct srv *s, const char *thread)
+{
+    yyjson_doc *d = as_all(s, AS_RUN, "thread_id", thread);
+    size_t i, n;
+    yyjson_val *v;
+    yyjson_arr_foreach(yyjson_doc_get_root(d), i, n, v)
+    {
+        const char *id = yyjson_get_str(yyjson_obj_get(v, "id"));
+        if (id)
+            srv_store_del(s->store, AS_RUN, id);
+    }
+    yyjson_doc_free(d);
+    char *t = as_get(s, "thread.container", thread, NULL);
+    yyjson_doc *cd = t ? yyjson_read(t, strlen(t), 0) : NULL;
+    const char *cid =
+        yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(cd), "container"));
+    if (cid)
+        srv_container_remove(cid);
+    yyjson_doc_free(cd);
+    free(t);
+    srv_store_del(s->store, "thread.container", thread);
+}
+
 int srv_threads_delete(struct srv_req *r)
 {
     char run[64];
     as_lock();
     int active = as_active_run(r->srv, r->param[0], run, sizeof run);
     int rc = active ? 0 : srv_store_del(r->srv->store, AS_THREAD, r->param[0]);
+    if (!active && rc == 0)
+        drop_thread_leftovers(r->srv, r->param[0]);
     as_unlock();
     if (active)
         return bad(r, "The thread has a run going: cancel it first.");

@@ -469,6 +469,31 @@ static void ss_done(void *ctx)
     free(x);
 }
 
+/* the transcriptions waiting for the speech model, not streamed */
+#define SPEECH_WAITING 4
+static _Atomic int speech_waiting;
+
+/* the client of a transcription watched while it runs: gone, it stops */
+struct gone_watch {
+    struct srv_req *r;
+    volatile int32_t stop;
+    _Atomic int over;
+};
+
+static void *gone_watch_run(void *arg)
+{
+    struct gone_watch *g = arg;
+    while (!atomic_load(&g->over)) {
+        if (srv_req_gone(g->r)) {
+            g->stop = 1;
+            break;
+        }
+        struct timespec t = {0, 200 * 1000 * 1000};
+        nanosleep(&t, NULL);
+    }
+    return NULL;
+}
+
 static int speech(struct srv_req *r, int translate)
 {
     if (!r->srv->speech)
@@ -558,11 +583,21 @@ static int speech(struct srv_req *r, int translate)
             if (yyjson_is_num(t))
                 vad_threshold = (float)yyjson_get_num(t);
             t = yyjson_obj_get(jo, "prefix_padding_ms");
-            if (yyjson_is_num(t))
-                vad_prefix = (int)yyjson_get_num(t);
+            if (yyjson_is_num(t)) {
+                /* in range before the conversion, which is undefined
+                   past int's (review of 15 Dec 2026) */
+                double v = yyjson_get_num(t);
+                vad_prefix =
+                    v >= 0 && v <= 1e6 ? (int)v : 60001; /* refused below */
+            }
             t = yyjson_obj_get(jo, "silence_duration_ms");
-            if (yyjson_is_num(t))
-                vad_silence = (int)yyjson_get_num(t);
+            if (yyjson_is_num(t)) {
+                /* in range before the conversion, which is undefined
+                   past int's (review of 15 Dec 2026) */
+                double v = yyjson_get_num(t);
+                vad_silence =
+                    v >= 0 && v <= 1e6 ? (int)v : 60001; /* refused below */
+            }
             yyjson_doc_free(jd);
             if (vad_threshold < 0 || vad_threshold > 1 || vad_prefix > 60000 ||
                 vad_silence < 0 || vad_silence > 60000)
@@ -707,9 +742,32 @@ static int speech(struct srv_req *r, int translate)
         x->started = 1;
         return srv_reply_stream(r, ss_next, ss_done, x);
     }
+    /* at most SPEECH_WAITING waiting for the speech model, the others
+       told to come back; and the one under way stopped when its client
+       leaves: each waited on the lock with no limit, and a recording posted
+       and left ran to its end (review of 15 Dec 2026, fork 2 #15) */
+    if (atomic_fetch_add(&speech_waiting, 1) >= SPEECH_WAITING) {
+        atomic_fetch_sub(&speech_waiting, 1);
+        free(prompt);
+        for (int k = 0; k < 8; k++) {
+            free(knames[k]);
+            free(krefs[k]);
+        }
+        return srv_reply_error(r, 429, "rate_limit_exceeded", NULL,
+                               "Too many transcriptions waiting: try again "
+                               "in a while.");
+    }
     pthread_mutex_lock(&r->srv->speech_mu);
+    atomic_fetch_sub(&speech_waiting, 1);
+    struct gone_watch gw = {.r = r};
+    p.stop = &gw.stop;
+    pthread_t gwt;
+    int watching = pthread_create(&gwt, NULL, gone_watch_run, &gw) == 0;
     int32_t rc = janas_llm_speech_transcribe(r->srv->speech, file->data,
                                              (int64_t)file->n, &p);
+    atomic_store(&gw.over, 1);
+    if (watching)
+        pthread_join(gwt, NULL);
     int ret;
     if (rc != JANAS_LLM_OK) {
         ret = srv_reply_error(r, rc == JANAS_LLM_EINVAL ? 400 : 500,

@@ -198,7 +198,7 @@ static napi_value post(napi_env env, napi_callback_info info, enum op op,
             h->arg = NULL; /* no longer */
         } else if (op == OP_SET_TITLE && t == napi_undefined) {
             h->arg = NULL; /* from the first question again */
-        } else if (!argc || !(h->arg = janas_node_text(env, argv[0], &n))) {
+        } else if (!argc || !(h->arg = janas_node_cstr(env, argv[0], &n))) {
             int oom = n == SIZE_MAX;
             hist_drop(h);
             return oom ? janas_node_throw(env, JANAS_LLM_ENOMEM,
@@ -211,7 +211,7 @@ static napi_value post(napi_env env, napi_callback_info info, enum op op,
     }
     if (op == OP_EXPORT) {
         size_t fn;
-        char *f = argc > 1 ? janas_node_text(env, argv[1], &fn) : NULL;
+        char *f = argc > 1 ? janas_node_cstr(env, argv[1], &fn) : NULL;
         h->format = f && !strcmp(f, "text") ? JANAS_LLM_EXPORT_TEXT
                                             : JANAS_LLM_EXPORT_MARKDOWN;
         int bad =
@@ -301,7 +301,7 @@ napi_value janas_node_list_chats(napi_env env, napi_callback_info info)
     if (argc)
         napi_typeof(env, argv[0], &t);
     if (t != napi_undefined && t != napi_null &&
-        !(dir = janas_node_text(env, argv[0], &dn)))
+        !(dir = janas_node_cstr(env, argv[0], &dn)))
         return janas_node_type_error(env, "janas: listChats(dir): a string");
     int32_t len = 0;
     janas_llm_chats_list(dir, NULL, 0, &len);

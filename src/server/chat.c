@@ -67,11 +67,16 @@ static int create(struct srv_req *r, int chat)
     }
     /* janas_check: its replies whole before they are checked, and code
        only where the server runs it */
+    /* an MCP check connects out on the request's word: not with
+       --no-mcp (review of 15 Dec 2026, I9) */
     const char *cno = !j->check_json    ? NULL
                       : pr.stream       ? "'janas_check' does not stream: its "
                                           "replies are checked whole."
                       : j->check_python ? srv_containers_off()
-                                        : NULL;
+                      : r->srv->cfg.no_mcp
+                          ? "This server was started with --no-mcp: it does "
+                            "not connect to a check's MCP server."
+                          : NULL;
     if (cno) {
         ret = srv_reply_error(r, 400, "invalid_request_error",
                               "unsupported_value", "%s", cno);

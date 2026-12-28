@@ -85,6 +85,13 @@ struct brebus {
        (http.c desk_ok): without it any process or user of the computer
        drove Brebus - its MCP commands, files and chats */
     char desk_key[65];
+    /* the map's tiles' key, in their path (/brebus/tile/<key>/...): a
+       view's sandbox carries no session nor cookie, and without it anyone
+       reaching a served Brebus used it as a proxy to OpenStreetMap and
+       filled its cache (review of 15 Dec 2026, I10). Random at start; a
+       user's Brebus derives its own from its token, which its front
+       checks (brebus_tile_key_of) */
+    char tile_key[33];
     char root[4096];
     int ws_given; /* a project given by --workspace: the page opens it */
     int windowed; /* in a window, or a browser's page, of this user's */
@@ -113,7 +120,12 @@ struct brebus {
         int ready;           /* it answered: loaded, not only started */
         unsigned short port; /* Brebus's port plus one plus its place */
         char model[256];
-        time_t used; /* when a request last went to it */
+        time_t used;    /* when a request last went to it */
+        unsigned gen;   /* the start that holds it: one whose wait timed out
+                           tells its own from a later one on the same port */
+        char proof[65]; /* its JANAS_PROOF: what answers on its port
+                           proves to be it before the key goes there */
+        time_t proved;  /* when it last proved it (b->mu) */
     } srv[BREBUS_LOADED];
     int srv_cur; /* the place used last, -1 with none */
     char srv_err[512];
@@ -206,6 +218,15 @@ int brebus_child_for(struct brebus *b, const char *user, unsigned short *port,
 int brebus_child_token_ok(const char *tok);
 /* the port of 127.0.0.1 listened on by this process's user alone (Linux;
    elsewhere 1): what Brebus sends its keys and tokens to */
+/* server.c: what answers on port proves it is the server started there
+   (proof.h); brebus_server_trusted asks it again past 10 s since the last
+   time, for the proxy: 1, or 0 */
+int brebus_proved(unsigned short port, const char *proof, int tls);
+/* the same on path (a user's Brebus answers /brebus/proof with its token
+   as the secret) */
+int brebus_proved_at(unsigned short port, const char *path, const char *proof,
+                     int tls);
+int brebus_server_trusted(struct brebus *b, unsigned short port, int tls);
 int brebus_port_mine(unsigned short port);
 /* a user of the system's login ticket (from janas-brebus-helper auth),
    kept for the spawn of their Brebus */
@@ -219,6 +240,13 @@ void brebus_dirs(const struct brebus *b, const char *path, int files,
                  struct janas_buf *out);
 /* a file sent by the page (its name, its bytes) kept in the workspace's
    sources/ and attached as /brebus/attach does: 0, or -1 */
+/* an upload written as it comes (review of 15 Dec 2026, M13): its file
+   opened in sources/ (its descriptor, or -1 with out filled), then said
+   done - kept and answered, or removed */
+int brebus_upload_open(struct brebus *b, const char *name, char *path,
+                       size_t cap, struct janas_buf *out);
+int brebus_upload_done(struct brebus *b, const char *path, int ok,
+                       struct janas_buf *out);
 int brebus_upload(struct brebus *b, const char *name, const char *data,
                   size_t n, struct janas_buf *out);
 
@@ -227,6 +255,10 @@ int brebus_http_start(struct brebus *b, char *why, size_t wn);
 /* the desktop's key (struct brebus desk_key), "" when there is none: the
    windows (window*.c) open the page with it */
 const char *brebus_desk_key(void);
+/* the tiles' key a Brebus derives from token (a child's), into out[33] */
+void brebus_tile_key_of(const char *token, char out[33]);
+/* whether key is the tiles' key of a user's Brebus this front started */
+int brebus_child_tile_ok(const char *key);
 void brebus_desk_key_set(const char *key);
 void brebus_http_stop(struct brebus *b);
 
@@ -302,6 +334,16 @@ int brebus_chat_put(struct brebus *b, const char *id, const char *body,
                     size_t n);
 int brebus_chat_delete(struct brebus *b, const char *id);
 void brebus_settings_get(struct brebus *b, struct janas_buf *out);
+/* what a page, a list or a skill fetched into memory may be at most: no
+   limit but 4 GiB held them (review of 15 Dec 2026, U6) */
+#define BREBUS_FETCH_MAX ((int64_t)32 << 20)
+
+/* store.c: path's bytes written to a file of its own beside it, synced,
+   then renamed over it - the user's alone (0600): 0, or -1. And the lock
+   every read-change-write of Brebus's own files takes (recursive) */
+int brebus_write_file(const char *path, const void *body, size_t n);
+void brebus_files_lock(void);
+void brebus_files_unlock(void);
 int brebus_settings_put(struct brebus *b, const char *body, size_t n);
 /* an artifact ({"title", "type": html, svg, markdown or code, "lang",
    "content"}) saved in the workspace's artifact/<title>/v<N>.<ext>, the

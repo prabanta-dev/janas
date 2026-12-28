@@ -52,10 +52,16 @@
 #define Y_STAGE_BYTES ((size_t)32 << 20)
 #define ROWS_PER_GROUP 64 /* local_size_x of the shader */
 #define NV_PER_GROUP 8    /* its NV */
-#define MV_NV 8           /* q4k_mv's */
-#define B16_NV 4          /* bf16_matvec's vectors a workgroup */
-#define MVD_ROWS 32       /* q4k_mvd's rows a workgroup */
-#define GPU_BLOCK 320     /* a Q8_K block in the shader's layout */
+/* dense_lanes.comp's vectors a workgroup (a token's few; a block's many in
+   dense_tile.comp's tiles, their shape gpu_dense.c's); their kinds: 0 f32
+   as quant.c janas_dot_f32 (two chains a lane), 1 bf16, 2 Q8_0, 3 f32 as
+   bf16.c janas_f32w_dot (one chain a lane) */
+#define DENSE_NV_FEW 4
+#define DENSE_KINDS 4
+#define MV_NV 8       /* q4k_mv's */
+#define B16_NV 4      /* bf16_matvec's vectors a workgroup */
+#define MVD_ROWS 32   /* q4k_mvd's rows a workgroup */
+#define GPU_BLOCK 320 /* a Q8_K block in the shader's layout */
 #define SHARE_SLOTS 64
 #define MAX_GROUP 64
 #define MAX_MADE 384 /* pipelines a device gets (some 200) */
@@ -163,6 +169,9 @@ struct push {
     uint32_t tail;
 };
 
+/* types the self-check may leave to the CPU: every type it checks (24) */
+enum { JANAS_G_OFF_MAX = 32 };
+
 struct janas_gpu {
     /* an NVIDIA card through CUDA (gpu_cuda.c), JANAS_GPU_API=cuda: the
        public functions pass their calls to it, Vulkan's fields unused */
@@ -192,16 +201,18 @@ struct janas_gpu {
     /* blocks of 32: Q4_0, IQ4_NL, Q4_1, Q5_1, MXFP4 (b32_matvec's KIND) */
     VkPipeline pipe32[N_B32];
     VkPipeline pipex4, pipe3, pipei3; /* IQ4_XS, Q3_K, IQ3_S */
-    /* Q4_K on many vectors in tiles (q4k_mm.comp), MM_ROWS x MM_VECS */
+    /* Q4_K on many vectors in tiles (q4k_mm.comp), MM_ROWS x MM_VECS;
+       sm_mmx4 IQ4_XS, mmi3 IQ3_S, mmn4 IQ4_NL, mmmx MXFP4, mm50 Q5_0, mm20
+       Q2_0; dm dense weights (DENSE_KINDS) on a block of float vectors, dv
+       the same on a few (optional) */
     VkShaderModule sm_mm, sm_mm6, sm_mm6s, sm_mm80, sm_mm5, sm_mm3, sm_mmx4,
-        sm_mmi3, sm_mmn4, sm_mmmx, sm_mm50, sm_mm20, sm_mmpt, sm_mmpp, sm_dm[3],
-        sm_dv[3]; /* sm_mmx4 IQ4_XS, mmi3 IQ3_S, mmn4 IQ4_NL,
-                     mmmx MXFP4, mm50 Q5_0, mm20 Q2_0; dm f32,
-                     bf16 and Q8_0 weights on float vectors, dv
-                     the same on a few (optional) */
+        sm_mmi3, sm_mmn4, sm_mmmx, sm_mm50, sm_mm20, sm_mmpt, sm_mmpp,
+        sm_dm[DENSE_KINDS], sm_dv[DENSE_KINDS];
     VkPipeline pipe_mm, pipe_mm6, pipe_mm6s, pipe_mm80, pipe_mm5, pipe_mm3,
         pipe_mmx4, pipe_mmi3, pipe_mmn4, pipe_mmmx, pipe_mm50, pipe_mm20,
-        pipe_mmpt, pipe_mmpp, pipe_dm[3], pipe_dv[3];
+        pipe_mmpt, pipe_mmpp, pipe_dm[DENSE_KINDS], pipe_dv[DENSE_KINDS];
+    /* dense_tile.comp's cell for each kind of pipe_dm: rows, vectors */
+    uint32_t dense_tm[DENSE_KINDS], dense_tn[DENSE_KINDS];
     /* q3k, q4k, q6k, q6kp_matvec and b32_matvec's MXFP4 and Q2_0 with ID:
        a mixture's experts on a few vectors, MVID_NV a workgroup, from
        *_mmid.comp's table (optional) */
@@ -326,8 +337,12 @@ struct janas_gpu {
     uint32_t vendor_id, device_id, driver_version;
     /* what the check on opening left out (gpu_selfcheck.c): types the GPU
        got wrong whatever the shader, and a line for the user */
-    int off_types[16], n_off;
+    int off_types[JANAS_G_OFF_MAX], n_off;
     char check_note[256];
+    int b16_off; /* the bf16 products the check found wrong: the CPU's */
+    int rte;     /* shaders declare 32-bit rounding to nearest even */
+    int full_sg; /* full subgroups asked without the size control */
+    size_t import_align; /* minImportedHostPointerAlignment, 4096 at least */
     /* the shaders this driver never finished making (gpu_selfcheck.c,
        "stuck <key> make=<id>"): not made again, their products with the
        CPU; making 1 while vk_create makes its shaders */
@@ -366,6 +381,9 @@ int janas_g_make_skip(struct janas_gpu *g, const char *id);
 const char *janas_g_spv_name(const uint32_t *code);
 /* Whether the check left the type out. */
 int janas_g_type_off(const struct janas_gpu *g, int type);
+/* Whether the fast prompt's Q4_K and Q6_K tiles are the exact ones
+   (JANAS_GPU_TILES_EXACT, gpu.c). */
+int janas_g_tiles_exact(void);
 /* Whether this driver rounds fma() once, as the CPU does: if not, the
    shaders' _xfma variants from then on (g->xfma), when the device has
    float64 and they pass the same probe (gpu_fma.c). Needs g->cb. */
@@ -417,6 +435,22 @@ VkDeviceAddress janas_g_buffer_address(struct janas_gpu *g, VkBuffer b);
 void janas_g_free_stage(struct janas_gpu *g, struct stage *s);
 int janas_g_make_stage(struct janas_gpu *g, struct stage *s, size_t bytes,
                        int cached);
+/* dense_tile.comp for kind (0 f32, 1 bf16, 2 Q8_0) with cells of tm rows by
+   tn vectors (4 or 8 each) */
+VkResult janas_g_make_dense_tile(struct janas_gpu *g, uint32_t kind,
+                                 uint32_t tm, uint32_t tn, VkShaderModule *sm,
+                                 VkPipeline *pipe);
+/* gpu_dense.c: the cell before any measure; the dispatch of pipe_dm[kind]
+   (bound, its constants pushed) over rows by n vectors; the cells measured
+   on this GPU, the fastest kept (once per device, driver and version:
+   ~/.cache/janas/gpu_dense; JANAS_GPU_DENSE=<tm>x<tn> chooses); one cell
+   made for kind, in place of pipe_dm's (the prompt's tests) */
+void janas_g_dense_default(uint32_t kind, uint32_t *tm, uint32_t *tn);
+void janas_g_dense_dispatch(struct janas_gpu *g, VkCommandBuffer cb,
+                            uint32_t kind, uint32_t rows, uint32_t n);
+void janas_g_dense_tune(struct janas_gpu *g);
+int janas_g_dense_set(struct janas_gpu *g, uint32_t kind, uint32_t tm,
+                      uint32_t tn);
 VkResult janas_g_make_pipeline(struct janas_gpu *g, const uint32_t *code,
                                size_t bytes, VkShaderModule *sm,
                                VkPipeline *pipe, uint32_t kind);

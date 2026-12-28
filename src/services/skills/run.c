@@ -13,6 +13,11 @@
  * alone, the one Brebus installs from python.org (%LOCALAPPDATA%\janas\
  * python\runtime), as its code interpreter runs it.
  */
+#ifndef _WIN32
+#define _XOPEN_SOURCE 700 /* nftw */
+#define _DEFAULT_SOURCE
+#include <ftw.h>
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -60,9 +65,41 @@ static int fail(struct janas_buf *b, const char *t)
     return 0;
 }
 
+#ifndef _WIN32
+/* a run's folder removed whole, however deep and whatever modes its script
+   gave it: the walk stopped at depth 8 and at a folder made mode 000, and
+   such runs piled up (review of 15 Dec 2026, A15). First every folder
+   opened to its owner, then everything removed from the leaves up */
+static int open_up(const char *p, const struct stat *st, int flag,
+                   struct FTW *f)
+{
+    (void)f;
+    if (flag == FTW_D || flag == FTW_DNR)
+        chmod(p, (st->st_mode & 07777) | S_IRWXU);
+    return 0;
+}
+
+static int remove_one(const char *p, const struct stat *st, int flag,
+                      struct FTW *f)
+{
+    (void)st, (void)f;
+    if (flag == FTW_DP || flag == FTW_D)
+        rmdir(p);
+    else
+        unlink(p);
+    return 0;
+}
+
 static void remove_tree(const char *dir, int depth)
 {
-    DIR *d = depth < 8 ? opendir(dir) : NULL;
+    (void)depth;
+    nftw(dir, open_up, 32, FTW_PHYS);
+    nftw(dir, remove_one, 32, FTW_PHYS | FTW_DEPTH);
+}
+#else
+static void remove_tree(const char *dir, int depth)
+{
+    DIR *d = depth < 64 ? opendir(dir) : NULL;
     struct dirent *e;
     while (d && (e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
@@ -79,6 +116,7 @@ static void remove_tree(const char *dir, int depth)
         closedir(d);
     rmdir(dir);
 }
+#endif
 
 /* the folder of the runs, those of more than a day ago removed: 0, or -1 */
 static int runs_dir(char *out, size_t n)
@@ -412,7 +450,13 @@ int sk_run(const struct sk_skill *k, const char *script,
                                     .ro = ro,
                                     .mem_bytes = (uint64_t)2 << 30,
                                     .file_bytes = (uint64_t)512 << 20,
-                                    .tmp_bytes = (uint64_t)256 << 20};
+                                    .tmp_bytes = (uint64_t)256 << 20,
+                                    /* a run writes little: 512 MiB, not the
+                                       cage's 4 GiB, kept a day (A15) */
+                                    .data_quota = (uint64_t)512 << 20,
+                                    /* the skills' runs one container on
+                                       Windows, not one per run */
+                                    .kin = runs};
     struct janas_sandbox sb;
     if (janas_sandbox_spawn(&cfg, argv, environment(run), &sb, why,
                             sizeof why) != 0) {

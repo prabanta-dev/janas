@@ -264,6 +264,20 @@ int wx_tool_alerts(const struct janas_json *args, struct janas_buf *b);
    weekday (0 Sunday), day and month (no comma before). */
 void wx_jstr(struct janas_buf *b, const char *key, const char *v);
 void wx_jnum(struct janas_buf *b, const char *key, double v, int decimals);
+/* a number where one must stand: null when it is not finite (a source's
+   null or 1e999 made "nan" or "inf", the data no longer JSON, the whole
+   answer lost; review of 15 Dec 2026, X1) */
+void wx_jval(struct janas_buf *b, double v, int decimals);
+/* a point on the Earth: finite, |lat| <= 90, |lon| <= 180 (1e9 went out
+   in the requests and named a place "N km X of" a city; review of 15 Dec
+   2026, X5) */
+int wx_point_ok(double lat, double lon);
+/* a WMO code from a source's number: -1 unless a whole number of 0-99 (a
+   cast of NaN, infinity or 1e300 is undefined; X6) */
+int wx_code_of(double v);
+/* "time": and the hour and minutes of an ISO time, escaped (five bytes
+   of a source written raw could break the string; X1) */
+void wx_jtime(struct janas_buf *b, const char *iso);
 void wx_jwind(struct janas_buf *b, double kmh, double deg);
 void wx_jdate(struct janas_buf *b, const char *date);
 /* {"place": its name, and "how" when it is where the user is (no "}"). */

@@ -192,7 +192,14 @@ function remember(name) {
   fetch("/brebus/settings", {method: "POST", body: JSON.stringify(settings)}).catch(() => {});
 }
 async function runTurn(um, keep) {
+  /* the turn's own chat: the one open when it began, kept under that name
+     to its end - leaveChat stops the turn before another is opened, and
+     were one opened all the same the reply would still be saved where it
+     belongs (issue #103) */
+  const conv = cur;
   busy = new AbortController(); sendButton();
+  let over;
+  turnEnd = new Promise((r) => { over = r; });
   followLog = true; /* a message sent: its reply followed */
   try {
     await prepareMedia();
@@ -204,13 +211,13 @@ async function runTurn(um, keep) {
       drawLog();
     }
     /* an answer asked in JSON is a direct one: no tools then */
-    const json = cur.params && cur.params.format;
+    const json = conv.params && conv.params.format;
     const withTools = !json && ($("#usetools").checked || $("#usecode").checked) && tools.tools.length > 0;
     for (let round = 0; round < 7; round++) {
       /* the tools' rounds spent: the last one answers with what it has */
       const lastRound = round === 6;
       const reply = {role: "assistant", content: "", think: "", t: Date.now()};
-      cur.messages.push(reply); drawLog();
+      conv.messages.push(reply); drawLog();
       const calls = await streamTurn(reply, withTools && !lastRound);
       if ($("#useart").checked || /<artifact\b/.test(reply.content)) await artSave(reply);
       /* a picture the reply names from the workspace, shown beside it */
@@ -219,7 +226,14 @@ async function runTurn(um, keep) {
       if (!calls.length) break;
       reply.tool_calls = calls;
       for (const c of calls) {
-        const name = c.function.name, args = c.function.arguments || "{}";
+        const name = c.function.name;
+        /* the arguments as shown are those sent: parsed once, a repeated
+           key's last value, written again (the dialog showed one value
+           and the tool ran the first; review of 15 Dec 2026) */
+        let parsed;
+        try { parsed = JSON.parse(c.function.arguments || "{}"); } catch (e) { parsed = undefined; }
+        const whole = parsed && typeof parsed === "object" && !Array.isArray(parsed);
+        const args = whole ? JSON.stringify(parsed) : (c.function.arguments || "{}");
         const only_reads = tools.read_only.includes(name);
         let res;
         const {title, html} = approvalText(name, args);
@@ -228,23 +242,30 @@ async function runTurn(um, keep) {
            are asked every time */
         /* the longest prefix: "a__x" is server a's, "a___x" server a_'s */
         const srv = (tools.servers || []).filter((s) => name.startsWith(s.prefix)).sort((x, y) => y.prefix.length - x.prefix.length)[0];
-        const ap = srv && cur.approvals && cur.approvals[name];
-        const good = ap && ap.ident === srv.ident && ap.version === srv.version;
-        let ok = only_reads || good;
-        if (!ok) {
+        const ap = srv && conv.approvals && conv.approvals[name];
+        /* a time to come is no time it was allowed at (a chat file brought
+           in could hold one that never expires) */
+        const good = ap && ap.ident === srv.ident && ap.version === srv.version &&
+                     typeof ap.used === "number" && ap.used <= Date.now();
+        let ok = whole && (only_reads || good);
+        if (!whole) {
+          res = {result: "The call's arguments are not one JSON object: not run.", is_error: true};
+        } else if (!ok) {
           const btns = [{label: T("Allow"), value: "yes", primary: true}];
           if (srv) btns.push({label: T("Allow always in this chat"), value: "always"});
           btns.push({label: T("Don't allow"), value: "no"});
-          const b = (await dialog({title, html, buttons: btns})).button;
+          const b = (await dialog({title, html, buttons: btns, guard: true})).button;
           ok = b === "yes" || b === "always";
           if (b === "always") {
-            cur.approvals = cur.approvals || {};
-            cur.approvals[name] = {ident: srv.ident, version: srv.version, used: Date.now()};
+            conv.approvals = conv.approvals || {};
+            conv.approvals[name] = {ident: srv.ident, version: srv.version, used: Date.now()};
           }
         } else if (good) {
           ap.used = Date.now(); /* its clock starts again */
         }
-        if (!ok)
+        if (!whole) {
+          /* res set above */
+        } else if (!ok)
           res = {result: "The user did not allow this call.", is_error: true, denied: true};
         else
           res = await callTool(name, args);
@@ -252,7 +273,7 @@ async function runTurn(um, keep) {
                     content: res.result, denied: !!res.denied};
         /* a view of MCP Apps: where it comes from, and the result for it */
         if (res.view && res.raw) { tm.view = res.view; tm.raw = res.raw; }
-        cur.messages.push(tm);
+        conv.messages.push(tm);
         if (tm.view) artShowView(tm); /* beside the chat, as an artifact */
         if (res.opened) await readTools(); /* the service's tools, from now */
         drawLog();
@@ -260,19 +281,21 @@ async function runTurn(um, keep) {
     }
   } catch (err) {
     if (err.name !== "AbortError") {
-      const last = cur.messages[cur.messages.length - 1];
+      const last = conv.messages[conv.messages.length - 1];
       if (last && last.role === "assistant" && !last.speed) last.speed = T("failed: {error}", {error: err.message});
     }
   } finally {
-    const last = cur.messages[cur.messages.length - 1];
+    const last = conv.messages[conv.messages.length - 1];
     if (keep && keep.length && last && last.role === "assistant") {
       last.variants = [...keep, variantOf(last)];
       last.vi = last.variants.length - 1;
     }
     busy = null; sendButton();
-    const said = cur.messages[cur.messages.length - 1];
+    const said = conv.messages[conv.messages.length - 1];
     if (said && said.role === "assistant") speakReply(said);
-    drawLog(); await saveConv(cur);
+    drawLog();
+    /* kept, then the turn is over for who waits to leave the chat */
+    try { await saveConv(conv); } finally { over(); }
     $("#ask").focus();
   }
 }
@@ -306,7 +329,11 @@ async function sendAsk(ev) {
      the chat's end), the question itself kept whole after the summary */
   followLog = true;
   listConvs(); drawLog();
+  const asked = cur;
   if (!fresh) await compactIfFull();
+  /* the chat left while it was being summarized: the question stays in
+     it, kept, and is not answered into another (leaveChat) */
+  if (cur !== asked) { await saveConv(asked); return; }
   await runTurn(um);
   if (cur && cur.autoTitle && cur.messages.filter((m) => m.role === "user").length === 1) modelTitle(cur);
 }

@@ -29,6 +29,7 @@ int main(void)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -616,6 +617,120 @@ static void pngs(void)
         }
 }
 
+/* seconds since an arbitrary start */
+static double secs(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* a zip of stored entries, for the inflated-bytes budget below */
+static uint32_t zcrc(const uint8_t *p, size_t n)
+{
+    uint32_t c = ~0u;
+    while (n--) {
+        c ^= *p++;
+        for (int k = 0; k < 8; k++)
+            c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+    }
+    return ~c;
+}
+
+static void le(struct janas_buf *b, uint32_t v, int bytes)
+{
+    for (int i = 0; i < bytes; i++) {
+        char c = (char)(v >> (8 * i));
+        janas_buf_put(b, &c, 1);
+    }
+}
+
+static void zip_stored(struct janas_buf *z, const char *const *names,
+                       const struct janas_buf *const *data, int n)
+{
+    struct janas_buf cd = {0};
+    for (int i = 0; i < n; i++) {
+        uint32_t at = (uint32_t)z->n,
+                 crc = zcrc((const uint8_t *)data[i]->p, data[i]->n);
+        uint32_t len = (uint32_t)data[i]->n, nl = (uint32_t)strlen(names[i]);
+        le(z, 0x04034b50, 4), le(z, 20, 2), le(z, 0, 2), le(z, 0, 2);
+        le(z, 0, 4), le(z, crc, 4), le(z, len, 4), le(z, len, 4);
+        le(z, nl, 2), le(z, 0, 2);
+        janas_buf_put(z, names[i], nl);
+        janas_buf_put(z, data[i]->p, data[i]->n);
+        le(&cd, 0x02014b50, 4), le(&cd, 20, 2), le(&cd, 20, 2);
+        le(&cd, 0, 2), le(&cd, 0, 2), le(&cd, 0, 4), le(&cd, crc, 4);
+        le(&cd, len, 4), le(&cd, len, 4), le(&cd, nl, 2), le(&cd, 0, 2);
+        le(&cd, 0, 2), le(&cd, 0, 2), le(&cd, 0, 2), le(&cd, 0, 4);
+        le(&cd, at, 4);
+        janas_buf_put(&cd, names[i], nl);
+    }
+    uint32_t cd_at = (uint32_t)z->n;
+    janas_buf_put(z, cd.p, cd.n);
+    le(z, 0x06054b50, 4), le(z, 0, 2), le(z, 0, 2), le(z, (uint32_t)n, 2);
+    le(z, (uint32_t)n, 2), le(z, (uint32_t)cd.n, 4), le(z, cd_at, 4);
+    le(z, 0, 2);
+    janas_buf_free(&cd);
+}
+
+/* an EPUB whose one chapter of 1 MiB, markup and no text, is named 4000
+   times: 64 MiB of parts read at most, not 4 GiB (review of 15 Dec
+   2026, P4) */
+static void repeated_parts(void)
+{
+    struct janas_buf mt = {0}, cont = {0}, opf = {0}, ch = {0}, z = {0},
+                     t = {0};
+    janas_buf_puts(&mt, "application/epub+zip");
+    janas_buf_puts(&cont, "<container><rootfiles><rootfile full-path=\"c."
+                          "opf\"/></rootfiles></container>");
+    janas_buf_puts(&opf, "<package><manifest><item id=\"a\" href=\"a.html\"/>"
+                         "</manifest><spine>");
+    for (int i = 0; i < 4000; i++)
+        janas_buf_puts(&opf, "<itemref idref=\"a\"/>");
+    janas_buf_puts(&opf, "</spine></package>");
+    while (ch.n < (1u << 20))
+        janas_buf_puts(&ch, "<p><b></b></p>");
+    const char *names[] = {"mimetype", "META-INF/container.xml", "c.opf",
+                           "a.html"};
+    const struct janas_buf *data[] = {&mt, &cont, &opf, &ch};
+    zip_stored(&z, names, data, 4);
+    char why[256] = "";
+    double t0 = secs();
+    dz_extract_mem((const uint8_t *)z.p, z.n, DZ_EPUB, &t, why, sizeof why);
+    double s = secs() - t0;
+    /* under a sanitizer the same reading takes 5.3-5.5 s here: its bound
+       is wider, and still far under the unbounded 58.8 s of before */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    const double most = 20;
+#else
+    const double most = 3;
+#endif
+    CHECK(s < most, "one chapter named 4000 times took %.1f s", s);
+    janas_buf_free(&mt), janas_buf_free(&cont), janas_buf_free(&opf);
+    janas_buf_free(&ch), janas_buf_free(&z), janas_buf_free(&t);
+}
+
+/* PDFs made to cost the square of their size, read in seconds (review
+   of 15 Dec 2026, P2): "1 0 obj%" again and again on one line, and a
+   "stream" with no "endstream" after it in each of 200000 objects */
+static void crafted_pdfs(void)
+{
+    static const char *const unit[] = {"1 0 obj%", "1 0 obj<<>>stream\n"};
+    for (size_t u = 0; u < 2; u++) {
+        struct janas_buf b = {0}, t = {0};
+        janas_buf_puts(&b, "%PDF-1.4\n");
+        for (int i = 0; i < 200000; i++)
+            janas_buf_puts(&b, unit[u]);
+        char why[256] = "";
+        double t0 = secs();
+        dz_extract_mem((const uint8_t *)b.p, b.n, DZ_PDF, &t, why, sizeof why);
+        double s = secs() - t0;
+        CHECK(s < 5, "a crafted PDF (%s) took %.1f s", unit[u], s);
+        janas_buf_free(&b);
+        janas_buf_free(&t);
+    }
+}
+
 static void pdfs(void)
 {
     make_pdf(0);
@@ -662,6 +777,8 @@ static void pdfs(void)
     free(m);
     janas_buf_free(&t);
     printf("test_docs: %d of 20000 mutated PDFs read\n", read_ok);
+    crafted_pdfs();
+    repeated_parts();
 }
 
 static void pieces(void)

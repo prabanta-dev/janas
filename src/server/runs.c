@@ -381,16 +381,25 @@ static void thread_container(struct srv *s, const char *thread,
     if (have) {
         yyjson_mut_val *hv = yyjson_mut_strcpy(d, have);
         yyjson_doc *hd = yyjson_mut_val_imut_copy(hv, NULL);
-        if (srv_container_for(s, yyjson_doc_get_root(hd), cid, cap, &why) != 0)
+        /* the container's work out of the Assistants' lock: one pass of
+           this thread at a time touches this document, and the copies held
+           every other client (fork 2 #13) */
+        as_unlock();
+        int expired =
+            srv_container_for(s, yyjson_doc_get_root(hd), cid, cap, &why) != 0;
+        as_lock();
+        if (expired)
             have = NULL; /* expired: a new one, the files again */
         yyjson_doc_free(hd);
     }
     if (!have) {
         static const char AUTO[] = "{\"type\":\"auto\"}";
         yyjson_doc *spec = yyjson_read(AUTO, sizeof AUTO - 1, 0);
+        as_unlock();
         if (srv_container_for(s, yyjson_doc_get_root(spec), cid, cap, &why) !=
             0)
             cid[0] = 0;
+        as_lock();
         yyjson_doc_free(spec);
         yyjson_mut_obj_remove_key(o, "container");
         yyjson_mut_obj_add_strcpy(d, o, "container", cid);
@@ -417,9 +426,13 @@ static void thread_container(struct srv *s, const char *thread,
                 {
                     copied |= yyjson_mut_equals_str(c, yyjson_get_str(v));
                 }
-                if (!copied && yyjson_is_str(v) &&
-                    srv_container_add_file(s, cid, yyjson_get_str(v), &why) ==
-                        0)
+                if (copied || !yyjson_is_str(v))
+                    continue;
+                as_unlock(); /* a file copied in: out of the lock */
+                int ok = srv_container_add_file(s, cid, yyjson_get_str(v),
+                                                &why) == 0;
+                as_lock();
+                if (ok)
                     yyjson_mut_arr_add_strcpy(d, done, yyjson_get_str(v));
             }
         }
@@ -482,8 +495,10 @@ static char *request_for(struct srv *s, struct run *x, char *cid, size_t cap)
         if (yyjson_is_int(lm) && (size_t)yyjson_get_sint(lm) < total)
             from = total - (size_t)yyjson_get_sint(lm);
     }
-    for (size_t i = from; i < total; i++) {
-        yyjson_val *m = yyjson_arr_get(msgs, i);
+    size_t got;
+    yyjson_val **all = srv_arr_all(msgs, &got);
+    for (size_t i = from; i < total && i < got; i++) {
+        yyjson_val *m = all[i];
         yyjson_mut_val *mi = yyjson_mut_arr_add_obj(d, in);
         const char *role = yyjson_get_str(yyjson_obj_get(m, "role"));
         yyjson_mut_obj_add_strcpy(d, mi, "role", role ? role : "user");
@@ -504,6 +519,7 @@ static char *request_for(struct srv *s, struct run *x, char *cid, size_t cap)
         yyjson_mut_obj_add_strcpy(d, mi, "content", b.oom ? "" : b.p);
         janas_buf_free(&b);
     }
+    free(all);
     size_t k, n;
     yyjson_mut_val *it;
     yyjson_mut_arr_foreach(x->items, k, n, it)
@@ -888,6 +904,7 @@ static void run_pass(struct srv *s, struct pass *me)
     as_lock();
     if (run_load(s, id, &x) != 0) {
         as_unlock();
+        as_emit_done(id); /* a stream on it ends (fork 2 #11) */
         return;
     }
     const char *st = run_status(&x);
@@ -899,6 +916,7 @@ static void run_pass(struct srv *s, struct pass *me)
     if (!st || (strcmp(st, "queued") && strcmp(st, "in_progress"))) {
         as_unlock();
         run_free(&x);
+        as_emit_done(id);
         return;
     }
     snprintf(me->thread, sizeof me->thread, "%s", run_str(&x, "thread_id"));
@@ -938,11 +956,13 @@ static void run_pass(struct srv *s, struct pass *me)
     int stop = stopping;
     pthread_mutex_unlock(&live_mu);
     if (run_load(s, id, &x) != 0 || stop) {
-        /* gone, or the server stops: taken up again at the next start */
+        /* gone, or the server stops: taken up again at the next start; a
+           stream on it ends here, never waits for ever (fork 2 #11) */
         as_unlock();
         run_free(&x);
         yyjson_doc_free(errd);
         free(c.body);
+        as_emit_done(id);
         return;
     }
     st = run_status(&x);
@@ -1145,6 +1165,27 @@ static int run_go(const char *id)
     return 0;
 }
 
+/* a pass started, or the run failed and its stream ended: a run_go that
+   failed left the run queued, its stream open for ever and its thread
+   refusing every message (fork 2 #11) */
+static void go_or_fail(struct srv *s, const char *id)
+{
+    if (run_go(id) == 0)
+        return;
+    pthread_mutex_lock(&live_mu);
+    int stop = stopping;
+    pthread_mutex_unlock(&live_mu);
+    struct run x;
+    as_lock();
+    if (!stop && run_load(s, id, &x) == 0) { /* stopping: taken up later */
+        fail(&x, "server_error", "The run could not be started.");
+        run_save(s, &x, 0);
+        run_free(&x);
+    }
+    as_unlock();
+    as_emit_done(id);
+}
+
 void srv_runs_start(struct srv *s)
 {
     server = s;
@@ -1331,11 +1372,11 @@ static const char *run_make(struct srv_req *r, const char *thread,
         }
         as_emit(id, "thread.run.created", x.o);
         as_emit(id, "thread.run.queued", x.o);
-        run_go(id);
+        go_or_fail(r->srv, id);
         *ret = as_feed_reply(r, feed);
     } else if (!why) {
         *ret = reply_val(r, x.o);
-        run_go(id);
+        go_or_fail(r->srv, id);
     } else {
         as_feed_close(feed);
     }
@@ -1570,11 +1611,11 @@ int srv_runs_submit(struct srv_req *r)
         ret = bad(r, why);
     } else if (feed) {
         tell_status(&x); /* queued again */
-        run_go(r->param[1]);
+        go_or_fail(r->srv, r->param[1]);
         ret = as_feed_reply(r, feed);
     } else {
         ret = reply_val(r, x.o);
-        run_go(r->param[1]);
+        go_or_fail(r->srv, r->param[1]);
     }
     run_free(&x);
     return ret;

@@ -4,6 +4,7 @@
  * continue_cfg.c - Janas's models in Continue (see continue_cfg.h).
  */
 #include "continue_cfg.h"
+#include "replace.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -79,9 +80,11 @@ int setup_continue_write(const struct setup_served *code,
                 strerror(errno));
         return -1;
     }
-    snprintf(file, sizeof file, "%s/janas.yaml", models);
-    snprintf(tmp, sizeof tmp, "%s.tmp", file);
-    FILE *f = fopen(tmp, "w");
+    char where[4300];
+    snprintf(where, sizeof where, "%s/janas.yaml", models);
+    /* written beside the file and renamed over it, never removed first
+       (review of 15 Dec 2026, S3) */
+    FILE *f = janas_setup_begin(where, tmp, sizeof tmp, file, sizeof file);
     if (!f) {
         fprintf(stderr, "janas-setup: cannot write %s: %s\n", tmp,
                 strerror(errno));
@@ -98,17 +101,9 @@ int setup_continue_write(const struct setup_served *code,
           same);
     if (complete && !same)
         model(f, complete, "completion", "autocomplete", 1);
-    int bad = ferror(f);
-    if (fclose(f) != 0 || bad) {
-        fprintf(stderr, "janas-setup: cannot write %s\n", tmp);
-        remove(tmp);
-        return -1;
-    }
-    remove(file); /* Windows does not rename over a file */
-    if (rename(tmp, file) != 0) {
+    if (janas_setup_commit(f, tmp, file) != 0) {
         fprintf(stderr, "janas-setup: cannot write %s: %s\n", file,
                 strerror(errno));
-        remove(tmp);
         return -1;
     }
     printf("   Continue: %s\n", file);

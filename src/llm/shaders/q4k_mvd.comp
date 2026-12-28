@@ -93,5 +93,10 @@ void main()
     if (v < p.nv)
         for (uint r = 0; r < R; r++)
             if (row0 + r < p.rows)
-                Y.v[v * p.ys + row0 + r] = acc[r] - accm[r];
+                {
+                    /* precise: a compiler that saw the last fma as a product could
+                       fuse it with this subtraction (issue #46) */
+                    precise float dif = acc[r] - accm[r];
+                    Y.v[v * p.ys + row0 + r] = dif;
+                }
 }

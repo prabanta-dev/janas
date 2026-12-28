@@ -100,9 +100,11 @@ static const struct lib {
     {"mathjs@13.2.2/lib/browser/math.js",
      "5e6c9e880e91f029b6665148c4d76a73488bd0e95ef0653537cefab826cf6646",
      676922},
-    {"mermaid@11.4.1/dist/mermaid.min.js",
-     "a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e",
-     2571900},
+    /* 11.10 and later: CVE-2025-54880 and -54881 wrote a diagram's label
+       text into the page (review of 15 Dec 2026) */
+    {"mermaid@11.17.2/dist/mermaid.min.js",
+     "581ed7d74bd9048d0e3a91363927d72ef22942d7722546b27f7cc29e35390eb8",
+     3572661},
     {"papaparse@5.4.1/papaparse.min.js",
      "b8e870c5d2b29772f10c9fa9a693c8b896aac8540ed6701e3cc6304c683febdb", 19469},
     {"plotly.js-dist-min@2.35.2/plotly.min.js",

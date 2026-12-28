@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "attention.h"
+#include "route.h"
 #include "common/pool.h"
 #include "common/sysinfo.h"
 #include "deltanet.h"
@@ -264,35 +265,6 @@ struct router_job {
     float *out;     /* m->router), n rows of each */
 };
 
-static float dot_f16_ref(const uint16_t *w, const float *x, uint32_t n)
-{
-    float s = 0.0f;
-    for (uint32_t i = 0; i < n; i++)
-        s += janas_fp16_to_fp32(w[i]) * x[i];
-    return s;
-}
-
-#if defined(__x86_64__)
-__attribute__((target("avx2,fma,f16c"))) static float
-dot_f16_avx2(const uint16_t *w, const float *x, uint32_t n)
-{
-    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-    uint32_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        a0 = _mm256_fmadd_ps(
-            _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i))),
-            _mm256_loadu_ps(x + i), a0);
-        a1 = _mm256_fmadd_ps(
-            _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 8))),
-            _mm256_loadu_ps(x + i + 8), a1);
-    }
-    float s = janas_hsum8(_mm256_add_ps(a0, a1));
-    for (; i < n; i++)
-        s += janas_fp16_to_fp32(w[i]) * x[i];
-    return s;
-}
-#endif
-
 static void router_worker(void *arg, int tid, int n_threads)
 {
     struct router_job *r = arg;
@@ -308,14 +280,8 @@ static void router_worker(void *arg, int tid, int n_threads)
                     janas_dot_f32(r->w32 + (size_t)e * dm, x, dm);
                 continue;
             }
-            const uint16_t *w = r->w + (size_t)e * dm;
-#if defined(__x86_64__)
-            if (m->avx2 && m->f16c) {
-                out[(size_t)j * ne + e] = dot_f16_avx2(w, x, dm);
-                continue;
-            }
-#endif
-            out[(size_t)j * ne + e] = dot_f16_ref(w, x, dm);
+            out[(size_t)j * ne + e] =
+                janas_dot_f16(r->w + (size_t)e * dm, x, dm);
         }
 }
 
@@ -726,32 +692,11 @@ static void route_tok(struct janas_llm_model *m, const struct layer *ly,
         return;
     }
     uint32_t ne = m->n_expert, k = m->k_use;
-    float *r = m->router + (size_t)j * ne, mx = -INFINITY, sum = 0.0f;
-    for (uint32_t e = 0; e < ne; e++)
-        if (r[e] > mx)
-            mx = r[e];
-    for (uint32_t e = 0; e < ne; e++) {
-        r[e] = janas_expf(r[e] - mx);
-        sum += r[e];
-    }
-    float wsum = 0.0f;
-    for (uint32_t i = 0; i < k; i++) {
-        uint32_t best = 0;
-        float bv = -1.0f;
-        for (uint32_t e = 0; e < ne; e++)
-            if (r[e] > bv) {
-                bv = r[e];
-                best = e;
-            }
-        r[best] = -2.0f; /* taken */
-        uint32_t p = j * k + i;
-        m->pair_tok[p] = j;
-        m->pair_exp[p] = best;
-        m->pair_w[p] = bv / sum;
-        wsum += bv / sum;
-    }
+    /* the GPU's moe_topk.comp computes the same (route.c) */
+    janas_route_topk(m->router + (size_t)j * ne, ne, k, m->pair_exp + j * k,
+                     m->pair_w + j * k);
     for (uint32_t i = 0; i < k; i++)
-        m->pair_w[j * k + i] /= wsum;
+        m->pair_tok[j * k + i] = j;
 }
 
 static void route_worker(void *arg, int tid, int n_threads)
@@ -955,10 +900,10 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
         for (uint32_t j = 0; j < n; j++, nt++) {
             m->pair_tok[nt] = j;
             /* its gate, or none: a branch of its own (Gemma 4) */
-            m->pair_w[nt] =
-                ly->sh_gate ? sigmoid(janas_dot_f32(ly->sh_gate,
-                                                    m->xn + (size_t)j * dm, dm))
-                            : 1.0f;
+            m->pair_w[nt] = ly->sh_gate
+                                ? janas_sigmoid_det(janas_dot_f32(
+                                      ly->sh_gate, m->xn + (size_t)j * dm, dm))
+                                : 1.0f;
             m->order[nt] = nt;
         }
     }

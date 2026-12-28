@@ -76,6 +76,18 @@ static int echo(const char *name, const char *system, const char *text,
 
 int main(void)
 {
+    /* a layout's name: letters, digits, '_' and '-', 64 at most (one of
+       300 bytes failed to cache and was translated at every call; review
+       of 15 Dec 2026, C7) */
+    {
+        char longn[300];
+        memset(longn, 'a', sizeof longn - 1);
+        longn[sizeof longn - 1] = 0;
+        CHECK(layout_name_ok("flights_nearby") && layout_name_ok("net-url") &&
+                  !layout_name_ok(longn) && !layout_name_ok("../x") &&
+                  !layout_name_ok("a b") && !layout_name_ok(""),
+              "a layout's name taken or refused wrongly");
+    }
     CHECK(strcmp(glossary_word("it", "bft.1", 5), "bava di vento") == 0 &&
               strcmp(glossary_word("it", "sea.4", 5), "molto mosso") == 0 &&
               strcmp(glossary_word("es", "bft.12", 6), "temporal huracanado") ==

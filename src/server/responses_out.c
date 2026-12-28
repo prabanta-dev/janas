@@ -240,15 +240,30 @@ char *resp_object(struct resp *x, const char *status, size_t *n)
     return json;
 }
 
+/* a response that could not be kept whole (past the store's size for a
+   document, or no memory): a small failed one in its place, never the
+   "in_progress" left for ever (fork 2 #10) */
+static void keep_failed(struct resp *x)
+{
+    char t[512];
+    snprintf(t, sizeof t,
+             "{\"id\":\"%s\",\"object\":\"response\",\"created_at\":%lld,"
+             "\"status\":\"failed\",\"error\":{\"code\":\"server_error\","
+             "\"message\":\"The response was too large to keep.\"}}",
+             x->id, (long long)x->created);
+    srv_store_put(x->srv->store, RESP_KIND, x->id, x->created, t, NULL);
+}
+
 void resp_keep(struct resp *x)
 {
     size_t n;
     char *json = resp_object(x, NULL, &n);
     if (!json)
         return;
-    if (x->store)
+    if (x->store && !atomic_load(&x->deleted) &&
         srv_store_put(x->srv->store, RESP_KIND, x->id, x->created, json,
-                      x->context);
+                      x->context) != 0)
+        keep_failed(x); /* too large, or no memory: said so (fork 2 #10) */
     if (x->conv[0] && x->j->err == JANAS_LLM_OK) {
         /* the conversation gets the input, then what the model wrote */
         yyjson_doc *in = yyjson_read(x->input, strlen(x->input), 0);

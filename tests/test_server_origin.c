@@ -77,6 +77,21 @@ static void origins(void)
           "an origin not named let in");
     const char *any[] = {"*"};
     c.allow_origin = any;
+    /* the server's own page over HTTPS on 443: its Host carries no port,
+       which is 443 there (it was compared as 80; review of 15 Dec 2026,
+       M0-2) */
+    {
+        struct srv_config t = c;
+        t.n_allow_origin = 0;
+        t.tls_cert = "cert.pem";
+        t.host = "server.lan";
+        CHECK(srv_origin_check(&t, "https://server.lan", "server.lan") ==
+                  SRV_ORIGIN_SAME,
+              "the page of a server on 443 refused");
+        CHECK(srv_origin_check(&t, "http://server.lan", "server.lan") ==
+                  SRV_ORIGIN_REFUSED,
+              "an http page taken as an https server's");
+    }
     CHECK(srv_origin_check(&c, "https://evil.example", "127.0.0.1:8080") ==
               SRV_ORIGIN_LISTED,
           "--allow-origin '*' did not let a page in");
@@ -117,6 +132,7 @@ static void addresses(void)
         "::ffff:127.0.0.1",
         "::ffff:10.1.2.3",
         "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::a00:1", /* NAT64 local use (D20) */
         "fc00::1",
         "fd12:3456::1",
         "fe80::1",

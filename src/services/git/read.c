@@ -196,8 +196,13 @@ int gt_read_numstat(const char *text, size_t n, struct gt_diff *d)
         if (*t1 != '\t')
             break;
         del = binary ? 0 : strtol(t1 + 1, &t2, 10);
-        if (binary)
+        if (binary) {
+            /* "-\t-": the second dash looked at before it is stepped over
+               (an output cut there read a byte past its end; A18) */
+            if (t1[1] != '-')
+                break;
             t2 = t1 + 2;
+        }
         if (*t2 != '\t')
             break;
         const char *path = t2 + 1;

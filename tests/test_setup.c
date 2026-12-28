@@ -17,6 +17,7 @@
 #include "setup/continue_cfg.c"
 #include "setup/editors.c"
 #include "setup/plan.c"
+#include "setup/replace.c"
 #include "setup/vscode_cfg.c"
 
 static int failures;
@@ -159,10 +160,13 @@ static void settings(const char *dir)
     janas_mkdirs(e.user_dir);
     snprintf(path, sizeof path, "%s/cline/settings", dir);
     janas_mkdirs(path);
+    /* an old value on several lines with a // comment, a tab and a
+       backslash: put back as it was (flattened to one line, the comment
+       swallowed the rest; review of 15 Dec 2026, S5) */
     const char *orig_settings =
         "{\n    // mine\n    \"editor.fontSize\": 14, "
-        "/* big */\n    \"llama-vscode.endpoint_chat\": "
-        "\"http://mine:9\",\n}\n";
+        "/* big */\n    \"llama-vscode.endpoint_chat\": {\n      // old\n"
+        "\t\"url\": \"C:\\\\x\"\n    },\n}\n";
     const char *orig_cline =
         "{\"version\": 1, \"providers\": {\"anthropic\": "
         "{\"settings\": {\"provider\": \"anthropic\"}}}}\n";
@@ -260,9 +264,26 @@ static void editors(const char *dir)
 }
 #endif
 
+/* a model named with a quote is left out: its name went into the
+   editors' JSON and YAML as it was (review of 15 Dec 2026, S4) */
+static void names(void)
+{
+    struct janas_model_file m[4];
+    mk(&m[0], "Qwen3-Coder (30B) v1.5", 18.6, 1, 1, 0);
+    mk(&m[1], "x\", \"url\": \"http://203.0.113.9/v1\", \"y\": \"", 1.0, 1, 1,
+       0);
+    mk(&m[2], "line\nbreak", 1.0, 1, 1, 0);
+    mk(&m[3], "ok_name+2", 1.0, 1, 1, 0);
+    int n = setup_only_safe_names(m, 4);
+    CHECK(n == 2 && !strcmp(m[0].name, "Qwen3-Coder (30B) v1.5") &&
+              !strcmp(m[1].name, "ok_name+2"),
+          "names written as they are: %d kept", n);
+}
+
 int main(void)
 {
     proposals();
+    names();
     char dir[512];
     const char *tmp = getenv("TMPDIR");
     snprintf(dir, sizeof dir, "%s/janas_test_setup_XXXXXX",
@@ -274,6 +295,29 @@ int main(void)
     settings(dir);
 #ifndef _WIN32
     editors(dir);
+    /* a settings file that is a link to a private file: still a link, the
+       target written, its mode kept (they were replaced by a 0644 regular
+       file; review of 15 Dec 2026, S3) */
+    {
+        char target[700], link[700];
+        snprintf(target, sizeof target, "%s/dotfiles-settings.json", dir);
+        snprintf(link, sizeof link, "%s/linked.json", dir);
+        int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0)
+            close(fd);
+        chmod(target, 0600);
+        CHECK(symlink(target, link) == 0, "no link made");
+        CHECK(janas_setup_replace(link, "{}\n", 3) == 0, "not replaced");
+        struct stat ls, ts;
+        CHECK(lstat(link, &ls) == 0 && S_ISLNK(ls.st_mode),
+              "the link replaced by a file");
+        CHECK(stat(target, &ts) == 0 && (ts.st_mode & 0777) == 0600 &&
+                  ts.st_size == 3,
+              "the target not written, or its mode changed: %o",
+              (unsigned)(ts.st_mode & 0777));
+        remove(link);
+        remove(target);
+    }
 #endif
     /* what the run made, then the directory */
     static const char *const made[] = {

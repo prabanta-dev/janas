@@ -30,7 +30,7 @@ function setForm(x) {
       <select name="context"><option value="">${T("{size}: Janas's own", {size: ctxText(Math.min(CTX_OWN, most))})}</option>
         ${sizes.map((n) => `<option value="${n}"${v.context === n ? " selected" : ""}>${
           n === x.context ? T("{size}: the most this model takes", {size: ctxText(n)}) : ctxText(n)}</option>`).join("")}
-        ${other ? `<option value="${v.context}" selected>${ctxText(v.context)}</option>` : ""}</select>
+        ${other ? `<option value="${esc(String(v.context))}" selected>${esc(ctxText(v.context))}</option>` : ""}</select>
       <span class="note">${T("More is remembered with more, but it takes more memory and the first answer of a long chat comes later. When it fills up, the earlier messages are summarized to make room (the ring under the field shows how full it is).")}</span></label>
     <label${x.thinks === false || x.thinks === 0 ? " hidden" : ""}>${T("Think before answering")}
       <select name="think"><option value="">${T("no")}</option><option value="on"${v.think === true ? " selected" : ""}>${T("yes")}</option></select>
@@ -77,7 +77,7 @@ function setForm(x) {
              ["bf16", T("bfloat16 (bf16), as the model's makers keep them")]]
             .map(([d, l]) => `<option value="${d}"${v.kv === d ? " selected" : ""}>${l}</option>`).join("")}</select>
         <span class="note">${T("What it has read of the chat is kept as numbers (the KV cache): fewer bits leave more memory to the model and to longer chats, more bits keep them closer to the model's own arithmetic.")}</span></label>
-      <label>${T("Chats answered at the same time")} <input name="parallel" type="number" min="1" max="8" placeholder="${T("from the memory")}" value="${v.parallel || ""}">
+      <label>${T("Chats answered at the same time")} <input name="parallel" type="number" min="1" max="8" placeholder="${T("from the memory")}" value="${esc(String(v.parallel || ""))}">
         <span class="note">${T("For other programs using the model through the server too: each one takes memory of its own.")}</span></label>
     </details>
     <span class="note">${T("These take effect the next time the model is loaded.")}</span></form>`;

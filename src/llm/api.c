@@ -917,7 +917,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         .expert_bits = p.expert_bits,
         .attn_scores = p.attn_scores,
         .head_bits = p.head_bits,
-        .min_quality = p.min_quality < JANAS_LLM_QUALITY_LOW ||
+        .min_quality = p.min_quality < JANAS_LLM_QUALITY_LOWEST ||
                                p.min_quality > JANAS_LLM_QUALITY_HIGH
                            ? JANAS_LLM_QUALITY_LOW
                            : p.min_quality,

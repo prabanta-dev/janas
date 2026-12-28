@@ -314,6 +314,7 @@ void janas_node_teardown(struct janas_node_env *st)
         struct janas_node_model *m = st->models;
         st->models = m->next;
         janas_node_stop_replies(m);
+        janas_node_stop_transcription(m);
         if (!m->closing) {
             m->closing = 1;
             struct janas_node_job *j = m->close_job;

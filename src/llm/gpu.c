@@ -51,8 +51,8 @@
 #include "q2k_matvec.h"    /* janas_spv_q2k_matvec */
 #include "q80_mmq.h"       /* janas_spv_q80_mmq */
 #include "q5k_mmq.h"       /* janas_spv_q5k_mmq */
-#include "dense_mm.h"      /* janas_spv_dense_mm */
-#include "dense_mv.h"      /* janas_spv_dense_mv */
+#include "dense_lanes.h"   /* janas_spv_dense_lanes */
+#include "dense_tile.h"    /* janas_spv_dense_tile */
 #include "q3k_mmid.h"      /* janas_spv_q3k_mmid */
 #include "q4k_mmid.h"      /* janas_spv_q4k_mmid */
 #include "q5k_mmid.h"      /* janas_spv_q5k_mmid */
@@ -138,7 +138,7 @@ int janas_g_make_stage(struct janas_gpu *g, struct stage *s, size_t bytes,
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (t < 0)
-        return -1;
+        goto fail;
     s->coherent = (g->mp.memoryTypes[t].propertyFlags &
                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     VkMemoryAllocateFlagsInfo fl = {
@@ -152,13 +152,20 @@ int janas_g_make_stage(struct janas_gpu *g, struct stage *s, size_t bytes,
         g->vkBindBufferMemory(g->dev, s->buf, s->mem, 0) != VK_SUCCESS ||
         g->vkMapMemory(g->dev, s->mem, 0, VK_WHOLE_SIZE, 0, (void **)&s->map) !=
             VK_SUCCESS)
-        return -1;
+        goto fail;
     s->addr = janas_g_buffer_address(g, s->buf);
     s->bytes = bytes;
     if (getenv("JANAS_GPU_VERBOSE"))
         fprintf(stderr, "gpu stage %zu MiB: memory type %d, flags %#x\n",
                 bytes >> 20, t, (unsigned)g->mp.memoryTypes[t].propertyFlags);
     return 0;
+fail:
+    /* nothing left behind half made (review, M8) */
+    if (s->mem)
+        g->vkFreeMemory(g->dev, s->mem, NULL);
+    g->vkDestroyBuffer(g->dev, s->buf, NULL);
+    memset(s, 0, sizeof(*s));
+    return -1;
 }
 
 static int has_extension(struct janas_gpu *g, const char *name)
@@ -326,13 +333,37 @@ static int pick_device(struct janas_gpu *g, uint32_t *family, char *err,
                      sg_miss + 2);
             if (sg_miss[0])
                 REJECT(sg_why)
+            /* the tiles of the fast prompt and the attention's hold up to
+               32000 bytes of shared memory (iqk_mmq, attn_tile), the
+               default Q6_K tile 25600: past the 16384 Vulkan promises
+               (review of 15 Dec 2026, I4) */
+            if (pp.limits.maxComputeSharedMemorySize < 32768)
+                REJECT("less than 32 KiB of shared memory a workgroup")
             /* sharing host memory: needed by an integrated GPU (it reads the
                weights where they are), optional for a discrete one (it gets a
                copy in its own memory) */
             g->host_import =
                 has_extension(g, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            /* the alignment an import needs: 4096 assumed until 16 Dec
+               2026, which a kernel of 16K or 64K pages does not give
+               (review of 15 Dec 2026, M5) */
+            g->import_align = 4096;
+            if (g->host_import) {
+                VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {
+                    .sType =
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+                VkPhysicalDeviceProperties2 hp2 = {
+                    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                    .pNext = &hp};
+                g->vkGetPhysicalDeviceProperties2(g->pd, &hp2);
+                if (hp.minImportedHostPointerAlignment > 4096 &&
+                    (hp.minImportedHostPointerAlignment &
+                     (hp.minImportedHostPointerAlignment - 1)) == 0)
+                    g->import_align = hp.minImportedHostPointerAlignment;
+            }
             g->discrete = type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-            g->has_f64 = f2.features.shaderFloat64; /* gpu_fma.c */
+            g->has_f64 = f2.features.shaderFloat64;    /* gpu_fma.c */
+            g->rte = p12.shaderRoundingModeRTEFloat32; /* with_rte */
             if (!g->discrete && !g->host_import)
                 REJECT("integrated, without VK_EXT_external_memory_host")
             /* the subgroup size the shader is built for: 8 where the size can
@@ -356,6 +387,12 @@ static int pick_device(struct janas_gpu *g, uint32_t *family, char *err,
                 REJECT("subgroup size not usable")
             g->sg = sg;
             g->sg_control = control;
+            /* full subgroups asked for wherever the device can, not only
+               with the size chosen: every shader's local size (64, 128,
+               256) is a multiple of the subgroup's, which the products'
+               broadcasts and the clusters assume (review of 15 Dec 2026,
+               M7) */
+            g->full_sg = !control && f13.computeFullSubgroups;
             g->sg_min = p13.minSubgroupSize;
             g->sg_max = p13.maxSubgroupSize;
             uint32_t nf = 0;
@@ -440,9 +477,13 @@ static void *keep_alive(void *arg)
         }
         usleep(g->keep_us);
     }
-    if (pending)
-        while (g->vkGetFenceStatus(g->dev, g->ka_fence) == VK_NOT_READY)
-            usleep(50);
+    /* its last submission waited for, but not behind a queue that holds a
+       product never ending (the self-check's g->hung, issue #85): at most
+       2 s, then left (review of 15 Dec 2026, M6) */
+    for (int i = 0; pending && !g->hung && i < 40000 &&
+                    g->vkGetFenceStatus(g->dev, g->ka_fence) == VK_NOT_READY;
+         i++)
+        usleep(50);
     return NULL;
 }
 
@@ -490,7 +531,8 @@ static void b32_off(struct janas_gpu *g, uint32_t k)
     static const int type[N_B32] = {
         JANAS_Q4_0, JANAS_IQ4_NL, JANAS_Q4_1,  JANAS_Q5_1,   JANAS_MXFP4,
         JANAS_Q5_0, JANAS_Q2_0,   JANAS_NVFP4, JANAS_PTQ1_0, JANAS_PTQ1_P};
-    if (k < N_B32 && !janas_g_type_off(g, type[k]) && g->n_off < 16)
+    if (k < N_B32 && !janas_g_type_off(g, type[k]) &&
+        g->n_off < JANAS_G_OFF_MAX)
         g->off_types[g->n_off++] = type[k];
 }
 
@@ -505,10 +547,14 @@ static double cpu_s(void)
            ((double)u.ru_utime.tv_usec + (double)u.ru_stime.tv_usec) * 1e-6;
 }
 
-static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
-                              size_t bytes, VkShaderModule *sm,
-                              VkPipeline *pipe, uint32_t kind, uint32_t nv,
-                              uint32_t sg)
+static uint32_t *with_rte(const uint32_t *w, size_t *bytes);
+
+/* make_pipeline's work, with constants 3 and 4 (tm, tn: dense_tile.comp's
+   cell) where tm is not 0 */
+static VkResult make_pipeline_spec(struct janas_gpu *g, const uint32_t *code,
+                                   size_t bytes, VkShaderModule *sm,
+                                   VkPipeline *pipe, uint32_t kind, uint32_t nv,
+                                   uint32_t sg, uint32_t tm, uint32_t tn)
 {
     /* the shader, its kind, vectors and subgroup: one a start before
        stopped on while the driver made it is not made again (issue #85,
@@ -517,7 +563,10 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
     char id[96];
     const char *name = janas_g_spv_name(code);
     if (name)
-        snprintf(id, sizeof(id), "%s.k%u.nv%u.sg%u", name, kind, nv, sg);
+        snprintf(id, sizeof(id), "%s.k%u.nv%u.sg%u%s", name, kind, nv, sg,
+                 tm ? (tm == 4 ? (tn == 4 ? ".4x4" : ".4x8")
+                               : (tn == 4 ? ".8x4" : ".8x8"))
+                    : "");
     else
         snprintf(id, sizeof(id), "spv%zu.k%u.nv%u.sg%u", bytes, kind, nv, sg);
     if (janas_g_make_skip(g, id)) {
@@ -533,24 +582,31 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
        keeps code, the name janas_gpu_last_shader looks up */
     size_t mb = bytes;
     const uint32_t *mc = janas_g_spv(g, code, &mb);
+    uint32_t *rc = g->rte ? with_rte(mc, &mb) : NULL;
     VkShaderModuleCreateInfo smi = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = mb,
-        .pCode = mc};
+        .pCode = rc ? rc : mc};
     VkResult r = g->vkCreateShaderModule(g->dev, &smi, NULL, sm);
+    free(rc);
     if (r != VK_SUCCESS) {
         janas_g_make_mark(g, NULL);
         return r;
     }
     /* constant 2, the kind of a shader that serves several types (ignored
        by the others) */
-    uint32_t spec[3] = {nv, sg, kind};
-    VkSpecializationMapEntry me[3] = {
+    uint32_t spec[5] = {nv, sg, kind, tm, tn};
+    VkSpecializationMapEntry me[5] = {
         {.constantID = 0, .offset = 0, .size = 4},
         {.constantID = 1, .offset = 4, .size = 4},
-        {.constantID = 2, .offset = 8, .size = 4}};
-    VkSpecializationInfo si = {
-        .mapEntryCount = 3, .pMapEntries = me, .dataSize = 12, .pData = spec};
+        {.constantID = 2, .offset = 8, .size = 4},
+        {.constantID = 3, .offset = 12, .size = 4},
+        {.constantID = 4, .offset = 16, .size = 4}};
+    uint32_t n_spec = tm ? 5 : 3;
+    VkSpecializationInfo si = {.mapEntryCount = n_spec,
+                               .pMapEntries = me,
+                               .dataSize = n_spec * 4,
+                               .pData = spec};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
         .sType =
             VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
@@ -561,7 +617,7 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
             {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
              .pNext = g->sg_control ? &rss : NULL,
              .flags =
-                 g->sg_control
+                 g->sg_control || g->full_sg
                      ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
                      : 0,
              .stage = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -583,6 +639,47 @@ static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
     return r;
 }
 
+static VkResult make_pipeline(struct janas_gpu *g, const uint32_t *code,
+                              size_t bytes, VkShaderModule *sm,
+                              VkPipeline *pipe, uint32_t kind, uint32_t nv,
+                              uint32_t sg)
+{
+    return make_pipeline_spec(g, code, bytes, sm, pipe, kind, nv, sg, 0, 0);
+}
+
+VkResult janas_g_make_dense_tile(struct janas_gpu *g, uint32_t kind,
+                                 uint32_t tm, uint32_t tn, VkShaderModule *sm,
+                                 VkPipeline *pipe)
+{
+    return make_pipeline_spec(g, janas_spv_dense_tile,
+                              sizeof(janas_spv_dense_tile), sm, pipe, kind,
+                              4 * tn, g->sg, tm, tn);
+}
+
+/* The dense products of one kind (0 f32, 1 bf16, 2 Q8_0, 3 f32 in one
+   chain a lane: DENSE_KINDS), in the CPU's
+   order whatever the vectors: dense_lanes.comp, DENSE_NV_FEW vectors a
+   workgroup, for a token's few (pipe_dv), and dense_tile.comp, tiles staged
+   in shared memory, for a prompt's block (pipe_dm) - the same bits. A
+   row's eight lanes in one subgroup: none on a GPU whose subgroups are no
+   multiple of 8 (the products stay on the CPU there). The tiles' shape
+   here is gpu_dense.c's default, which janas_g_dense_tune may change. */
+static VkResult make_dense(struct janas_gpu *g, uint32_t kind)
+{
+    if (g->sg % 8 != 0)
+        return VK_SUCCESS;
+    VkResult r = make_pipeline(g, janas_spv_dense_lanes,
+                               sizeof(janas_spv_dense_lanes), &g->sm_dv[kind],
+                               &g->pipe_dv[kind], kind, DENSE_NV_FEW, g->sg);
+    if (r == VK_SUCCESS) {
+        janas_g_dense_default(kind, &g->dense_tm[kind], &g->dense_tn[kind]);
+        r = janas_g_make_dense_tile(g, kind, g->dense_tm[kind],
+                                    g->dense_tn[kind], &g->sm_dm[kind],
+                                    &g->pipe_dm[kind]);
+    }
+    return r;
+}
+
 VkResult janas_g_make_pipeline_nv(struct janas_gpu *g, const uint32_t *code,
                                   size_t bytes, VkShaderModule *sm,
                                   VkPipeline *pipe, uint32_t kind, uint32_t nv)
@@ -601,6 +698,61 @@ uint32_t janas_g_make_pipeline_sg(struct janas_gpu *g, const uint32_t *code,
                    VK_SUCCESS
                ? sg
                : 0;
+}
+
+/*
+ * The shader with its 32-bit float arithmetic and conversions rounded to
+ * nearest even, declared (review of 15 Dec 2026, I3): without the
+ * execution mode Vulkan leaves the rounding to the driver, and the
+ * products' float(isum) of sums past 2^24 (Q6_K's reach 2.6e8) rounds as
+ * the CPU's _mm256_cvtepi32_ps only by habit. Where the device supports it
+ * (shaderRoundingModeRTEFloat32): the capability after the others, the
+ * mode after the entry points (SPIR-V 1.6, float controls in its core). A
+ * copy to free, *bytes its size; NULL if the module is not as expected.
+ */
+static uint32_t *with_rte(const uint32_t *w, size_t *bytes)
+{
+    enum { CAP = 17, ENTRY = 15, MODE = 16, RTE_CAP = 4467, RTE_MODE = 4462 };
+    size_t n = *bytes / 4, cap_end = 0, entry_end = 0;
+    uint32_t entry = 0;
+    if (n < 5 || w[0] != 0x07230203u || (w[1] >> 16 & 0xff) < 4)
+        return NULL;
+    for (size_t i = 5; i < n;) {
+        uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (wc == 0 || i + wc > n)
+            return NULL;
+        if (op == CAP) {
+            if (wc >= 2 && w[i + 1] == RTE_CAP)
+                return NULL; /* declared already */
+            cap_end = i + wc;
+        } else if (op == ENTRY && wc >= 3) {
+            if (entry)
+                return NULL; /* one entry point, as every shader here */
+            entry = w[i + 2];
+            entry_end = i + wc;
+        }
+        i += wc;
+    }
+    if (!cap_end || !entry || entry_end < cap_end)
+        return NULL;
+    uint32_t *o = malloc((n + 6) * 4);
+    if (!o)
+        return NULL;
+    size_t k = 0;
+    memcpy(o, w, cap_end * 4);
+    k = cap_end;
+    o[k++] = 2u << 16 | CAP;
+    o[k++] = RTE_CAP;
+    memcpy(o + k, w + cap_end, (entry_end - cap_end) * 4);
+    k += entry_end - cap_end;
+    o[k++] = 4u << 16 | MODE;
+    o[k++] = entry;
+    o[k++] = RTE_MODE;
+    o[k++] = 32;
+    memcpy(o + k, w + entry_end, (n - entry_end) * 4);
+    k += n - entry_end;
+    *bytes = k * 4;
+    return o;
 }
 
 /* JANAS_GPU_COPY=1: an integrated GPU taken as a card of its own (its
@@ -628,6 +780,11 @@ static int tiles_exact(void)
     return !e || atoi(e) != 0;
 }
 
+int janas_g_tiles_exact(void)
+{
+    return tiles_exact();
+}
+
 /* An NVIDIA card through CUDA's driver (hip 0) or an AMD one through HIP
    (1), gpu_cuda.c: its products split by rows as Vulkan's are, what it has
    no kernel for on the CPU. On macOS the same interface is Apple's GPU
@@ -650,6 +807,10 @@ static struct janas_gpu *drv_create(int hip, char *err, size_t err_len)
     g->discrete = 1;
     g->min_n = mn && atoi(mn) > 0 ? (size_t)atoi(mn) : 1;
     g->full_n = (size_t)-1;
+    /* its products against the CPU's too, as Vulkan's (review of 15 Dec
+       2026: a card through its maker's API was never checked); a type it
+       gets wrong goes to the CPU */
+    janas_g_selfcheck(g);
     return g;
 }
 
@@ -812,7 +973,8 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
         .shaderIntegerDotProduct = VK_TRUE,
         .subgroupSizeControl = g->sg_control ? VK_TRUE : VK_FALSE,
-        .computeFullSubgroups = g->sg_control ? VK_TRUE : VK_FALSE};
+        .computeFullSubgroups =
+            g->sg_control || g->full_sg ? VK_TRUE : VK_FALSE};
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .pNext = &f13,
@@ -895,9 +1057,13 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
         (r = janas_g_make_pipeline(g, janas_spv_expert_act,
                                    sizeof(janas_spv_expert_act), &g->sma,
                                    &g->pipea, 0)) != VK_SUCCESS ||
-        (r = janas_g_make_pipeline(g, janas_spv_expert_act,
-                                   sizeof(janas_spv_expert_act), &g->sma32,
-                                   &g->pipea32, 1)) != VK_SUCCESS ||
+        /* KIND 1 sums in clusters of 8 lanes: not with subgroups of 4,
+           where SPIR-V leaves it undefined (only the whole token takes it,
+           and refuses them) */
+        (g->sg >= 8 &&
+         (r = janas_g_make_pipeline(g, janas_spv_expert_act,
+                                    sizeof(janas_spv_expert_act), &g->sma32,
+                                    &g->pipea32, 1)) != VK_SUCCESS) ||
         (r = janas_g_make_pipeline(g, janas_spv_expert_act,
                                    sizeof(janas_spv_expert_act), &g->smaf,
                                    &g->pipeaf, 2)) != VK_SUCCESS) {
@@ -953,15 +1119,10 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
         (r = make_pipeline(g, janas_spv_q5k_mmq, sizeof(janas_spv_q5k_mmq),
                            &g->sm_mm5, &g->pipe_mm5, 0, NV_PER_GROUP, g->sg)) !=
             VK_SUCCESS ||
-        (r = make_pipeline(g, janas_spv_dense_mm, sizeof(janas_spv_dense_mm),
-                           &g->sm_dm[0], &g->pipe_dm[0], 0, NV_PER_GROUP,
-                           g->sg)) != VK_SUCCESS ||
-        (r = make_pipeline(g, janas_spv_dense_mm, sizeof(janas_spv_dense_mm),
-                           &g->sm_dm[1], &g->pipe_dm[1], 1, NV_PER_GROUP,
-                           g->sg)) != VK_SUCCESS ||
-        (r = make_pipeline(g, janas_spv_dense_mm, sizeof(janas_spv_dense_mm),
-                           &g->sm_dm[2], &g->pipe_dm[2], 2, NV_PER_GROUP,
-                           g->sg)) != VK_SUCCESS ||
+        (r = make_dense(g, 0)) != VK_SUCCESS ||
+        (r = make_dense(g, 1)) != VK_SUCCESS ||
+        (r = make_dense(g, 2)) != VK_SUCCESS ||
+        (r = make_dense(g, 3)) != VK_SUCCESS ||
         (r = make_pipeline(g, janas_spv_q4k_mmid, sizeof(janas_spv_q4k_mmid),
                            &g->sm_id4, &g->pipe_id4, 0, NV_PER_GROUP, g->sg)) !=
             VK_SUCCESS ||
@@ -1043,12 +1204,6 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                                          iqk[i].kind, 1) != VK_SUCCESS)
                 g->pp1_iqk[i] = VK_NULL_HANDLE;
         }
-        /* dense_mm's products on a few vectors: without, dense_mm's */
-        for (int i = 0; i < 3; i++)
-            if (janas_g_make_pipeline(g, janas_spv_dense_mv,
-                                      sizeof(janas_spv_dense_mv), &g->sm_dv[i],
-                                      &g->pipe_dv[i], i) != VK_SUCCESS)
-                g->pipe_dv[i] = VK_NULL_HANDLE;
         /* the experts' products on a few vectors (gpu_token_moe.c) */
         /* (MXFP4, Q2_0, Q5_1: b32_matvec's kinds; Gemma 4 26B's down
            matrices are Q5_1) */
@@ -1234,6 +1389,9 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
 #else
     g->keep_us = ka ? (unsigned)atoi(ka) : 500;
 #endif
+    /* a negative or absurd value (-1 slept 71 minutes): 0 to 100 ms */
+    if (ka && (atoi(ka) < 0 || atoi(ka) > 100000))
+        g->keep_us = atoi(ka) < 0 ? 0 : 100000;
     atomic_init(&g->ka_wanted, ka != NULL); /* as before when forced */
     if (g->keep_us > 0 && record_keep_alive(g) == 0 &&
         pthread_create(&g->ka, NULL, keep_alive, g) == 0)
@@ -1258,6 +1416,7 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
     g->nospin = ns ? atoi(ns) != 0 : janas_gpu_fast_prompt();
     g->block_wait = bw ? atoi(bw) != 0 : janas_gpu_fast_prompt();
     janas_g_selfcheck(g);
+    janas_g_dense_tune(g);
     if (g->hung) {
         /* its queue holds a product that never ends: nothing is waited on
            again, nor the device destroyed (that waits for it too) - the
@@ -1490,7 +1649,7 @@ void janas_gpu_destroy(struct janas_gpu *g)
             if (g->sm_mvid[i])
                 g->vkDestroyShaderModule(g->dev, g->sm_mvid[i], NULL);
         }
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < DENSE_KINDS; i++) {
             if (g->pipe_dm[i])
                 g->vkDestroyPipeline(g->dev, g->pipe_dm[i], NULL);
             if (g->sm_dm[i])
@@ -1603,17 +1762,18 @@ static const struct {
     const char *name;
 } spv_names[] = {
 #define N(x) {janas_spv_##x, #x}
-    N(q4k_matvec),    N(q6k_matvec),  N(q6kp_matvec),  N(q5k_matvec),
-    N(q8_0_matvec),   N(b32_matvec),  N(iq4xs_matvec), N(q3k_matvec),
-    N(q4k_mmq),       N(q6kp_mmq),    N(q6k_mmq),      N(q3k_mmq),
-    N(iq4xs_mmq),     N(iq3s_mmq),    N(iq4nl_mmq),    N(mxfp4_mmid),
-    N(b32_mmid),      N(bf16_matvec), N(iq1_matvec),   N(iq2_matvec),
-    N(iq3xxs_matvec), N(iqk_mmid),    N(iqk_mmq),      N(q2k_matvec),
-    N(q80_mmq),       N(q5k_mmq),     N(dense_mm),     N(q3k_mmid),
-    N(q4k_mmid),      N(q6kp_mmid),   N(q6k_mmid),     N(iq3s_matvec),
-    N(q5k_mmid),      N(expert_act),  N(q4k_row),      N(q6k_row),
-    N(q6kp_row),      N(q6ka_row),    N(q4k_mv),       N(q4k_mvd),
-    N(q6k_mvd),       N(q5k_mvd),     N(iq4xs_mvd)
+    N(q4k_matvec),    N(q6k_matvec),   N(q6kp_matvec),  N(q5k_matvec),
+    N(q8_0_matvec),   N(b32_matvec),   N(iq4xs_matvec), N(q3k_matvec),
+    N(q4k_mmq),       N(q6kp_mmq),     N(q6k_mmq),      N(q3k_mmq),
+    N(iq4xs_mmq),     N(iq3s_mmq),     N(iq4nl_mmq),    N(mxfp4_mmid),
+    N(b32_mmid),      N(bf16_matvec),  N(iq1_matvec),   N(iq2_matvec),
+    N(iq3xxs_matvec), N(iqk_mmid),     N(iqk_mmq),      N(q2k_matvec),
+    N(q80_mmq),       N(q5k_mmq),      N(dense_lanes),  N(dense_tile),
+    N(q3k_mmid),      N(q4k_mmid),     N(q6kp_mmid),    N(q6k_mmid),
+    N(iq3s_matvec),   N(q5k_mmid),     N(expert_act),   N(q4k_row),
+    N(q6k_row),       N(q6kp_row),     N(q6ka_row),     N(q4k_mv),
+    N(q4k_mvd),       N(q6k_mvd),      N(q5k_mvd),      N(iq4xs_mvd),
+    N(q4k_mmq_exact), N(q6k_mmq_exact)
 #undef N
 };
 
@@ -1801,8 +1961,11 @@ static int local_type(const struct janas_gpu *g, uint32_t bits)
 static int copy_to_device(struct janas_gpu *g, const void *p, size_t bytes)
 {
     struct region *rg = &g->reg[g->n_reg];
+    /* 16 bytes more than the copy, rounded to 16: q6k_matvec and
+       q6kp_matvec read whole uvec4 from the 16-byte boundary below a block,
+       up to 14 bytes past a tensor's end (review of 15 Dec 2026, M4) */
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                             .size = bytes,
+                             .size = (bytes + 31) / 16 * 16,
                              .usage =
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
@@ -2088,6 +2251,10 @@ int janas_gpu_import(struct janas_gpu *g, const void *p, size_t bytes)
        in its own memory */
     if (g->discrete || !g->host_import || janas_g_copy_asked())
         return copy_to_device(g, p, bytes);
+    /* a pointer the device cannot import (its pages larger than 4 KiB):
+       a copy, as on a card */
+    if (((uintptr_t)p | bytes) % g->import_align != 0)
+        return copy_to_device(g, p, bytes);
     struct region *rg = &g->reg[g->n_reg];
     VkMemoryHostPointerPropertiesEXT hp = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
@@ -2110,9 +2277,15 @@ int janas_gpu_import(struct janas_gpu *g, const void *p, size_t bytes)
     g->vkGetBufferMemoryRequirements(g->dev, rg->buf, &req);
     /* coherent only: the host writes these pages and reads what the GPU
        wrote with no flush or invalidation in between (some ARM drivers
-       offer cached, non-coherent types: refused, the copy way instead) */
+       offer cached, non-coherent types: the copy way instead, as the
+       comment always said and the code did not do until 16 Dec 2026) */
     int t = janas_g_mem_type(g, hp.memoryTypeBits & req.memoryTypeBits,
                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (t < 0) {
+        g->vkDestroyBuffer(g->dev, rg->buf, NULL);
+        rg->buf = VK_NULL_HANDLE;
+        return copy_to_device(g, p, bytes);
+    }
     VkImportMemoryHostPointerInfoEXT imp = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
@@ -2324,7 +2497,7 @@ static int tail_ok(const struct janas_matvec_task *t)
 int janas_gpu_can(const struct janas_gpu *g, const struct janas_matvec_task *t)
 {
     if (g && g->cuda)
-        return janas_cuda_can(g->cuda, t);
+        return !janas_g_type_off(g, t->type) && janas_cuda_can(g->cuda, t);
     if (t->type == JANAS_LAMQ) /* LookAtMyQuant's (gpu_lamq.c) */
         return janas_g_lamq_can(g, t);
     /* the activations of a row ending inside a group: its last group
@@ -2465,7 +2638,10 @@ int janas_gpu_begin(struct janas_gpu *g, const struct janas_matvec_task *tasks,
         size_t ystr = t->y_stride ? t->y_stride : t->rows;
         const struct region *yr = janas_g_find_region(
             g, t->y, ((nv - 1) * ystr + gpu_rows[i]) * sizeof(float));
-        if (yr && yr->host_shared) {
+        /* in place only where coherent: nothing invalidates an output the
+           GPU writes before the host reads it (review of 15 Dec 2026, M4;
+           the engine's outputs are imported, coherent, pages) */
+        if (yr && yr->host_shared && yr->coherent) {
             if (janas_g_record_task(
                     g, &bound, t, gpu_rows[i], g->xs.addr + xc[k].off,
                     yr->addr +
@@ -2560,7 +2736,7 @@ static int prod_index(int type)
 /*
  * The fast prompt (on unless JANAS_GPU_FAST_PROMPT=0, since 10 October
  * 2026): a prompt's blocks go to the tiled shaders (*_mmq.comp,
- * *_mmid.comp, dense_mm.comp) and, where they can, whole to the GPU in one
+ * *_mmid.comp, dense_lanes.comp) and, where they can, whole to the GPU in one
  * submission (gpu_token.c); they round group by group and so are not bit
  * for bit with the CPU. Qwen3-4B, 256 tokens against Qwen's Q8_0
  * (9 Oct 2026): the most likely token 234 of 256 on code with it and
@@ -3261,7 +3437,8 @@ static int experts_id(struct janas_gpu *g, struct janas_pool *pool,
             janas_g_find_region(g, t[i].w, read_bytes(&t[i], t[i].rows));
         const struct region *yr = janas_g_find_region(
             g, t[i].y, ((nv - 1) * ys + t[i].rows) * sizeof(float));
-        if (!wr || !yr || !yr->host_shared) /* outputs written in place */
+        if (!wr || !yr || !yr->host_shared ||
+            !yr->coherent) /* outputs written in place, read uninvalidated */
             return experts_off(g, n, type, "weights or outputs out of reach");
         uint32_t *e = tb + 12 * ng++;
         janas_g_push_addr(
@@ -3384,21 +3561,22 @@ static int experts_id(struct janas_gpu *g, struct janas_pool *pool,
     return 0;
 }
 
-int janas_gpu_dense_mm(struct janas_gpu *g, int bf16, const void *w,
+int janas_gpu_dense_mm(struct janas_gpu *g, int kind, const void *w,
                        const float *x, float *y, size_t rows, size_t cols,
                        size_t n, float scale)
 {
     if (g && g->cuda)
         return -1;
     if (!g || g->busy || g->broken || !mm_on() || n < JANAS_GPU_FAST_N ||
-        cols % 16 || !g->pipe_dm[bf16 != 0])
+        (kind != 0 && kind != 1 && kind != 3) || !g->pipe_dm[kind])
         return -1;
     const struct region *wr =
-        janas_g_find_region(g, w, rows * cols * (bf16 ? 2 : 4));
+        janas_g_find_region(g, w, rows * cols * (kind == 1 ? 2 : 4));
     const struct region *xr = janas_g_find_region(g, x, n * cols * 4);
     const struct region *yr = janas_g_find_region(g, y, n * rows * 4);
     /* x read and y written in place: the host's own memory only */
-    if (!wr || !xr || !yr || !xr->host_shared || !yr->host_shared)
+    if (!wr || !xr || !yr || !xr->host_shared || !yr->host_shared ||
+        !yr->coherent)
         return -1;
     if (g->vkResetCommandBuffer(g->cb, 0) != VK_SUCCESS)
         return -1;
@@ -3408,7 +3586,7 @@ int janas_gpu_dense_mm(struct janas_gpu *g, int bf16, const void *w,
     if (g->vkBeginCommandBuffer(g->cb, &bb) != VK_SUCCESS)
         return -1;
     g->vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                         g->pipe_dm[bf16 != 0]);
+                         g->pipe_dm[kind]);
     struct {
         uint32_t w[2], x[2], y[2];
         uint32_t rows, cols, nv, ys;
@@ -3426,8 +3604,8 @@ int janas_gpu_dense_mm(struct janas_gpu *g, int bf16, const void *w,
         pc.y, yr->addr + (VkDeviceAddress)((const uint8_t *)y - yr->host));
     g->vkCmdPushConstants(g->cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
-    g->vkCmdDispatch(g->cb, (uint32_t)((rows + 63) / 64),
-                     (uint32_t)((n + 63) / 64), 1);
+    janas_g_dense_dispatch(g, g->cb, (uint32_t)kind, (uint32_t)rows,
+                           (uint32_t)n);
     VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                           .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
                           .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
@@ -3459,12 +3637,12 @@ int janas_gpu_bf16_mv(struct janas_gpu *g, const uint16_t *w, const float *x,
     /* an NVIDIA or AMD card through its maker's API: matvec.cu's kernel,
        the same bits */
     if (g && g->cuda)
-        return g->only_fast || n == 0 || n < g->min_n
+        return g->only_fast || g->b16_off || n == 0 || n < g->min_n
                    ? -1
                    : janas_cuda_bf16_mv(g->cuda, w, x, y, rows, cols, n, scale);
     /* not in a pass the tuner gave the CPU (janas_gpu_set_only_fast) */
-    if (!g || g->busy || g->broken || g->only_fast || !g->pipe_b16 || n == 0 ||
-        rows == 0 || cols == 0 || n < g->min_n)
+    if (!g || g->busy || g->broken || g->only_fast || !g->pipe_b16 ||
+        g->b16_off || n == 0 || rows == 0 || cols == 0 || n < g->min_n)
         return -1;
     const struct region *wr = janas_g_find_region(g, w, rows * cols * 2);
     if (!wr || (uintptr_t)w % 4 != 0)
@@ -3474,7 +3652,8 @@ int janas_gpu_bf16_mv(struct janas_gpu *g, const uint16_t *w, const float *x,
     size_t xb = n * cols * sizeof(float), yb = n * rows * sizeof(float);
     const struct region *xr = janas_g_find_region(g, x, xb),
                         *yr = janas_g_find_region(g, y, yb);
-    int xin = xr && xr->host_shared, yin = yr && yr->host_shared;
+    int xin = xr && xr->host_shared,
+        yin = yr && yr->host_shared && yr->coherent;
     if ((!xin && xb > X_STAGE_BYTES) || (!yin && yb > Y_STAGE_BYTES))
         return -1;
     if (!xin) {
@@ -3906,12 +4085,12 @@ int janas_gpu_bf16_mv(struct janas_gpu *g, const uint16_t *w, const float *x,
     return -1;
 }
 
-int janas_gpu_dense_mm(struct janas_gpu *g, int bf16, const void *w,
+int janas_gpu_dense_mm(struct janas_gpu *g, int kind, const void *w,
                        const float *x, float *y, size_t rows, size_t cols,
                        size_t n, float scale)
 {
     (void)g;
-    (void)bf16;
+    (void)kind;
     (void)w;
     (void)x;
     (void)y;

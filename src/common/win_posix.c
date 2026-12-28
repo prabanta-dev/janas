@@ -43,60 +43,73 @@ static int fold(int c, int flags)
     return flags & FNM_CASEFOLD ? tolower((unsigned char)c) : c;
 }
 
+/* one element of the pattern at p against the character at s (never the
+   end of either): 1 when it matches, its length in the pattern in *len */
+static int fn_one(const char *p, const char *s, int flags, size_t *len)
+{
+    if (*p == '?') {
+        *len = 1;
+        return 1;
+    }
+    if (*p == '[') {
+        const char *q = p + 1;
+        int neg = *q == '!' || *q == '^', hit = 0;
+        if (neg)
+            q++;
+        /* a ']' first is one of the set */
+        for (int first = 1; *q && (*q != ']' || first); q++, first = 0) {
+            if (q[1] == '-' && q[2] && q[2] != ']') {
+                hit |= fold(*s, flags) >= fold(*q, flags) &&
+                       fold(*s, flags) <= fold(q[2], flags);
+                q += 2;
+            } else
+                hit |= fold(*q, flags) == fold(*s, flags);
+        }
+        if (!*q) { /* no closing ']': the '[' as itself */
+            *len = 1;
+            return *s == '[';
+        }
+        *len = (size_t)(q - p) + 1;
+        return hit != neg;
+    }
+    if (*p == '\\' && !(flags & FNM_NOESCAPE) && p[1]) {
+        *len = 2;
+        return fold(p[1], flags) == fold(*s, flags);
+    }
+    *len = 1;
+    return fold(*p, flags) == fold(*s, flags);
+}
+
+/* glob matching with the last '*' remembered and nothing else: linear in
+   practice, where trying every tail at every '*' was exponential
+   ("*a*a*a*a*a*a*a*a*a*b" against a hundred a's held the files service;
+   review of 15 Dec 2026, P9) */
 int fnmatch(const char *p, const char *s, int flags)
 {
-    for (;; p++, s++) {
-        switch (*p) {
-        case 0:
-            return *s ? FNM_NOMATCH : 0;
-        case '?':
-            if (!*s)
-                return FNM_NOMATCH;
-            break;
-        case '*':
+    const char *star_p = NULL, *star_s = NULL;
+    while (*s) {
+        if (*p == '*') {
             while (*p == '*')
                 p++;
             if (!*p)
                 return 0;
-            for (; *s; s++)
-                if (fnmatch(p, s, flags) == 0)
-                    return 0;
+            star_p = p;
+            star_s = s;
+            continue;
+        }
+        size_t len;
+        if (*p && fn_one(p, s, flags, &len)) {
+            p += len;
+            s++;
+        } else if (star_p) {
+            p = star_p;
+            s = ++star_s;
+        } else
             return FNM_NOMATCH;
-        case '[': {
-            if (!*s)
-                return FNM_NOMATCH;
-            const char *q = p + 1;
-            int neg = *q == '!' || *q == '^', hit = 0;
-            if (neg)
-                q++;
-            /* a ']' first is one of the set */
-            for (int first = 1; *q && (*q != ']' || first); q++, first = 0) {
-                if (q[1] == '-' && q[2] && q[2] != ']') {
-                    hit |= fold(*s, flags) >= fold(*q, flags) &&
-                           fold(*s, flags) <= fold(q[2], flags);
-                    q += 2;
-                } else
-                    hit |= fold(*q, flags) == fold(*s, flags);
-            }
-            if (!*q) { /* no closing ']': the '[' as itself */
-                if (*s != '[')
-                    return FNM_NOMATCH;
-                break;
-            }
-            if (hit == neg)
-                return FNM_NOMATCH;
-            p = q;
-            break;
-        }
-        case '\\':
-            if (!(flags & FNM_NOESCAPE) && p[1])
-                p++;
-            /* fall through */
-        default:
-            if (fold(*p, flags) != fold(*s, flags))
-                return FNM_NOMATCH;
-        }
     }
+    while (*p == '*')
+        p++;
+    return *p ? FNM_NOMATCH : 0;
 }
 
 static int volume_room(const char *path, struct statvfs *s)
@@ -223,7 +236,14 @@ static void dl_fail(const char *what)
 void *dlopen(const char *file, int mode)
 {
     (void)mode;
-    HMODULE h = LoadLibraryA(file);
+    /* a bare name from System32 and the program's folder alone, never the
+       current folder (a project's amdhip64_6.dll ran when the engine probed
+       the device; review of 15 Dec 2026, P4); a path as given */
+    int bare = !strchr(file, '/') && !strchr(file, '\\');
+    HMODULE h = bare ? LoadLibraryExA(file, NULL,
+                                      LOAD_LIBRARY_SEARCH_SYSTEM32 |
+                                          LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
+                     : LoadLibraryA(file);
     if (!h)
         dl_fail(file);
     return (void *)h;

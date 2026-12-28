@@ -126,6 +126,17 @@ static int probe(struct janas_gpu *g)
         goto done;
     VkResult r =
         g->vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, 5000000000ull);
+    if (r == VK_TIMEOUT) {
+        /* still running after 5 s: its fence, pipeline and stage left as
+           they are (the GPU may still use them) and the GPU not used
+           again (review of 15 Dec 2026, M10: the fence was reset under a
+           pending submission and its buffers destroyed) */
+        g->broken = 1;
+        g->hung = 1; /* vk_create leaves the device as it is */
+        snprintf(g->check_note, sizeof(g->check_note),
+                 "left out: its fma probe did not end in 5 s");
+        return -1;
+    }
     g->vkResetFences(g->dev, 1, &g->fence);
     if (r != VK_SUCCESS)
         goto done;
@@ -152,6 +163,10 @@ void janas_g_fma_probe(struct janas_gpu *g)
     g->xfma = 0;
     int plain = forced < 0 ? probe(g) : -1;
     int verbose = getenv("JANAS_GPU_VERBOSE") != NULL;
+    if (forced < 0 && plain < 0 && !g->broken)
+        /* not known: said, not only to the verbose (review, M10) */
+        fprintf(stderr, "gpu: the fma probe could not run: fma() taken as "
+                        "rounded once\n");
     if (forced == 0 || (forced < 0 && plain <= 0)) {
         if (verbose)
             fprintf(stderr, "gpu fma: %s\n",

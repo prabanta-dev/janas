@@ -930,7 +930,8 @@ int janas_llm_session_prefill_step(struct janas_llm_session *s)
         uint32_t most = janas_llm_model_max_block(m);
         /* several blocks layer by layer, where the model reads its experts
            fewer times so (janas_llm_model_forward_group) */
-        uint32_t gmax = janas_llm_model_group_max(m), g = b < gmax ? b : gmax;
+        uint32_t gmax = janas_llm_model_group_max(m, p),
+                 g = b < gmax ? b : gmax;
         int gr = 1;
         if (g > most && (g = ck_cut(s, p, g)) > most)
             gr = janas_llm_model_forward_group(m, s->hist + p, g, p, s->logits,

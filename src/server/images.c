@@ -15,6 +15,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "files_store.h"
@@ -191,24 +192,51 @@ static int from_url(struct srv *s, struct srv_img *im, char *err, size_t el)
 
 int srv_images_fetch(struct srv *s, struct srv_job *j, char *err, size_t el)
 {
+    /* nothing fetched for a model that does not see pictures, nor from the
+       network with --no-web; what is fetched within 64 MiB and a minute a
+       request (pictures by URL were fetched for any model, 256 MiB a
+       request, as long as a slow server dripped them; review of 15 Dec
+       2026, 4) */
+    const struct srv_model_info *mi =
+        s->engine ? srv_engine_info(s->engine) : NULL;
+    time_t t0 = time(NULL);
+    size_t fetched = 0;
     for (int32_t i = 0; i < j->n_msg; i++) {
         struct srv_msg *m = &j->msg[i];
         for (int k = 0; k < m->n_imgs; k++) {
             struct srv_img *im = &m->imgs[k];
             if (im->data)
                 continue;
+            if (mi && !mi->sees) {
+                snprintf(err, el, "this model does not see pictures");
+                return -1;
+            }
+            int url = !im->is_file && (!strncmp(im->ref, "http://", 7) ||
+                                       !strncmp(im->ref, "https://", 8));
+            if (url && s->cfg.no_web) {
+                snprintf(err, el,
+                         "this server was started with --no-web: "
+                         "it fetches no picture by its address");
+                return -1;
+            }
+            if (url && (fetched > ((size_t)64 << 20) || time(NULL) - t0 > 60)) {
+                snprintf(err, el,
+                         "the pictures by address of a request: "
+                         "64 MiB and a minute at most");
+                return -1;
+            }
             int rc = im->is_file ? from_file(s, im, err, el)
                      : !strncmp(im->ref, "data:", 5)
                          ? from_data_url(im, err, el)
-                     : !strncmp(im->ref, "http://", 7) ||
-                             !strncmp(im->ref, "https://", 8)
-                         ? from_url(s, im, err, el)
-                         : (snprintf(err, el,
-                                     "a picture is a data: URL, an http(s) "
-                                     "URL or a file_id"),
-                            -1);
+                     : url ? from_url(s, im, err, el)
+                           : (snprintf(err, el,
+                                       "a picture is a data: URL, an http(s) "
+                                       "URL or a file_id"),
+                              -1);
             if (rc != 0)
                 return -1;
+            if (url)
+                fetched += im->n;
         }
     }
     return 0;

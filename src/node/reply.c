@@ -159,11 +159,23 @@ static void free_queue(struct janas_node_reply *r)
     r->q_tail = NULL;
 }
 
+/* the listener's own cell: what it stops, cleared when the watch ends,
+   freed with the function (the function could outlive the reply or the
+   transcription it pointed into, and a call then wrote freed memory;
+   review of 15 Dec 2026, N2) */
+struct abort_cell {
+    atomic_int *stop;
+};
+
 void janas_node_unwatch(napi_env env, napi_ref *sig, napi_ref *listener)
 {
     if (!*sig)
         return;
     napi_value signal, fn, rm, argv[2];
+    void *cell = NULL;
+    if (napi_get_reference_value(env, *listener, &fn) == napi_ok &&
+        napi_unwrap(env, fn, &cell) == napi_ok && cell)
+        ((struct abort_cell *)cell)->stop = NULL; /* it stops nothing now */
     if (napi_get_reference_value(env, *sig, &signal) == napi_ok &&
         napi_get_reference_value(env, *listener, &fn) == napi_ok &&
         napi_get_named_property(env, signal, "removeEventListener", &rm) ==
@@ -321,7 +333,12 @@ static void reply_after(napi_env env, struct janas_node_job *j)
         r->chat = NULL;
     }
     settle(env, r);
+    if (r->self) { /* its object may go now */
+        napi_delete_reference(env, r->self);
+        r->self = NULL;
+    }
     reply_unref(env, r); /* the job's */
+    rj->r = NULL;        /* given back: reply_job_drop leaves it */
 }
 
 void janas_node_stop_replies(struct janas_node_model *m)
@@ -540,12 +557,19 @@ static void reply_finalize(napi_env env, void *data, void *hint)
     janas_node_unref(env, m);
 }
 
+static void cell_free(napi_env env, void *data, void *hint)
+{
+    (void)env, (void)hint;
+    free(data);
+}
+
 static napi_value on_abort(napi_env env, napi_callback_info info)
 {
     void *data = NULL;
     napi_get_cb_info(env, info, NULL, NULL, NULL, &data);
-    if (data)
-        atomic_store((atomic_int *)data, 1);
+    struct abort_cell *c = data;
+    if (c && c->stop)
+        atomic_store(c->stop, 1);
     return NULL;
 }
 
@@ -568,13 +592,30 @@ int janas_node_watch(napi_env env, napi_value signal, atomic_int *stop,
         atomic_store(stop, 1);
         return 0;
     }
-    if (napi_create_function(env, "abort", JANAS_NAPI_AUTO_LENGTH, on_abort,
-                             stop, &fn) != napi_ok)
+    struct abort_cell *cell = malloc(sizeof *cell);
+    if (!cell) {
+        janas_node_throw(env, JANAS_LLM_ENOMEM, "janas: out of memory");
         return -1;
+    }
+    cell->stop = stop;
+    if (napi_create_function(env, "abort", JANAS_NAPI_AUTO_LENGTH, on_abort,
+                             cell, &fn) != napi_ok ||
+        napi_wrap(env, fn, cell, cell_free, NULL, NULL) != napi_ok) {
+        free(cell);
+        janas_node_throw(env, JANAS_LLM_ENOMEM, "janas: out of memory");
+        return -1;
+    }
     argv[0] = janas_node_string(env, "abort", JANAS_NAPI_AUTO_LENGTH);
     argv[1] = fn;
-    if (napi_call_function(env, signal, add, 2, argv, NULL) != napi_ok)
+    if (napi_call_function(env, signal, add, 2, argv, NULL) != napi_ok) {
+        /* thrown, never undefined handed back (N8) */
+        bool pending = false;
+        napi_is_exception_pending(env, &pending);
+        if (!pending)
+            janas_node_throw(env, JANAS_LLM_EFAIL,
+                             "janas: the signal's addEventListener failed");
         return -1;
+    }
     if (napi_create_reference(env, signal, 1, sig) != napi_ok ||
         napi_create_reference(env, fn, 1, listener) != napi_ok) {
         janas_node_throw(env, JANAS_LLM_ENOMEM, "janas: out of memory");
@@ -647,8 +688,17 @@ static int messages(napi_env env, napi_value v, struct janas_node_reply *r)
     return 0;
 }
 
+/* the job freed: a reply job that never came back (the environment went
+   while it ran) still holds its reference on the reply, dropped here
+   without JavaScript - it kept the reply and its model for ever (review of
+   15 Dec 2026, N5) */
 static void reply_job_drop(void *data)
 {
+    struct reply_job *rj = data;
+    if (rj && rj->r) {
+        unlink_reply(rj->r);
+        reply_unref(NULL, rj->r);
+    }
     free(data);
 }
 
@@ -715,6 +765,8 @@ napi_value janas_node_reply(napi_env env, struct janas_node_chat *c,
     }
     if (chat_obj)
         napi_create_reference(env, chat_obj, 1, &r->chat);
+    if (obj)
+        napi_create_reference(env, obj, 1, &r->self);
     rj->r = r;
     j->data = rj;
     j->drop = reply_job_drop;

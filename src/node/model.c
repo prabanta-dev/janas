@@ -67,7 +67,8 @@ static int open_options(napi_env env, napi_value o, struct open_job *oj)
     const char *w = "open";
     static const char *const modes[] = {"auto", "eco", "max", NULL};
     static const char *const attn[] = {"auto", "exact", "fast", NULL};
-    static const char *const quality[] = {"low", "medium", "high", NULL};
+    static const char *const quality[] = {"lowest", "low", "medium", "high",
+                                          NULL};
     int64_t i;
     double d;
     int b, r, k;
@@ -141,7 +142,7 @@ static int open_options(napi_env env, napi_value o, struct open_job *oj)
     if ((r = choice(env, o, "quality", quality, &k)) < 0)
         return -1;
     if (r)
-        oj->p.min_quality = k; /* JANAS_LLM_QUALITY_*: low 0, high 2 */
+        oj->p.min_quality = k - 1; /* JANAS_LLM_QUALITY_*: lowest -1 */
     /* in the order of JANAS_LLM_KV_* */
     static const char *const kv[] = {"auto", "8",    "16", "k8v4",
                                      "fp16", "bf16", NULL};
@@ -261,7 +262,7 @@ napi_value janas_node_open(napi_env env, napi_callback_info info)
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     struct janas_node_env *st = janas_node_env(env);
     size_t len = 0;
-    char *path = argc ? janas_node_text(env, argv[0], &len) : NULL;
+    char *path = argc ? janas_node_cstr(env, argv[0], &len) : NULL;
     if (!st || !path)
         return len == SIZE_MAX
                    ? janas_node_throw(env, JANAS_LLM_ENOMEM,

@@ -154,11 +154,13 @@ int srv_container_files_content(struct srv_req *r)
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "common/pysession.h"
 #include "common/sandbox.h"
+#include "common/utf8.h"
 #include "common/sysinfo.h"
 #include "files_store.h"
 #include "llm/json.h"
@@ -260,18 +262,47 @@ static int open_under(const char *cid, const char *rel, int flags)
     return fd;
 }
 
-static int rm_entry(const char *p, const struct stat *st, int flag,
-                    struct FTW *f)
+/* the entries of directory fd, and the directories under it, removed one
+   by one, going on after a failure; a directory the cage made closed
+   (chmod 0) opened again first. The code in the cage made its files
+   unremovable that way: the first failure stopped the whole removal
+   (review of 15 Dec 2026, D5). */
+static void rm_under(int fd, int depth)
 {
-    (void)st;
-    (void)f;
-    return flag == FTW_DP ? rmdir(p) : unlink(p);
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+        struct stat st;
+        if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode) && depth < 64) {
+            fchmodat(dirfd(d), e->d_name, 0700, 0);
+            int sub = openat(dirfd(d), e->d_name,
+                             O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub >= 0)
+                rm_under(sub, depth + 1);
+            unlinkat(dirfd(d), e->d_name, AT_REMOVEDIR);
+        } else {
+            unlinkat(dirfd(d), e->d_name, 0);
+        }
+    }
+    closedir(d);
 }
 
 /* a directory and all under it, links removed and never followed */
 static void rm_tree(const char *p)
 {
-    nftw(p, rm_entry, 16, FTW_DEPTH | FTW_PHYS);
+    chmod(p, 0700);
+    int fd = open(p, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0)
+        rm_under(fd, 0);
+    rmdir(p);
 }
 
 /* ---- documents ---- */
@@ -379,6 +410,11 @@ static void walk_dir(int dir, const char *prefix, struct walk *w, int depth)
     while ((e = readdir(d)) && w->n < MAX_FILES) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
             continue;
+        /* a name that is not UTF-8 (the cage's code can make one) left out
+           of the index, whose JSON it made unwritable: every file of the
+           container answered 404 (review of 15 Dec 2026, D17) */
+        if (!janas_utf8_valid(e->d_name, strlen(e->d_name)))
+            continue;
         struct stat st;
         if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
             continue;
@@ -435,8 +471,20 @@ static void measure(int dir, int64_t *bytes, int64_t *entries, int depth)
             }
             int sub = openat(dirfd(d), e->d_name,
                              O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub < 0) {
+                /* a directory the code closed to the server: its own
+                   again, or over the quota (its bytes were never counted;
+                   D5) */
+                fchmodat(dirfd(d), e->d_name, 0700, 0);
+                sub = openat(dirfd(d), e->d_name,
+                             O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            }
             if (sub >= 0)
                 measure(sub, bytes, entries, depth + 1);
+            else {
+                *bytes = CONTAINER_BYTES + 1;
+                break;
+            }
         }
     }
     closedir(d);
@@ -534,6 +582,7 @@ struct kernel {
     pthread_mutex_t run; /* one piece of code at a time */
     int refs;            /* the list's, and each piece of code's (mu) */
     uint64_t mem;        /* its address space's limit */
+    time_t used;         /* its last piece of code, or its start */
     struct kernel *next;
 };
 
@@ -570,10 +619,26 @@ static struct kernel *kernel_of(const char *cid, int64_t mem, char *why,
     int live = 0;
     uint64_t taken = 0;
     for (struct kernel *k = kernels; k; k = k->next) {
-        if (!strcmp(k->cid, cid))
+        if (!strcmp(k->cid, cid)) {
+            k->used = time(NULL);
             return k;
+        }
         live++;
         taken += k->mem;
+    }
+    /* at the limit, the session idle longest ends (none running code):
+       sixteen kept for their containers' twenty minutes refused every
+       other client though none ran anything (review of 15 Dec 2026, D8) */
+    if (live >= MAX_SESSIONS) {
+        struct kernel *old = NULL;
+        for (struct kernel *k = kernels; k; k = k->next)
+            if (k->refs == 1 && (!old || k->used < old->used))
+                old = k;
+        if (old) {
+            taken -= old->mem;
+            live--;
+            kernel_drop(old);
+        }
     }
     /* sessions at once, and their memory: within what the machine has
        free beside the model (a client asks for 64g as easily as 1g) */
@@ -617,12 +682,15 @@ static struct kernel *kernel_of(const char *cid, int64_t mem, char *why,
                     "OMP_NUM_THREADS=4",
                     "PYTHONDONTWRITEBYTECODE=1",
                     NULL};
-    if (janas_sandbox_spawn(&c, argv, envp, &k->sb, why, n) != 0) {
+    /* from a thread that lasts: one of a connection's ended the session
+       with it (review of 15 Dec 2026, I0-6) */
+    if (janas_sandbox_spawn_lasting(&c, argv, envp, &k->sb, why, n) != 0) {
         pthread_mutex_destroy(&k->run);
         free(k);
         return NULL;
     }
     k->refs = 1;
+    k->used = time(NULL);
     k->next = kernels;
     kernels = k;
     return k;
@@ -749,11 +817,58 @@ const char *srv_containers_off(void)
 
 /* A file of the Files API copied into the container's data (mu held):
    NULL, or the reason. */
+#define MAX_CONTAINERS 200
+
+/* the containers in use: those whose data/ is there (expiry removes it).
+   mu held */
+static int running_containers(void)
+{
+    DIR *d = opendir(work);
+    struct dirent *e;
+    int n = 0;
+    while (d && (e = readdir(d))) {
+        if (e->d_name[0] == '.')
+            continue;
+        char p[4600];
+        struct stat st;
+        snprintf(p, sizeof p, "%s/%s/data", work, e->d_name);
+        n += stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+    }
+    if (d)
+        closedir(d);
+    return n;
+}
+
+/* bytes more for container cid refused: past its share of the disk, or
+   leaving the disk with less than SRV_FILES_DISK_FREE - files copied or
+   uploaded in were bounded by neither (review of 15 Dec 2026, D4a). mu
+   held. NULL, or why */
+static const char *room_for(const char *cid, uint64_t bytes)
+{
+    char p[4600];
+    path_of(p, sizeof p, cid, "data");
+    struct statvfs v;
+    if (statvfs(p, &v) == 0 &&
+        (uint64_t)v.f_bavail * v.f_frsize < bytes + SRV_FILES_DISK_FREE)
+        return "The server's disk is nearly full.";
+    int dir = open(p, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int64_t used = 0, entries = 0;
+    if (dir >= 0)
+        measure(dir, &used, &entries, 0);
+    if (used + (int64_t)bytes > CONTAINER_BYTES ||
+        entries + 1 > CONTAINER_ENTRIES)
+        return "The container's files would pass its 4 GiB.";
+    return NULL;
+}
+
 static const char *copy_file(struct srv *s, const char *cid, const char *fid)
 {
     struct srv_file f;
     if (!fid || srv_files_get(s->files, fid, &f) != 0)
         return "A file_id names no file uploaded here.";
+    const char *full = room_for(cid, f.bytes);
+    if (full)
+        return full;
     /* its name, never a path */
     char name[256];
     const char *base = strrchr(f.filename, '/');
@@ -810,13 +925,22 @@ static int make(struct srv *s, const char *name, yyjson_val *file_ids,
     snprintf(p, sizeof p, "%s/%s", work, id);
     pthread_mutex_lock(&mu);
     *why = NULL;
-    if (mkdir(p, 0700) != 0) {
+    /* containers in use at most MAX_CONTAINERS (none bounded them, each a
+       copy of up to 100 files; D4a) */
+    if (running_containers() >= MAX_CONTAINERS) {
+        *why = "Too many containers in use: delete one, or wait for one "
+               "to expire.";
+    } else if (mkdir(p, 0700) != 0) {
         *why = "The container could not be made.";
     } else {
         path_of(p, sizeof p, id, "data");
         if (mkdir(p, 0700) != 0)
             *why = "The container could not be made.";
     }
+    /* its files copied out of the lock: the container has no meta.json
+       yet, so nothing else sees it, and a copy of gigabytes held every other
+       container call, code included (review of 15 Dec 2026, D15) */
+    pthread_mutex_unlock(&mu);
     size_t i, n;
     yyjson_val *v;
     yyjson_arr_foreach(file_ids, i, n, v)
@@ -824,6 +948,7 @@ static int make(struct srv *s, const char *name, yyjson_val *file_ids,
         if (!*why)
             *why = copy_file(s, id, yyjson_get_str(v));
     }
+    pthread_mutex_lock(&mu);
     if (!*why) {
         yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
         yyjson_mut_val *o = yyjson_mut_obj(d);
@@ -977,6 +1102,51 @@ static void expire(const char *cid)
     }
 }
 
+/* an expired container's last trace, its meta.json, kept this long for
+   a client that asks about it, then its directory removed (they stayed
+   for ever, and the list of them grew without end; review of 15 Dec 2026,
+   D4) */
+#define EXPIRED_KEEP (24 * 3600)
+
+/* one look at every container (mu held): the idle expired, the expired
+   long ago removed; all: every running one expired (a start without code,
+   which leaves no container running; D22) */
+static void reap_pass(int all)
+{
+    DIR *d = opendir(work);
+    struct dirent *e;
+    int64_t now = (int64_t)time(NULL);
+    while (d && (e = readdir(d))) {
+        if (!id_ok(e->d_name, "cntr_"))
+            continue;
+        yyjson_doc *m = meta_of(e->d_name);
+        yyjson_val *o = yyjson_doc_get_root(m);
+        int64_t last = yyjson_get_sint(yyjson_obj_get(o, "last_active_at"));
+        int64_t mins = yyjson_get_sint(
+            yyjson_obj_get(yyjson_obj_get(o, "expires_after"), "minutes"));
+        int busy = 0; /* a piece of code running: not idle */
+        for (struct kernel *k = kernels; k; k = k->next)
+            busy |= !strcmp(k->cid, e->d_name) && k->refs > 1;
+        if (m && is_running(m) && !busy && (all || now > last + mins * 60))
+            expire(e->d_name);
+        else if (m && !is_running(m)) {
+            char p[4600];
+            struct stat st;
+            path_of(p, sizeof p, e->d_name, "meta.json");
+            if (stat(p, &st) == 0 &&
+                now - (int64_t)st.st_mtime > EXPIRED_KEEP) {
+                char dir[sizeof work + 300];
+                if ((size_t)snprintf(dir, sizeof dir, "%s/%s", work,
+                                     e->d_name) < sizeof dir)
+                    rm_tree(dir);
+            }
+        }
+        yyjson_doc_free(m);
+    }
+    if (d)
+        closedir(d);
+}
+
 static void *reaper_main(void *arg)
 {
     (void)arg;
@@ -988,26 +1158,7 @@ static void *reaper_main(void *arg)
         pthread_cond_timedwait(&reaper_cv, &mu, &ts);
         if (stopping)
             break;
-        DIR *d = opendir(work);
-        struct dirent *e;
-        int64_t now = (int64_t)time(NULL);
-        while (d && (e = readdir(d))) {
-            if (!id_ok(e->d_name, "cntr_"))
-                continue;
-            yyjson_doc *m = meta_of(e->d_name);
-            yyjson_val *o = yyjson_doc_get_root(m);
-            int64_t last = yyjson_get_sint(yyjson_obj_get(o, "last_active_at"));
-            int64_t mins = yyjson_get_sint(
-                yyjson_obj_get(yyjson_obj_get(o, "expires_after"), "minutes"));
-            int busy = 0; /* a piece of code running: not idle */
-            for (struct kernel *k = kernels; k; k = k->next)
-                busy |= !strcmp(k->cid, e->d_name) && k->refs > 1;
-            if (m && is_running(m) && !busy && now > last + mins * 60)
-                expire(e->d_name);
-            yyjson_doc_free(m);
-        }
-        if (d)
-            closedir(d);
+        reap_pass(0);
     }
     pthread_mutex_unlock(&mu);
     return NULL;
@@ -1019,8 +1170,14 @@ int srv_containers_start(struct srv *s)
     snprintf(work, sizeof work, "%s/.containers", srv_files_dir(s->files));
     if (mkdir(work, 0700) != 0 && errno != EEXIST)
         return -1;
-    if (!s->cfg.code_interpreter)
+    if (!s->cfg.code_interpreter) {
+        /* what a run with code left running expires now: no reaper will
+           (its files stayed readable for ever; D22) */
+        pthread_mutex_lock(&mu);
+        reap_pass(1);
+        pthread_mutex_unlock(&mu);
         return 0;
+    }
     char why[256];
     const char *py =
         s->cfg.code_python ? s->cfg.code_python : "/usr/bin/python3";
@@ -1302,10 +1459,14 @@ int srv_container_files_create(struct srv_req *r)
         } else {
             const char *b = strrchr(f->filename, '/');
             snprintf(name, sizeof name, "%s", b ? b + 1 : f->filename);
-            int fd = name[0] && name[0] != '.'
+            const char *full = room_for(cid, f->n);
+            int fd = !full && name[0] && name[0] != '.' &&
+                             janas_utf8_valid(name, strlen(name))
                          ? open_under(cid, name, O_WRONLY | O_CREAT | O_TRUNC)
                          : -1;
-            if (fd < 0 || write(fd, f->data, f->n) != (ssize_t)f->n)
+            if (full)
+                why = full;
+            else if (fd < 0 || write(fd, f->data, f->n) != (ssize_t)f->n)
                 why = "The file could not be written into the container.";
             if (fd >= 0)
                 close(fd);

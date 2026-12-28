@@ -403,6 +403,19 @@ static void requant_head(struct janas_llm_model *m)
     free(dst);
 }
 
+/* a layer with experts whose router of n rows can choose one absent from
+   the file (offset 0): 1. Layers without experts have no slot */
+static int router_names_absent(const struct janas_jns *j, uint32_t l,
+                               uint32_t n)
+{
+    if (!j->layers[l].slot_bytes)
+        return 0;
+    for (uint32_t e = 0; e < n && e < j->h.n_expert; e++)
+        if (janas_jns_expert_offset(j, l, e) == 0)
+            return 1;
+    return 0;
+}
+
 static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
                       uint32_t l, struct layer *ly, char *err, size_t err_len)
 {
@@ -536,6 +549,15 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
                ly->gate_inp->dims[1] != m->n_expert ||
                (ly->gate_inp->type != 0 && ly->gate_inp->type != 30)) {
         snprintf(err, err_len, "tensor %s missing or unexpected", name);
+        return -1;
+    } else if (router_names_absent(j, l, m->n_expert)) {
+        /* every expert its router may choose is in the file: an absent
+           one was read from offset 0, the header as weights (review of 15
+           Dec 2026, A9) */
+        snprintf(err, err_len,
+                 "layer %u: its router names an expert the "
+                 "file has not",
+                 l);
         return -1;
     } else {
         /* the router in half precision, converted in place: half the reads of
@@ -1577,13 +1599,16 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
      */
     if (o->cache_bytes && m->j.h.experts_bytes) {
         double cover = (double)o->cache_bytes / (double)m->j.h.experts_bytes;
-        /* below MEDIUM only: the caller's floor (min_quality). Not for
+        /* asked for only (min_quality LOWEST): the reply then hangs on
+   what is in memory, on the block and on the drafts, so the same prompt
+   can give another text (on by default below MEDIUM until 16 Dec 2026,
+   the review of 15 Dec). Not for
    DeepSeek-V4, whose six weights are flatter: against its own
    logits without it (64 tokens, a 9000 MiB cache, 19 Nov 2026)
    0.95/k agreed at 50 of 64 most likely tokens for 3.4 tokens/s
    against 2.0, 0.8/k 55 for 3.0, 0.07 61 for 2.1 - a trade the
    engine does not make by itself (JANAS_MISS_SKIP still asks) */
-        if (cover < 0.20 && o->min_quality < JANAS_LLM_QUALITY_MEDIUM &&
+        if (cover < 0.20 && o->min_quality < JANAS_LLM_QUALITY_LOW &&
             !m->a->ds4) {
             m->miss_skip = (cover < 0.10 ? 0.95f : 0.8f) / (float)m->k;
             m->k_auto = 1;

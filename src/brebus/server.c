@@ -19,6 +19,7 @@
  */
 #include <errno.h>
 #include <signal.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,7 @@
 #include "common/catalog.h"
 #include "common/devices.h"
 #include "common/mcp_http.h"
+#include "common/proof.h"
 #include "common/mcp_tls.h"
 #include "common/model_scan.h"
 #include "common/sysinfo.h"
@@ -58,11 +60,80 @@ static int fail(struct janas_buf *out, const char *why)
     return -1;
 }
 
-/* the server answers its models' list: ready */
-static int answers(unsigned short port, const char *key, int tls)
+/* what answers on port proves it was given proof (proof.h): a challenge,
+   then its answer; the key goes nowhere before. Outside Linux nothing
+   checked who listened on the port (review of 15 Dec 2026, I12) */
+int brebus_proved(unsigned short port, const char *proof, int tls)
 {
-    if (!brebus_port_mine(port)) /* the key to no one else's server */
+    return brebus_proved_at(port, "/janas/proof", proof, tls);
+}
+
+int brebus_proved_at(unsigned short port, const char *path, const char *proof,
+                     int tls)
+{
+    if (!proof || !proof[0])
         return 0;
+    char ch[65], want[65], url[200], err[128];
+    if (janas_proof_random(ch) != 0)
+        return 0;
+    snprintf(url, sizeof url, "%s://127.0.0.1:%u%s?c=%s",
+             tls ? "https" : "http", port, path, ch);
+    struct janas_url u;
+    struct janas_http h;
+    if (janas_url_parse(url, &u, err, sizeof err) != 0 ||
+        janas_http_request(&h, &u, "GET", NULL, 0, NULL, 0, 2000, NULL, err,
+                           sizeof err) != 0)
+        return 0;
+    struct janas_buf body = {0};
+    int ok = h.head.status == 200, r;
+    while (ok && body.n < 4096 && (r = janas_http_body(&h, &body, 2000)) > 0)
+        ;
+    janas_http_close(&h);
+    janas_buf_put(&body, "", 1);
+    body.n--;
+    janas_proof_answer(proof, ch, want);
+    struct janas_json_doc *d =
+        ok ? janas_json_parse(body.p, body.n, NULL, 0) : NULL;
+    const char *got =
+        janas_json_str(janas_json_get(janas_json_root(d), "proof"));
+    ok = got && !strcmp(got, want);
+    janas_json_free(d);
+    janas_buf_free(&body);
+    return ok;
+}
+
+int brebus_server_trusted(struct brebus *b, unsigned short port, int tls)
+{
+    char proof[65] = "";
+    time_t now = time(NULL), proved = 0;
+    int at = -1;
+    pthread_mutex_lock(&b->mu);
+    for (int i = 0; i < BREBUS_LOADED; i++)
+        if (b->srv[i].on && b->srv[i].port == port) {
+            at = i;
+            snprintf(proof, sizeof proof, "%s", b->srv[i].proof);
+            proved = b->srv[i].proved;
+        }
+    pthread_mutex_unlock(&b->mu);
+    if (at < 0)
+        return 0;
+    if (now - proved < 10)
+        return 1;
+    if (!brebus_proved(port, proof, tls))
+        return 0;
+    pthread_mutex_lock(&b->mu);
+    if (b->srv[at].port == port && !strcmp(b->srv[at].proof, proof))
+        b->srv[at].proved = now;
+    pthread_mutex_unlock(&b->mu);
+    return 1;
+}
+
+/* the server answers its models' list: ready */
+static int answers(unsigned short port, const char *key, int tls,
+                   const char *proof)
+{
+    if (!brebus_port_mine(port) || !brebus_proved(port, proof, tls))
+        return 0; /* the key to no one else's server */
     char url[64], err[128];
     snprintf(url, sizeof url, "%s://127.0.0.1:%u/v1/models",
              tls ? "https" : "http", port);
@@ -177,8 +248,8 @@ static void lan_address(char *ip, size_t n)
    made in data_dir/tls the first time, or again when the names it is for
    changed or it ends within a month; trusted by Brebus's own requests to
    its server. 0, or -1. */
-int brebus_certificate(struct brebus *b, char *cert, char *key, size_t n,
-                       char *err, size_t en)
+static int brebus_certificate_one(struct brebus *b, char *cert, char *key,
+                                  size_t n, char *err, size_t en)
 {
     char dir[4200], names_f[4300], host[256] = "localhost", ip[64] = "";
     snprintf(dir, sizeof dir, "%s/tls", b->data_dir);
@@ -224,6 +295,18 @@ int brebus_certificate(struct brebus *b, char *cert, char *key, size_t n,
     return 0;
 }
 
+int brebus_certificate(struct brebus *b, char *cert, char *key, size_t n,
+                       char *err, size_t en)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_certificate_one(b, cert, key, n, err, en);
+    pthread_mutex_unlock(&one);
+    return r;
+}
+
 /* b->mu held: the models' servers running, written to servers.json in
    the data folder (pid, port, model each), for the next Brebus to find
    them still there - after a crash, or a Brebus closed while one worked */
@@ -240,8 +323,8 @@ static void record_locked(struct brebus *b)
             continue;
         janas_buf_printf(&o,
                          "%s{\"slot\": %d, \"pid\": %lu, \"port\": %u, "
-                         "\"model\": ",
-                         k++ ? ", " : "", i, v->proc.pid, v->port);
+                         "\"proof\": \"%s\", \"model\": ",
+                         k++ ? ", " : "", i, v->proc.pid, v->port, v->proof);
         janas_json_write_str(&o, v->model, strlen(v->model));
         janas_buf_puts(&o, "}");
     }
@@ -342,8 +425,8 @@ static int make_room(struct brebus *b, uint64_t bytes)
     return 0; /* not reached: one at least was unloaded */
 }
 
-int brebus_server_start(struct brebus *b, const char *body, size_t n,
-                        struct janas_buf *out)
+static int brebus_server_start_one(struct brebus *b, const char *body, size_t n,
+                                   struct janas_buf *out)
 {
     char err[160];
     struct janas_json_doc *d =
@@ -447,6 +530,9 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
     if (lan) {
         argv[k++] = "--host";
         argv[k++] = "0.0.0.0";
+        /* without a key only as the user confirmed it in the page */
+        if (!b->srv_key[0])
+            argv[k++] = "--no-key";
     }
     if (b->srv_tls) {
         argv[k++] = "--tls-cert";
@@ -508,7 +594,7 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
     if (tp && tp->type == JANAS_JSON_STRING && janas_json_str(tp)[0]) {
         snprintf(tp_path, sizeof tp_path, "%s/template%s%.0d.jinja",
                  b->data_dir, slot ? "-" : "", slot);
-        int tf = open(tp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int tf = open(tp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         const char *tt = janas_json_str(tp);
         size_t tn = strlen(tt);
         if (tf >= 0 && write(tf, tt, tn) == (ssize_t)tn) {
@@ -564,7 +650,7 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
     janas_json_free(d);
     snprintf(logp, sizeof logp, "%s/server%s%.0d.log", b->data_dir,
              slot ? "-" : "", slot);
-    int fd = open(logp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(logp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     /* the key in its environment, or none: not one Brebus was started with */
     snprintf(env_key, sizeof env_key, "JANAS_API_KEY=%s", b->srv_key);
     /* it ends with this Brebus however this one ends (Linux; on Windows
@@ -572,7 +658,13 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
     static char env_parent[40];
     snprintf(env_parent, sizeof env_parent, "JANAS_PARENT_PID=%lu",
              (unsigned long)getpid());
-    const char *env[] = {env_key, env_parent, api_ok ? env_api : NULL, NULL};
+    /* its proof of who it is, for the port it will listen on (I12) */
+    static char env_proof[80];
+    if (janas_proof_random(v->proof) != 0)
+        v->proof[0] = 0;
+    snprintf(env_proof, sizeof env_proof, "JANAS_PROOF=%s", v->proof);
+    const char *env[] = {env_key, env_parent, env_proof,
+                         api_ok ? env_api : NULL, NULL};
     int rc =
         janas_proc_start(&v->proc, argv, env, NULL, -1, fd, fd,
                          JANAS_PROC_GROUP | BREBUS_NO_CONSOLE, err, sizeof err);
@@ -584,6 +676,7 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
         return fail(out, err);
     }
     v->on = 1;
+    unsigned gen = ++v->gen;
     v->ready = 0;
     snprintf(v->model, sizeof v->model, "%s", m[at].name);
     v->used = time(NULL);
@@ -591,7 +684,8 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
     b->srv_last[0] = 0;
     b->srv_err[0] = 0;
     unsigned short sport = v->port;
-    char skey[256];
+    char skey[256], sproof[65];
+    snprintf(sproof, sizeof sproof, "%s", v->proof);
     snprintf(skey, sizeof skey, "%s", b->srv_key);
     int stls = b->srv_tls;
     pthread_mutex_unlock(&b->mu);
@@ -600,9 +694,9 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
        model the chat may be pointed at */
     int up = 0;
     for (int i = 0; i < 600; i++) {
-        if (answers(sport, skey, stls)) {
+        if (answers(sport, skey, stls, sproof)) {
             pthread_mutex_lock(&b->mu);
-            if (v->on && v->port == sport) {
+            if (v->on && v->port == sport && v->gen == gen) {
                 v->ready = up = 1;
                 record_locked(b);
             }
@@ -611,7 +705,7 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
         }
         int code;
         pthread_mutex_lock(&b->mu);
-        int gone = v->on && v->port == sport &&
+        int gone = v->on && v->port == sport && v->gen == gen &&
                    janas_proc_wait(&v->proc, 0, &code) == 1;
         if (gone) {
             v->on = 0;
@@ -626,7 +720,7 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
     }
     if (!up) { /* two minutes and no answer: stopped, and said */
         pthread_mutex_lock(&b->mu);
-        if (v->on && v->port == sport) {
+        if (v->on && v->port == sport && v->gen == gen) {
             stop_locked(b, slot);
             snprintf(b->srv_err, sizeof b->srv_err,
                      "%s did not answer in two minutes: see %.400s", m[at].name,
@@ -638,6 +732,18 @@ int brebus_server_start(struct brebus *b, const char *body, size_t n,
     out->n = 0;
     brebus_server_status(b, out);
     return 0;
+}
+
+int brebus_server_start(struct brebus *b, const char *body, size_t n,
+                        struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_server_start_one(b, body, n, out);
+    pthread_mutex_unlock(&one);
+    return r;
 }
 
 int brebus_server_stop(struct brebus *b, const char *body, size_t n,
@@ -835,6 +941,7 @@ static int settings_key(struct brebus *b, const char *key, const char *v)
     struct janas_buf f = {0}, o = {0};
     char err[160];
     size_t kn = strlen(key);
+    brebus_files_lock(); /* read, changed and written as one (M15) */
     brebus_settings_get(b, &f);
     struct janas_json_doc *d =
         f.n ? janas_json_parse(f.p, f.n, err, sizeof err) : NULL;
@@ -855,6 +962,7 @@ static int settings_key(struct brebus *b, const char *key, const char *v)
     }
     janas_buf_puts(&o, "}");
     int rc = o.oom ? -1 : brebus_settings_put(b, o.p, o.n);
+    brebus_files_unlock();
     janas_json_free(d);
     janas_buf_free(&f);
     janas_buf_free(&o);
@@ -1037,6 +1145,36 @@ static int our_server(const struct brebus *b, unsigned long pid)
 #endif
 }
 
+/* whether process pid was started with --port port (Linux: its command
+   line; elsewhere the program's path alone is checked) */
+static int started_on(const struct brebus *b, unsigned long pid, unsigned port)
+{
+    (void)b;
+#ifdef __linux__
+    char p[64], buf[8192], want[16];
+    snprintf(p, sizeof p, "/proc/%lu/cmdline", pid);
+    FILE *f = fopen(p, "rb");
+    if (!f)
+        return 0;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    snprintf(want, sizeof want, "%u", port);
+    for (size_t i = 0; i < n;) {
+        const char *a = buf + i;
+        size_t l = strlen(a);
+        if (!strcmp(a, "--port") && i + l + 1 < n &&
+            !strcmp(buf + i + l + 1, want))
+            return 1;
+        i += l + 1;
+    }
+    return 0;
+#else
+    (void)pid, (void)port;
+    return 1;
+#endif
+}
+
 void brebus_server_adopt(struct brebus *b)
 {
     char p[4300], err[200];
@@ -1081,11 +1219,16 @@ void brebus_server_adopt(struct brebus *b)
             port != b->port + 1 + slot || b->srv[(int)slot].on)
             continue;
         struct brebus_srv *v = &b->srv[(int)slot];
-        /* only a janas-server of this Brebus's, still there */
+        /* only a janas-server of this Brebus's, still there, started on
+           this place's port (a pid reused by one the user started by hand
+           elsewhere is not killed below; review of 15 Dec 2026, M7) */
         if (!our_server(b, (unsigned long)pid) ||
+            !started_on(b, (unsigned long)pid, (unsigned)port) ||
             janas_proc_adopt(&v->proc, (unsigned long)pid, 1) != 0)
             continue;
-        if (!answers((unsigned short)port, b->srv_key, b->srv_tls)) {
+        const char *pf = janas_json_str(janas_json_get(e, "proof"));
+        snprintf(v->proof, sizeof v->proof, "%s", pf ? pf : "");
+        if (!answers((unsigned short)port, b->srv_key, b->srv_tls, v->proof)) {
             /* ours, but deaf (other settings, or stuck): it goes */
             janas_proc_kill(&v->proc, 1);
             janas_proc_wait(&v->proc, 3000, NULL);

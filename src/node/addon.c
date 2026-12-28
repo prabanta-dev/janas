@@ -240,6 +240,17 @@ char *janas_node_text(napi_env env, napi_value v, size_t *len)
     return s;
 }
 
+char *janas_node_cstr(napi_env env, napi_value v, size_t *len)
+{
+    char *s = janas_node_text(env, v, len);
+    if (s && strlen(s) != *len) {
+        free(s);
+        *len = 0;
+        return NULL;
+    }
+    return s;
+}
+
 void *janas_node_bytes(napi_env env, napi_value v, size_t *len)
 {
     bool is = false;
@@ -401,10 +412,13 @@ int janas_node_opt_string(napi_env env, napi_value obj, const char *what,
     int r = janas_node_opt(env, obj, what, name, napi_string, &v);
     if (r <= 0)
         return r;
-    size_t len;
-    *out = janas_node_text(env, v, &len);
+    size_t len = 0;
+    *out = janas_node_cstr(env, v, &len);
     if (!*out) {
-        janas_node_throw(env, JANAS_LLM_ENOMEM, "janas: out of memory");
+        if (len == SIZE_MAX)
+            janas_node_throw(env, JANAS_LLM_ENOMEM, "janas: out of memory");
+        else
+            janas_node_type_error(env, "janas: %s: a text without NUL", name);
         return -1;
     }
     return 1;

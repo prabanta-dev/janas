@@ -54,9 +54,13 @@ static int ours(NSURL *u)
 {
     (void)view;
     NSURL *u = a.request.URL;
+    /* as on Windows: Brebus's own address and about: anywhere, blob: and
+       data: only in a frame - never the main page replaced by one of an
+       opaque origin (review of 15 Dec 2026, M2) */
+    BOOL main_frame = a.targetFrame && a.targetFrame.isMainFrame;
     if (!u || ours(u) || [u.scheme isEqualToString:@"about"] ||
-        [u.scheme isEqualToString:@"blob"] ||
-        [u.scheme isEqualToString:@"data"]) {
+        (!main_frame && ([u.scheme isEqualToString:@"blob"] ||
+                         [u.scheme isEqualToString:@"data"]))) {
         decide(WKNavigationActionPolicyAllow);
         return;
     }
@@ -81,8 +85,9 @@ static int ours(NSURL *u)
     if (!u)
         return nil;
     if (!ours(u)) {
-        if (a.navigationType == WKNavigationTypeLinkActivated ||
-            a.navigationType == WKNavigationTypeOther)
+        /* a click alone: a window a script asked for opened the browser
+           with no gesture (M3) */
+        if (a.navigationType == WKNavigationTypeLinkActivated)
             brebus_open_outside(u.absoluteString.UTF8String);
         return nil;
     }
@@ -123,9 +128,15 @@ static int ours(NSURL *u)
                                (void (^)(WKPermissionDecision))decide
     API_AVAILABLE(macos(12.0))
 {
-    (void)view, (void)origin, (void)frame;
-    decide(type == WKMediaCaptureTypeMicrophone ? WKPermissionDecisionGrant
-                                                : WKPermissionDecisionDeny);
+    (void)view;
+    /* Brebus's own page alone, its main frame (any origin and frame was
+       granted it; M1) */
+    NSString *o = [NSString stringWithFormat:@"%@://%@:%ld/", origin.protocol,
+                                             origin.host, (long)origin.port];
+    BOOL own_page = frame.isMainFrame && ours([NSURL URLWithString:o]);
+    decide(type == WKMediaCaptureTypeMicrophone && own_page
+               ? WKPermissionDecisionGrant
+               : WKPermissionDecisionDeny);
 }
 
 /* ---- closing in order: the window stays while Brebus stops its work,

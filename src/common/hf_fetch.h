@@ -30,6 +30,11 @@ int janas_hf_get_url(const char *url, const int64_t *from, const int64_t *to,
                      struct janas_buf *out, char *final, size_t final_len,
                      char *err, size_t err_len);
 
+/* The whole of url, max bytes at most (a body said or read past it
+   refused): for a page, a list or a small file, held in memory */
+int janas_hf_get_url_max(const char *url, int64_t max, struct janas_buf *out,
+                         char *err, size_t err_len);
+
 /* A file of repo at rev (NULL: main): its size and, for a file kept by
    LFS (weights), the SHA-256 Hugging Face gives for it (sha empty
    otherwise). 0, or -1 with the reason in err. */

@@ -43,6 +43,13 @@
 /* connections in their handshake or served at once: past them a new one
    is closed at once (each is a thread) */
 #define MAX_TLS_CONN 256
+/* one address's share of them (an IPv6 host's /64), off this machine:
+   one host opening connections and sending nothing took all 256 before
+   libmicrohttpd's own limit by address, applied after the handshake
+   (review of 15 Dec 2026, I0-7) */
+#define PER_PEER (MAX_TLS_CONN / 4)
+/* a write that makes no progress this long ends its connection */
+#define STALL_MS 60000
 
 /* a socket made not to block */
 static void no_block(int fd)
@@ -70,8 +77,25 @@ static int sock_pair(int sp[2])
         bind(l, (struct sockaddr *)&in, sizeof in) == 0 && listen(l, 1) == 0 &&
         getsockname(l, (struct sockaddr *)&in, &len) == 0 &&
         (b = socket(AF_INET, SOCK_STREAM, 0)) != INVALID_SOCKET &&
-        connect(b, (struct sockaddr *)&in, sizeof in) == 0)
-        a = accept(l, NULL, NULL);
+        connect(b, (struct sockaddr *)&in, sizeof in) == 0) {
+        /* the peer accepted is b, never a program that came first (it
+           became the plain side of a client's TLS connection; review of
+           15 Dec 2026, P11): others accepted and dropped, a few times */
+        struct sockaddr_in mine = {0}, peer;
+        int ml = sizeof mine;
+        getsockname(b, (struct sockaddr *)&mine, &ml);
+        for (int tries = 0; tries < 8 && a == INVALID_SOCKET; tries++) {
+            int pl = sizeof peer;
+            SOCKET c = accept(l, (struct sockaddr *)&peer, &pl);
+            if (c == INVALID_SOCKET)
+                break;
+            if (peer.sin_port == mine.sin_port &&
+                peer.sin_addr.s_addr == mine.sin_addr.s_addr)
+                a = c;
+            else
+                closesocket(c);
+        }
+    }
     if (l != INVALID_SOCKET)
         closesocket(l);
     if (a == INVALID_SOCKET) {
@@ -181,12 +205,23 @@ struct conn {
     socklen_t peer_len;
 };
 
-/* All of n bytes to a socket in clear: 0, or -1. */
+static double mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+/* All of n bytes to a socket in clear: 0, or -1 - also when it takes no
+   byte for STALL_MS or the front stops (it waited for ever) */
 static int put_all(int fd, const unsigned char *p, size_t n)
 {
+    double last = mono_ms();
     while (n) {
         long w = janas_sock_send(fd, p, n);
         if (w < 0 && (errno == EAGAIN || errno == EINTR)) {
+            if (stopping || mono_ms() - last > STALL_MS)
+                return -1;
             struct pollfd pf = {.fd = fd, .events = POLLOUT};
             poll(&pf, 1, 1000);
             continue;
@@ -195,15 +230,81 @@ static int put_all(int fd, const unsigned char *p, size_t n)
             return -1;
         p += w;
         n -= (size_t)w;
+        last = mono_ms();
     }
     return 0;
 }
 
-static double mono_ms(void)
+/* the connections of each peer (its address; an IPv6 one's /64) */
+static pthread_mutex_t peers_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    unsigned char key[9]; /* the family, then 4 or 8 bytes */
+    int n;
+} peers[MAX_TLS_CONN];
+
+static void peer_key(const struct sockaddr_storage *a, unsigned char k[9])
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+    memset(k, 0, 9);
+    k[0] = (unsigned char)a->ss_family;
+    if (a->ss_family == AF_INET)
+        memcpy(k + 1, &((const struct sockaddr_in *)a)->sin_addr, 4);
+    else if (a->ss_family == AF_INET6)
+        memcpy(k + 1, &((const struct sockaddr_in6 *)a)->sin6_addr, 8);
+}
+
+static int peer_loopback(const struct sockaddr_storage *a)
+{
+    if (a->ss_family == AF_INET)
+        return (ntohl(((const struct sockaddr_in *)a)->sin_addr.s_addr) >>
+                24) == 127;
+    if (a->ss_family == AF_INET6) {
+        static const unsigned char lo[16] = {0, 0, 0, 0, 0, 0, 0, 0,
+                                             0, 0, 0, 0, 0, 0, 0, 1};
+        return !memcmp(&((const struct sockaddr_in6 *)a)->sin6_addr, lo, 16);
+    }
+    return 0;
+}
+
+/* one more connection of this peer: 1 taken, 0 past its share */
+static int peer_take(const struct sockaddr_storage *a)
+{
+    if (peer_loopback(a))
+        return 1; /* this machine's: Brebus asks for all its users */
+    unsigned char k[9];
+    peer_key(a, k);
+    pthread_mutex_lock(&peers_mu);
+    int at = -1, room = -1, ok = 0;
+    for (int i = 0; i < MAX_TLS_CONN && at < 0; i++) {
+        if (peers[i].n && !memcmp(peers[i].key, k, 9))
+            at = i;
+        else if (!peers[i].n && room < 0)
+            room = i;
+    }
+    if (at < 0 && room >= 0) {
+        at = room;
+        memcpy(peers[at].key, k, 9);
+    }
+    if (at >= 0 && peers[at].n < PER_PEER) {
+        peers[at].n++;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&peers_mu);
+    return ok;
+}
+
+static void peer_drop(const struct sockaddr_storage *a)
+{
+    if (peer_loopback(a))
+        return;
+    unsigned char k[9];
+    peer_key(a, k);
+    pthread_mutex_lock(&peers_mu);
+    for (int i = 0; i < MAX_TLS_CONN; i++)
+        if (peers[i].n && !memcmp(peers[i].key, k, 9)) {
+            peers[i].n--;
+            break;
+        }
+    pthread_mutex_unlock(&peers_mu);
 }
 
 static void *serve(void *arg)
@@ -267,14 +368,21 @@ static void *serve(void *arg)
             long r = janas_sock_recv(sp[1], buf, sizeof buf);
             if (r <= 0 && !(r < 0 && (errno == EAGAIN || errno == EINTR)))
                 break;
+            /* a client that reads nothing: given up after STALL_MS
+               without a byte taken, or when the front stops (the loop
+               waited for ever, its place never given back) */
+            double last = mono_ms();
             for (long done = 0; r > 0 && done < r;) {
                 janas_tls_lock();
                 int w = mbedtls_ssl_write(&ssl, buf + done, (size_t)(r - done));
                 janas_tls_unlock();
-                if (w > 0)
+                if (w > 0) {
                     done += w;
-                else if (w == MBEDTLS_ERR_SSL_WANT_WRITE ||
-                         w == MBEDTLS_ERR_SSL_WANT_READ) {
+                    last = mono_ms();
+                } else if (w == MBEDTLS_ERR_SSL_WANT_WRITE ||
+                           w == MBEDTLS_ERR_SSL_WANT_READ) {
+                    if (stopping || mono_ms() - last > STALL_MS)
+                        goto done;
                     struct pollfd po = {.fd = c->fd, .events = POLLOUT};
                     poll(&po, 1, 1000);
                 } else {
@@ -293,6 +401,7 @@ done:
     if (sp[1] >= 0)
         janas_sock_close(sp[1]);
     janas_sock_close(c->fd);
+    peer_drop(&c->peer);
     free(c);
     active--;
     return NULL;
@@ -326,12 +435,16 @@ static void *accept_main(void *arg)
                 usleep(100000);
             continue;
         }
-        if (active >= MAX_TLS_CONN) {
+        if (active >= MAX_TLS_CONN || !peer_take(&c->peer)) {
             janas_sock_close(c->fd);
             free(c);
             continue;
         }
         no_block(c->fd);
+        /* a peer that went without a word is found out by the system */
+        int ka = 1;
+        setsockopt(c->fd, SOL_SOCKET, SO_KEEPALIVE, (const void *)&ka,
+                   sizeof ka);
         active++;
         pthread_t t;
         pthread_attr_t at;
@@ -339,6 +452,7 @@ static void *accept_main(void *arg)
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&t, &at, serve, c) != 0) {
             active--;
+            peer_drop(&c->peer);
             janas_sock_close(c->fd);
             free(c);
         }
@@ -356,9 +470,18 @@ int janas_mhd_tls_start(struct MHD_Daemon *mhd, const struct sockaddr *addr,
                         : (socklen_t)sizeof(struct sockaddr_in);
     listen_fd = janas_sock_open(addr->sa_family, SOCK_STREAM, 0);
     int one = 1;
+    /* Windows: the port this socket's alone (SO_REUSEADDR there let a
+       second socket, another user's too, bind it and take connections;
+       review of 15 Dec 2026, P6) */
+#ifdef _WIN32
+    if (listen_fd >= 0)
+        setsockopt(listen_fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   (const void *)&one, sizeof one);
+#else
     if (listen_fd >= 0)
         setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, (const void *)&one,
                    sizeof one);
+#endif
     if (listen_fd < 0 || bind(listen_fd, addr, len) != 0 ||
         listen(listen_fd, 64) != 0) {
         snprintf(err, err_len, "cannot listen on %s: %s", where,

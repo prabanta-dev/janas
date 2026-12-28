@@ -2,6 +2,9 @@
   "name": "Français",
   "locale": "fr",
   "texts": {
+    "A link {name}'s view asks to open": "Un lien que la vue de {name} demande d’ouvrir",
+    "{name}'s view asks to save {file}": "La vue de {name} demande d’enregistrer {file}",
+    "Save it": "L’enregistrer",
     "Search the chats and the projects (Ctrl+K)": "Rechercher dans les conversations et les projets (Ctrl+K)",
     "Search": "Rechercher",
     "Hide the side bar (Ctrl+B)": "Masquer la barre latérale (Ctrl+B)",
@@ -1051,6 +1054,11 @@
     "keys at 8 bits, values at 4: less memory": "clés à 8 bits, valeurs à 4 : moins de mémoire",
     "half floats (fp16), as llama.cpp keeps them": "demi-flottants (fp16), comme llama.cpp les garde",
     "bfloat16 (bf16), as the model's makers keep them": "bfloat16 (bf16), comme les auteurs du modèle les gardent",
-    "What it has read of the chat is kept as numbers (the KV cache): fewer bits leave more memory to the model and to longer chats, more bits keep them closer to the model's own arithmetic.": "Ce qu'il a lu de la conversation est gardé en nombres (le cache KV) : moins de bits laissent plus de mémoire au modèle et à des conversations plus longues, plus de bits les gardent plus proches de l'arithmétique du modèle lui-même."
+    "What it has read of the chat is kept as numbers (the KV cache): fewer bits leave more memory to the model and to longer chats, more bits keep them closer to the model's own arithmetic.": "Ce qu'il a lu de la conversation est gardé en nombres (le cache KV) : moins de bits laissent plus de mémoire au modèle et à des conversations plus longues, plus de bits les gardent plus proches de l'arithmétique du modèle lui-même.",
+    "This chat could not be written to the workspace: {why}. Its messages are still here; Brebus tries again every half minute, and at the next message. Do not close Brebus until it is saved, or copy what you need.": "Cette conversation n'a pas pu être écrite dans l'espace de travail : {why}. Ses messages sont toujours ici ; Brebus réessaie toutes les trente secondes, et au prochain message. Ne fermez pas Brebus avant qu'elle soit enregistrée, ou copiez ce dont vous avez besoin.",
+    "Chat not saved": "Conversation non enregistrée",
+    "A reply is being written in this chat. Leaving stops it; what it has written so far is kept.": "Une réponse est en cours d'écriture dans cette conversation. La quitter l'arrête ; ce qu'elle a écrit jusqu'ici est conservé.",
+    "Stop the reply?": "Arrêter la réponse ?",
+    "Stop and leave": "Arrêter et quitter"
   }
 }

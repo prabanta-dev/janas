@@ -63,8 +63,10 @@ int janas_gpu_shares_host(const struct janas_gpu *g)
 {
     if (g && g->cuda)
         return 0; /* a card with memory of its own */
-    return g && !g->broken && !g->discrete && g->host_import &&
-           !janas_g_copy_asked();
+    /* what the device is, not whether it still works: an integrated GPU
+       that broke read as a card of its own to every caller, which then
+       tried to bring a state back from it (review of 15 Dec 2026, M3) */
+    return g && !g->discrete && g->host_import && !janas_g_copy_asked();
 }
 
 size_t janas_gpu_local_room(const struct janas_gpu *g)
@@ -195,32 +197,43 @@ static const char *check_ffn(const struct janas_gpu *g,
     return NULL;
 }
 
-/* qwen4exp's streams: every mix's matrices where the GPU reads them, bf16
-   (down and up Q8_0 with JANAS_HC_MIX=q8), the n-gram layer's pieces, the ring
-   of the conv's inputs and the attention's inputs kept for the indexer. */
+/* one mix of rows x cols where the GPU computes it: bf16 or Q8_0 where
+   dense_lanes.comp reads it, a quantized one as a product it takes */
+static int mix_ok(const struct janas_gpu *g, const struct janas_gpu_tok_mix *x,
+                  size_t rows, size_t cols)
+{
+    if (x->kind == 0) {
+        struct janas_matvec_task q = x->q;
+        q.n_vec = 1;
+        return q.rows == rows && q.cols == cols && janas_gpu_can(g, &q);
+    }
+    return (x->kind == 1 || (x->kind == 2 && g->pipe_dm[2])) &&
+           janas_gt_addr_of(g, x->w, janas_gt_mix_bytes(x, rows, cols));
+}
+
+/* qwen4exp's streams: every mix where the GPU computes it (mix_ok), the
+   n-gram layer's pieces, the ring of the conv's inputs and the attention's
+   inputs kept for the indexer. */
 static int check_hc(const struct janas_gpu *g,
                     const struct janas_gpu_tok_model *md, char *err, size_t len)
 {
     size_t hd = (size_t)md->hc * md->dm, r = md->hc_rank;
-    if (md->hc < 2 || md->hc > 16 || r % 32 || hd % 256 || !g->pipe_dm[1] ||
-        (md->hc_q8 && !g->pipe_dm[2]))
+    if (md->hc < 2 || md->hc > 16 || r % 32 || hd % 256 || !g->pipe_dm[1])
         return fail(err, len, "streams of a shape the shaders do not take");
-    /* down and up: bf16, or Q8_0 */
-    size_t mb = md->hc_q8 ? r * hd / 32 * 34 : r * hd * 2;
     for (uint32_t l = 0; l <= md->n_layer; l++)
         for (int k = 0; k < (l < md->n_layer ? 2 : 1); k++) {
             const struct janas_gpu_tok_layer *ly =
                 l < md->n_layer ? &md->layers[l] : NULL;
             const float *nw = ly ? ly->hc_norm[k] : md->hco_norm;
-            const uint16_t *dw = ly ? ly->hc_down[k] : md->hco_down,
-                           *uw = ly ? ly->hc_up[k] : md->hco_up,
-                           *iw = ly ? ly->hc_inject[k] : NULL;
-            if (!janas_gt_addr_of(g, nw, hd * 4) ||
-                !janas_gt_addr_of(g, dw, mb) || !janas_gt_addr_of(g, uw, mb) ||
-                (ly && !janas_gt_addr_of(g, iw, md->hc * hd * 2)))
+            const struct janas_gpu_tok_mix *dw =
+                ly ? &ly->hc_down[k] : &md->hco_down;
+            const struct janas_gpu_tok_mix *uw =
+                ly ? &ly->hc_up[k] : &md->hco_up;
+            if (!janas_gt_addr_of(g, nw, hd * 4) || !mix_ok(g, dw, r, hd) ||
+                !mix_ok(g, uw, hd, r) ||
+                (ly && !mix_ok(g, &ly->hc_inject[k], md->hc, hd)))
                 return fail(err, len,
-                            "a mix of the streams not in bf16 where the GPU "
-                            "reads it");
+                            "a mix of the streams the GPU does not compute");
         }
     if (md->ng_layer < md->n_layer) {
         const struct janas_gpu_tok_layer *ly = &md->layers[md->ng_layer];
@@ -284,6 +297,10 @@ static int check_model(const struct janas_gpu *g,
         qd > 8192 || md->hd > 512 || md->hd % 16 || md->n_rot > md->hd ||
         md->n_kv == 0 || md->n_head % md->n_kv)
         return fail(err, len, "a shape the token's shaders do not take");
+    /* a layer's cache indexed in 32 bits, (kh * cap + row) * hd
+       (qk_rope.comp; review, M14) */
+    if ((uint64_t)md->n_kv * md->cap * md->hd >= ((uint64_t)1 << 32))
+        return fail(err, len, "a cache too long for the shaders' indices");
     /* each attention layer's own: at most two kinds of workgroup (Gemma
        4's), the query heads of a KV head split among workgroups where they
        do not fit one */
@@ -386,7 +403,7 @@ static int check_model(const struct janas_gpu *g,
              !janas_gt_addr_of(g, ly->post_attn, md->dm * 4)) ||
             (ly->post_ffn && !janas_gt_addr_of(g, ly->post_ffn, md->dm * 4)) ||
             (ly->ple_gate &&
-             (!md->ple_dim || md->n_expert || !g->pipe_dm[0] ||
+             (!md->ple_dim || md->n_expert || !g->pipe_dm[3] ||
               !janas_gt_addr_of(g, ly->ple_gate,
                                 (size_t)md->ple_dim * md->dm * 4) ||
               !janas_gt_addr_of(g, ly->ple_proj,
@@ -460,6 +477,15 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
     }
     uint32_t qd = md->n_head * md->hd, kvd = md->n_kv * md->hd;
     size_t big = md->dm > qd ? md->dm : qd;
+    /* the DeltaNet's output gate quantizes d_inner wide (gdn_gate.comp)
+       into the same blocks (review, M13: d_inner up to 4 dm overlapped
+       the next buffer) */
+    if (md->d_inner > big)
+        big = (md->d_inner + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
+    /* a mix quantized in the file takes the streams in Q8_K (hc dm wide)
+       into the same blocks */
+    if (md->hc && md->hc_qin && (size_t)md->hc * md->dm > big)
+        big = (size_t)md->hc * md->dm;
     size_t at = 0;
     /* the attention's runs: per token, query head and run, hd sums, m and
        l; as many tokens a block as they leave room for */
@@ -688,7 +714,14 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
     }
     /* cached for the host (the logits are read on the CPU: 2.5 ms a token
        from uncached memory on the development laptop), flushed and
-       invalidated by hand where it is not coherent */
+       invalidated by hand where it is not coherent; under 4 GiB, as the
+       shaders' byte offsets in 32 bits want (moe_plan.comp; review of 15
+       Dec 2026, M14) */
+    if (at >= ((size_t)4 << 30)) {
+        fail(err, err_len, "a token buffer of 4 GiB or more");
+        janas_gpu_tok_destroy(g, t);
+        return NULL;
+    }
     if (make_buf(g, t, at) != 0 ||
         janas_g_make_pipeline(g, janas_spv_norm_quant,
                               sizeof(janas_spv_norm_quant), &t->sm_nq, &t->p_nq,
@@ -752,22 +785,23 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         return NULL;
     }
     /* the attention of long blocks in tiles (optional): one kind of
-       layer, q and the cache at eight bits, a KV head's query heads in one
-       workgroup, 32 / G tokens a tile, no list of positions */
+       layer, q at sixteen bits and the cache at eight (the CPU's bits, as
+       attn_decode.comp's exact way), a KV head's query heads in one
+       workgroup, 16 / G tokens a tile, no list of positions */
     {
         const char *te = getenv("JANAS_GPU_ATT_TILE");
         const char *ts = getenv("JANAS_GPU_ATT_TILE_SG");
         uint32_t ga = t->at_g[0], ahd = t->at_hd[0];
         if ((!te || atoi(te) != 0) && !t->at_g[1] && md->kt == JANAS_KVT_I8 &&
-            md->vt == JANAS_KVT_I8 && !md->ix_heads && !janas_gt_q16_on(ahd) &&
-            ga && 32 % ga == 0 && ahd % 16 == 0 && ahd <= 256 &&
+            md->vt == JANAS_KVT_I8 && !md->ix_heads && janas_gt_q16_on(ahd) &&
+            ga && 16 % ga == 0 && ahd % 16 == 0 && ahd <= 256 &&
             /* subgroups of 8 where the size may be chosen: on the Arc GPU
                of Meteor Lake 23-25 ms a layer against 38-47 with 16 (its
                accumulators spill) */
             janas_g_make_pipeline_sg(
                 g, janas_spv_attn_tile, sizeof(janas_spv_attn_tile), &t->sm_att,
                 &t->p_att, ga, ts ? (uint32_t)atoi(ts) : 8) >= 8)
-            t->att_t = 32 / ga;
+            t->att_t = 16 / ga;
         else if (t->p_att) {
             g->vkDestroyPipeline(g->dev, t->p_att, NULL);
             t->p_att = VK_NULL_HANDLE;
@@ -1067,7 +1101,8 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
         }
         if (l == md->ng_layer && janas_gt_rec_ng(g, t, md, ly, bound, n) != 0)
             return -1;
-        janas_gt_rec_hc_mix(g, t, md, ly, 0, bound, XNF, n);
+        if (janas_gt_rec_hc_mix(g, t, md, ly, 0, bound, XNF, n) != 0)
+            return -1;
         janas_gt_stamp(g, t, PH_NORM);
         if (ly->rec) {
             if (janas_gt_rec_gdn(g, t, md, ly, l, bound, YWO, n) != 0)
@@ -1098,7 +1133,8 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
                 return -1;
         }
         janas_gt_rec_hc_combine(g, t, md, bound, YWO, 0, n);
-        janas_gt_rec_hc_mix(g, t, md, ly, 1, bound, XNF, n);
+        if (janas_gt_rec_hc_mix(g, t, md, ly, 1, bound, XNF, n) != 0)
+            return -1;
         janas_gt_stamp(g, t, PH_NORM);
         if (janas_gt_rec_router(g, t, md, ly, l, bound, n) != 0)
             return -1;
@@ -1112,7 +1148,8 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
            input): run copies them from o_res */
         (void)hid;
         if (first < n) {
-            janas_gt_rec_hc_mix(g, t, md, NULL, 2, bound, XNF, n);
+            if (janas_gt_rec_hc_mix(g, t, md, NULL, 2, bound, XNF, n) != 0)
+                return -1;
             if (janas_gt_rec_product(g, t, bound, output,
                                      (size_t)first * (md->dm / JANAS_QK) * 320,
                                      B + t->o_logits, n - first, 0) != 0)
@@ -1741,8 +1778,11 @@ int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
                     .ctx = ctx,
                     .logits = logits,
                     .hi = hidden};
-    if (janas_gt_run_group(g, t, md, nbk, len, nch, hidden, grp_in, grp_out,
-                           &q) != 0)
+    int rc = janas_gt_run_group(g, t, md, nbk, len, nch, hidden, grp_in,
+                                grp_out, &q);
+    if (rc == 1)
+        return 1; /* refused before any submission: as not taken */
+    if (rc != 0)
         return replay ? -2 : -1;
     return 0;
 }
@@ -1861,6 +1901,17 @@ size_t janas_gpu_local_room(const struct janas_gpu *g)
 int janas_gpu_room_live(const struct janas_gpu *g)
 {
     (void)g;
+    return 0;
+}
+
+uint32_t janas_gpu_tok_group_tokens(const struct janas_gpu_tok *t,
+                                    const struct janas_gpu_tok_model *md,
+                                    uint32_t pos, uint32_t blk)
+{
+    (void)t;
+    (void)md;
+    (void)pos;
+    (void)blk;
     return 0;
 }
 

@@ -20,10 +20,12 @@
 #include "common/catalog.h"
 #include "common/proc.h"
 #include "common/sysinfo.h"
+#include "common/update_rel.h"
 #include "update.h"
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -223,7 +225,19 @@ static void drop(const char *p)
 
 static int copy_file(const char *from, const char *to)
 {
-    FILE *a = fopen(from, "rb"), *b = a ? fopen(to, "wb") : NULL;
+    /* a new file, never one another put there under the fixed name, nor
+       a link (review of 15 Dec 2026, M11) */
+    remove(to);
+#ifdef _WIN32
+    int fd = open(to, O_WRONLY | O_CREAT | O_EXCL | O_BINARY, 0700);
+#else
+    int fd =
+        open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0700);
+#endif
+    FILE *a = fd >= 0 ? fopen(from, "rb") : NULL,
+         *b = a ? fdopen(fd, "wb") : NULL;
+    if (!b && fd >= 0)
+        close(fd);
     int ok = a && b;
     char buf[1 << 16];
     for (size_t n; ok && (n = fread(buf, 1, sizeof buf, a)) > 0;)
@@ -557,9 +571,23 @@ int brebus_update_finish(const char *path)
     brebus_up_program(p.kind, p.target, prog, sizeof prog);
     const char *argv[] = {prog, "--update-check", NULL};
     int rc = run(argv, p.dir, CHECK_SECONDS, said, sizeof said);
-    if (rc != 0 || strncmp(said, "brebus ", 7) != 0) {
-        snprintf(why, sizeof why,
-                 "the new version does not run here (status %d)", rc);
+    /* and is the version the plan names, not another that runs (review
+       of 15 Dec 2026, I7) */
+    int a[4], b[4];
+    size_t sl = strlen(said);
+    while (sl && (said[sl - 1] == '\n' || said[sl - 1] == '\r'))
+        said[--sl] = 0;
+    int same = rc == 0 && !strncmp(said, "brebus ", 7) &&
+               janas_rel_version(said + 7, a) == 0 &&
+               janas_rel_version(p.version, b) == 0 && !memcmp(a, b, sizeof a);
+    if (rc != 0 || !same) {
+        if (rc != 0)
+            snprintf(why, sizeof why,
+                     "the new version does not run here (status %d)", rc);
+        else
+            snprintf(why, sizeof why,
+                     "the new program says it is \"%.60s\", not %.60s", said,
+                     p.version);
         swap_back(&p, old);
         finished(&p, 0, why);
         struct janas_proc back;

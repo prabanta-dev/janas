@@ -194,8 +194,9 @@ const char SY_UPDATES_LAYOUT[] =
     "{{/refresh}}\n";
 
 const char SY_UPDATES_BRIEF[] =
-    "{{tool}}: {{total}} updates, {{security}} for security; list as of "
-    "{{checked.day}}/{{checked.mon}}, {{checked.ago_d}} days ago. "
+    "{{tool}}: {{total}} updates, {{security}} for security"
+    "{{#checked.has}}; list as of {{checked.day}}/{{checked.mon}}, "
+    "{{checked.ago_d}} days ago{{/checked.has}}. "
     "{{#items}}{{pkg}}{{#sec}} (security){{/sec}}; {{/items}}" SHOWN;
 
 const char SY_NET_LAYOUT[] =

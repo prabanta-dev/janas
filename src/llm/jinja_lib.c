@@ -415,6 +415,48 @@ static void json_str(struct sb *b, struct jstr s)
     sb_lit(b, "\"");
 }
 
+/* a stable merge sort of the indices ord[0..n) by cmp, its work taken from
+   the run's budget: the insertion sorts it replaces took n² steps in one
+   expression, 5·10¹¹ for a million items (review of 15 Dec 2026, J9).
+   -1 when the run failed (budget, memory, values not comparable) */
+typedef int (*jorder_cmp)(struct jrun *r, const void *ctx, size_t a, size_t b);
+
+static int order_sort(struct jrun *r, size_t *ord, size_t n, jorder_cmp cmp,
+                      const void *ctx)
+{
+    if (n < 2)
+        return r->failed ? -1 : 0;
+    size_t *tmp = malloc(n * sizeof *tmp);
+    if (!tmp)
+        return jinja_fail(r, 0, "out of memory");
+    for (size_t w = 1; w < n && !r->failed; w *= 2) {
+        if (jinja_spend(r, n) != 0)
+            break;
+        for (size_t lo = 0; lo < n; lo += 2 * w) {
+            size_t mid = lo + w < n ? lo + w : n;
+            size_t hi = lo + 2 * w < n ? lo + 2 * w : n;
+            size_t a = lo, b = mid, k = lo;
+            while (a < mid && b < hi)
+                tmp[k++] =
+                    cmp(r, ctx, ord[b], ord[a]) < 0 ? ord[b++] : ord[a++];
+            while (a < mid)
+                tmp[k++] = ord[a++];
+            while (b < hi)
+                tmp[k++] = ord[b++];
+        }
+        memcpy(ord, tmp, n * sizeof *ord);
+    }
+    free(tmp);
+    return r->failed ? -1 : 0;
+}
+
+static int key_cmp(struct jrun *r, const void *ctx, size_t a, size_t b)
+{
+    (void)r;
+    const struct jstr *k = ctx;
+    return str_cmp(k[a], k[b]);
+}
+
 /* json.dumps's settings: indent (-1 none), the separators, sort_keys */
 struct jopts {
     int indent;
@@ -473,16 +515,12 @@ static void json_val(struct sb *b, const struct jval *v, const struct jopts *o,
             order = ord, n = n > 256 ? 256 : n;
         for (size_t i = 0; i < n; i++)
             order[i] = i;
-        if (dict && o->sort)
-            for (size_t i = 1; i < n; i++) {
-                size_t x = order[i], j = i;
-                while (j > 0 &&
-                       str_cmp(v->u.d->k[order[j - 1]], v->u.d->k[x]) > 0) {
-                    order[j] = order[j - 1];
-                    j--;
-                }
-                order[j] = x;
-            }
+        if (dict && o->sort &&
+            order_sort(b->r, order, n, key_cmp, v->u.d->k) != 0) {
+            if (order != ord)
+                free(order);
+            break;
+        }
         for (size_t q = 0; q < n; q++) {
             size_t i = order[q];
             if (q)
@@ -700,7 +738,8 @@ const struct jval *jv_dict_get(const struct jval *dict, const char *k, size_t n)
 int jv_dict_set(struct jrun *r, struct jval *dict, struct jstr k, struct jval v)
 {
     struct jdict *d = dict->u.d;
-    if (r->failed)
+    /* a linear search: a million keys in one object were 10¹² steps (J9) */
+    if (r->failed || jinja_spend(r, d->n / 16) != 0)
         return -1;
     for (size_t i = 0; i < d->n; i++)
         if (d->k[i].n == k.n && !memcmp(d->k[i].p, k.p, k.n)) {
@@ -1061,10 +1100,15 @@ struct jval jv_binary(struct jrun *r, int op, const struct jval *a,
         int in = 0;
         if (b->t == J_STR && a->t == J_STR) {
             struct jstr h = b->u.s, n = a->u.s;
+            /* the scan's bound: every place, a comparison of n at each */
+            if (jinja_spend(r, h.n / 16 + h.n / 256 * (n.n / 16)) != 0)
+                return jv_undef();
             in = n.n == 0;
             for (size_t i = 0; !in && i + n.n <= h.n; i++)
                 in = !memcmp(h.p + i, n.p, n.n);
         } else if (b->t == J_LIST) {
+            if (jinja_spend(r, b->u.l->n) != 0)
+                return jv_undef();
             for (size_t i = 0; !in && i < b->u.l->n; i++)
                 in = jv_equal(a, &b->u.l->v[i]);
         } else if (b->t == J_DICT) {
@@ -1800,30 +1844,44 @@ static int cmp_items(struct jrun *r, const struct jval *a, const struct jval *b,
     return c;
 }
 
+/* items compared by their keys, reversed or not (equal ones keep their
+   order either way) */
+struct sort_by {
+    const struct jval *keys;
+    int rev, nocase;
+};
+
+static int item_cmp(struct jrun *r, const void *ctx, size_t a, size_t b)
+{
+    const struct sort_by *s = ctx;
+    int c = cmp_items(r, &s->keys[a], &s->keys[b], s->nocase);
+    return s->rev ? -c : c;
+}
+
 /* a stable sort of l by key (attr: a member of each), reversed or not */
 static struct jval sorted(struct jrun *r, struct jval l,
                           const struct jstr *attr, int rev, int nocase)
 {
     size_t n = l.u.l->n;
     struct jval out = jv_list_new(r, n);
-    for (size_t i = 0; i < n; i++)
-        jv_list_add(r, &out, l.u.l->v[i]);
-    struct jval *v = out.u.l->v;
-    /* insertion sort: stable, and the lists are short */
-    for (size_t i = 1; i < n && !r->failed; i++) {
-        struct jval x = v[i];
-        struct jval kx = attr ? jv_attr(r, &x, *attr) : x;
-        size_t j = i;
-        while (j > 0) {
-            struct jval ky = attr ? jv_attr(r, &v[j - 1], *attr) : v[j - 1];
-            int c = cmp_items(r, &ky, &kx, nocase);
-            if (rev ? c >= 0 : c <= 0)
-                break;
-            v[j] = v[j - 1];
-            j--;
-        }
-        v[j] = x;
+    struct jval *keys = n ? malloc(n * sizeof *keys) : NULL;
+    size_t *ord = n ? malloc(n * sizeof *ord) : NULL;
+    if (n && (!keys || !ord)) {
+        free(keys);
+        free(ord);
+        jinja_fail(r, 0, "out of memory");
+        return out;
     }
+    for (size_t i = 0; i < n; i++) {
+        keys[i] = attr ? jv_attr(r, &l.u.l->v[i], *attr) : l.u.l->v[i];
+        ord[i] = i;
+    }
+    struct sort_by by = {.keys = keys, .rev = rev, .nocase = nocase};
+    if (order_sort(r, ord, n, item_cmp, &by) == 0)
+        for (size_t i = 0; i < n; i++)
+            jv_list_add(r, &out, l.u.l->v[ord[i]]);
+    free(keys);
+    free(ord);
     return out;
 }
 
@@ -1951,20 +2009,24 @@ struct jval jinja_filter(struct jrun *r, struct jstr name, const struct jval *v,
         struct jval *e = keyed.u.l->v;
         int nocase = !(cs && jv_truthy(cs)), rev = rv && jv_truthy(rv);
         size_t which = key.p[0] == '1';
-        for (size_t i = 1; i < cnt; i++) {
-            struct jval x = e[i];
-            size_t j = i;
-            while (j > 0) {
-                int c = cmp_items(r, &e[j - 1].u.l->v[which], &x.u.l->v[which],
-                                  nocase);
-                if (rev ? c >= 0 : c <= 0)
-                    break;
-                e[j] = e[j - 1];
-                j--;
-            }
-            e[j] = x;
+        struct jval *keys = cnt ? malloc(cnt * sizeof *keys) : NULL;
+        size_t *ord = cnt ? malloc(cnt * sizeof *ord) : NULL;
+        if (cnt && (!keys || !ord)) {
+            free(keys);
+            free(ord);
+            jinja_fail(r, line, "out of memory");
+            return jv_undef();
         }
-        return keyed;
+        for (size_t i = 0; i < cnt; i++)
+            keys[i] = e[i].u.l->v[which], ord[i] = i;
+        struct sort_by sb = {.keys = keys, .rev = rev, .nocase = nocase};
+        struct jval out = jv_list_new(r, cnt);
+        if (order_sort(r, ord, cnt, item_cmp, &sb) == 0)
+            for (size_t i = 0; i < cnt; i++)
+                jv_list_add(r, &out, e[ord[i]]);
+        free(keys);
+        free(ord);
+        return r->failed ? jv_undef() : out;
     }
     if (js_eq(name, "sort")) {
         struct jval l;
@@ -2002,6 +2064,8 @@ struct jval jinja_filter(struct jrun *r, struct jstr name, const struct jval *v,
             return out;
         for (size_t i = 0; i < l.u.l->n; i++) {
             int seen = 0;
+            if (jinja_spend(r, out.u.l->n) != 0) /* n² comparisons (J9) */
+                break;
             for (size_t k = 0; k < out.u.l->n && !seen; k++)
                 seen = jv_equal(&out.u.l->v[k], &l.u.l->v[i]);
             if (!seen)

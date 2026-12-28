@@ -50,6 +50,16 @@ extern int (*janas_model_menu)(const char *dir,
 int janas_model_pick(const char *prog, const char *arg,
                      struct janas_model_pick *mp);
 
+/* A model by name with nothing asked and nothing downloaded, for a
+   program that has no one to ask (janas-server; issues #97 and #101): arg
+   a file's path; or a name of the catalog, its file looked for in the
+   models' folder (JANAS_MODELS, as janas-get fills it); or the name of
+   another file of that folder, with or without its .jns or .gguf. 0 and
+   mp filled; 1 a model of the catalog that is not there yet (mp->entry
+   says which); -1 no such model. why says it in the last two. */
+int janas_model_find(const char *arg, struct janas_model_pick *mp, char *why,
+                     size_t len);
+
 /* The draft the catalog names for the model, if its file is beside it:
    the path in buf, or NULL. */
 const char *janas_model_pick_draft(const struct janas_model_pick *mp, char *buf,

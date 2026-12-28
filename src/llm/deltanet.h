@@ -29,7 +29,8 @@ void janas_gdn_step(float *M, const float *q, const float *k, const float *v,
                     float decay, float beta, float scale, float *o, size_t dim,
                     size_t rows);
 
-/* Portable version, for tests. Not bit-identical to the AVX2 one. */
+/* Portable version: the AVX2 kernel's computation (lanes, fused
+   multiply-adds, the same sums' tree), the same bits. */
 void janas_gdn_step_ref(float *M, const float *q, const float *k,
                         const float *v, float decay, float beta, float scale,
                         float *o, size_t dim, size_t rows);
@@ -42,6 +43,11 @@ void janas_gdn_step_ref(float *M, const float *q, const float *k,
 void janas_gdn_step_h(uint16_t *M, const float *q, const float *k,
                       const float *v, float decay, float beta, float scale,
                       float *o, size_t dim, size_t rows);
+
+/* Its portable version, the same bits. */
+void janas_gdn_step_h_ref(uint16_t *M, const float *q, const float *k,
+                          const float *v, float decay, float beta, float scale,
+                          float *o, size_t dim, size_t rows);
 
 /* "avx2" or "ref": the kernel janas_gdn_step uses on this machine. */
 const char *janas_gdn_kernel_name(void);

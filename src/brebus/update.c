@@ -57,6 +57,7 @@ static struct {
     char latest[64]; /* the latest release, as last asked */
     char staged[64]; /* its version, downloaded and checked */
     char file[4400]; /* where */
+    char sha[65];    /* its SHA-256, as the signed SHA256SUMS lists it */
     char failed[64]; /* a version that did not start: not again */
     char done[64];   /* installed at the last start: said once */
     char from[64];   /* the version it replaced */
@@ -65,10 +66,20 @@ static struct {
     long long last_check;
 } U = {.mu = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
 
+/* The test's overrides of the version and the key hold only with a feed
+   on this machine (BREBUS_UPDATE_URL=http://127.0.0.1:...): set alone in
+   the environment of a release build they would let another key's
+   releases in (review of 15 Dec 2026, M11) */
+static int test_feed(void)
+{
+    const char *u = getenv("BREBUS_UPDATE_URL");
+    return u && !strncmp(u, "http://127.0.0.1:", 17);
+}
+
 const char *brebus_up_version(void)
 {
     const char *v = getenv("BREBUS_UPDATE_VERSION");
-    return v && *v ? v : JANAS_VERSION;
+    return v && *v && test_feed() ? v : JANAS_VERSION;
 }
 
 static void dir_of(char *out, size_t len)
@@ -94,6 +105,8 @@ static void save_locked(void)
     janas_json_write_str(&o, U.staged, strlen(U.staged));
     janas_buf_puts(&o, ", \"file\": ");
     janas_json_write_str(&o, U.file, strlen(U.file));
+    janas_buf_puts(&o, ", \"sha\": ");
+    janas_json_write_str(&o, U.sha, strlen(U.sha));
     janas_buf_puts(&o, ", \"failed\": ");
     janas_json_write_str(&o, U.failed, strlen(U.failed));
     janas_buf_puts(&o, "}\n");
@@ -189,6 +202,7 @@ static void load_locked(void)
         str_of(r, "latest", U.latest, sizeof U.latest);
         str_of(r, "staged", U.staged, sizeof U.staged);
         str_of(r, "file", U.file, sizeof U.file);
+        str_of(r, "sha", U.sha, sizeof U.sha);
         str_of(r, "failed", U.failed, sizeof U.failed);
     }
     janas_json_free(doc);
@@ -297,9 +311,30 @@ static void set_error(const char *why)
 static int public_key(uint8_t pub[JANAS_SIG_PUB])
 {
     const char *k = getenv("BREBUS_UPDATE_KEY");
-    if (!k || !*k)
+    if (!k || !*k || !test_feed())
         k = BREBUS_UPDATE_PUBLIC_KEY;
     return janas_sig_unhex(k, strlen(k), pub, JANAS_SIG_PUB);
+}
+
+/*
+ * The version a release's signature covers (review of 15 Dec 2026, I7):
+ * its tag comes from the releases' feed, which is not signed, and the
+ * assets' names carry no version - whoever could answer for the feed
+ * could serve an old signed release under a newer tag and have it
+ * installed. The release carries brebus-version, its version as text,
+ * listed in the signed SHA256SUMS: it must hash to that line, name the
+ * tag, and be newer than this program.
+ */
+static int signed_version(const struct janas_buf *sums, const char *url,
+                          const char *tag, char *err, size_t err_len)
+{
+    struct janas_buf v = {0};
+    if (get_text(url, &v, err, err_len) != 0)
+        return -1;
+    int rc = janas_rel_signed_version(sums->p, sums->n, v.p ? v.p : "", v.n,
+                                      tag, brebus_up_version(), err, err_len);
+    janas_buf_free(&v);
+    return rc;
 }
 
 /* asks for the latest release; a newer one downloaded and checked */
@@ -348,17 +383,20 @@ static void check(void)
     if (!wanted)
         return;
 
-    /* SHA256SUMS, its signature, the file */
-    const struct janas_rel_asset *sums = NULL, *sig = NULL, *file = NULL;
+    /* SHA256SUMS, its signature, the version it signs, the file */
+    const struct janas_rel_asset *sums = NULL, *sig = NULL, *file = NULL,
+                                 *ver = NULL;
     for (int i = 0; i < n; i++) {
         if (!strcmp(a[i].name, "SHA256SUMS"))
             sums = &a[i];
         else if (!strcmp(a[i].name, "SHA256SUMS.sig"))
             sig = &a[i];
+        else if (!strcmp(a[i].name, "brebus-version"))
+            ver = &a[i];
         else if (!strcmp(a[i].name, asset))
             file = &a[i];
     }
-    if (!sums || !sig || !file) {
+    if (!sums || !sig || !file || !ver) {
         char why[300];
         snprintf(why, sizeof why,
                  "%s has no %s: not installed (a release without its "
@@ -366,7 +404,8 @@ static void check(void)
                  tag,
                  !file   ? asset
                  : !sums ? "SHA256SUMS"
-                         : "signature");
+                 : !sig  ? "signature"
+                         : "signed version (brebus-version)");
         set_error(why);
         return;
     }
@@ -391,6 +430,10 @@ static void check(void)
         snprintf(why, sizeof why, "%s: SHA256SUMS does not list %s", tag,
                  asset);
         set_error(why);
+    } else if (signed_version(&s, ver->url, tag, err, sizeof err) != 0) {
+        char why[460];
+        snprintf(why, sizeof why, "%.60s: %.380s: not installed", tag, err);
+        set_error(why);
     } else {
         char d[4200], path[4400];
         dir_of(d, sizeof d);
@@ -410,6 +453,7 @@ static void check(void)
                 remove(U.file);
             snprintf(U.staged, sizeof U.staged, "%s", tag);
             snprintf(U.file, sizeof U.file, "%s", path);
+            snprintf(U.sha, sizeof U.sha, "%s", sha);
             snprintf(U.phase, sizeof U.phase, "ready");
             save_locked();
             pthread_mutex_unlock(&U.mu);
@@ -453,10 +497,21 @@ static int install(int restart)
     }
     snprintf(file, sizeof file, "%s", U.file);
     snprintf(ver, sizeof ver, "%s", U.staged);
+    char sha[65];
+    snprintf(sha, sizeof sha, "%s", U.sha);
     w = U.w;
     snprintf(U.phase, sizeof U.phase, "installing");
     pthread_mutex_unlock(&U.mu);
-    int rc = brebus_up_apply(U.b, &w, file, ver, restart, err, sizeof err);
+    /* the file checked again as it is now: it waited in the data folder
+       since its download (review, M11) */
+    char now[65];
+    int rc = -1;
+    if (!sha[0] || janas_sha256_file(file, now) != 0 || strcmp(now, sha))
+        snprintf(err, sizeof err,
+                 "the downloaded file changed since it was "
+                 "checked");
+    else
+        rc = brebus_up_apply(U.b, &w, file, ver, restart, err, sizeof err);
     if (rc != 0) {
         char why[460];
         snprintf(why, sizeof why, "%.60s not installed: %.380s", ver, err);

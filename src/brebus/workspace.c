@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,6 +112,7 @@ static void recent_set(struct brebus *b, const char *path, int drop)
         return;
     recent_file(b, rp, sizeof rp);
     struct janas_buf f = {0}, o = {0};
+    brebus_files_lock(); /* read, changed and written as one (M15) */
     FILE *in = fopen(rp, "rb");
     if (in) {
         char buf[16384];
@@ -141,15 +143,9 @@ static void recent_set(struct brebus *b, const char *path, int drop)
     }
     janas_buf_puts(&o, "]}\n");
     janas_json_free(d);
-    char tmp[4300];
-    snprintf(tmp, sizeof tmp, "%s.new", rp);
-    FILE *out = o.oom ? NULL : fopen(tmp, "wb");
-    if (out) {
-        int bad = fwrite(o.p, 1, o.n, out) != o.n;
-        bad |= fclose(out) != 0;
-        if (bad || rename(tmp, rp) != 0)
-            remove(tmp);
-    }
+    if (!o.oom)
+        brebus_write_file(rp, o.p, o.n);
+    brebus_files_unlock();
     janas_buf_free(&f);
     janas_buf_free(&o);
 }
@@ -389,7 +385,8 @@ static int recent_paths(struct brebus *b, char (*p)[4096], int max)
     return k;
 }
 
-int brebus_ws_known(struct brebus *b, const char *path, char *real, size_t n)
+static int brebus_ws_known_one(struct brebus *b, const char *path, char *real,
+                               size_t n)
 {
     static char p[MAX_RECENT][4096];
     char f[4200], fr[4096];
@@ -405,7 +402,18 @@ int brebus_ws_known(struct brebus *b, const char *path, char *real, size_t n)
     return -1;
 }
 
-void brebus_projects(struct brebus *b, struct janas_buf *out)
+int brebus_ws_known(struct brebus *b, const char *path, char *real, size_t n)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_ws_known_one(b, path, real, n);
+    pthread_mutex_unlock(&one);
+    return r;
+}
+
+static void brebus_projects_one(struct brebus *b, struct janas_buf *out)
 {
     char f[4200], real[4096];
     static char p[MAX_RECENT][4096];
@@ -430,8 +438,18 @@ void brebus_projects(struct brebus *b, struct janas_buf *out)
     janas_buf_puts(out, "]}");
 }
 
-int brebus_chat_move_to(struct brebus *b, const char *body, size_t n, char *why,
-                        size_t wn)
+void brebus_projects(struct brebus *b, struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    brebus_projects_one(b, out);
+    pthread_mutex_unlock(&one);
+}
+
+static int brebus_chat_move_to_one(struct brebus *b, const char *body, size_t n,
+                                   char *why, size_t wn)
 {
     char ws[4096], err[160], to[4200], real[4096];
     static char p[MAX_RECENT][4096];
@@ -476,6 +494,18 @@ int brebus_chat_move_to(struct brebus *b, const char *body, size_t n, char *why,
         snprintf(why, wn, "it could not be moved there");
     janas_json_free(d);
     return rc;
+}
+
+int brebus_chat_move_to(struct brebus *b, const char *body, size_t n, char *why,
+                        size_t wn)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_chat_move_to_one(b, body, n, why, wn);
+    pthread_mutex_unlock(&one);
+    return r;
 }
 
 /* ---- the conversations of every recent workspace, searched ---- */

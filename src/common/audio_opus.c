@@ -232,7 +232,11 @@ static int decode_frame(struct odec *st, const uint8_t *data, int len,
         int n = frame_size < F20 ? frame_size : F20;
         if (mode != st->prev_mode && st->prev_mode > 0 && !st->prev_redundancy)
             jcelt_reset(st->celt);
-        if (data) {
+        /* a frame of no bytes left (a hybrid one whose redundancy did not
+           fit) concealed as lost, as the reference does: decoded, its
+           energies were read with the whole frame's budget (review of 15
+           Dec 2026, O4) */
+        if (data && len > 1) {
             if (jcelt_frame(st->celt, &dec, len, n, st->stream_channels, pcm))
                 return -1;
         } else {
@@ -481,12 +485,14 @@ int janas_opus_stream(const struct ogg_packets *o, struct audio_out *ao,
         snprintf(why, wn, "an Opus stream without its header");
         return -1;
     }
-    int channels = h[9], pre_skip = h[10] | h[11] << 8;
+    int channels = h[9];
+    int64_t pre_skip = h[10] | h[11] << 8;
     int16_t gain_q8 = (int16_t)(h[16] | h[17] << 8);
     int family = h[18], streams = 1, coupled = channels > 1;
     uint8_t map[255] = {0, 1};
-    if (o->pre_skip >= 0)
-        pre_skip = (int)o->pre_skip;
+    if (o->pre_skip >= 0) /* in 64 bits: cut to int it turned negative and
+                             skipped all (O5) */
+        pre_skip = o->pre_skip;
     if (!channels) {
         snprintf(why, wn, "an Opus stream of no channels");
         return -1;

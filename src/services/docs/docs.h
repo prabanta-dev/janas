@@ -76,6 +76,11 @@ int dz_resolve(const struct dz_roots *r, const char *in, char *out, size_t cap,
 /* The file name of the zip archive z (n bytes) into a malloc'd *out, its
    *out_n bytes followed by a 0: 0, 1 when there is none, -1 with the
    reason in why. */
+/* the parts inflated for one EPUB or Office document, in all: one part of
+   64 MiB named 4000 times was inflated each time (review of 15 Dec 2026,
+   P4) */
+#define DZ_INFLATED_MAX ((size_t)64 << 20)
+
 #define dz_zip_get(z, n, name, out, out_n, why, wn)                            \
     janas_zip_get(z, n, name, DZ_MAX_FILE, out, out_n, why, wn)
 /* The text of a docx's document.xml or an odt's content.xml (kind) added

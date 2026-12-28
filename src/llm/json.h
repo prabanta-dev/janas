@@ -53,6 +53,9 @@ const char *janas_json_str(const struct janas_json *v);
 int janas_json_is(const struct janas_json *v, const char *s);
 /* The value of a number; def when v is not one. */
 double janas_json_num(const struct janas_json *v, double def);
+/* the number as an int within lo..hi (clamped; NaN and a missing number:
+   def), never a conversion past int's range */
+int janas_json_int(const struct janas_json *v, int def, int lo, int hi);
 
 /* A growing byte buffer; on a failed allocation it stops growing and
    remembers it (oom), so a chain of writes needs one check at the end. */

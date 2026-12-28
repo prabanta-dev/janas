@@ -69,7 +69,7 @@ async function signIn(name) {
     body: JSON.stringify({name, redirect: location.origin + "/brebus/oauth/callback"})});
   const j = await r.json();
   if (!r.ok) { say(j.error || T("the sign-in did not start"), T("Not signed in")); return; }
-  window.open(j.url, "_blank"); /* Brebus's window gives it to the browser */
+  window.open(j.url, "_blank", "noopener"); /* Brebus's window gives it to the browser */
   say(T("Sign in to {name} in the page just opened; this list shows it when it is done.", {name}), T("Sign in"));
   /* the list follows the sign-in, for five minutes at most */
   for (let i = 0; i < 150; i++) {
@@ -296,6 +296,7 @@ function wsShow(open) {
 /* a project opened (create "new": a new folder; "free": the free chats'
    own place), then its chat id, or its newest, or a new one */
 async function wsOpen(path, create, id) {
+  if (!await leaveChat()) return false;
   const r = await fetch(create === "new" ? "/brebus/workspace/new"
                         : create === "free" ? "/brebus/workspace/free" : "/brebus/workspace/open",
     {method: "POST", body: JSON.stringify({path, create: !!create && create !== "free"})});

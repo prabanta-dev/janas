@@ -21,7 +21,7 @@
  *
  * Each matrix is rewritten in place, Q8_0 being the smaller, before the GPU
  * and the NPU look at the types; those products are the CPU's, and in the
- * whole token on the GPU dense_mm.comp's (gpu_token_hc.c).
+ * whole token on the GPU dense_lanes.comp's (gpu_token_hc.c).
  */
 #define _GNU_SOURCE
 #include <pthread.h>

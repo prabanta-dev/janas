@@ -22,9 +22,9 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
-#include <wchar.h>
 #include <unistd.h>
 
+#include "term_cols.h"
 #include "tty.h"
 
 struct janas_term {
@@ -42,6 +42,11 @@ struct janas_term {
        through it, they are drawn where they are and kept nowhere. */
     void (*sink)(void *, const char *, size_t);
     void *sink_arg;
+    /* above 0: what goes to the sink is kept, not drawn, until the last
+       hold ends (term_release) - the markdown writes a byte at a time and
+       the store laid the whole line out again for each, quadratic on a
+       long line (review of 15 Dec 2026, C6) */
+    int hold;
     /* how many times the screen has been cleared: the store's partial
        redraw (scroll.h) trusts what it drew only while this stays put */
     unsigned cleared;
@@ -61,53 +66,6 @@ struct janas_term {
 #define T_BAR(t) ((t)->colour ? "\033[48;5;236m" : "")   /* the line written */
 #define T_CMD(t) ((t)->colour ? "\033[38;5;109m" : "")   /* a real command */
 #define T_FG(t) ((t)->colour ? "\033[39m" : "") /* the foreground alone */
-
-/*
- * Columns, which are neither bytes nor characters: a tick or an ideogram
- * takes two of them, a combining accent none. The chat used to count the
- * lead bytes of the UTF-8, so a reply with a tick in it - and a model puts
- * them everywhere - wrapped short and the box drifted. wcwidth() knows, once
- * the locale says UTF-8, which is why the chat asks for the user's own.
- *
- * term_char_cols reads one character and says how wide it is and how many
- * bytes it took; where wchar_t is not Unicode the old count is kept, which
- * is right for everything but the wide and the combining.
- */
-static int term_char_cols(const char *s, size_t n, size_t *bytes)
-{
-    unsigned char c = (unsigned char)s[0];
-    size_t len = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-    if (c >= 0x80 && c < 0xc0) /* a stray continuation byte: one at a time */
-        len = 1;
-    if (len > n)
-        len = n;
-    if (bytes)
-        *bytes = len;
-#ifdef __STDC_ISO_10646__
-    uint32_t cp = c < 0x80   ? c
-                  : c < 0xe0 ? (uint32_t)(c & 0x1f)
-                  : c < 0xf0 ? (uint32_t)(c & 0x0f)
-                             : (uint32_t)(c & 0x07);
-    for (size_t i = 1; i < len; i++)
-        cp = (cp << 6) | ((unsigned char)s[i] & 0x3f);
-    int w = wcwidth((wchar_t)cp);
-    return w < 0 ? 0 : w; /* unprintable: it takes no room of its own */
-#else
-    return 1;
-#endif
-}
-
-/* The columns of n bytes of UTF-8. */
-static int term_cols(const char *s, size_t n)
-{
-    int cols = 0;
-    for (size_t i = 0; i < n;) {
-        size_t used;
-        cols += term_char_cols(s + i, n - i, &used);
-        i += used ? used : 1;
-    }
-    return cols;
-}
 
 /*
  * The rule that lays text out, shared by everything that lays text out:
@@ -244,6 +202,19 @@ static void term_write(struct janas_term *t, const char *s, size_t n)
         t->sink(t->sink_arg, s, n);
     else
         fwrite(s, 1, n, stdout);
+}
+
+/* a hold begun: the sink keeps what comes without drawing it */
+static void term_hold(struct janas_term *t)
+{
+    t->hold++;
+}
+
+/* a hold ended: the last one draws what was kept, once */
+static void term_release(struct janas_term *t)
+{
+    if (t->hold > 0 && --t->hold == 0 && t->sink)
+        t->sink(t->sink_arg, "", 0);
 }
 
 static void term_puts(struct janas_term *t, const char *s)
@@ -795,7 +766,11 @@ static struct term_row *term_page_rows(struct janas_term *t, char *copy,
                                        int *count)
 {
     struct term_row *row = malloc(sizeof(*row) * 64);
-    int n = 0, cap = row ? 64 : 0;
+    if (!row) { /* no page rather than rows written past nothing (C9) */
+        *count = 0;
+        return NULL;
+    }
+    int n = 0, cap = 64;
     for (char *line = copy;;) { /* an empty line is a row too */
         char *nl = strchr(line, '\n');
         if (nl)

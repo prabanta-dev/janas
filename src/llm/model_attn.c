@@ -84,7 +84,7 @@ static void hdq_worker(void *arg, int tid, int n_threads)
         if (q->gate) {
             const float *g = q->gate + (size_t)j * q->gs;
             for (uint32_t i = o; i < o + b; i++)
-                x[i] *= sigmoid(g[i]);
+                x[i] = janas_gate_det(x[i], g[i]);
         }
         janas_hadamard_quantize_part(&q->m->hd, x, q->y + (size_t)j * q->ys,
                                      q->n, q->perm, q->det, o, o + b);
@@ -180,10 +180,7 @@ static void qkv_item(const struct tok_job *t, uint32_t j, uint32_t h)
     size_t as = (size_t)h * t->cap + row;
     float *vr = m->vv + (size_t)j * kvd + (size_t)h * hd;
     if (m->a->swa) { /* Gemma 4: V normalized, without weights */
-        double ss = 0.0;
-        for (uint32_t i = 0; i < hd; i++)
-            ss += (double)vr[i] * vr[i];
-        float sc = 1.0f / sqrtf((float)(ss / hd) + m->eps);
+        float sc = janas_rms_scale(vr, hd, m->eps);
         for (uint32_t i = 0; i < hd; i++)
             vr[i] *= sc;
     }
@@ -223,7 +220,7 @@ static void att_out_tok(struct janas_llm_model *m, const struct layer *ly,
     if (m->a->attn_gate) {
         const float *g = m->qgate + (size_t)j * qd;
         for (uint32_t i = 0; i < qd; i++)
-            a[i] *= sigmoid(g[i]);
+            a[i] = janas_gate_det(a[i], g[i]);
     }
     if (m->hd.block && !m->hd_off)
         janas_hadamard_quantize(&m->hd, a, m->attq + j * (qd / JANAS_QK), qd, 0,

@@ -56,8 +56,8 @@ static void point_json(const struct wx_sea *s, int days, int with_place,
                        struct janas_buf *d)
 {
     janas_buf_puts(d, "{\"wave\": ");
-    janas_buf_printf(d, "%.1f, \"wave_code\": %d", s->wave,
-                     wx_douglas(s->wave));
+    wx_jval(d, s->wave, 1);
+    janas_buf_printf(d, ", \"wave_code\": %d", wx_douglas(s->wave));
     if (with_place) {
         janas_buf_puts(d, ", \"where\": ");
         geo_describe_json(s->lat, s->lon, d);
@@ -86,8 +86,9 @@ static void point_json(const struct wx_sea *s, int days, int with_place,
         const struct wx_sea_day *y = &s->day[k];
         janas_buf_puts(d, k ? ", {" : "{");
         wx_jdate(d, y->date);
-        janas_buf_printf(d, ", \"max\": %.1f, \"code\": %d", y->wave_max,
-                         wx_douglas(y->wave_max));
+        janas_buf_puts(d, ", \"max\": ");
+        wx_jval(d, y->wave_max, 1);
+        janas_buf_printf(d, ", \"code\": %d", wx_douglas(y->wave_max));
         if (!isnan(y->wave_dir))
             wx_jstr(d, "from", geo_compass(y->wave_dir));
         if (!isnan(y->wind_max)) {
@@ -122,10 +123,12 @@ static void summary_json(const struct wx_sea *s, int n, int days,
                 t_hi = s[i].sst;
         }
     }
-    janas_buf_printf(d,
-                     ", \"summary\": {\"points\": %d, \"lo\": %.1f, \"hi\": "
-                     "%.1f, \"lo_code\": %d, \"hi_code\": %d",
-                     ok, lo, hi, wx_douglas(lo), wx_douglas(hi));
+    janas_buf_printf(d, ", \"summary\": {\"points\": %d, \"lo\": ", ok);
+    wx_jval(d, lo, 1);
+    janas_buf_puts(d, ", \"hi\": ");
+    wx_jval(d, hi, 1);
+    janas_buf_printf(d, ", \"lo_code\": %d, \"hi_code\": %d", wx_douglas(lo),
+                     wx_douglas(hi));
     if (wx_douglas(lo) != wx_douglas(hi))
         janas_buf_puts(d, ", \"hi_other\": true");
     wx_jnum(d, "t_lo", t_lo, 1);
@@ -142,8 +145,9 @@ static void summary_json(const struct wx_sea *s, int n, int days,
             continue;
         janas_buf_puts(d, any++ ? ", {" : "{");
         wx_jdate(d, s[at].day[k].date);
-        janas_buf_printf(d, ", \"max\": %.1f, \"code\": %d, \"where\": ",
-                         s[at].day[k].wave_max,
+        janas_buf_puts(d, ", \"max\": ");
+        wx_jval(d, s[at].day[k].wave_max, 1);
+        janas_buf_printf(d, ", \"code\": %d, \"where\": ",
                          wx_douglas(s[at].day[k].wave_max));
         geo_describe_json(s[at].lat, s[at].lon, d);
         janas_buf_puts(d, "}");
@@ -153,7 +157,8 @@ static void summary_json(const struct wx_sea *s, int n, int days,
 
 int wx_tool_sea(const struct janas_json *args, struct janas_buf *b)
 {
-    int days = (int)wx_arg_num(args, "days", 2);
+    double asked = wx_arg_num(args, "days", 2);
+    int days = asked >= 1 && asked <= 16 ? (int)asked : asked > 16 ? 16 : 2;
     if (days < 1)
         days = 1;
     if (days > 8)
@@ -214,7 +219,6 @@ int wx_tool_sea(const struct janas_json *args, struct janas_buf *b)
                          COAST_KM);
         return wx_result(&out, b, 1);
     }
-    const char *T = strchr(s[0].time, 'T');
     struct janas_buf d = {0};
     if (area) {
         janas_buf_puts(&d, "{\"sea\": ");
@@ -222,7 +226,8 @@ int wx_tool_sea(const struct janas_json *args, struct janas_buf *b)
     } else {
         wx_jplace(&d, &place);
     }
-    janas_buf_printf(&d, ", \"time\": \"%.5s\"", T ? T + 1 : s[0].time);
+    janas_buf_puts(&d, ", ");
+    wx_jtime(&d, s[0].time);
     wx_jstr(&d, "tz", tz[0] ? tz : "UTC");
     janas_buf_printf(&d, ", \"days\": %d", days);
     if (area)

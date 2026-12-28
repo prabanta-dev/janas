@@ -516,7 +516,7 @@ static void scroll_sink(void *arg, const char *text, size_t n)
      * lays the conversation out again when it is read back or the window is
      * made narrower.
      */
-    if (s->back == 0 && s->t)
+    if (s->back == 0 && s->t && !s->t->hold)
         scroll_draw_rows(s->t, s, 1);
 }
 

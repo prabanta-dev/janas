@@ -371,7 +371,9 @@ int dz_epub_text(const uint8_t *p, size_t n, struct janas_buf *out, char *why,
         dir[0] = 0;
     const char *end = opf + on, *q = opf;
     int chapters = 0;
+    size_t inflated = 0;
     for (const char *ir; chapters < MAX_CHAPTERS && out->n < DZ_TEXT_MAX &&
+                         inflated < DZ_INFLATED_MAX &&
                          (ir = ht_next_tag(q, end, "itemref", &te));
          chapters++) {
         q = te;
@@ -400,6 +402,7 @@ int dz_epub_text(const uint8_t *p, size_t n, struct janas_buf *out, char *why,
             why[0] = 0;
             continue;
         }
+        inflated += xn;
         while (out->n && out->p[out->n - 1] == '\n')
             out->n--;
         if (out->n)

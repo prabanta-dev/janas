@@ -75,7 +75,11 @@ static double arg_num(const struct janas_json *args, const char *name,
                       double def)
 {
     const struct janas_json *v = janas_json_get(args, name);
-    return v && v->type == JANAS_JSON_NUMBER ? janas_json_num(v, def) : def;
+    double x = v && v->type == JANAS_JSON_NUMBER ? janas_json_num(v, def) : def;
+    /* within what an int takes: the callers convert it (a double past
+       int's range made the conversion undefined; review of 15 Dec 2026,
+       A19) */
+    return x >= -1e9 && x <= 1e9 ? x : x > 0 ? 1e9 : -1e9;
 }
 
 static int arg_bool(const struct janas_json *args, const char *name)

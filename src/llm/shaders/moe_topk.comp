@@ -8,8 +8,12 @@
 // without one. A workgroup a token, its logits in shared memory, each
 // search a reduction over the 64 invocations (one invocation a token read
 // some 1300 logits one after the other: 0.5 ms a layer on a single token
-// on the laptop's Arc, 24 Oct 2026). NOT bit for bit with the CPU: the
-// GPU's exp, the router's sums in another order.
+// on the laptop's Arc, 24 Oct 2026). Bit for bit with the CPU (route.c
+// janas_route_topk): the k largest logits, the first of equals; each
+// weight e^(logit - the largest) by janas_exp_det, their sum in that
+// order, each times the sum's reciprocal by janas_recip_det (the softmax's
+// sum over every expert cancels); the shared expert's gate by
+// janas_sigmoid_det.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
@@ -33,6 +37,63 @@ shared uint taken[MAXE / 32u];
 shared uint ids[MAXK];
 shared float w[MAXK];
 
+/* e^x as vmath.h janas_exp_det */
+float exp_det(float x)
+{
+    precise float xc = clamp(x, -88.0, 88.0);
+    precise float n = roundEven(xc * 1.44269504088896341);
+    precise float r = fma(-n, 0.693359375, xc);
+    r = fma(-n, -2.12194440e-4, r);
+    precise float y = 1.9875691500e-4;
+    y = fma(y, r, 1.3981999507e-3);
+    y = fma(y, r, 8.3334519073e-3);
+    y = fma(y, r, 4.1665795894e-2);
+    y = fma(y, r, 1.6666665459e-1);
+    y = fma(y, r, 5.0000001201e-1);
+    precise float rr = r * r;
+    y = fma(y, rr, r);
+    y = y + 1.0;
+    /* precise does not cross a return */
+    precise float e = y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    return e;
+}
+
+/* 1 / d as vmath.h janas_recip_det */
+float recip_det(float d)
+{
+    precise float y = uintBitsToFloat(0x7EF311C3u - floatBitsToUint(d));
+    for (int i = 0; i < 3; i++) {
+        precise float e = fma(-d, y, 1.0);
+        y = fma(y, e, y);
+    }
+    return y;
+}
+
+/* a / b correctly rounded (a >= 0, b > 0, the quotient normal or zero):
+   attn_merge.comp's div_cr, checked by tests/test_det.c */
+float div_cr(float a, float b)
+{
+    int ea, eb;
+    float ma = frexp(a, ea), mb = frexp(b, eb);
+    precise float r = recip_det(mb);
+    precise float q = ma * r;
+    precise float e = fma(-q, mb, ma);
+    precise float d = fma(e, r, q);
+    precise float e2 = fma(-d, mb, ma);
+    precise float dn = uintBitsToFloat(floatBitsToUint(d) + (e2 > 0.0 ? 1u : 0xffffffffu));
+    precise float en = fma(-dn, mb, ma);
+    float c = e2 != 0.0 && abs(en) < abs(e2) ? dn : d;
+    return ldexp(c, ea - eb);
+}
+
+/* 1 / (1 + e^-x) as vmath.h janas_sigmoid_det */
+float sigmoid_det(float x)
+{
+    precise float d = 1.0 + exp_det(clamp(-x, -88.0, 80.0));
+    precise float s = div_cr(1.0, d);
+    return s;
+}
+
 void main()
 {
     uint j = gl_WorkGroupID.x, id = gl_LocalInvocationID.x;
@@ -54,18 +115,6 @@ void main()
         barrier();
     }
     mx = rv[0];
-    barrier();
-    float sum = 0.0;
-    for (uint e = id; e < p.ne; e += 64u)
-        sum += exp(sv[e] - mx);
-    rv[id] = sum;
-    barrier();
-    for (uint s = 32u; s > 0u; s >>= 1) {
-        if (id < s)
-            rv[id] += rv[id + s];
-        barrier();
-    }
-    sum = rv[0];
     barrier();
     for (uint i = 0u; i < p.k; i++) {
         /* each invocation's largest not taken (the first of equals: e
@@ -99,24 +148,26 @@ void main()
             uint best = ri[0];
             taken[best / 32u] |= 1u << (best % 32u);
             ids[i] = best;
-            w[i] = exp(rv[0] - mx) / sum;
+            precise float d = rv[0] - mx;
+            w[i] = exp_det(d);
         }
         barrier();
     }
     if (id != 0u)
         return;
-    float wsum = 0.0;
+    precise float wsum = 0.0;
     for (uint i = 0u; i < p.k; i++)
-        wsum += w[i];
+        wsum = wsum + w[i];
+    float inv = recip_det(wsum);
     UO PE = UO(p.pe);
     FO PW = FO(p.pw);
     for (uint i = 0u; i < p.k; i++) {
         PE.v[j * p.k + i] = ids[i];
-        float wi = w[i] / wsum;
+        precise float wi = w[i] * inv;
         if (p.es.x != 0u || p.es.y != 0u)
-            wi *= F(p.es).v[ids[i]];
+            wi = wi * F(p.es).v[ids[i]];
         PW.v[j * p.k + i] = wi;
     }
     FO SHW = FO(p.shw);
-    SHW.v[j] = p.sh != 0u ? 1.0 / (1.0 + exp(-R.v[base + p.ne])) : 1.0;
+    SHW.v[j] = p.sh != 0u ? sigmoid_det(R.v[base + p.ne]) : 1.0;
 }

@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "llm/deltanet.h"
@@ -162,6 +163,43 @@ static void run_h(size_t dim, int steps)
     free(o);
 }
 
+/* The portable steps against the processor's (janas_gdn_step and
+   janas_gdn_step_h): every output and every number of the state the
+   same bits, a few steps on each */
+static void same_bits(size_t dim)
+{
+    size_t n = dim * dim;
+    float *M1 = calloc(n, sizeof(float)), *M2 = calloc(n, sizeof(float));
+    uint16_t *H1 = calloc(n, 2), *H2 = calloc(n, 2);
+    float q[256], k[256], v[256], o1[256], o2[256], o3[256], o4[256];
+    int same = 1;
+    for (int t = 0; t < 16; t++) {
+        for (size_t i = 0; i < dim; i++) {
+            q[i] = rndf(-1, 1);
+            k[i] = rndf(-1, 1);
+            v[i] = rndf(-2, 2);
+        }
+        unit(q, dim);
+        unit(k, dim);
+        float decay = expf(rndf(-0.5f, 0.0f)), beta = rndf(0.05f, 0.95f);
+        float sc = 1.0f / sqrtf((float)dim);
+        janas_gdn_step(M1, q, k, v, decay, beta, sc, o1, dim, dim);
+        janas_gdn_step_ref(M2, q, k, v, decay, beta, sc, o2, dim, dim);
+        janas_gdn_step_h(H1, q, k, v, decay, beta, sc, o3, dim, dim);
+        janas_gdn_step_h_ref(H2, q, k, v, decay, beta, sc, o4, dim, dim);
+        same &= !memcmp(o1, o2, dim * 4) && !memcmp(o3, o4, dim * 4);
+    }
+    same &= !memcmp(M1, M2, n * 4) && !memcmp(H1, H2, n * 2);
+    CHECK(same, "dim %zu: the portable step differs from %s", dim,
+          janas_gdn_kernel_name());
+    printf("dim %3zu: portable and %s steps %s\n", dim, janas_gdn_kernel_name(),
+           same ? "bit-identical" : "DIFFER");
+    free(M1);
+    free(M2);
+    free(H1);
+    free(H2);
+}
+
 int main(void)
 {
     /* a test that deadlocks must fail, not hold the suite for ever */
@@ -172,6 +210,8 @@ int main(void)
         run("fast", janas_gdn_step, dims[i], 64);
     }
     run_h(128, 256);
+    for (size_t i = 0; i < sizeof(dims) / sizeof(dims[0]); i++)
+        same_bits(dims[i]);
     printf("kernel: %s\n", janas_gdn_kernel_name());
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);

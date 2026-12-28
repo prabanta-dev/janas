@@ -108,13 +108,15 @@ void janas_gpu_matvec_group(struct janas_gpu *g, struct janas_pool *pool,
                             const struct janas_matvec_task *tasks, size_t n);
 
 /*
- * The fast prompt's product of weights left as they are, f32 (bf16 0) or
- * bf16 (1), rows x cols, with n vectors of cols floats in x: y[v * rows + r]
- * = scale x row r . vector v, on the GPU alone, waited for. Only for n of
- * JANAS_GPU_FAST_N and more, cols a multiple of 16, and w, x and y in memory
- * the GPU holds; 0, or -1 with nothing written (the caller computes it).
+ * The fast prompt's product of weights left as they are, rows x cols, with
+ * n vectors of cols floats in x: y[v * rows + r] = scale x row r . vector
+ * v, on the GPU alone, waited for, in the CPU's order (the same bits) -
+ * kind 0 f32 as quant.c janas_dot_f32, 1 bf16 as bf16.c janas_bf16_dot, 3
+ * f32 as bf16.c janas_f32w_dot. Only for n of JANAS_GPU_FAST_N and more,
+ * and w, x and y in memory the GPU holds; 0, or -1 with nothing written
+ * (the caller computes it).
  */
-int janas_gpu_dense_mm(struct janas_gpu *g, int bf16, const void *w,
+int janas_gpu_dense_mm(struct janas_gpu *g, int kind, const void *w,
                        const float *x, float *y, size_t rows, size_t cols,
                        size_t n, float scale);
 

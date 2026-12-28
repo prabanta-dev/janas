@@ -71,6 +71,11 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 static pthread_t worker;
 static int running, stopping;
+/* the batch the worker is on, and its halt: raised by its cancel and by
+   the server's stop, read by the engine during a line (the line under way
+   ran to its end; review of 15 Dec 2026, M5) */
+static char working[64];
+static _Atomic int halt;
 static struct srv *server;
 static char work_dir[4200];
 
@@ -532,8 +537,15 @@ static void trim_work(const struct batch *b, const char *suf, long long n)
                 b->id, path);
 }
 
-/* The work files as Files of the batch. */
-static void finalize(struct batch *b, int status)
+/* a batch whose output could not become a File, tried again after this
+   many seconds (the files' quota or free disk): it was unlinked all the
+   same and the batch ended completed with no output (review of 15 Dec
+   2026, M4) */
+#define FINALIZE_RETRY 60
+
+/* The work files as Files of the batch: -1, the batch left finalizing,
+   when one could not be made */
+static int finalize(struct batch *b, int status)
 {
     int64_t now = (int64_t)time(NULL);
     b->status = FINALIZING;
@@ -551,12 +563,18 @@ static void finalize(struct batch *b, int status)
                      k ? "error" : "output");
             const char *paths[1] = {path};
             struct srv_file f;
-            if (srv_files_add_parts(server->files, name, "batch_output", paths,
-                                    1, (uint64_t)bytes[k], NULL, after, &f, err,
-                                    sizeof err) == 0)
+            if (ids[k][0]) { /* made at an earlier try */
+            } else if (srv_files_add_parts(server->files, name, "batch_output",
+                                           paths, 1, (uint64_t)bytes[k], NULL,
+                                           after, &f, err, sizeof err) == 0) {
                 snprintf(ids[k], 48, "%s", f.id);
-            else
-                fprintf(stderr, "janas-server: batch %s: %s\n", b->id, err);
+                save(b, 0);
+            } else {
+                fprintf(stderr,
+                        "janas-server: batch %s: %s; tried again in %d s\n",
+                        b->id, err, FINALIZE_RETRY);
+                return -1; /* its work file kept */
+            }
         }
         unlink(path);
     }
@@ -569,6 +587,7 @@ static void finalize(struct batch *b, int status)
     else
         b->expired = now;
     save(b, 0);
+    return 0;
 }
 
 static int status_of(const char *id)
@@ -577,6 +596,24 @@ static int status_of(const char *id)
     int s = load(id, &b) == 0 ? b.status : -1;
     batch_free(&b);
     return s;
+}
+
+/* b's new state saved unless a cancel came meanwhile (mu held for the
+   look and the save): the validation's start and end saved over a cancel
+   made in between, and every line of a cancelled batch ran (review of 15
+   Dec 2026, I8). 1 when cancelled: b's status is then the store's. */
+static int save_unless_cancelled(struct batch *b)
+{
+    pthread_mutex_lock(&mu);
+    int s = status_of(b->id);
+    if (s == CANCELLING || s == CANCELLED) {
+        b->status = s;
+        pthread_mutex_unlock(&mu);
+        return 1;
+    }
+    save(b, 0);
+    pthread_mutex_unlock(&mu);
+    return 0;
 }
 
 static void run_batch(const char *id)
@@ -599,7 +636,7 @@ static void run_batch(const char *id)
             yyjson_mut_doc_free(d);
             b.status = FAILED;
             b.failed = (int64_t)time(NULL);
-            save(&b, 0);
+            save_unless_cancelled(&b);
             batch_free(&b);
             return;
         }
@@ -615,7 +652,7 @@ static void run_batch(const char *id)
             b.errors = errs;
             b.status = FAILED;
             b.failed = (int64_t)time(NULL);
-            save(&b, 0);
+            save_unless_cancelled(&b);
             free(text);
             free(starts);
             batch_free(&b);
@@ -625,7 +662,7 @@ static void run_batch(const char *id)
         b.in_progress = (int64_t)time(NULL);
         b.total = n;
         b.next = 0;
-        save(&b, 0);
+        save_unless_cancelled(&b);
     }
     /* a run stopped halfway: the files back to what was counted */
     trim_work(&b, ".out", b.out_bytes);
@@ -659,6 +696,8 @@ static void run_batch(const char *id)
     }
     if (b.status == CANCELLING)
         end = CANCELLED;
+    else if (b.status == FINALIZING) /* taken up again: how it ended */
+        end = b.cancelling ? CANCELLED : b.next < b.total ? EXPIRED : COMPLETED;
     if (!stop && (b.status == IN_PROGRESS || b.status == CANCELLING ||
                   b.status == FINALIZING))
         finalize(&b, end);
@@ -673,10 +712,16 @@ static int next_batch(char *id, size_t cap)
     char **ids;
     size_t n = srv_store_list(server->store, KIND, &ids);
     int found = 0;
+    int64_t now = (int64_t)time(NULL);
     for (size_t i = 0; i < n && !found; i++) {
-        int s = status_of(ids[i]);
-        if (s == VALIDATING || s == IN_PROGRESS || s == CANCELLING ||
-            s == FINALIZING) {
+        struct batch b = {0};
+        int s = load(ids[i], &b) == 0 ? b.status : -1;
+        /* one whose output could not be kept: after FINALIZE_RETRY */
+        int waiting = s == FINALIZING && now - b.finalizing < FINALIZE_RETRY;
+        batch_free(&b);
+        if ((s == VALIDATING || s == IN_PROGRESS || s == CANCELLING ||
+             s == FINALIZING) &&
+            !waiting) {
             snprintf(id, cap, "%s", ids[i]);
             found = 1;
         }
@@ -691,13 +736,27 @@ static void *worker_main(void *arg)
     char id[64];
     for (;;) {
         pthread_mutex_lock(&mu);
-        while (!stopping && !next_batch(id, sizeof id))
-            pthread_cond_wait(&cv, &mu);
+        while (!stopping && !next_batch(id, sizeof id)) {
+            /* woken by a new batch, or after a while for one waiting */
+            struct timespec t;
+            clock_gettime(CLOCK_REALTIME, &t);
+            t.tv_sec += FINALIZE_RETRY;
+            pthread_cond_timedwait(&cv, &mu, &t);
+        }
         int stop = stopping;
         pthread_mutex_unlock(&mu);
         if (stop)
             break;
+        pthread_mutex_lock(&mu);
+        snprintf(working, sizeof working, "%s", id);
+        atomic_store(&halt, 0);
+        pthread_mutex_unlock(&mu);
+        srv_engine_watch = &halt;
         run_batch(id);
+        srv_engine_watch = NULL;
+        pthread_mutex_lock(&mu);
+        working[0] = 0;
+        pthread_mutex_unlock(&mu);
     }
     return NULL;
 }
@@ -721,6 +780,7 @@ void srv_batches_stop(void)
         return;
     pthread_mutex_lock(&mu);
     stopping = 1;
+    atomic_store(&halt, 1);
     pthread_cond_broadcast(&cv);
     pthread_mutex_unlock(&mu);
     pthread_join(worker, NULL);
@@ -837,6 +897,8 @@ int srv_batches_cancel(struct srv_req *r)
             b.status = CANCELLING;
             b.cancelling = (int64_t)time(NULL);
             save(&b, 0);
+            if (!strcmp(working, r->param[0]))
+                atomic_store(&halt, 1); /* the line under way stops */
         }
         pthread_cond_broadcast(&cv);
         pthread_mutex_unlock(&mu);

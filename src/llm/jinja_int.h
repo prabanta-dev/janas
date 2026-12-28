@@ -173,6 +173,9 @@ struct jrun {
 };
 
 /* jinja_eval.c */
+/* n steps of work inside one expression (comparisons, a scan) taken from
+   the run's budget, which statements share: -1, the run failed, past it */
+int jinja_spend(struct jrun *r, size_t n);
 int jinja_fail(struct jrun *r, int line, const char *fmt, ...)
     __attribute__((format(gnu_printf, 3, 4)));
 struct jval jinja_eval(struct jrun *r, const struct jnode *e);

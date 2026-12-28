@@ -77,6 +77,8 @@ async function compactChat(upto, why) {
   const c = cur;
   const ctl = new AbortController();
   busy = ctl; sendButton();
+  let over;
+  turnEnd = new Promise((r) => { over = r; });
   c.compacting = why; drawLog();
   try {
     const r = await fetch("/v1/chat/completions", {method: "POST", signal: ctl.signal,
@@ -106,6 +108,7 @@ async function compactChat(upto, why) {
   } finally {
     delete c.compacting;
     busy = null; sendButton(); drawLog();
+    over();
   }
 }
 /* before a message is sent: the chat summarized when it fills COMPACT_AT

@@ -82,9 +82,26 @@ int main(int argc, char **argv)
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--server") && v)
             server = v, i++;
-        else if (!strcmp(a, "--key") && v)
+        else if (!strcmp(a, "--key") && v) {
+            /* @FILE reads it from a file's first line, out of the command
+               line every user of the machine can read (A21); the setting
+               server_key keeps it in the configuration */
             key = v, i++;
-        else if (!strcmp(a, "--embedding-model") && v)
+            if (key[0] == '@') {
+                static char kb[512];
+                FILE *kf = fopen(key + 1, "r");
+                if (!kf || !fgets(kb, sizeof kb, kf)) {
+                    fprintf(stderr, "janas-docs: --key: %s not read\n",
+                            key + 1);
+                    if (kf)
+                        fclose(kf);
+                    return 2;
+                }
+                fclose(kf);
+                kb[strcspn(kb, "\r\n")] = 0;
+                key = kb;
+            }
+        } else if (!strcmp(a, "--embedding-model") && v)
             model = v, i++;
         else if (!strcmp(a, "--ocr-model") && v)
             ocr = v, i++;
@@ -102,7 +119,7 @@ int main(int argc, char **argv)
     dz_ocr_set(ocr); /* --text reads scanned pages too, with --ocr-model */
     if (one) {       /* a document's text, as the index reads it */
         struct janas_buf t = {0};
-        char why[256];
+        char why[256] = "";
         if (dz_extract(one, &t, why, sizeof why) != 0) {
             fprintf(stderr, "janas-docs: %s: %s\n", one, why);
             janas_buf_free(&t);

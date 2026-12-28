@@ -55,7 +55,7 @@ static void urlenc(const char *s, char *out, size_t cap)
 
 static int get_json(const char *url, struct janas_buf *b, char *err, size_t en)
 {
-    return janas_hf_get_url(url, NULL, NULL, b, NULL, 0, err, en);
+    return janas_hf_get_url_max(url, BREBUS_FETCH_MAX, b, err, en);
 }
 
 int brebus_hf_search(struct brebus *b, const char *q, const char *sort,

@@ -16,7 +16,13 @@ struct srv_files;
 
 /* All the files' bytes at most, and the disk they leave free at least. */
 #define SRV_FILES_MAX ((uint64_t)16 << 30)
+/* and their number (each costs two inodes and a place in the index) */
+#define SRV_FILES_COUNT 100000
 #define SRV_FILES_DISK_FREE ((uint64_t)1 << 30)
+/* dir's disk with less than SRV_FILES_DISK_FREE left: what the vector
+   stores and the evals write is refused then, as the files' is (review of
+   15 Dec 2026, I5) */
+int srv_disk_low(const char *dir);
 
 struct srv_file {
     char id[48];

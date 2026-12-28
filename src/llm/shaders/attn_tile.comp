@@ -3,22 +3,24 @@
 #version 450
 // Attention of a block's tokens, first step, in tiles: one workgroup per
 // KV head, run of C positions of the layer's eight-bit KV cache and tile
-// of T = 32 / G tokens - its 32 rows (T tokens x the G query heads that
+// of T = 16 / G tokens - its 16 rows (T tokens x the G query heads that
 // share the KV head) against the run's keys and values at once, each key
-// read once for 16 rows and each value read and turned to float once for
-// 8. attn_decode.comp takes a token a workgroup and turns each value to
-// float for its G heads alone: on the Arc GPU of Meteor Lake its
-// instructions, not the memory, are the cost (Qwen3-4B, a block of 256
-// tokens at 4,096: 38-40 ms a layer, this 23-25; 3 Dec 2026).
-// The same part as attn_decode.comp (per token and head: the run's hd
-// weighted sums, then m and l), for attn_merge.comp: the scores, m and l
-// the same bits as its (integer products, the same eights of sums); the
-// weighted sums in position order, not in its slices: the same to
-// rounding (about an ulp).
-// Only q and the cache at eight bits, every query head of a KV head in
-// one workgroup (G divides 32), hd a multiple of 16 up to 256, no list of
-// positions: gpu_token_rec.c takes attn_decode.comp otherwise. Subgroups
-// of 8 lanes or more (the eights of the maxima and sums).
+// read once for 16 rows and each value once for 4. attn_decode.comp takes
+// a token a workgroup: on the Arc GPU of Meteor Lake its instructions, not
+// the memory, are the cost (Qwen3-4B, a block of 256 tokens at 4,096:
+// 38-40 ms a layer, the tile of 32 rows at eight bits 23-25; 3 Dec 2026).
+// The same part as attn_decode.comp's exact way, bit for bit, and so the
+// CPU's (attention.c attn_item): per token and head the run's hd weighted
+// sums, then m and l, for attn_merge.comp - q at sixteen bits as
+// qk_rope.comp leaves it (hd / 4 words of high bytes, hd / 4 of low ones,
+// then the scale), the scores' integer sums and three products in the
+// CPU's order, the weights by exp_det (nothing below e^-80), their sum in
+// eight lanes and the CPU's tree, the weights times the values' scales to
+// sixteen bits, the values summed as integers.
+// Only q at sixteen bits and the cache at eight, every query head of a KV
+// head in one workgroup (G divides 16), hd a multiple of 16 up to 256, no
+// list of positions: gpu_token_rec.c takes attn_decode.comp otherwise.
+// Subgroups of 8 lanes or more (the eights of the maxima).
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -28,16 +30,16 @@
 layout(local_size_x = 128) in;
 
 layout(constant_id = 2) const uint KIND = 4;
-const uint G = KIND & 255u; /* query heads a KV head: 1, 2, 4, 8, 16, 32 */
-const uint P = 32u;         /* rows a workgroup */
+const uint G = KIND & 255u; /* query heads a KV head: 1, 2, 4, 8, 16 */
+const uint P = 16u;         /* rows a workgroup */
 const uint T = P / G;       /* tokens a workgroup */
-const uint C = 128u;        /* positions a run: gpu_token.c ATT_RUN */
-const uint PPT = 2u;        /* positions a thread in the scores (64 apart) */
-const uint MW = 16u;        /* uvec4 of a row's q at most: hd 256 */
-const uint SP = P + 4u;     /* floats a position of sw (bank spread) */
+const uint C = 256u;        /* positions a run: gpu_token_impl.h ATT_RUN */
+const uint PPT = 2u;        /* positions a thread in the scores (128 apart) */
+const uint MW = 16u;        /* uvec4 of a row's q halves at most: hd 256 */
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer B4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer RQ { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
 
@@ -53,20 +55,84 @@ layout(push_constant) uniform PC {
     uint nt; /* the block's tokens */
 } p;
 
-shared uvec4 sq4[P * MW]; /* the rows' q at eight bits */
-shared float sqs[P];      /* and their scales */
-shared uint spos[C];      /* the run's positions in the cache */
-shared float svs[C];      /* and their values' scales */
-shared vec4 sw4[C * SP / 4u]; /* scores, then weights: position j's at j SP */
-shared float r8[P * C / 8u];  /* the maxima of eight scores */
-shared float r8s[P * C / 8u]; /* and the sums of eight weights */
-shared float smax[P];         /* a row's maximum */
+shared uvec4 sq4[P * 2u * MW]; /* a row's q: its high words, then its low */
+shared float sqs[P];           /* and their scales */
+shared uint spos[C];           /* the run's positions in the cache */
+/* scores, then weights, then their sixteen-bit integers, as bits: row r's
+   position j at r C + j */
+shared uint sw[P * C];
+shared float r8[P * C / 8u]; /* the maxima of eight scores, then weights */
+shared float lane[P * 8u];   /* a row's weights summed in eight lanes */
+shared float smax[P];        /* a row's largest score */
+shared float swi[P], sws[P]; /* 32767 / its largest weight, and the inverse */
 
 int byte_of(uint w, uint i) { return bitfieldExtract(int(w), int(8u * i), 8); }
 
+float swf(uint k) { return uintBitsToFloat(sw[k]); }
+
+/* e^x as vmath.h janas_exp_det: the CPU's bits */
+float exp_det(float x)
+{
+    precise float xc = clamp(x, -88.0, 88.0);
+    precise float n = roundEven(xc * 1.44269504088896341);
+    precise float r = fma(-n, 0.693359375, xc);
+    r = fma(-n, -2.12194440e-4, r);
+    precise float y = 1.9875691500e-4;
+    y = fma(y, r, 1.3981999507e-3);
+    y = fma(y, r, 8.3334519073e-3);
+    y = fma(y, r, 4.1665795894e-2);
+    y = fma(y, r, 1.6666665459e-1);
+    y = fma(y, r, 5.0000001201e-1);
+    precise float rr = r * r;
+    y = fma(y, rr, r);
+    y = y + 1.0;
+    /* precise does not cross a return */
+    precise float e = y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    return e;
+}
+
+float recip_det(float d)
+{
+    precise float y = uintBitsToFloat(0x7EF311C3u - floatBitsToUint(d));
+    for (int i = 0; i < 3; i++)
+        y = fma(y, fma(-d, y, 1.0), y);
+    return y;
+}
+
+/* a / b correctly rounded (b normal, positive), as the CPU's division */
+float div_cr(float a, float b)
+{
+    /* the mantissas' quotient (both in [0.5, 1)) by the reciprocal and its
+       remainder, then its neighbour on the side of the exact remainder if
+       that is nearer; the exponents put back exactly. Without the last
+       step 1 / b was one ulp off for b's largest mantissa, and quotients
+       or remainders out of the normal range lost bits (review of 15 Dec
+       2026, I1; checked over every mantissa: tests/test_det.c) */
+    int ea, eb;
+    float ma = frexp(a, ea), mb = frexp(b, eb);
+    precise float r = recip_det(mb);
+    precise float q = ma * r;
+    precise float e = fma(-q, mb, ma);
+    precise float d = fma(e, r, q);
+    precise float e2 = fma(-d, mb, ma);
+    precise float dn = uintBitsToFloat(floatBitsToUint(d) + (e2 > 0.0 ? 1u : 0xffffffffu));
+    precise float en = fma(-dn, mb, ma);
+    float c = e2 != 0.0 && abs(en) < abs(e2) ? dn : d;
+    return ldexp(c, ea - eb);
+}
+
+int dot16(uvec4 a, uvec4 b)
+{
+    return dotPacked4x8EXT(int(a.x), int(b.x)) + dotPacked4x8EXT(int(a.y), int(b.y)) +
+           dotPacked4x8EXT(int(a.z), int(b.z)) + dotPacked4x8EXT(int(a.w), int(b.w));
+}
+
 void main()
 {
-    uint t = gl_LocalInvocationID.x, hd = p.hd, nw = hd / 4u;
+    /* the invocation's index from its subgroup and lane: the clusters
+       below are lanes (as attn_merge.comp) */
+    uint t = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint hd = p.hd, nw = hd / 4u, n4 = hd / 16u;
     bool ring = (p.flags & 4u) != 0u;
     /* consecutive workgroups: consecutive tiles of one run */
     uint wid = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
@@ -84,65 +150,68 @@ void main()
     for (uint k = t; k < C; k += 128u) {
         uint q = p0 + min(k, nmax - 1u);
         spos[k] = kh * p.cap + (ring ? q % p.cap : q);
-        svs[k] = R(p.vs).v[spos[k]];
     }
-    R Q = R(p.q), KS = R(p.ks);
-    RP QW = RP(p.q);
+    R Q = R(p.q), KS = R(p.ks), VS = R(p.vs);
+    RQ QW = RQ(p.q);
     B4 KC = B4(p.kc);
-    /* the rows: row r = token r / G, head r % G */
-    for (uint k = t; k < P * nw; k += 128u) {
-        uint r = k / nw, w = k % nw, j = jb + min(r / G, tl - 1u);
-        sq4[r * MW + w / 4u][w % 4u] = QW.v[j * p.qs + (kh * G + r % G) * hd + w];
+    /* the rows: row r = token r / G, head r % G; a head's floats start on
+       16 bytes (hd a multiple of 16) */
+    for (uint k = t; k < P * 2u * n4; k += 128u) {
+        uint r = k / (2u * n4), w = k % (2u * n4), j = jb + min(r / G, tl - 1u);
+        uint h0 = (j * p.qs + (kh * G + r % G) * hd) / 4u;
+        sq4[r * 2u * MW + (w < n4 ? w : MW + w - n4)] = QW.v[h0 + w];
     }
     if (t < P) {
         uint j = jb + min(t / G, tl - 1u);
-        sqs[t] = Q.v[j * p.qs + (kh * G + t % G) * hd + nw];
+        sqs[t] = Q.v[j * p.qs + (kh * G + t % G) * hd + 2u * nw];
     }
     barrier();
-    /* scores: a thread two positions (64 apart) of 16 rows, the rows' q
-       from the shared memory alike across the subgroup */
+    /* scores: a thread two positions (128 apart) of the 16 rows, the rows'
+       q from the shared memory alike across the subgroup: 256 hi.k + lo.k,
+       below 2^31 for hd up to 256 */
     {
-        uint jg = t % 64u, r0 = (t / 64u) * 16u;
-        int d[PPT][16];
+        uint jg = t;
+        int d[PPT][P];
         uint a[PPT];
         for (uint s = 0; s < PPT; s++) {
-            a[s] = spos[jg + s * 64u] * nw / 4u;
-            for (uint i = 0; i < 16u; i++)
+            a[s] = spos[jg + s * 128u] * n4;
+            for (uint i = 0; i < P; i++)
                 d[s][i] = 0;
         }
-        for (uint w = 0; w < nw / 4u; w++) {
+        for (uint w = 0; w < n4; w++) {
             uvec4 kk[PPT];
             for (uint s = 0; s < PPT; s++)
                 kk[s] = KC.v[a[s] + w];
-            for (uint i = 0; i < 16u; i++) {
-                uvec4 q4 = sq4[(r0 + i) * MW + w];
+            for (uint i = 0; i < P; i++) {
+                uvec4 qh = sq4[i * 2u * MW + w], ql = sq4[i * 2u * MW + MW + w];
                 for (uint s = 0; s < PPT; s++)
-                    d[s][i] += dotPacked4x8EXT(int(q4.x), int(kk[s].x)) +
-                               dotPacked4x8EXT(int(q4.y), int(kk[s].y)) +
-                               dotPacked4x8EXT(int(q4.z), int(kk[s].z)) +
-                               dotPacked4x8EXT(int(q4.w), int(kk[s].w));
+                    d[s][i] += 256 * dot16(qh, kk[s]) + dot16(ql, kk[s]);
             }
         }
         for (uint s = 0; s < PPT; s++) {
-            uint j = jg + s * 64u;
-            float ksc = KS.v[spos[j]] * p.scale;
-            for (uint i = 0; i < 16u; i++) {
-                uint r = r0 + i, np = pos0 + jb + r / G + 1u;
+            uint j = jg + s * 128u;
+            float kss = KS.v[spos[j]];
+            for (uint i = 0; i < P; i++) {
+                uint np = pos0 + jb + i / G + 1u;
                 uint n = np > p0 ? min(C, np - p0) : 0u;
                 uint lo = p.window != 0u && np > p.window ? np - p.window : 0u;
                 bool seen = j < n && p0 + j >= lo;
-                sw4[(j * SP + r) / 4u][r % 4u] = seen ? float(d[s][i]) * sqs[r] * ksc : -1.0 / 0.0;
+                /* the CPU's order: sum x q's scale x scale x the key's */
+                precise float s0 = float(d[s][i]) * sqs[i];
+                precise float s1 = s0 * p.scale;
+                precise float s2 = s1 * kss;
+                sw[i * C + j] = floatBitsToUint(seen ? s2 : -1.0 / 0.0);
             }
         }
     }
     barrier();
-    /* each row's maximum and sum, as attn_decode.comp: a thread a (row,
+    /* each row's largest score over its positions: a thread a (row,
        position), the eights by cluster */
     const uint IT = P * C / 128u;
     for (uint it = 0; it < IT; it++) {
         uint k = it * 128u + t, r = k / C, j = k % C;
         uint np = pos0 + jb + r / G + 1u, n = np > p0 ? min(C, np - p0) : 0u;
-        float v = j < n ? sw4[(j * SP + r) / 4u][r % 4u] : -1.0 / 0.0;
+        float v = j < n ? swf(k) : -1.0 / 0.0;
         float cm = subgroupClusteredMax(v, 8u);
         if (t % 8u == 0u)
             r8[k / 8u] = cm;
@@ -155,57 +224,79 @@ void main()
         smax[t] = m;
     }
     barrier();
+    /* the weights, as att_weights_ref (a row with nothing to see, a token
+       before the run or its window, gets none: its part is not written) */
     for (uint it = 0; it < IT; it++) {
         uint k = it * 128u + t, r = k / C, j = k % C;
         uint np = pos0 + jb + r / G + 1u, n = np > p0 ? min(C, np - p0) : 0u;
-        bool on = j < n;
-        uint o = j * SP + r;
-        float e = on ? exp(sw4[o / 4u][o % 4u] - smax[r]) : 0.0;
-        sw4[o / 4u][o % 4u] = on ? e * svs[j] : 0.0;
-        float ce = subgroupClusteredAdd(e, 8u);
-        if (t % 8u == 0u)
-            r8s[k / 8u] = ce;
+        precise float d = swf(k) - smax[r];
+        float e = j < n && d >= -80.0 ? exp_det(d) : 0.0;
+        sw[k] = floatBitsToUint(e);
     }
     barrier();
-    /* the weighted values: a thread 8 dimensions of 4 rows, each value
-       read and turned to float once for them, the positions in order */
+    /* their sum in eight lanes: a thread a (row, lane), every eighth
+       position from the lane in order */
+    {
+        uint r = t / 8u;
+        precise float a = 0.0;
+        for (uint j = t % 8u; j < nmax; j += 8u)
+            a += swf(r * C + j);
+        lane[t] = a;
+    }
+    barrier();
+    /* the value's scale folded into the weight, and each row's largest */
+    for (uint it = 0; it < IT; it++) {
+        uint k = it * 128u + t, j = k % C;
+        precise float w = swf(k) * VS.v[spos[j]];
+        w = j < nmax ? w : 0.0;
+        sw[k] = floatBitsToUint(w);
+        float cm = subgroupClusteredMax(w, 8u);
+        if (t % 8u == 0u)
+            r8[k / 8u] = cm;
+    }
+    barrier();
+    if (t < P) {
+        float mx = 0.0;
+        for (uint q = 0; q < C / 8u; q++)
+            mx = max(mx, r8[t * (C / 8u) + q]);
+        swi[t] = mx > 0.0 ? div_cr(32767.0, mx) : 0.0;
+        sws[t] = div_cr(mx, 32767.0);
+    }
+    barrier();
+    /* the weights to sixteen bits as att_wquant_ref, in place */
+    for (uint it = 0; it < IT; it++) {
+        uint k = it * 128u + t;
+        precise float a = swf(k) * swi[k / C];
+        sw[k] = uint(int(roundEven(a)));
+    }
+    barrier();
+    /* the weighted values: integer sums, exact in any order (256 x 32767
+       x 128 < 2^31); a thread 4 dimensions of 4 rows, each value read
+       once for them */
     W O = W(p.part);
-    /* a thread 4 dimensions of 8 rows: P = 32 */
-    uint dg = t % 32u, r0 = (t / 32u) * 8u;
+    uint dg = t % 32u, r0 = (t / 32u) * 4u;
     RP VC1 = RP(p.vc);
     for (uint d0 = dg * 4u; d0 < hd; d0 += 128u) {
-        float a[32];
-        for (uint k = 0; k < 32u; k++)
-            a[k] = 0.0;
-        for (uint j0 = 0; j0 < nmax; j0 += 8u) {
-            uint vv[8];
-            for (uint s = 0; s < 8u; s++)
-                vv[s] = VC1.v[(spos[min(j0 + s, C - 1u)] * hd + d0) / 4u];
-            for (uint s = 0; s < 8u; s++) {
-                uint j = j0 + s;
-                if (j >= nmax)
-                    break;
-                vec4 w0 = sw4[(j * SP + r0) / 4u], w1 = sw4[(j * SP + r0) / 4u + 1u];
-                for (uint k = 0; k < 4u; k++) {
-                    float vb = float(byte_of(vv[s], k));
-                    a[k] += w0.x * vb;
-                    a[4u + k] += w0.y * vb;
-                    a[8u + k] += w0.z * vb;
-                    a[12u + k] += w0.w * vb;
-                    a[16u + k] += w1.x * vb;
-                    a[20u + k] += w1.y * vb;
-                    a[24u + k] += w1.z * vb;
-                    a[28u + k] += w1.w * vb;
-                }
+        int a[16];
+        for (uint k = 0; k < 16u; k++)
+            a[k] = 0;
+        for (uint j = 0; j < nmax; j++) {
+            uint vv = VC1.v[(spos[j] * hd + d0) / 4u];
+            for (uint i = 0; i < 4u; i++) {
+                int w = int(sw[(r0 + i) * C + j]);
+                for (uint k = 0; k < 4u; k++)
+                    a[i * 4u + k] += w * byte_of(vv, k);
             }
         }
-        for (uint i = 0; i < 8u; i++) {
+        for (uint i = 0; i < 4u; i++) {
             uint r = r0 + i, tt = r / G, np = pos0 + jb + tt + 1u;
             uint lo = p.window != 0u && np > p.window ? np - p.window : 0u;
             if (tt < tl && p0 < np && p0 + C > lo) {
                 uint h = kh * G + r % G;
-                for (uint k = 0; k < 4u; k++)
-                    O.v[(jb + tt) * p.ps + (h * p.nch + c) * (hd + 2u) + d0 + k] = a[i * 4u + k];
+                for (uint k = 0; k < 4u; k++) {
+                    precise float v = float(a[i * 4u + k]) * sws[r];
+                    O.v[(jb + tt) * p.ps + (h * p.nch + c) * (hd + 2u) + d0 + k] = v;
+                }
             }
         }
     }
@@ -213,9 +304,10 @@ void main()
         uint tt = t / G, np = pos0 + jb + tt + 1u;
         uint lo = p.window != 0u && np > p.window ? np - p.window : 0u;
         if (tt < tl && p0 < np && p0 + C > lo) {
-            float l = 0.0;
-            for (uint q = 0; q < C / 8u; q++)
-                l += r8s[t * (C / 8u) + q];
+            /* the eight lanes added as att_weights_ref's tree */
+            uint b = 8u * t;
+            precise float l = ((lane[b] + lane[b + 4u]) + (lane[b + 2u] + lane[b + 6u])) +
+                              ((lane[b + 1u] + lane[b + 5u]) + (lane[b + 3u] + lane[b + 7u]));
             uint h = kh * G + t % G;
             O.v[(jb + tt) * p.ps + (h * p.nch + c) * (hd + 2u) + hd] = smax[t];
             O.v[(jb + tt) * p.ps + (h * p.nch + c) * (hd + 2u) + hd + 1u] = l;

@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define MAX_SCANS 512
+
 static const uint8_t ZZ[64] = {
     0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,
     12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,  7,  14, 21, 28,
@@ -260,7 +262,10 @@ static void block_seq(struct jpg *j, struct comp *c, int16_t *b)
         j->err = "a bad DC difference";
         return;
     }
-    c->dc_pred += extend(receive(j, t), t);
+    /* wrapped to 16 bits as it goes: over a million blocks of +2047 it
+       overflowed int (I3) */
+    c->dc_pred = (int16_t)(uint16_t)((unsigned)c->dc_pred +
+                                     (unsigned)extend(receive(j, t), t));
     b[0] = (int16_t)c->dc_pred;
     for (int k = 1; k < 64 && !j->err;) {
         int rs = decode(j, &j->ac[c->ta]), r = rs >> 4, s = rs & 15;
@@ -286,8 +291,9 @@ static void dc_first(struct jpg *j, struct comp *c, int16_t *b, int al)
         j->err = "a bad DC difference";
         return;
     }
-    c->dc_pred += extend(receive(j, t), t);
-    b[0] = (int16_t)(c->dc_pred * (1 << al));
+    c->dc_pred = (int16_t)(uint16_t)((unsigned)c->dc_pred +
+                                     (unsigned)extend(receive(j, t), t));
+    b[0] = (int16_t)(uint16_t)((unsigned)c->dc_pred << al);
 }
 
 static void dc_refine(struct jpg *j, int16_t *b, int al)
@@ -827,6 +833,14 @@ int janas_jpeg_decode(const uint8_t *p, size_t n, struct janas_image *im,
         case 0xda:
             if (!frame) {
                 j->err = "a scan before the frame";
+                break;
+            }
+            /* scans at most MAX_SCANS (libjpeg-turbo's advice for
+               progressive files is a few hundred): each walks every block,
+               and 700000 empty ones after a large frame held a core for an
+               hour (review of 15 Dec 2026, I1) */
+            if (scans >= MAX_SCANS) {
+                j->err = "a JPEG of too many scans";
                 break;
             }
             j->pos += 2;

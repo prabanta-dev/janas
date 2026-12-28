@@ -1954,6 +1954,34 @@ static void test_q8w(void)
     free(x);
 }
 
+/* The float helpers against their portable versions, the same bits:
+   lengths with and without a tail of fewer than eight, and of 16k + 8 */
+static void test_float_helpers(void)
+{
+    float a[1300], b[1300], y1[1300], y2[1300];
+    for (uint32_t n = 1; n <= 1300; n += (n < 40 ? 1 : 37)) {
+        for (uint32_t i = 0; i < n; i++) {
+            a[i] = rndf(-3.0f, 3.0f);
+            b[i] = rndf(-3.0f, 3.0f);
+            y1[i] = y2[i] = rndf(-1.0f, 1.0f);
+        }
+        float d1 = janas_dot_f32(a, b, n), d2 = janas_dot_f32_ref(a, b, n);
+        CHECK(!memcmp(&d1, &d2, 4), "dot_f32 n %u: %a != %a", n, d1, d2);
+        float al = rndf(-2.0f, 2.0f);
+        janas_axpy_f32(y1, al, a, n);
+        janas_axpy_f32_ref(y2, al, a, n);
+        CHECK(!memcmp(y1, y2, n * 4), "axpy_f32 n %u differs", n);
+        uint16_t h[1300];
+        for (uint32_t i = 0; i < n; i++)
+            h[i] = janas_fp32_to_fp16(rndf(-0.5f, 0.5f));
+        float f1 = janas_dot_f16(h, b, n), f2 = janas_dot_f16_ref(h, b, n);
+        CHECK(!memcmp(&f1, &f2, 4), "dot_f16 n %u: %a != %a", n, f1, f2);
+        float r1 = janas_rms_scale(a, n, 1e-6f),
+              r2 = janas_rms_scale_ref(a, n, 1e-6f);
+        CHECK(!memcmp(&r1, &r2, 4), "rms_scale n %u: %a != %a", n, r1, r2);
+    }
+}
+
 /* bf16 rows on one vector four at a time (bf16.h) against one at a time,
    lengths with and without a tail; rounding to bf16 against the scalar
    rule, ties, infinities and NaNs among the values */
@@ -1974,6 +2002,10 @@ static void test_bf16_rows(void)
             float e = janas_bf16_dot(w + r * ROW, x, n);
             CHECK(!memcmp(&o[r], &e, 4), "bf16 dot4r row %d n %u: %g != %g", r,
                   n, o[r], e);
+            /* the portable computation, the same bits */
+            float p = janas_bf16_dot_ref(w + r * ROW, x, n);
+            CHECK(!memcmp(&p, &e, 4), "bf16 ref row %d n %u: %g != %g", r, n, p,
+                  e);
         }
     }
     enum { M = 4099 };
@@ -2000,6 +2032,38 @@ static void test_bf16_rows(void)
     free(x);
     free(a);
     free(b);
+}
+
+/* f32 weights in eight lanes, one chain a lane (bf16.h janas_f32w_*):
+   one row, four tokens against a row and four rows against a token, the
+   same bits as the portable computation, lengths 1 to 300 */
+static void test_f32w(void)
+{
+    enum { ROW = 304 };
+    float *w = malloc(4 * ROW * sizeof(float)),
+          *x = malloc(4 * ROW * sizeof(float));
+    for (int i = 0; i < 4 * ROW; i++) {
+        w[i] = rndf(-0.1f, 0.1f);
+        x[i] = rndf(-2.0f, 2.0f);
+    }
+    for (uint32_t n = 1; n <= 300; n++) {
+        const float *xs[4] = {x, x + ROW, x + 2 * ROW, x + 3 * ROW};
+        float o4[4], o4r[4];
+        janas_f32w_dot4(w, xs, n, o4);
+        janas_f32w_dot4r(w, ROW, x, n, o4r);
+        for (int k = 0; k < 4; k++) {
+            float e = janas_f32w_dot_ref(w, xs[k], n),
+                  er = janas_f32w_dot_ref(w + k * ROW, x, n),
+                  d = janas_f32w_dot(w, xs[k], n);
+            CHECK(!memcmp(&d, &e, 4), "f32w dot n %u: %a != %a", n, d, e);
+            CHECK(!memcmp(&o4[k], &e, 4), "f32w dot4 %d n %u: %a != %a", k, n,
+                  o4[k], e);
+            CHECK(!memcmp(&o4r[k], &er, 4), "f32w dot4r %d n %u: %a != %a", k,
+                  n, o4r[k], er);
+        }
+    }
+    free(w);
+    free(x);
 }
 
 static void test_dequantize(void)
@@ -2916,6 +2980,8 @@ int main(void)
     test_dequantize();
     test_q8w();
     test_bf16_rows();
+    test_f32w();
+    test_float_helpers();
     printf("test_quant: kernel %s, %s\n", janas_q4k_kernel_name(),
            failures ? "FAILED" : "ok");
     return failures ? 1 : 0;

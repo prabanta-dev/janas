@@ -6,9 +6,9 @@
  * its own elements (8k + lane) in order, then the eight added as
  * janas_hsum8 does, ((a0 + a4) + (a2 + a6)) + ((a1 + a5) + (a3 + a7)), and
  * the elements past the last eight multiplied and added one at a time;
- * without them one at a time throughout. The GPU computes the eight lanes'
- * way bit for bit (bf16_matvec.comp, gpu.h janas_gpu_bf16_mv): only where
- * the CPU does too (janas_bf16_lanes).
+ * without them the same computation in portable code (janas_bf16_dot_ref),
+ * the same bits. The GPU computes it bit for bit too (bf16_matvec.comp,
+ * gpu.h janas_gpu_bf16_mv).
  */
 #ifndef JANAS_LLM_BF16_H
 #define JANAS_LLM_BF16_H
@@ -32,9 +32,28 @@ void janas_bf16_dot4r(const uint16_t *w, size_t row, const float *x, uint32_t n,
    NaN kept), kept as a float; xb may be x */
 void janas_round_bf16_n(const float *x, float *xb, size_t n);
 
-/* 1 where the products take the eight lanes (AVX2 and FMA), 0 where they
-   go one element at a time. */
+/* 1: the products take the eight lanes' computation on every processor
+   (0 was, before 18 Dec 2026, one element at a time without AVX2 and FMA,
+   and kept the GPU's bf16 products off) */
 int janas_bf16_lanes(void);
+/* janas_bf16_dot in portable code: the eight lanes' computation, the
+   specification the AVX2 kernel and the GPU follow */
+float janas_bf16_dot_ref(const uint16_t *w, const float *x, uint32_t n);
+
+/*
+ * f32 weights in the same eight lanes, one chain of fused multiply-adds a
+ * lane (Gemma 4's per-layer gates and projections, model_ple.c): the GPU's
+ * dense products follow it with eight sums an output (dense_tile.comp KIND
+ * 3), where quant.c janas_dot_f32's two chains a lane would need sixteen.
+ * dot4: four vectors against one row; dot4r: four rows, row elements
+ * apart, against one vector; _ref: the portable computation, the same bits.
+ */
+float janas_f32w_dot(const float *w, const float *x, uint32_t n);
+void janas_f32w_dot4(const float *w, const float *const x[4], uint32_t n,
+                     float out[4]);
+void janas_f32w_dot4r(const float *w, size_t row, const float *x, uint32_t n,
+                      float out[4]);
+float janas_f32w_dot_ref(const float *w, const float *x, uint32_t n);
 
 /*
  * Q8_0 weights (blocks of 32: an fp16 scale, 32 int8) with float vectors,

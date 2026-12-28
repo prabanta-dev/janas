@@ -153,11 +153,36 @@ static int background(struct resp *x)
     return rc ? -1 : 0;
 }
 
+/* a background response under way stopped as a cancel stops it; deleted
+   marks it never to be kept again. 1 when there was one (bg_mu held) */
+static int stop_background(const char *id, int deleted)
+{
+    for (struct bg *b = bg_list; b; b = b->next)
+        if (!strcmp(b->x->id, id)) {
+            b->x->cancelled = 1;
+            if (deleted)
+                atomic_store(&b->x->deleted, 1);
+            resp_mcp_cancel(b->x->mcp);
+            struct srv_job *j = b->x->j;
+            pthread_mutex_lock(&j->mu);
+            j->cancel = 1;
+            pthread_mutex_unlock(&j->mu);
+            return 1;
+        }
+    return 0;
+}
+
 void srv_responses_shutdown(void)
 {
-    /* the engine has stopped, so every job is over: the threads only keep
-       their responses and go. Waited for, since the store goes next. */
-    for (int i = 0; i < 500; i++) {
+    /* every background response stopped - a tool call between two rounds
+       too - and waited for as long as it takes: after 5 s the store and
+       the engine were freed under a thread still in an MCP call (fork 2
+       #8) */
+    pthread_mutex_lock(&bg_mu);
+    for (struct bg *b = bg_list; b; b = b->next)
+        stop_background(b->x->id, 0);
+    pthread_mutex_unlock(&bg_mu);
+    for (;;) {
         pthread_mutex_lock(&bg_mu);
         int left = bg_list != NULL;
         pthread_mutex_unlock(&bg_mu);
@@ -263,7 +288,11 @@ int srv_responses_create(struct srv_req *r)
         char *json = resp_object(x, "queued", &n);
         pthread_mutex_unlock(&x->j->mu);
         if (!json || background(x) != 0) {
+            /* the job stopped and the queued document gone: it generated
+               for no one, and the store said queued (fork 2 #9) */
             free(json);
+            x->background = 0;
+            srv_store_del(r->srv->store, RESP_KIND, x->id);
             resp_free(x);
             return srv_reply_error(r, 500, "server_error", NULL,
                                    "out of memory");
@@ -300,7 +329,12 @@ int srv_responses_get(struct srv_req *r)
 
 int srv_responses_delete(struct srv_req *r)
 {
-    if (srv_store_del(r->srv->store, RESP_KIND, r->param[0]) != 0)
+    /* one running in the background stopped, and not put back when it
+       ends: it generated on, and came back to the store (fork 2 #6) */
+    pthread_mutex_lock(&bg_mu);
+    int running = stop_background(r->param[0], 1);
+    pthread_mutex_unlock(&bg_mu);
+    if (srv_store_del(r->srv->store, RESP_KIND, r->param[0]) != 0 && !running)
         return no_response(r);
     char out[160];
     int n = snprintf(out, sizeof(out),
@@ -374,7 +408,8 @@ int srv_responses_input_items(struct srv_req *r)
     yyjson_doc *doc = items ? yyjson_read(items, strlen(items), 0) : NULL;
     free(items);
     yyjson_val *arr = yyjson_doc_get_root(doc);
-    size_t n = yyjson_is_arr(arr) ? yyjson_arr_size(arr) : 0;
+    size_t n;
+    yyjson_val **all = srv_arr_all(arr, &n);
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, root);
@@ -384,7 +419,7 @@ int srv_responses_input_items(struct srv_req *r)
     long got = 0;
     const char *first = NULL, *last = NULL;
     for (size_t q = 0; q < n; q++) {
-        yyjson_val *it = yyjson_arr_get(arr, desc ? n - 1 - q : q);
+        yyjson_val *it = all[desc ? n - 1 - q : q];
         const char *id = yyjson_get_str(yyjson_obj_get(it, "id"));
         if (!started) {
             started = id && !strcmp(id, after);
@@ -399,6 +434,7 @@ int srv_responses_input_items(struct srv_req *r)
         last = id;
         got++;
     }
+    free(all);
     if (first) {
         yyjson_mut_obj_add_strcpy(d, root, "first_id", first);
         yyjson_mut_obj_add_strcpy(d, root, "last_id", last);

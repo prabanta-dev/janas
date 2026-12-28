@@ -63,7 +63,7 @@ int brebus_ext_catalog(struct brebus *b, const char *kind,
     if (!have || time(NULL) - st.st_mtime > DAY) {
         struct janas_buf t = {0};
         snprintf(url, sizeof url, CATALOG_URL "%s.json", kind);
-        if (janas_hf_get_url(url, NULL, NULL, &t, NULL, 0, err, sizeof err) ==
+        if (janas_hf_get_url_max(url, BREBUS_FETCH_MAX, &t, err, sizeof err) ==
                 0 &&
             t.n < (1u << 20) && catalog_ok(&t)) {
             snprintf(tmp, sizeof tmp, "%s.new", path);
@@ -116,7 +116,7 @@ int brebus_ext_registry(struct brebus *b, const char *q, const char *cursor,
     snprintf(url, sizeof url, REGISTRY_URL "?limit=40&version=latest%s%s%s%s",
              *eq ? "&search=" : "", eq, *ec ? "&cursor=" : "", ec);
     struct janas_buf t = {0};
-    int rc = janas_hf_get_url(url, NULL, NULL, &t, NULL, 0, err, sizeof err);
+    int rc = janas_hf_get_url_max(url, BREBUS_FETCH_MAX, &t, err, sizeof err);
     struct janas_json_doc *d = rc == 0 && t.n < (8u << 20)
                                    ? janas_json_parse(t.p, t.n, err, sizeof err)
                                    : NULL;

@@ -160,6 +160,13 @@ int wx_arg_place(const struct janas_json *args, struct wx_place *p,
     if (q && wx_place_find(q, p, err, sizeof err) == 0)
         return 0;
     if (!q && !isnan(lat) && !isnan(lon)) {
+        if (!wx_point_ok(lat, lon)) {
+            struct janas_buf out = {0};
+            janas_buf_puts(&out, "latitude must be within -90..90 and "
+                                 "longitude within -180..180.");
+            wx_result(&out, b, 1);
+            return -1;
+        }
         wx_place_at(lat, lon, p);
         return 0;
     }

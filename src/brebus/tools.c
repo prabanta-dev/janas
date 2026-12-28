@@ -15,6 +15,7 @@
  * kept in .brebus/workspace.json.
  */
 #include <dirent.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,18 @@
 #include "common/mcp_services.h"
 #include "common/model_scan.h"
 #include "janas/mcp.h"
+
+/* the workspace's own ".brebus/", by the rule its file system names by: on
+   Windows and macOS ".BREBUS/" is the same folder, and was served
+   (review of 15 Dec 2026, P8) */
+static int brebus_own_dir(const char *rest)
+{
+#if defined(_WIN32) || defined(__APPLE__)
+    return !strncasecmp(rest, "/.brebus/", 9);
+#else
+    return !strncmp(rest, "/.brebus/", 9);
+#endif
+}
 
 struct janas_buf;
 static void svc_scan(struct brebus *b);
@@ -168,7 +181,7 @@ static int embedders(const struct brebus *b, char names[][128], int max)
    smallest of My models that sees pictures, but those below a gigabyte
    (Qwen3.5-0.8B, a model for the engine's tests, misreads them); "" with
    none. */
-static void ocr_chosen(struct brebus *b, char *out, size_t cap)
+static void ocr_chosen_one(struct brebus *b, char *out, size_t cap)
 {
     static struct janas_model_file m[JANAS_MODELS_MAX];
     int n = janas_models_scan(b->models_dir, m, JANAS_MODELS_MAX), at = -1;
@@ -180,7 +193,17 @@ static void ocr_chosen(struct brebus *b, char *out, size_t cap)
     snprintf(out, cap, "%s", at >= 0 ? m[at].path : "");
 }
 
-static void embedder_chosen(struct brebus *b, char *out, size_t cap)
+static void ocr_chosen(struct brebus *b, char *out, size_t cap)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    ocr_chosen_one(b, out, cap);
+    pthread_mutex_unlock(&one);
+}
+
+static void embedder_chosen_one(struct brebus *b, char *out, size_t cap)
 {
     static char names[16][128];
     int n = embedders(b, names, 16);
@@ -206,6 +229,16 @@ static void embedder_chosen(struct brebus *b, char *out, size_t cap)
         snprintf(out, cap, "%.127s", names[0]);
     janas_json_free(d);
     janas_buf_free(&f);
+}
+
+static void embedder_chosen(struct brebus *b, char *out, size_t cap)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    embedder_chosen_one(b, out, cap);
+    pthread_mutex_unlock(&one);
 }
 
 static void stop_locked(struct brebus *b)
@@ -513,7 +546,7 @@ int brebus_tools_call(struct brebus *b, const char *body, size_t n,
     return rc;
 }
 
-void brebus_folders_get(struct brebus *b, struct janas_buf *out)
+static void brebus_folders_get_one(struct brebus *b, struct janas_buf *out)
 {
     char ws[4096];
     static char ro[MAX_RO][4096];
@@ -525,6 +558,16 @@ void brebus_folders_get(struct brebus *b, struct janas_buf *out)
         str(out, ro[i]);
     }
     janas_buf_puts(out, "]}");
+}
+
+void brebus_folders_get(struct brebus *b, struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    brebus_folders_get_one(b, out);
+    pthread_mutex_unlock(&one);
 }
 
 int brebus_folders_set(struct brebus *b, const char *body, size_t n,
@@ -586,8 +629,8 @@ int brebus_folders_set(struct brebus *b, const char *body, size_t n,
     return 0;
 }
 
-int brebus_file(struct brebus *b, const char *path, struct janas_buf *out,
-                const char **mime)
+static int brebus_file_one(struct brebus *b, const char *path,
+                           struct janas_buf *out, const char **mime)
 {
     char ws[4096], real[4096];
     static char ro[MAX_RO][4096];
@@ -597,7 +640,7 @@ int brebus_file(struct brebus *b, const char *path, struct janas_buf *out,
         return -1;
     /* under the workspace (not its .brebus/), or one of its folders */
     size_t wl = strlen(ws);
-    int in = janas_path_in(real, ws) && strncmp(real + wl, "/.brebus/", 9);
+    int in = janas_path_in(real, ws) && !brebus_own_dir(real + wl);
     int n = read_only(b, ws, ro, MAX_RO);
     for (int i = 0; i < n && !in; i++)
         in = !strcmp(real, ro[i]) || janas_path_in(real, ro[i]);
@@ -619,13 +662,25 @@ int brebus_file(struct brebus *b, const char *path, struct janas_buf *out,
     return out->oom ? -1 : 0;
 }
 
+int brebus_file(struct brebus *b, const char *path, struct janas_buf *out,
+                const char **mime)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_file_one(b, path, out, mime);
+    pthread_mutex_unlock(&one);
+    return r;
+}
+
 int brebus_open_path(struct brebus *b, const char *path)
 {
     char ws[4096], real[4096];
     if (brebus_ws_path(b, ws, sizeof ws) != 0 || !janas_path_real(path, real))
         return -1;
     size_t wl = strlen(ws);
-    if (!janas_path_in(real, ws) || !strncmp(real + wl, "/.brebus/", 9))
+    if (!janas_path_in(real, ws) || brebus_own_dir(real + wl))
         return -1;
     /* a document, never a program: what the model wrote is opened to be
        read, not run. The kinds a document can be, by name; any other (a
@@ -1109,8 +1164,8 @@ static struct svc *svc_named(const char *name)
     return NULL;
 }
 
-int brebus_oauth_begin(struct brebus *b, const char *body, size_t n,
-                       struct janas_buf *out)
+static int brebus_oauth_begin_one(struct brebus *b, const char *body, size_t n,
+                                  struct janas_buf *out)
 {
     char err[400] = "", url[2048] = "", name[64] = "";
     struct janas_json_doc *d =
@@ -1150,6 +1205,18 @@ int brebus_oauth_begin(struct brebus *b, const char *body, size_t n,
     str(out, rc ? err : auth);
     janas_buf_puts(out, "}");
     return rc;
+}
+
+int brebus_oauth_begin(struct brebus *b, const char *body, size_t n,
+                       struct janas_buf *out)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_oauth_begin_one(b, body, n, out);
+    pthread_mutex_unlock(&one);
+    return r;
 }
 
 void brebus_oauth_callback(struct brebus *b, const char *state,
@@ -1298,9 +1365,10 @@ static void csp_list(struct janas_buf *c, const struct janas_json *a)
     }
 }
 
-int brebus_view(struct brebus *b, const char *server, const char *uri,
-                const char *tiles, struct janas_buf *html,
-                struct janas_buf *csp, char *why, size_t wn)
+static int brebus_view_one(struct brebus *b, const char *server,
+                           const char *uri, const char *tiles,
+                           struct janas_buf *html, struct janas_buf *csp,
+                           char *why, size_t wn)
 {
     if (!server || !uri || strncmp(uri, "ui://", 5)) {
         snprintf(why, wn, "no such view");
@@ -1336,7 +1404,25 @@ int brebus_view(struct brebus *b, const char *server, const char *uri,
         janas_json_free(d);
         return -1;
     }
-    janas_buf_put(html, text->s, text->n);
+    /* the map's tiles' path with its key (http.c), for map.js: a meta
+       after the head's tag, or first where there is none */
+    const char *tp = tiles ? strstr(tiles, "/brebus/tile/") : NULL;
+    size_t head_end = 0;
+    for (size_t i = 0; tp && i + 5 < text->n && i < 4096; i++)
+        if (!strncasecmp(text->s + i, "<head", 5) &&
+            (text->s[i + 5] == '>' || text->s[i + 5] == ' ')) {
+            const char *gt = memchr(text->s + i, '>', text->n - i);
+            if (gt)
+                head_end = (size_t)(gt - text->s) + 1;
+            break;
+        }
+    janas_buf_put(html, text->s, head_end);
+    if (tp) {
+        janas_buf_puts(html, "<meta name=\"brebus-tiles\" content=\"");
+        janas_buf_puts(html, tp);
+        janas_buf_puts(html, "\">");
+    }
+    janas_buf_put(html, text->s + head_end, text->n - head_end);
     /* its policy: nothing reached but what it declares, as MCP Apps
        builds it, and never anything but https */
     const struct janas_json *k = janas_json_get(
@@ -1365,4 +1451,17 @@ int brebus_view(struct brebus *b, const char *server, const char *uri,
                         "sandbox allow-scripts");
     janas_json_free(d);
     return html->oom || csp->oom ? -1 : 0;
+}
+
+int brebus_view(struct brebus *b, const char *server, const char *uri,
+                const char *tiles, struct janas_buf *html,
+                struct janas_buf *csp, char *why, size_t wn)
+{
+    /* one at a time: its working arrays are static, shared by the
+       connections' threads (review of 15 Dec 2026, I13) */
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&one);
+    int r = brebus_view_one(b, server, uri, tiles, html, csp, why, wn);
+    pthread_mutex_unlock(&one);
+    return r;
 }

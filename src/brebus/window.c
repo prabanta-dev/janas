@@ -92,11 +92,16 @@ static struct {
 static struct brebus_place place;
 static int placed;
 
+static const char *own; /* the page's address, "http://127.0.0.1:port/" */
+
 /* a permission the page asks for: the microphone alone, for dictation, and
-   only on Brebus's own page; anything else refused */
+   only on Brebus's own page - looked at, not assumed (review of 15 Dec
+   2026, U3); anything else refused */
 static int permission(P view, P req, P data)
 {
-    (void)view, (void)data;
+    (void)data;
+    const char *at = view ? w.webkit_web_view_get_uri(view) : NULL;
+    int own_page = at && own && !strncmp(at, own, strlen(own));
     int mic = w.webkit_user_media_permission_request_get_type &&
               w.g_type_check_instance_is_a &&
               w.webkit_user_media_permission_is_for_audio_device &&
@@ -105,14 +110,13 @@ static int permission(P view, P req, P data)
                   req, w.webkit_user_media_permission_request_get_type()) &&
               w.webkit_user_media_permission_is_for_audio_device(req) &&
               !w.webkit_user_media_permission_is_for_video_device(req);
-    if (mic && w.webkit_permission_request_allow)
+    if (mic && own_page && w.webkit_permission_request_allow)
         w.webkit_permission_request_allow(req);
     else if (w.webkit_permission_request_deny)
         w.webkit_permission_request_deny(req);
     return 1;
 }
 
-static const char *own; /* the page's address, "http://127.0.0.1:port/" */
 static volatile sig_atomic_t *stop;
 
 /* WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION 0, NEW_WINDOW_ACTION 1:

@@ -102,8 +102,13 @@ int srv_origin_check(const struct srv_config *c, const char *origin,
     if (!host || split(o, strlen(o), oh, sizeof oh, op, sizeof op) != 0 ||
         split(host, strlen(host), hh, sizeof hh, hp, sizeof hp) != 0)
         return SRV_ORIGIN_REFUSED;
+    /* a Host without a port is the server's scheme's default: 443 when
+       it speaks HTTPS (it was taken as 80 whatever the scheme, and the
+       page of a server on 443 was refused; review of 15 Dec 2026, M0-2) */
     if (strcasecmp(oh, hh) != 0 ||
-        strcmp(op[0] ? op : def, hp[0] ? hp : "80") != 0)
+        strcmp(op[0] ? op : def, hp[0]         ? hp
+                                 : c->tls_cert ? "443"
+                                               : "80") != 0)
         return SRV_ORIGIN_REFUSED;
     return trusted_host(hh, c->host) ? SRV_ORIGIN_SAME : SRV_ORIGIN_REFUSED;
 }

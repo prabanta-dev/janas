@@ -66,7 +66,9 @@ static int code(int v)
     return v == 8 ? 0 : v == 25 ? 1 : 2;
 }
 
-static const int MAG[3] = {8, 25, 43};
+/* code 3, which no conversion writes, is 0 here as in the vector paths:
+   MAG[3] was read one past the array (review of 15 Dec 2026, file 7 #1) */
+static const int MAG[4] = {8, 25, 43, 0};
 
 static void to_iq2t_ref(int type, const void *src, struct janas_block_iq2t *dst,
                         size_t n)

@@ -113,6 +113,31 @@ int main(void)
         }
         free(b);
     }
+    /* a progressive picture, then 600 empty DC refinement scans before its
+       end: refused past 512 scans - each walked every block, without
+       limit (review of 15 Dec 2026, I1) */
+    {
+        const struct pic *p = &PICS[5]; /* q95_s1p_64x48.jpg */
+        static const unsigned char scan[] = {0xFF, 0xDA, 0x00, 0x08, 0x01,
+                                             0x01, 0x00, 0x00, 0x00, 0x10};
+        size_t body = p->n - 2, n = body + 600 * sizeof scan + 2;
+        unsigned char *b = malloc(n);
+        if (b) {
+            memcpy(b, p->data, body);
+            for (int k = 0; k < 600; k++)
+                memcpy(b + body + k * sizeof scan, scan, sizeof scan);
+            b[n - 2] = 0xFF, b[n - 1] = 0xD9;
+            struct janas_image im;
+            int r = janas_image_decode(b, n, &im, why, sizeof why);
+            if (r == 0)
+                janas_image_free(&im);
+            if (r == 0 || !strstr(why, "scans")) {
+                fprintf(stderr, "FAIL: 600 scans taken (%d: %s)\n", r, why);
+                failures++;
+            }
+            free(b);
+        }
+    }
     if (failures) {
         fprintf(stderr, "test_image: %d failures\n", failures);
         return 1;

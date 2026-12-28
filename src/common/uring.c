@@ -95,6 +95,10 @@ struct janas_uring {
     unsigned n_req;     /* slots taken by this batch */
     unsigned pending;   /* of them, not yet complete */
     unsigned to_submit; /* queued, not yet handed to the kernel */
+    /* a wait that could not reach its reads' ends: their buffers may still
+       be written by the kernel, so the ring takes no read more (review of
+       15 Dec 2026, B5) */
+    int broken;
 };
 
 static int uring_setup(unsigned entries, struct io_uring_params *p)
@@ -225,7 +229,7 @@ static int queue_sqe(struct janas_uring *u, unsigned i)
 int janas_uring_read(struct janas_uring *u, int fd, void *dst, uint64_t bytes,
                      uint64_t offset)
 {
-    if (u->n_req >= u->entries)
+    if (u->broken || u->n_req >= u->entries)
         return -1;
     u->req[u->n_req] = (struct request){.iov = {.iov_base = NULL, .iov_len = 0},
                                         .fd = fd,
@@ -293,13 +297,24 @@ int janas_uring_wait(struct janas_uring *u)
     int rc = 0;
     /* on a failure the wait goes on all the same: until the kernel has
        answered, the buffers of the other reads are still its own */
+    int tries = 0;
     while (u->pending) {
         int n = uring_enter(u->fd, u->to_submit, 1, IORING_ENTER_GETEVENTS);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
             rc = -1;
-            break;
+            /* what was not submitted never will be; what is in flight is
+               waited for without submitting: the counters were reset with
+               reads in flight, their late ends credited to the next batch
+               (B5) */
+            u->pending -= u->to_submit < u->pending ? u->to_submit : u->pending;
+            u->to_submit = 0;
+            if (++tries > 100) {
+                u->broken = 1;
+                return -1; /* the reads in flight left as they are */
+            }
+            continue;
         }
         u->to_submit -= (unsigned)n < u->to_submit ? (unsigned)n : u->to_submit;
         if (reap(u) != 0)

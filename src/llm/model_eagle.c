@@ -99,12 +99,14 @@ int janas_m_eagle_load(struct janas_llm_model *m, char *err, size_t len)
         return -1;
     const float *fi = f32(m, ids), *fd = f32(m, d2t);
     for (int i = 0; i < 3; i++) {
-        e->ids[i] = (uint32_t)fi[i];
-        if (fi[i] < 0 || e->ids[i] >= m->n_layer) {
+        /* in range before the cast: a NaN or one past 2^32 converted was
+           undefined (A9) */
+        if (!(fi[i] >= 0 && fi[i] < (float)m->n_layer)) {
             snprintf(err, len, "EAGLE-3 head: a layer %.0f to read of %u",
                      fi[i], m->n_layer);
             return -1;
         }
+        e->ids[i] = (uint32_t)fi[i];
     }
     /* JANAS_EAGLE_LAYERS=a,b,c: other layers' inputs, for probing */
     const char *el = getenv("JANAS_EAGLE_LAYERS");
@@ -115,13 +117,13 @@ int janas_m_eagle_load(struct janas_llm_model *m, char *err, size_t len)
     if (!e->d2t)
         return -1;
     for (uint32_t i = 0; i < e->dv; i++) {
-        e->d2t[i] = (int32_t)fd[i];
-        if (fd[i] < 0 || (uint32_t)fd[i] >= m->n_vocab) {
+        if (!(fd[i] >= 0 && fd[i] < (float)m->n_vocab)) {
             snprintf(err, len,
                      "EAGLE-3 head: a draft id outside the model's "
                      "vocabulary");
             return -1;
         }
+        e->d2t[i] = (int32_t)fd[i];
     }
     /* its layer: a Llama layer whose q, k and v read 2 d, on the model's
        own attention (heads, RoPE) */

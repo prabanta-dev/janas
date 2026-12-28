@@ -137,11 +137,34 @@ int srv_disk_write(struct srv_disk *d, const char *kind, const char *id,
                    uint64_t seq, int64_t created, const char *json,
                    const char *aux)
 {
-    if (!srv_disk_name_ok(kind) || !srv_disk_name_ok(id))
-        return -1;
-    char sub[PATH_CAP], path[PATH_CAP], tmp[PATH_CAP];
+    char tmp[PATH_CAP];
+    return srv_disk_stage(d, kind, id, 0, seq, created, json, aux, tmp,
+                          sizeof tmp) == 0
+               ? srv_disk_commit(d, kind, id, tmp)
+               : -1;
+}
+
+int srv_disk_commit(struct srv_disk *d, const char *kind, const char *id,
+                    const char *tmp)
+{
+    char sub[PATH_CAP], path[PATH_CAP];
     if (join(sub, d->dir, "", kind, "") != 0 ||
-        join(path, sub, "", id, "") != 0 || join(tmp, sub, ".", id, ".tmp"))
+        join(path, sub, "", id, "") != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+int srv_disk_stage(struct srv_disk *d, const char *kind, const char *id,
+                   uint64_t ver, uint64_t seq, int64_t created,
+                   const char *json, const char *aux, char *tmp, size_t cap)
+{
+    if (!srv_disk_name_ok(kind) || !srv_disk_name_ok(id) || cap < PATH_CAP)
+        return -1;
+    char sub[PATH_CAP], suf[40];
+    snprintf(suf, sizeof suf, ".%llu.tmp", (unsigned long long)ver);
+    if (join(sub, d->dir, "", kind, "") != 0 || join(tmp, sub, ".", id, suf))
         return -1;
     if (mkdir(sub, 0700) != 0 && errno != EEXIST)
         return -1;
@@ -156,8 +179,11 @@ int srv_disk_write(struct srv_disk *d, const char *kind, const char *id,
     int bad = fprintf(f, "JANAS-STORE 1 %" PRIu64 " %" PRId64 " %zu %lld\n",
                       seq, created, nj, aux ? (long long)na : -1LL) < 0;
     bad |= put_all(f, json, nj) || (aux && put_all(f, aux, na));
+    /* on the disk before its name is the document's: a power loss left
+       an empty one, read as unreadable (review of 15 Dec 2026, D23) */
+    bad |= fflush(f) != 0 || fsync(fileno(f)) != 0;
     bad |= fclose(f) != 0;
-    if (bad || rename(tmp, path) != 0) {
+    if (bad) {
         unlink(tmp);
         return -1;
     }

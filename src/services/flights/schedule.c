@@ -95,8 +95,9 @@ static void read_end(const struct janas_json *e, struct fl_end *o)
     copy_str(o->gate, sizeof o->gate, janas_json_get(e, "gate"));
     copy_str(o->baggage, sizeof o->baggage, janas_json_get(e, "baggage"));
     const struct janas_json *d = janas_json_get(e, "delay");
-    o->delay =
-        d && d->type == JANAS_JSON_NUMBER ? (int)janas_json_num(d, 0) : -1;
+    o->delay = d && d->type == JANAS_JSON_NUMBER
+                   ? janas_json_int(d, 0, -100000, 100000)
+                   : -1;
     o->scheduled =
         local_time(janas_json_str(janas_json_get(e, "scheduled")), o->tz);
     o->estimated =

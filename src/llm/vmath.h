@@ -59,6 +59,25 @@ static inline float janas_recip_det(float d)
     return y;
 }
 
+/* sigmoid(x) = 1 / (1 + e^-x), the attention's output gate (qwen3next,
+   qwen3.5): e^-x by janas_exp_det, clamped to e^80 so that the result
+   stays a normal number, and the division correctly rounded - what
+   attn_merge.comp computes, bit for bit */
+static inline float janas_sigmoid_det(float x)
+{
+    float e = janas_exp_det(fminf(fmaxf(-x, -88.0f), 80.0f));
+    return 1.0f / (1.0f + e);
+}
+
+/* x times its gate's sigmoid, a result below the normal numbers given as
+   a zero of its sign: a GPU may flush it (attn_merge.comp does the same,
+   so that both give these bits whether the GPU flushes or not) */
+static inline float janas_gate_det(float x, float g)
+{
+    float y = x * janas_sigmoid_det(g);
+    return fabsf(y) < 1.17549435e-38f ? copysignf(0.0f, y) : y;
+}
+
 /* SiLU(g) * u = g / (1 + e^-g) * u; e^-g clamped to e^30 so that the
    reciprocal stays a normal number. */
 static inline float janas_silu_mul_det(float g, float u)

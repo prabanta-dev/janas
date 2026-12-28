@@ -3,8 +3,10 @@
 #version 450
 // h = SiLU(gate) * up as floats (gelu: GELU's tanh form), n values (gpu_token_rec.c: a dense
 // layer's or a shared expert's feed-forward whose down matrix is in blocks
-// of 32, quantized afterwards by norm_quant.comp into both layouts). The GPU's exp: NOT bit for bit with
-// the CPU.
+// of 32, quantized afterwards by norm_quant.comp into both layouts), bit
+// for bit as the CPU's janas_silu_mul_det and janas_gelu_mul_det
+// (src/llm/vmath.h) and expert_act.comp: the deterministic e^x clamped to
+// e^30, the reciprocal by three Newton steps, g times it, times up.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
@@ -15,13 +17,50 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO
 
 layout(push_constant) uniform P { uvec2 g, u, h; uint n, gelu; } p;
 
+/* e^x as vmath.h janas_exp_det */
+float exp_det(float x)
+{
+    precise float xc = clamp(x, -88.0, 88.0);
+    precise float n = roundEven(xc * 1.44269504088896341);
+    precise float r = fma(-n, 0.693359375, xc);
+    r = fma(-n, -2.12194440e-4, r);
+    precise float y = 1.9875691500e-4;
+    y = fma(y, r, 1.3981999507e-3);
+    y = fma(y, r, 8.3334519073e-3);
+    y = fma(y, r, 4.1665795894e-2);
+    y = fma(y, r, 1.6666665459e-1);
+    y = fma(y, r, 5.0000001201e-1);
+    precise float rr = r * r;
+    y = fma(y, rr, r);
+    y = y + 1.0;
+    /* precise does not cross a return */
+    precise float e = y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    return e;
+}
+
+/* 1 / d as vmath.h janas_recip_det */
+float recip_det(float d)
+{
+    precise float y = uintBitsToFloat(0x7EF311C3u - floatBitsToUint(d));
+    for (int i = 0; i < 3; i++) {
+        precise float e = fma(-d, y, 1.0);
+        y = fma(y, e, y);
+    }
+    return y;
+}
+
 void main()
 {
     uint i = gl_GlobalInvocationID.x;
     if (i >= p.n)
         return;
-    float gv = F(p.g).v[i], z2 = gv;
+    float gv = F(p.g).v[i];
+    precise float z2 = gv;
     if (p.gelu != 0u)
         z2 = 1.5957691216057308 * fma(0.044715 * gv, gv * gv, gv);
-    FO(p.h).v[i] = gv / (1.0 + exp(-z2)) * F(p.u).v[i];
+    precise float e = exp_det(clamp(-z2, -88.0, 30.0));
+    precise float s = recip_det(1.0 + e);
+    precise float gs = gv * s;
+    precise float h = gs * F(p.u).v[i];
+    FO(p.h).v[i] = h;
 }

@@ -59,6 +59,35 @@ static const struct janas_tune_cand hyb[4] = {{.threads = 20, .weight = 3},
                                               {.threads = 14, .weight = 2}};
 static const int hyb_def[JANAS_TUNE_CLASSES] = {0, 0, 0, 0};
 
+/* janas-bench's rows: every candidate forced in turn, then the choice the
+   engine reports - the blocks' among every thread count, not only the
+   default's (issue #95: 8 threads, the CPU alone, chosen where 24 read the
+   prompt 34% faster) */
+static void forced_rows(void)
+{
+    const struct janas_tune_cand fc[4] = {{.threads = 8},
+                                          {.threads = 24},
+                                          {.threads = 8, .alone = 1},
+                                          {.threads = 24, .alone = 1}};
+    const double cost[4] = {1.0, 0.95, 0.5, 0.35};
+    const int fd[JANAS_TUNE_CLASSES] = {0, 0, 0, 0};
+    struct janas_tuner f;
+    janas_tuner_init(&f, fc, 4, fd, 0);
+    janas_tuner_force(&f, 0);
+    janas_tuner_pick(&f, 2); /* the warm-up pass, not measured */
+    janas_tuner_record(&f, 2, 0, 9.0);
+    for (int round = 0; round < 3; round++)
+        for (int c = 0; c < 4; c++) {
+            janas_tuner_force(&f, c);
+            janas_tuner_record(&f, 2, janas_tuner_pick(&f, 2), cost[c]);
+        }
+    janas_tuner_force(&f, -1);
+    /* best first: a pick settles the classes itself */
+    int best = janas_tuner_best(&f, 2), pick = janas_tuner_pick(&f, 2);
+    CHECK(best == 3 && pick == 3,
+          "after forced rows: best %d, pick %d (want 3, 3)", best, pick);
+}
+
 static void lighter_threads(void)
 {
     struct janas_tuner t;
@@ -501,6 +530,7 @@ int main(void)
     janas_tuner_force(&v, 1);
     for (int i = 0; i < 10; i++)
         CHECK(janas_tuner_pick(&v, 0) == 1, "forced candidate not used");
+    forced_rows();
 
     /* the user's devices: a class kept to the NPU runs it, slower or not;
        a list chooses among its own; a fixed tuner runs the allowed */

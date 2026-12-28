@@ -219,7 +219,11 @@ void main()
                 uint row = r0 + warp_r * WM + tiwr * TM + cr;
                 uint v = v0 + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
                 uint o = (wsic * TN + cc) * TM + cr;
-                if (row < p.rows && v < p.nv)
-                    Y.v[v * p.ys + row] = sums2[2u * o] - sums2[2u * o + 1u];
+                if (row < p.rows && v < p.nv) {
+                    /* precise: the subtraction of the stored expression is
+                       not, though sums2 is (glslang) */
+                    precise float dif = sums2[2u * o] - sums2[2u * o + 1u];
+                    Y.v[v * p.ys + row] = dif;
+                }
             }
 }

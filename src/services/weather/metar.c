@@ -107,7 +107,8 @@ int wx_metar_parse(const char *text, size_t len, double lat, double lon,
         o->lat = obs_num(best, "lat");
         o->lon = obs_num(best, "lon");
         o->km = best_km;
-        o->at = (time_t)obs_num(best, "obsTime");
+        double at = obs_num(best, "obsTime"); /* missing: NaN (X6) */
+        o->at = at > 0 && at < 4.1e9 ? (time_t)at : 0;
         o->temp = obs_num(best, "temp");
         o->dew = obs_num(best, "dewp");
         const struct janas_json *wd = janas_json_get(best, "wdir");

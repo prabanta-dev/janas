@@ -42,7 +42,7 @@ static int file_url(char *url, size_t len, const char *repo, const char *rev,
  */
 static int get_url(const char *url, const int64_t *from, const int64_t *to,
                    struct janas_buf *out, char *final, size_t final_len,
-                   char *err, size_t err_len)
+                   char *err, size_t err_len, int64_t max)
 {
     struct janas_url u;
     if (janas_url_parse(url, &u, err, err_len) != 0)
@@ -96,7 +96,7 @@ static int get_url(const char *url, const int64_t *from, const int64_t *to,
             continue;
         }
         int64_t want = from ? *to - *from : -1;
-        if (from && (*from > *to || want > HF_GET_MAX)) {
+        if (from && (*from > *to || want > max)) {
             snprintf(err, err_len, "%s: a range of no sense asked", u.host);
             janas_http_close(&h);
             return -1;
@@ -115,12 +115,19 @@ static int get_url(const char *url, const int64_t *from, const int64_t *to,
         }
         size_t before = out->n;
         int r;
-        /* a body without its length said is read to HF_GET_MAX at most */
+        /* a body said larger than max refused before it is read, and any
+           body read to max at most (review of 15 Dec 2026, Brebus U6) */
+        if (h.head.length > max) {
+            janas_http_close(&h);
+            snprintf(err, err_len, "%s: an answer past %lld MiB", u.host,
+                     (long long)(max >> 20));
+            return -1;
+        }
         while ((r = janas_http_body(&h, out, TIMEOUT_MS)) == 1)
-            if (out->n - before > (size_t)HF_GET_MAX) {
+            if (out->n - before > (size_t)max) {
                 janas_http_close(&h);
-                snprintf(err, err_len, "%s: an answer past %d MiB", u.host,
-                         (int)(HF_GET_MAX >> 20));
+                snprintf(err, err_len, "%s: an answer past %lld MiB", u.host,
+                         (long long)(max >> 20));
                 return -1;
             }
         janas_http_close(&h);
@@ -142,7 +149,15 @@ int janas_hf_get_url(const char *url, const int64_t *from, const int64_t *to,
                      struct janas_buf *out, char *final, size_t final_len,
                      char *err, size_t err_len)
 {
-    return get_url(url, from, to, out, final, final_len, err, err_len);
+    return get_url(url, from, to, out, final, final_len, err, err_len,
+                   HF_GET_MAX);
+}
+
+int janas_hf_get_url_max(const char *url, int64_t max, struct janas_buf *out,
+                         char *err, size_t err_len)
+{
+    return get_url(url, NULL, NULL, out, NULL, 0, err, err_len,
+                   max > 0 && max < HF_GET_MAX ? max : HF_GET_MAX);
 }
 
 int janas_hf_get(const char *repo, const char *rev, const char *path,
@@ -152,7 +167,7 @@ int janas_hf_get(const char *repo, const char *rev, const char *path,
     char url[1024];
     if (file_url(url, sizeof(url), repo, rev, path, err, err_len) != 0)
         return -1;
-    return get_url(url, from, to, out, NULL, 0, err, err_len);
+    return get_url(url, from, to, out, NULL, 0, err, err_len, HF_GET_MAX);
 }
 
 /* A shard of the checkpoint: where it answers, and its parsed header. */
@@ -172,7 +187,8 @@ static int open_shard(const char *repo, const char *rev, struct shard *s,
     s->url = malloc(8192);
     struct janas_buf b = {0};
     int64_t a = 0, z = 8;
-    if (!s->url || get_url(url, &a, &z, &b, s->url, 8192, err, err_len) != 0) {
+    if (!s->url ||
+        get_url(url, &a, &z, &b, s->url, 8192, err, err_len, HF_GET_MAX) != 0) {
         janas_buf_free(&b);
         return -1;
     }
@@ -182,7 +198,7 @@ static int open_shard(const char *repo, const char *rev, struct shard *s,
     a = 8;
     z = 8 + (int64_t)hl;
     if (hl == 0 || hl > (100u << 20) ||
-        get_url(s->url, &a, &z, &b, NULL, 0, err, err_len) != 0) {
+        get_url(s->url, &a, &z, &b, NULL, 0, err, err_len, HF_GET_MAX) != 0) {
         if (hl == 0 || hl > (100u << 20))
             snprintf(err, err_len, "%s: not a safetensors file", s->name);
         janas_buf_free(&b);
@@ -357,8 +373,8 @@ int janas_hf_fetch_tensors(const char *repo, const char *rev,
         int64_t a = (int64_t)(s->data_start + first),
                 z = (int64_t)(s->data_start + last);
         data.n = 0;
-        if (last > first &&
-            get_url(s->url, &a, &z, &data, NULL, 0, err, err_len) != 0)
+        if (last > first && get_url(s->url, &a, &z, &data, NULL, 0, err,
+                                    err_len, HF_GET_MAX) != 0)
             goto done;
         for (int k = i; k < j; k++) {
             const struct want *w = order[k];

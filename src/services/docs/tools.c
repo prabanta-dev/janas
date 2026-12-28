@@ -180,7 +180,7 @@ int dz_tool_search(struct dz_ctx *c, const char *query, const char *folder,
 int dz_tool_read(struct dz_ctx *c, const char *path, double offset,
                  double length, struct janas_buf *o)
 {
-    char real[PATH_MAX], why[PATH_MAX + 128];
+    char real[PATH_MAX], why[PATH_MAX + 128] = "";
     pthread_mutex_lock(&c->index.mu);
     struct dz_roots roots = *c->index.roots;
     pthread_mutex_unlock(&c->index.mu);
@@ -300,10 +300,10 @@ int dz_tools_call(void *ctx, const struct janas_json *params,
     struct janas_buf t = {0};
     int rc;
     if (janas_json_is(name, "docs_search"))
-        rc = dz_tool_search(c, janas_json_str(janas_json_get(args, "query")),
-                            janas_json_str(janas_json_get(args, "folder")),
-                            (int)janas_json_num(janas_json_get(args, "max"), 6),
-                            &t);
+        rc = dz_tool_search(
+            c, janas_json_str(janas_json_get(args, "query")),
+            janas_json_str(janas_json_get(args, "folder")),
+            janas_json_int(janas_json_get(args, "max"), 6, 1, 1000), &t);
     else if (janas_json_is(name, "docs_read"))
         rc =
             dz_tool_read(c, janas_json_str(janas_json_get(args, "path")),

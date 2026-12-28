@@ -1,0 +1,138 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// Dense products of weights left as they are - f32 (KIND 0), bf16 (1) or
+// Q8_0 (2) - on float vectors, in the CPU's order for any number of
+// vectors, so the same bits as the CPU and from one block size to another
+// (way B; review of 15 Dec 2026, 3_gpu_host I8): eight lanes of a subgroup
+// a row, NV vectors a workgroup.
+// KIND 0, as quant.c janas_dot_f32 (and janas_dot_f16 on the routers' half
+// floats, which are f32 here exactly): lane l two chains of fused
+// multiply-adds, elements 16m + l and 16m + 8 + l over the whole sixteens,
+// the two added, then the lanes.
+// KIND 1, as bf16.c janas_bf16_dot: lane l one chain, elements 8m + l over
+// the whole eights; KIND 3 the same on f32 weights (bf16.c janas_f32w_dot,
+// Gemma 4's per-layer gates and projections).
+// KIND 2, as bf16.c janas_q8w_dot (blocks of 32: an fp16 scale, 32 int8):
+// lane l, each block's sum of its four quants l, 8 + l, 16 + l, 24 + l
+// times x by fused multiply-adds from zero, then fused onto the lane times
+// the block's scale.
+// The lanes added as janas_hsum8 does through the subgroup - lane l with l
+// ^ 4, then ^ 2, then ^ 1: ((a0 + a4) + (a2 + a6)) + ((a1 + a5) + (a3 +
+// a7)), additions that commute - the elements past the lanes multiplied
+// and added one at a time by the row's first lane, then times scale. A
+// workgroup 8 rows (y) of NV vectors (x); y[v * ys + r]; vectors cols
+// floats apart. The subgroup a multiple of 8 lanes.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NV = 4;
+layout(constant_id = 1) const uint SG = 8; // unused: the subgroup is asked
+layout(constant_id = 2) const uint KIND = 0;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F1 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO { float v[]; };
+
+layout(push_constant) uniform P { uvec2 w, x, y; uint rows, cols, nv, ys; float scale; } p;
+
+/* weight i of the matrix (rows after rows, cols each) for KIND 0, 1, 3 */
+float wt(uint i)
+{
+    if (KIND == 0u || KIND == 3u)
+        return F1(p.w).v[i];
+    uint u = U1(p.w).v[i >> 1];
+    return uintBitsToFloat((i & 1u) != 0u ? u & 0xffff0000u : u << 16);
+}
+
+/* byte k of the Q8_0 matrix, sign-extended */
+int q8_byte(uint k)
+{
+    return bitfieldExtract(int(U1(p.w).v[k >> 2]), int(8u * (k & 3u)), 8);
+}
+
+/* the scale of the Q8_0 block starting at byte k (two-byte aligned) */
+float q8_scale(uint k)
+{
+    uint dw = U1(p.w).v[k >> 2];
+    return unpackHalf2x16((k & 2u) != 0u ? dw >> 16 : dw & 0xffffu).x;
+}
+
+void main()
+{
+    F1 X = F1(p.x);
+    FO Y = FO(p.y);
+    uint lane = gl_SubgroupInvocationID % 8u;
+    uint rl = (gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID) / 8u;
+    uint grow = gl_WorkGroupID.y * 8u + rl;
+    uint row = min(grow, p.rows - 1u);
+    uint v0 = gl_WorkGroupID.x * NV, cols = p.cols;
+    uint xo[NV];
+    precise float acc[NV];
+    for (uint v = 0; v < NV; v++) {
+        xo[v] = min(v0 + v, p.nv - 1u) * cols;
+        acc[v] = 0.0;
+    }
+    /* the elements the lanes take; the rest by the first lane after */
+    uint done;
+    if (KIND == 0u) {
+        precise float acc1[NV];
+        for (uint v = 0; v < NV; v++)
+            acc1[v] = 0.0;
+        done = cols / 16u * 16u;
+        for (uint i = lane; i < done; i += 16u) {
+            float w0 = wt(row * cols + i), w1 = wt(row * cols + i + 8u);
+            for (uint v = 0; v < NV; v++) {
+                acc[v] = fma(w0, X.v[xo[v] + i], acc[v]);
+                acc1[v] = fma(w1, X.v[xo[v] + i + 8u], acc1[v]);
+            }
+        }
+        for (uint v = 0; v < NV; v++)
+            acc[v] = acc[v] + acc1[v];
+    } else if (KIND == 1u || KIND == 3u) {
+        done = cols / 8u * 8u;
+        for (uint i = lane; i < done; i += 8u) {
+            float w = wt(row * cols + i);
+            for (uint v = 0; v < NV; v++)
+                acc[v] = fma(w, X.v[xo[v] + i], acc[v]);
+        }
+    } else {
+        done = cols;
+        uint nb = cols / 32u;
+        for (uint b = 0; b < nb; b++) {
+            uint k = (row * nb + b) * 34u;
+            float d = q8_scale(k);
+            float q0 = float(q8_byte(k + 2u + lane)), q1 = float(q8_byte(k + 10u + lane)),
+                  q2 = float(q8_byte(k + 18u + lane)), q3 = float(q8_byte(k + 26u + lane));
+            for (uint v = 0; v < NV; v++) {
+                uint o = xo[v] + 32u * b + lane;
+                precise float bs = fma(q0, X.v[o], 0.0);
+                bs = fma(q1, X.v[o + 8u], bs);
+                bs = fma(q2, X.v[o + 16u], bs);
+                bs = fma(q3, X.v[o + 24u], bs);
+                acc[v] = fma(bs, d, acc[v]);
+            }
+        }
+    }
+    /* every lane in the shuffles, then the first alone */
+    precise float s[NV];
+    for (uint v = 0; v < NV; v++) {
+        s[v] = acc[v] + subgroupShuffleXor(acc[v], 4u);
+        s[v] = s[v] + subgroupShuffleXor(s[v], 2u);
+        s[v] = s[v] + subgroupShuffleXor(s[v], 1u);
+    }
+    if (lane != 0u)
+        return;
+    for (uint v = 0; v < NV; v++) {
+        for (uint i = done; i < cols; i++) {
+            precise float t = wt(row * cols + i) * X.v[xo[v] + i];
+            s[v] = s[v] + t;
+        }
+        precise float r = s[v] * p.scale;
+        if (grow < p.rows && v0 + v < p.nv)
+            Y.v[(v0 + v) * p.ys + row] = r;
+    }
+}

@@ -2,7 +2,7 @@
    Copyright (C) 2026 Maurizio Cammalleri */
 #version 450
 // A Gated DeltaNet layer's betas and decays from the raw dot products of a
-// long block (dense_mm.comp's: per token the nv b, then the nv a): beta =
+// long block (dense_lanes.comp's: per token the nv b, then the nv a): beta =
 // sigmoid(b), decay = exp(softplus(a + dt[h]) A[h]), as gdn_ba.comp makes
 // them for a short one, into bd (the same layout). A thread a number.
 #extension GL_EXT_buffer_reference : require

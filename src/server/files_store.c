@@ -9,10 +9,12 @@
  * and read back from the .meta files when the server starts.
  */
 #define _GNU_SOURCE
+#include "common/utf8.h"
 #include "files_store.h"
 
 #include <dirent.h>
 #include <errno.h>
+#include <ftw.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
@@ -39,6 +41,10 @@ struct srv_files {
     struct srv_file *e;
     size_t n, cap;
     uint64_t total;
+    /* the bytes of joins under way, counted against SRV_FILES_MAX and the
+       free disk from their check to their end: several at once each
+       passed the check alone (review of 15 Dec 2026, D14) */
+    uint64_t reserved;
 };
 
 static int path_of(const struct srv_files *f, const char *id, const char *suf,
@@ -172,6 +178,17 @@ struct srv_files *srv_files_open(const char *store_dir, char *err,
     return f;
 }
 
+static int temp_rm(const char *p, const struct stat *st, int flag,
+                   struct FTW *w)
+{
+    (void)st, (void)w;
+    if (flag == FTW_DP)
+        rmdir(p);
+    else
+        unlink(p);
+    return 0; /* on after a failure */
+}
+
 void srv_files_close(struct srv_files *f)
 {
     if (!f)
@@ -179,7 +196,10 @@ void srv_files_close(struct srv_files *f)
     if (f->temp) { /* this run's alone: what is in it goes with it */
         while (f->n)
             forget(f, f->n - 1);
-        rmdir(f->dir);
+        /* the whole tree, the containers', uploads', batches', evals' and
+           vector stores' directories in it too (rmdir failed on them and
+           each run left its users' files behind; D12) */
+        nftw(f->dir, temp_rm, 16, FTW_DEPTH | FTW_PHYS);
     }
     free(f->e);
     pthread_mutex_destroy(&f->mu);
@@ -229,11 +249,10 @@ static void shown_name(char *out, size_t cap, const char *filename)
     for (const char *s = base; *s; s++)
         if (*s == '/' || *s == '\\')
             base = s + 1;
-    size_t w = 0;
-    for (const char *s = base; *s && w + 1 < cap; s++)
-        if ((unsigned char)*s >= 0x20 && *s != 0x7f)
-            out[w++] = *s;
-    out[w] = 0;
+    /* valid UTF-8, cut on a character: a name of other bytes (a multipart
+       filename is bytes) made the JSON of GET /v1/files fail for everyone
+       (review of 15 Dec 2026, D2) */
+    janas_utf8_clean(out, cap, base);
 }
 
 int srv_files_add(struct srv_files *f, const char *filename,
@@ -255,21 +274,34 @@ int srv_files_add(struct srv_files *f, const char *filename,
                          ? (uint64_t)vs.f_bavail * (uint64_t)vs.f_frsize
                          : UINT64_MAX;
     int rc = 0;
-    if (f->total + n > SRV_FILES_MAX) {
+    if (f->total + f->reserved + n > SRV_FILES_MAX) {
         snprintf(err, err_len,
                  "the files kept would pass %" PRIu64 " GiB: delete some",
                  SRV_FILES_MAX >> 30);
         rc = -2;
-    } else if (avail < n + SRV_FILES_DISK_FREE) {
+    } else if (f->n >= SRV_FILES_COUNT) {
+        /* files of no bytes cost nothing against the bytes' bound: a loop
+           of them used up the inodes and slowed every call (D3) */
+        snprintf(err, err_len, "%d files kept already: delete some",
+                 SRV_FILES_COUNT);
+        rc = -2;
+    } else if (avail < f->reserved + n + SRV_FILES_DISK_FREE) {
         snprintf(err, err_len, "not enough disk for it");
         rc = -2;
     } else {
+        /* its bytes reserved, and written outside the lock: a slow upload
+           held every other request on the files meanwhile (review of 15
+           Dec 2026, D15) */
+        f->reserved += n;
+        pthread_mutex_unlock(&f->mu);
+        int wrote = write_aside(f, x.id, "", data, n) == 0;
+        pthread_mutex_lock(&f->mu);
+        f->reserved -= n;
         char meta[512];
         int mn = snprintf(
             meta, sizeof meta, "%" PRId64 " %" PRId64 " %" PRIu64 " %s\t%s\n",
             x.created_at, x.expires_at, x.bytes, x.purpose, x.filename);
-        if (mn <= 0 || (size_t)mn >= sizeof meta ||
-            write_aside(f, x.id, "", data, n) != 0 ||
+        if (mn <= 0 || (size_t)mn >= sizeof meta || !wrote ||
             write_aside(f, x.id, ".meta", meta, (size_t)mn) != 0 ||
             keep(f, &x) != 0) {
             char p[4200];
@@ -318,15 +350,17 @@ int srv_files_add_parts(struct srv_files *f, const char *filename,
                          ? (uint64_t)vs.f_bavail * (uint64_t)vs.f_frsize
                          : UINT64_MAX;
     int rc = 0;
-    if (f->total + bytes > SRV_FILES_MAX) {
+    if (f->total + f->reserved + bytes > SRV_FILES_MAX) {
         snprintf(err, err_len,
                  "the files kept would pass %" PRIu64 " GiB: delete some",
                  SRV_FILES_MAX >> 30);
         rc = -2;
-    } else if (avail < bytes + SRV_FILES_DISK_FREE) {
+    } else if (avail < f->reserved + bytes + SRV_FILES_DISK_FREE) {
         snprintf(err, err_len, "not enough disk for it");
         rc = -2;
     }
+    if (rc == 0)
+        f->reserved += bytes;
     pthread_mutex_unlock(&f->mu);
     if (rc)
         return rc;
@@ -387,11 +421,16 @@ int srv_files_add_parts(struct srv_files *f, const char *filename,
         meta, sizeof meta, "%" PRId64 " %" PRId64 " %" PRIu64 " %s\t%s\n",
         x.created_at, x.expires_at, x.bytes, x.purpose, x.filename);
     pthread_mutex_lock(&f->mu);
+    f->reserved -= bytes;
     if (rc == 0 &&
         (mn <= 0 || (size_t)mn >= sizeof meta || rename(tmp, dst) != 0 ||
          write_aside(f, x.id, ".meta", meta, (size_t)mn) != 0 ||
          keep(f, &x) != 0)) {
         unlink(dst);
+        /* its .meta too, never left without its file (D23) */
+        char m[4200];
+        if (path_of(f, x.id, ".meta", m, sizeof m) == 0)
+            unlink(m);
         snprintf(err, err_len, "cannot write the file");
         rc = -1;
     }
@@ -466,4 +505,11 @@ size_t srv_files_list(struct srv_files *f, const char *purpose, int asc,
     pthread_mutex_unlock(&f->mu);
     *list = out;
     return w;
+}
+
+int srv_disk_low(const char *dir)
+{
+    struct statvfs v;
+    return statvfs(dir, &v) == 0 &&
+           (uint64_t)v.f_bavail * v.f_frsize < SRV_FILES_DISK_FREE;
 }

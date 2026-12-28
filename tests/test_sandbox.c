@@ -24,10 +24,12 @@ int main(void)
 
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -161,6 +163,95 @@ static void session_bounds(void)
     }
 }
 
+/* a session started by a thread that ends at once (a connection's):
+   with janas_sandbox_spawn_lasting it answers after (review of 15 Dec
+   2026, I0-6: janas-server's containers died with that thread); lasting 0
+   checks the plain spawn as the old code had it */
+struct lasting_ask {
+    int lasting, rc;
+    struct janas_sandbox sb;
+    char why[512];
+};
+
+static void *lasting_start(void *arg)
+{
+    struct lasting_ask *a = arg;
+    char *argv[] = {"/usr/bin/python3", "-I", "-c", (char *)JANAS_PY_DRIVER,
+                    NULL};
+    char *envp[] = {"PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8", NULL};
+    const char *ro[] = {NULL};
+    struct janas_sandbox_cfg c = {.data_dir = data,
+                                  .ro = ro,
+                                  .mem_bytes = (uint64_t)1 << 30,
+                                  .file_bytes = (uint64_t)8 << 20,
+                                  .tmp_bytes = (uint64_t)16 << 20};
+    a->rc = (a->lasting ? janas_sandbox_spawn_lasting : janas_sandbox_spawn)(
+        &c, argv, envp, &a->sb, a->why, sizeof a->why);
+    return NULL;
+}
+
+static void session_lasting(void)
+{
+    struct lasting_ask a = {.lasting = 1};
+    pthread_t t;
+    if (pthread_create(&t, NULL, lasting_start, &a) != 0)
+        return;
+    pthread_join(t, NULL); /* its thread gone */
+    if (a.rc != 0) {
+        CHECK(0, "a lasting session not started: %s", a.why);
+        return;
+    }
+    usleep(300000);
+    struct janas_buf raw = {0};
+    char why[512];
+    char *ans = janas_py_exchange(&a.sb, "x = 6 * 7\nprint(x)\n", 8, &raw, why,
+                                  sizeof why);
+    CHECK(ans && strstr(ans, "42"),
+          "a session started by a thread that ended no longer answers: %s",
+          ans ? ans : why);
+    free(ans);
+    janas_buf_free(&raw);
+    janas_sandbox_kill(&a.sb);
+}
+
+/* a cell that closes its error stream and then works a while: the host
+   waits without spinning (it polled the closed stream's end over and over,
+   a core at 100%; review of 15 Dec 2026, D19) */
+static void session_closed_err(void)
+{
+    char *argv[] = {"/usr/bin/python3", "-I", "-c", (char *)JANAS_PY_DRIVER,
+                    NULL};
+    char *envp[] = {"PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8", NULL};
+    const char *ro[] = {NULL};
+    struct janas_sandbox_cfg c = {.data_dir = data,
+                                  .ro = ro,
+                                  .mem_bytes = (uint64_t)1 << 30,
+                                  .file_bytes = (uint64_t)8 << 20,
+                                  .tmp_bytes = (uint64_t)16 << 20};
+    struct janas_sandbox sb;
+    char why[512];
+    if (janas_sandbox_spawn(&c, argv, envp, &sb, why, sizeof why) != 0) {
+        CHECK(0, "a session not started: %s", why);
+        return;
+    }
+    struct rusage a, b;
+    getrusage(RUSAGE_SELF, &a);
+    struct janas_buf raw = {0};
+    char *ans = janas_py_exchange(
+        &sb, "import os, time\nos.close(2)\ntime.sleep(2)\nprint(1)\n", 8, &raw,
+        why, sizeof why);
+    getrusage(RUSAGE_SELF, &b);
+    double cpu = (b.ru_utime.tv_sec - a.ru_utime.tv_sec) +
+                 (b.ru_utime.tv_usec - a.ru_utime.tv_usec) / 1e6 +
+                 (b.ru_stime.tv_sec - a.ru_stime.tv_sec) +
+                 (b.ru_stime.tv_usec - a.ru_stime.tv_usec) / 1e6;
+    CHECK(cpu < 0.5, "the host spun %.2f s of CPU on a closed error stream",
+          cpu);
+    free(ans);
+    janas_buf_free(&raw);
+    janas_sandbox_kill(&sb);
+}
+
 int main(int argc, char **argv)
 {
     janas_sandbox_main(argc, argv);
@@ -186,6 +277,11 @@ int main(int argc, char **argv)
     char code[2048];
 
     expect_ok("plain", "print('ok')");
+    /* behind the rest of the machine (D9) */
+    expect_ok("nice", "import os\nassert os.nice(0) >= 10, os.nice(0)\n"
+                      "print('ok')");
+    session_lasting();
+    session_closed_err();
     /* the user's files are not there */
     snprintf(code, sizeof code,
              "import os\n"
@@ -220,15 +316,21 @@ int main(int argc, char **argv)
     CHECK(!strcmp(hb, "hi"), "the file written in /mnt/data is not on the "
                              "host");
     unlink(hp);
-    /* no network */
-    expect_ok("network",
-              "import socket\n"
-              "for host in (('1.1.1.1', 53), ('127.0.0.1', 22)):\n"
-              "    s = socket.socket(); s.settimeout(2)\n"
-              "    try:\n"
-              "        s.connect(host); raise SystemExit('connected')\n"
-              "    except OSError: pass\n"
-              "print('ok')");
+    /* no network, and no socket at all but the pairs: a Unix socket by its
+       path in a bound folder was reachable (review of 15 Dec 2026, A13) */
+    expect_ok(
+        "network",
+        "import socket\n"
+        "for host in (('1.1.1.1', 53), ('127.0.0.1', 22)):\n"
+        "    try:\n"
+        "        s = socket.socket(); s.settimeout(2)\n"
+        "        s.connect(host); raise SystemExit('connected')\n"
+        "    except OSError: pass\n"
+        "try:\n"
+        "    socket.socket(socket.AF_UNIX); raise SystemExit('unix')\n"
+        "except OSError: pass\n"
+        "a, b = socket.socketpair(); a.send(b'x'); assert b.recv(1) == b'x'\n"
+        "print('ok')");
     /* no other process to see, no new process, no privilege */
     expect_ok("processes",
               "import os, subprocess\n"

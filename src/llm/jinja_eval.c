@@ -429,6 +429,16 @@ static void run_for(struct jrun *r, struct jscope *sc, const struct jnode *s)
     }
 }
 
+int jinja_spend(struct jrun *r, size_t n)
+{
+    if (r->failed)
+        return -1;
+    tl_steps += n;
+    if (tl_steps > MAX_STEPS)
+        return jinja_fail(r, 0, "the template ran too long");
+    return 0;
+}
+
 static void run_stmt(struct jrun *r, struct jscope *sc, const struct jnode *s)
 {
     if (++tl_steps > MAX_STEPS) {
@@ -535,6 +545,30 @@ static void run_body(struct jrun *r, struct jscope *sc, struct jnode **body,
     tl_scope = saved;
 }
 
+/* the messages' roles, which the engine itself writes from four names,
+   as the template's own text: a template that builds a special token
+   around one ('<|' + message['role'] + '|>', Phi's way) lost it, the role
+   marked as data (review of 15 Dec 2026, J13). Any other value stays
+   marked */
+static void unmark_roles(struct jval *messages)
+{
+    static const char *const roles[] = {"system", "user", "assistant", "tool"};
+    if (messages->t != J_LIST)
+        return;
+    for (size_t i = 0; i < messages->u.l->n; i++) {
+        struct jval *m = &messages->u.l->v[i];
+        /* the arena's own value, changed in place */
+        struct jval *role =
+            m->t == J_DICT ? (struct jval *)jv_dict_get(m, "role", 4) : NULL;
+        if (!role || role->t != J_STR)
+            continue;
+        for (size_t k = 0; k < sizeof roles / sizeof *roles; k++)
+            if (role->u.s.n == strlen(roles[k]) &&
+                !memcmp(role->u.s.p, roles[k], role->u.s.n))
+                role->u.s.m = NULL;
+    }
+}
+
 /* a JSON object's members into a scope */
 static int load(struct jrun *r, struct jscope *sc, const struct janas_json *o,
                 int mark)
@@ -543,9 +577,12 @@ static int load(struct jrun *r, struct jscope *sc, const struct janas_json *o,
         return 0;
     if (o->type != JANAS_JSON_OBJECT)
         return jinja_fail(r, 0, "the variables are not a JSON object");
-    for (const struct janas_json *m = o->child; m && !r->failed; m = m->next)
-        scope_set(r, sc, js_make(r, m->key, m->key_n, 0),
-                  jv_from_json(r, m, mark));
+    for (const struct janas_json *m = o->child; m && !r->failed; m = m->next) {
+        struct jval v = jv_from_json(r, m, mark);
+        if (mark && m->key_n == 8 && !memcmp(m->key, "messages", 8))
+            unmark_roles(&v);
+        scope_set(r, sc, js_make(r, m->key, m->key_n, 0), v);
+    }
     return r->failed ? -1 : 0;
 }
 

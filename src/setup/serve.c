@@ -81,7 +81,12 @@ static int start(struct janas_proc *p, const char *server, const char *path,
     if (monitor)
         printf("   the engine at work: http://127.0.0.1:%d/monitor\n", port);
     fflush(stdout);
-    if (janas_proc_start(p, argv, NULL, NULL, -1, -1, -1, JANAS_PROC_GROUP, err,
+    /* the server ends with janas-setup however it ends (a crash, a kill):
+       it watches this process (review of 15 Dec 2026, S1) */
+    static char parent[40];
+    snprintf(parent, sizeof parent, "JANAS_PARENT_PID=%ld", (long)getpid());
+    const char *env[] = {parent, NULL};
+    if (janas_proc_start(p, argv, env, NULL, -1, -1, -1, JANAS_PROC_GROUP, err,
                          sizeof err) != 0) {
         fprintf(stderr, "janas-setup: cannot start %s: %s\n", server, err);
         return -1;
@@ -100,12 +105,25 @@ static int cal_state(int port, double *fraction, double *seconds, int *tuned)
     struct sockaddr_in a = {.sin_family = AF_INET,
                             .sin_port = htons((uint16_t)port)};
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    char req[128], buf[4096];
+    char req[600], buf[4096];
     size_t n = 0;
+    /* the key the servers were given (they inherit JANAS_API_KEY): without
+       it every poll had 401 and the wait never ended (S2) */
+    const char *key = getenv("JANAS_API_KEY");
+    char auth[400] = "";
+    if (key && *key && strlen(key) < 300 && !strpbrk(key, "\r\n"))
+        snprintf(auth, sizeof auth, "Authorization: Bearer %s\r\n", key);
     int len = snprintf(req, sizeof req,
                        "GET /janas/calibration HTTP/1.1\r\nHost: "
-                       "127.0.0.1:%d\r\nConnection: close\r\n\r\n",
-                       port);
+                       "127.0.0.1:%d\r\n%sConnection: close\r\n\r\n",
+                       port, auth);
+    /* never waiting for ever on whatever listens there (S2) */
+#ifdef _WIN32
+    DWORD tmo = 5000;
+#else
+    struct timeval tmo = {.tv_sec = 5};
+#endif
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo, sizeof tmo);
     if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0 &&
         send(fd, req, len, 0) == len)
         for (long r; n < sizeof buf - 1 &&
@@ -114,7 +132,13 @@ static int cal_state(int port, double *fraction, double *seconds, int *tuned)
     CLOSE_SOCK(fd);
     buf[n] = 0;
     const char *body = strstr(buf, "\r\n\r\n"), *f, *t;
-    if (strncmp(buf, "HTTP/1.1 200", 12) != 0 || !body)
+    if (!strncmp(buf, "HTTP/1.1 401", 12) || !strncmp(buf, "HTTP/1.1 403", 12))
+        return -2; /* it wants a key we do not have */
+    /* a 200 is the server's only when it says whether it calibrates:
+       another program on the port answered 200 to anything and was taken
+       for it (review of 15 Dec 2026, S6) */
+    if (strncmp(buf, "HTTP/1.1 200", 12) != 0 || !body ||
+        !strstr(body, "\"running\": "))
         return -1;
     if ((f = strstr(body, "\"fraction\": ")))
         *fraction = atof(f + 12);
@@ -143,6 +167,13 @@ static int await_calibration(struct janas_proc *p, const char *name, int port)
                        tty && shown ? "\n" : "", name);
             else if (shown)
                 printf("%s== %s: calibrated\n", tty ? "\r" : "", name);
+            fflush(stdout);
+            return 0;
+        }
+        if (st == -2) {
+            printf("%s== %s: the server asks for a key janas-setup does not "
+                   "have (JANAS_API_KEY): its calibration not followed\n",
+                   tty && shown ? "\n" : "", name);
             fflush(stdout);
             return 0;
         }

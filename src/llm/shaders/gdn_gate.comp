@@ -52,7 +52,11 @@ int q8(float v, float id)
 
 void main()
 {
-    uint t = gl_LocalInvocationID.x, b = gl_WorkGroupID.x, j = gl_WorkGroupID.y;
+    /* the invocation's index from its subgroup and lane, not the local
+       index: the clusters of 8 and 4 below are lanes, and Vulkan does not
+       say how local indices map to lanes (review of 15 Dec 2026, I5) */
+    uint t = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID,
+         b = gl_WorkGroupID.x, j = gl_WorkGroupID.y;
     uint e = 256u * b + t, o = j * p.d + e;
     uint lrow = RP(p.pos).v[4];
     if (b == 0u && t < p.nv && lrow != 0xffffffffu) {
