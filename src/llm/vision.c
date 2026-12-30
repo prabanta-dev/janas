@@ -64,6 +64,7 @@ void janas_vision_close(struct janas_vision *v)
     free(v->t_fc1);
     free(v->t_fc2);
     janas_vg_close(v);
+    free(v->own); /* vision_glim.c's or vision_pixtral.c's */
     free(v->data);
     janas_jns_close(&v->j);
     free(v);
@@ -89,6 +90,54 @@ static const char *read_data(struct janas_vision *v)
                                       : "cannot read the encoder's weights";
 }
 
+/* the tokens a file names by their text, numbered later by the model's
+   vocabulary (janas_vision_set_tokens) */
+static void named_tokens(struct janas_vision *v)
+{
+    static const char *const KEY[VTOK_N] = {
+        "vision.token.image_text",       "vision.token.start_text",
+        "vision.token.end_text",         "vision.token.video_text",
+        "vision.token.video_start_text", "vision.token.video_end_text",
+        "vision.token.video_sep_text"};
+    v->tok_image = v->tok_start = v->tok_end = -1;
+    for (int k = 0; k < 4; k++)
+        v->tok_video[k] = -1;
+    for (int k = 0; k < VTOK_N; k++)
+        if (janas_jns_meta_str(&v->j, KEY[k], v->tok_text[k],
+                               sizeof v->tok_text[k]) != 0)
+            v->tok_text[k][0] = 0;
+}
+
+const char *janas_vision_token_text(const struct janas_vision *v, int which)
+{
+    return which >= 0 && which < VTOK_N && v->tok_text[which][0]
+               ? v->tok_text[which]
+               : NULL;
+}
+
+void janas_vision_set_tokens(struct janas_vision *v, int32_t image,
+                             int32_t start, int32_t end)
+{
+    v->tok_image = image;
+    v->tok_start = start;
+    v->tok_end = end;
+}
+
+void janas_vision_set_video_tokens(struct janas_vision *v, const int32_t id[4])
+{
+    memcpy(v->tok_video, id, sizeof v->tok_video);
+}
+
+uint32_t janas_vision_video(const struct janas_vision *v, int32_t id[4])
+{
+    for (int k = 0; k < 4; k++)
+        if (v->tok_video[k] < 0)
+            return 0;
+    if (id)
+        memcpy(id, v->tok_video, sizeof v->tok_video);
+    return v->video_frames;
+}
+
 struct janas_vision *janas_vision_open(const char *path, char *err,
                                        size_t err_len)
 {
@@ -106,6 +155,10 @@ struct janas_vision *janas_vision_open(const char *path, char *err,
                   ? VISION_QWEN
               : !strncmp(v->j.h.arch, "gemma4_vision", sizeof v->j.h.arch)
                   ? VISION_GEMMA
+              : !strncmp(v->j.h.arch, "muse_glimmer_vision", sizeof v->j.h.arch)
+                  ? VISION_GLIM
+              : !strncmp(v->j.h.arch, "pixtral_vision", sizeof v->j.h.arch)
+                  ? VISION_PIXTRAL
                   : 0;
     if (!v->kind)
         why = "not a vision encoder this runs";
@@ -114,6 +167,14 @@ struct janas_vision *janas_vision_open(const char *path, char *err,
         why = read_data(v);
         if (!why)
             why = janas_vg_open(v);
+        goto opened;
+    }
+    if (!why && (v->kind == VISION_GLIM || v->kind == VISION_PIXTRAL)) {
+        named_tokens(v); /* vision_glim.c, vision_pixtral.c */
+        why = read_data(v);
+        if (!why)
+            why =
+                v->kind == VISION_GLIM ? janas_vgl_open(v) : janas_vpx_open(v);
         goto opened;
     }
     if (!why &&
@@ -257,6 +318,14 @@ void janas_vision_size(const struct janas_vision *v, int w, int h,
         janas_vg_size(v, w, h, max_tokens, rw, rh, nx, ny);
         return;
     }
+    if (v->kind == VISION_GLIM) {
+        janas_vgl_size(v, w, h, max_tokens, rw, rh, nx, ny);
+        return;
+    }
+    if (v->kind == VISION_PIXTRAL) {
+        janas_vpx_size(v, w, h, max_tokens, rw, rh, nx, ny);
+        return;
+    }
     double f = (double)v->patch * v->merge;
     double maxp = v->max_pixels, minp = v->min_pixels;
     if (max_tokens > 0 && maxp > (double)max_tokens * f * f)
@@ -283,6 +352,19 @@ void janas_vision_size(const struct janas_vision *v, int w, int h,
 
 /* ---- the computation ---- */
 
+int janas_vision_encode_pair(struct janas_vision *v,
+                             const struct janas_image *a,
+                             const struct janas_image *b,
+                             struct janas_pool *pool, float **out, int *nx,
+                             int *ny, char *err, size_t err_len)
+{
+    if (v->kind == VISION_GLIM)
+        return janas_vgl_encode(v, a, b, 0, pool, out, nx, ny, err, err_len);
+    *out = NULL;
+    snprintf(err, err_len, "this encoder takes no pairs of frames");
+    return -1;
+}
+
 int janas_vision_encode(struct janas_vision *v, const struct janas_image *im,
                         int max_tokens, struct janas_pool *pool, float **out,
                         int *nx, int *ny, char *err, size_t err_len)
@@ -290,6 +372,12 @@ int janas_vision_encode(struct janas_vision *v, const struct janas_image *im,
     if (v->kind == VISION_GEMMA)
         return janas_vg_encode(v, im, max_tokens, pool, out, nx, ny, err,
                                err_len);
+    if (v->kind == VISION_GLIM)
+        return janas_vgl_encode(v, im, NULL, max_tokens, pool, out, nx, ny, err,
+                                err_len);
+    if (v->kind == VISION_PIXTRAL)
+        return janas_vpx_encode(v, im, max_tokens, pool, out, nx, ny, err,
+                                err_len);
     *out = NULL;
     int rw, rh;
     janas_vision_size(v, im->w, im->h, max_tokens, &rw, &rh, nx, ny);

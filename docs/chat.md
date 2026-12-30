@@ -76,7 +76,7 @@ Qwen3.5-0.8B does not take `--head 4`: with it, it answered "3" to "2+3". Gemma 
 | `--reply-on <devices>` | the same for a reply's tokens, one at a time; `gpu` gives an integrated GPU single tokens, which it does not take by default |
 | `--npu-int8` | the NPU reads prompts with eight-bit activations (dense Qwen3 models): faster, a little less exact |
 | `--mode auto\|eco\|max` | power mode: `eco` never uses the GPU; `auto`, the default, is `max` (until December 2026 it was `eco` on battery: the engine no longer overrides the system's energy settings) |
-| `--think on\|off\|N` | reasoning before replying, for models that do it; a number: on, at most N tokens of it, then a sentence that closes it and the answer |
+| `--think on\|off\|N` | reasoning before replying, for models that do it; a number: on, at most N tokens of it, then a sentence that closes it and the answer. Off unless asked for, except with a model that answers better reasoning (ZAYA1.5), where the chat leaves it on and says so |
 | `--stats` | a line of counters after every reply: speeds, time to the first token, threads, memory |
 | `--progress <s>` | a line on stderr every `s` seconds while a long prompt is read (tokens read, rate, time left as an estimate), and one after each reply; on a terminal the status line shows the same while it reads |
 

@@ -64,7 +64,7 @@ static size_t ng_row(const struct janas_llm_model *m)
 
 static size_t ix_len(const struct janas_llm_model *m, size_t n)
 {
-    return (size_t)m->n_attn * n * m->ix_dim * sizeof(uint16_t);
+    return (size_t)janas_m_ix_slots(m) * n * m->ix_dim * sizeof(uint16_t);
 }
 
 /* the positions of the n-gram history a state of n needs */
@@ -105,7 +105,7 @@ static int copy_hc(struct janas_llm_model *m, struct janas_llm_state *st,
     }
     if (st->ix) {
         size_t row = (size_t)n * m->ix_dim;
-        for (uint32_t sl = 0; sl < m->n_attn; sl++) {
+        for (uint32_t sl = 0; sl < janas_m_ix_slots(m); sl++) {
             uint16_t *c = sq->ix_raw + (size_t)sl * m->n_ctx * m->ix_dim;
             if (out)
                 memcpy(st->ix + sl * row, c, row * sizeof(uint16_t));
@@ -123,9 +123,19 @@ static size_t ssm_len(const struct janas_llm_model *m)
     return (size_t)m->n_rec * m->ssm_per;
 }
 
+/* the convolutions' inputs kept: the recurrent layers', or ZAYA's two
+   positions before the state's end (model_zaya.c) */
 static size_t conv_len(const struct janas_llm_model *m)
 {
+    if (m->a->zaya)
+        return janas_m_zaya_state_floats(m);
     return (size_t)m->n_rec * m->conv_ch * (m->d_conv - 1);
+}
+
+/* a model whose state is more than keys and values */
+static int has_state(const struct janas_llm_model *m)
+{
+    return m->a->rec != 0 || m->a->zaya;
 }
 
 void janas_llm_state_free(struct janas_llm_state *st)
@@ -271,6 +281,11 @@ static struct janas_llm_state *save(struct janas_llm_model *m, uint32_t n,
             n > m->cur->base_pos + m->cur->log_n)
             return NULL;
         nbuf = n == m->cur->base_pos + m->cur->log_n ? 1 : 2;
+    } else if (m->a->zaya) {
+        /* the two positions before n, where the sequence holds them */
+        if (n == 0 || janas_m_zaya_check(m->cur, n) != 0)
+            return NULL;
+        nbuf = 1;
     }
     struct janas_llm_state *st = calloc(1, sizeof(*st));
     if (!st)
@@ -291,7 +306,11 @@ static struct janas_llm_state *save(struct janas_llm_model *m, uint32_t n,
     st->bytes = kb + vb + 2 * rows * sizeof(float);
     if (!bad)
         copy_kv(m, st, 1);
-    if (nbuf == 1) {
+    if (nbuf == 1 && m->a->zaya) {
+        st->conv = malloc(conv_len(m) * sizeof(float));
+        bad |= !st->conv || janas_m_zaya_state_get(m, m->cur, n, st->conv) != 0;
+        st->bytes += conv_len(m) * sizeof(float);
+    } else if (nbuf == 1) {
         /* the buffer holding the state after n - 1: the tip, or the base
            when the last call has been taken back to its start */
         int b = m->cur->log_n > 0 ? 1 - m->cur->base : m->cur->base;
@@ -359,7 +378,7 @@ int janas_llm_model_state_load(struct janas_llm_model *m,
        being long enough */
     if (st->n > m->n_ctx || st->n_slots != m->n_attn + (m->mtp ? 1u : 0u) ||
         st->k_use != m->k_use || st->exp_level != m->exp_level ||
-        (m->a->rec != 0) != (st->nbuf != 0) || st->ng_n != ng_keep(m, st->n) ||
+        has_state(m) != (st->nbuf != 0) || st->ng_n != ng_keep(m, st->n) ||
         (!st->rings_only && (m->ix_heads != 0) != (st->ix != 0)))
         return -1;
     copy_kv(m, (struct janas_llm_state *)st, 0);
@@ -368,7 +387,10 @@ int janas_llm_model_state_load(struct janas_llm_model *m,
        below it was taken, and read zero rows as positions (review of 15
        Dec 2026) */
     m->cur->ring_lo = st->n > m->window ? st->n - m->window : 0;
-    if (st->nbuf == 1) {
+    if (st->nbuf == 1 && m->a->zaya) {
+        if (janas_m_zaya_state_put(m, m->cur, st->n, st->conv) != 0)
+            return -1;
+    } else if (st->nbuf == 1) {
         /* into the base, standing at n with nothing logged: the next call
            starts from it */
         m->cur->base = 0;
@@ -444,6 +466,10 @@ static void shape(const struct janas_llm_model *m, uint32_t *h)
     h[H_DS] = m->ds;
     h[H_CONV_CH] = m->conv_ch;
     h[H_D_CONV] = m->d_conv;
+    if (m->a->zaya) { /* what a position keeps, two of them a layer */
+        h[H_CONV_CH] = (uint32_t)(conv_len(m) / m->n_layer / 2);
+        h[H_D_CONV] = 3;
+    }
 }
 
 static int put(FILE *f, const void *p, size_t len)
@@ -513,7 +539,7 @@ struct janas_llm_state *janas_llm_state_read(const struct janas_llm_model *m,
             return NULL;
     /* the recurrent log within its buffers, the base within the text */
     if (h[H_N] > m->n_ctx || h[H_NBUF] > 2 ||
-        (h[H_NBUF] != 0) != (m->a->rec != 0) ||
+        (h[H_NBUF] != 0) != has_state(m) || (m->a->zaya && h[H_NBUF] != 1) ||
         (h[H_NBUF] == 2 &&
          (h[H_LOG_N] > JANAS_LLM_MAX_BLOCK || h[H_BASE_POS] > h[H_N] ||
           h[H_N] > (uint64_t)h[H_BASE_POS] + h[H_LOG_N])))
@@ -535,9 +561,9 @@ struct janas_llm_state *janas_llm_state_read(const struct janas_llm_model *m,
     st->v = malloc(vb ? vb : 1);
     st->ks = malloc((rows ? rows : 1) * sizeof(float));
     st->vs = malloc((rows ? rows : 1) * sizeof(float));
-    if (ssm) {
-        st->ssm = malloc(ssm);
-        st->conv = malloc(conv);
+    if (ssm || conv) { /* ZAYA's: no recurrent state, the inputs alone */
+        st->ssm = malloc(ssm ? ssm : 1);
+        st->conv = malloc(conv ? conv : 1);
     }
     if (lm) {
         st->log_mixed = malloc(lm);
@@ -546,7 +572,7 @@ struct janas_llm_state *janas_llm_state_read(const struct janas_llm_model *m,
     }
     st->bytes = kb + vb + 2 * rows * sizeof(float) + ssm + conv + lm + 2 * lb;
     int bad = !st->k || !st->v || !st->ks || !st->vs ||
-              (ssm && (!st->ssm || !st->conv)) ||
+              ((ssm || conv) && (!st->ssm || !st->conv)) ||
               (lm && (!st->log_mixed || !st->log_beta || !st->log_decay));
     bad = bad || get(f, st->k, kb) || get(f, st->v, vb) ||
           get(f, st->ks, rows * sizeof(float)) ||

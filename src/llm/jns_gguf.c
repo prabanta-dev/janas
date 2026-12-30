@@ -49,6 +49,9 @@
 /* how a resident tensor is written */
 enum { K_COPY, K_ALIAS, K_ROWS, K_UNPERM, K_PANELS, K_BF16, K_MXFP4 };
 
+/* JANAS_BF16's default: 1 q8, 0 file (bf16_as_q8) */
+#define BF16_DEFAULT_Q8 0
+
 struct gt {
     const struct janas_gguf_tensor *t;
     int part;
@@ -296,11 +299,19 @@ static int split_fused(struct janas_gg *g, char *err, size_t len)
     return 0;
 }
 
-/* the attention's matrices, which the engine reads quantized */
-static int attn_matrix(const char *name)
+/* The matrices of the products a file may keep in BF16 (unsloth's
+   UD-..._XL files; issue #104): the attention's, the recurrent layers',
+   the shared experts', a dense feed-forward's, the MTP block's. */
+static int product_matrix(const char *name)
 {
-    static const char *const end[] = {".attn_q.weight", ".attn_k.weight",
-                                      ".attn_v.weight", ".attn_output.weight"};
+    static const char *const end[] = {
+        ".attn_q.weight",       ".attn_k.weight",
+        ".attn_v.weight",       ".attn_output.weight",
+        ".attn_qkv.weight",     ".attn_gate.weight",
+        ".ssm_out.weight",      ".ffn_gate_shexp.weight",
+        ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
+        ".ffn_gate.weight",     ".ffn_up.weight",
+        ".ffn_down.weight",     ".nextn.eh_proj.weight"};
     size_t n = strlen(name);
     for (size_t i = 0; i < sizeof end / sizeof *end; i++) {
         size_t e = strlen(end[i]);
@@ -308,6 +319,15 @@ static int attn_matrix(const char *name)
             return 1;
     }
     return 0;
+}
+
+/* JANAS_BF16: what becomes of those matrices - "file", read as they are
+   (quant_bf16.c: sixteen bits a weight); "q8", rewritten as Q8_0 when the
+   file is opened, half the bytes to keep and to read at every token. */
+static int bf16_as_q8(void)
+{
+    const char *e = getenv("JANAS_BF16");
+    return e ? !strcmp(e, "q8") : BF16_DEFAULT_Q8;
 }
 
 /* A width rounded up to a multiple of 256 (the engine's activations). */
@@ -608,7 +628,7 @@ static int plan_resident(struct janas_gg *g, int cut, uint64_t llama_heads,
             continue;
         }
         if (t->t->type == GGUF_BF16 && t->t->n_dims == 2 &&
-            t->t->dims[0] % 32 == 0 && attn_matrix(name)) {
+            t->t->dims[0] % 32 == 0 && product_matrix(name) && bf16_as_q8()) {
             t->new_type = JANAS_Q8_0;
             t->new_bytes = t->t->bytes / 64 * Q8_0_BLOCK;
             t->kind = K_BF16;
@@ -796,7 +816,9 @@ int janas_gg_open(const char *path, int layout, int options,
         goto fail;
     /* nemotron_h_moe: only its mixtures have experts, each its own number
        (the table as wide as the layer with the most), no gate */
-    int sparse = strcmp(g->arch, "nemotron_h_moe") == 0;
+    /* nemochonk: the same (its dense feed-forwards are plain tensors) */
+    int sparse = strcmp(g->arch, "nemotron_h_moe") == 0 ||
+                 strcmp(g->arch, "nemochonk") == 0;
     g->layer_ne = calloc(g->n_layer, sizeof(*g->layer_ne));
     g->layers = calloc(g->n_layer, sizeof(*g->layers));
     g->mats = calloc(g->n_layer, sizeof(*g->mats));
@@ -1294,6 +1316,13 @@ int janas_gg_slot_reads(const struct janas_gg *g, uint32_t l, uint32_t e,
         if (!s->t || s->at >= bytes)
             continue;
         uint64_t src = s->t->base + s->t->t->offset + e * s->per + s->off;
+        /* Whole pages, and the last may reach past the matrix: where it
+           would reach past its part's end - a matrix the file ends with -
+           the read comes back short, which the cache takes for a failed
+           one. That expert's slot is made through janas_gg_read instead
+           (issue #108). */
+        if (src - s->d + s->len > g->parts[s->t->part].g.file_bytes)
+            return 0;
         rd[n++] = (struct janas_gg_rd){
             .part = s->t->part, .off = src - s->d, .len = s->len, .at = s->at};
     }

@@ -113,6 +113,22 @@ static int fits(const struct janas_jns *j, const struct model_shape *m,
             return 1;
         return 0;
     }
+    /* a DFlash-2 drafter (model_dflash.c): a model of its own
+       architecture that reads the main one's rows and writes with its
+       table, so of its width and its vocabulary */
+    if (strncmp(h->arch, "dflash", sizeof(h->arch)) == 0) {
+        uint64_t nt = tokens_of(j);
+        if (h->d_model != m->d_model)
+            snprintf(why, len, "a drafter %u wide, the model %u",
+                     (unsigned)h->d_model, (unsigned)m->d_model);
+        else if (nt && m->n_tokens && nt != m->n_tokens)
+            snprintf(why, len,
+                     "a drafter for a vocabulary of %llu, the model's %llu",
+                     (unsigned long long)nt, (unsigned long long)m->n_tokens);
+        else
+            return 1;
+        return 0;
+    }
     if (strncmp(h->arch, m->arch, sizeof(h->arch)) != 0) {
         snprintf(why, len, "architecture %.32s, the model's %s", h->arch,
                  m->arch);

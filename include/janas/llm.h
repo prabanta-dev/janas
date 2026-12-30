@@ -234,7 +234,8 @@ JANAS_LLM_API int32_t janas_llm_kv_parse(const char *name);
  * a model of the catalog, else the model's file name without ".jns" (or
  * without its quantization too) followed by "-mtp" or "-eagle3" - that
  * fits the model by its header and metadata - Gemma 4's assistant, an MTP
- * block made by hf2jns_mtp or an EAGLE-3 head made by hf2jns_eagle3 - the
+ * block made by hf2jns_mtp, an EAGLE-3 head made by hf2jns_eagle3 or a
+ * DFlash-2 drafter (Muse-Glimmer's, converted by gguf2jns) - the
  * one sharing the longest start with the model's name
  * if several do. None for a model with its own MTP layer inside its file.
  * Writes its path (at most cap bytes, NUL-terminated) for
@@ -467,7 +468,8 @@ struct janas_llm_chat_params {
     int32_t max_reply; /* tokens per reply; 0: no limit (default) */
     int32_t thinking;  /* models that reason before replying (Qwen3.5 and
                           later): 1 reasoning on, 0 off, -1 the model's own
-                          default (default) */
+                          default (default), which is on where
+                          janas_llm_reasoning_advised says so */
     int32_t recap;     /* when the context fills and the oldest exchanges
                           have to go, first ask the model for a short recap
                           of them, which stays in the window: 1 yes
@@ -636,6 +638,38 @@ JANAS_LLM_API int32_t janas_llm_chat_prepare(janas_llm_chat *c, int32_t *done,
  */
 JANAS_LLM_API int32_t janas_llm_chat_image(janas_llm_chat *c, const void *data,
                                            int64_t n);
+
+/*
+ * A video file (the n bytes of an MP4, MOV, Matroska or WebM file whose
+ * pictures are H.264, HEVC or VP9)
+ * for the next user message, for the same models: decoded by Janas itself,
+ * its frames picked as the model's processor picks them - two a second of
+ * the video, spread evenly from its first to its last, as many as the
+ * model takes at most. Each pair of frames is read by the encoder as it is
+ * decoded: a long video takes its time. JANAS_LLM_EINVAL for a file this
+ * does not read (another container or codec, interlaced video, more than
+ * eight bits) with the reason in janas_llm_last_error.
+ */
+JANAS_LLM_API int32_t janas_llm_chat_video(janas_llm_chat *c, const void *data,
+                                           int64_t n);
+
+/*
+ * A video for the next user message, as its frames: count pictures (each
+ * the sizes[i] bytes of a PNG or a JPEG at frames[i], all of one size) and
+ * the time in seconds each was taken at, for the models whose encoder
+ * reads frames two by two (Muse-Glimmer 1.5; an odd count has its last
+ * frame twice). Read now, as a picture is; the model's chat template says
+ * where the video goes, each pair headed by its first frame's time. The
+ * frames are the caller's choice: the model was trained on two a second.
+ * JANAS_LLM_EMODEL when the model or its encoder reads no video,
+ * JANAS_LLM_EINVAL for a frame that is not a picture, of another size than
+ * the first, or more frames than the model takes.
+ */
+JANAS_LLM_API int32_t janas_llm_chat_video_frames(janas_llm_chat *c,
+                                                  const void *const *frames,
+                                                  const int64_t *sizes,
+                                                  const double *times,
+                                                  int32_t count);
 
 /*
  * Sends a user message; the reply follows through janas_llm_chat_next. A
@@ -1095,6 +1129,12 @@ JANAS_LLM_API int32_t janas_llm_chat_thinking(const janas_llm_chat *c);
    chat template carries the switch and its vocabulary both markers. Where
    this is 0, janas_llm_chat_params.thinking changes nothing. */
 JANAS_LLM_API int32_t janas_llm_reasons(const janas_llm *llm);
+
+/* 1 where the model answers better with its reasoning on than off
+   (ZAYA1.5): a chat whose thinking is -1 reasons, and a program does well
+   to start with it on and to warn whoever turns it off. Off stays a
+   choice. 0 for every other model, and wherever janas_llm_reasons is 0. */
+JANAS_LLM_API int32_t janas_llm_reasoning_advised(const janas_llm *llm);
 
 /* 1 where the model's chat template takes tools (janas_llm_chat_tools). */
 JANAS_LLM_API int32_t janas_llm_uses_tools(const janas_llm *llm);

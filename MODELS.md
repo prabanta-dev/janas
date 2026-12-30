@@ -82,6 +82,27 @@ fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad  Qwen3-Coder-30
 bee7d25509e911a195cbf05a157e69bb05a62d2241cca2c4fdcfef269dcb2bdd  qwen3-coder-30b-a3b-q4km.jns   (gguf2jns)
 ```
 
+**Qwen2.5-1.5B-Instruct**, from [`Qwen/Qwen2.5-1.5B-Instruct-GGUF`](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF) (revision `91cad511`), dense, the first of the `qwen2` architecture here. Converted in one step.
+
+```
+6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e  qwen2.5-1.5b-instruct-q4_k_m.gguf
+9025ec47402d5569f23fb27d41683b6b9b18d0bcd030ced1d22325ac669805f8  qwen2.5-1.5b-instruct-q4km.jns   (gguf2jns)
+```
+
+**ZAYA1.5-8B-Diffusion**, from [`Zyphra/ZAYA1.5-8B-Diffusion-GGUF`](https://huggingface.co/Zyphra/ZAYA1.5-8B-Diffusion-GGUF) (revision `6f93f2b4`), a mixture of 16 experts a layer, the first of the `zaya1` architecture here. Converted in one step: the fused gate and up matrices of the experts become two. Its draft heads (the decoding by diffusion: `draft-heads.safetensors` of [`Zyphra/ZAYA1.5-8B-Diffusion`](https://huggingface.co/Zyphra/ZAYA1.5-8B-Diffusion), revision `78515d40`, SHA-256 `d221afbb…adfe83`) are converted apart by `hf2jns_zaya` into `zaya1.5-8b-diffusion-draft.jns` (0.79 GB, SHA-256 `51e4bdf5…518989`).
+
+```
+bc3200b06c84314d1cf08e03df7cd632cadee3c78572664b96a755ec3c87e0e1  Zaya1.5-8B-Diffusion-Q4_K_M.gguf
+6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51  zaya1.5-8b-diffusion-q4km.jns   (gguf2jns)
+```
+
+**Qwen2.5-0.5B-Instruct**, from [`Qwen/Qwen2.5-0.5B-Instruct-GGUF`](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF) (revision `9217f5db`), dense, 896 wide. Converted in one step.
+
+```
+74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db  qwen2.5-0.5b-instruct-q4_k_m.gguf
+52a96a34da1ce69eea1f016362f68495e968ea270943b34d913dce30769a5631  qwen2.5-0.5b-instruct-q4km.jns   (gguf2jns)
+```
+
 **Qwen3-0.6B**, from [`unsloth/Qwen3-0.6B-GGUF`](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) (the Qwen team's own repository no longer has a Q4_K_M), dense, and the model that guesses the tokens of Qwen3-4B with an importance matrix (`--draft`). Converted in one step; two conversions give the same bytes.
 
 ```
@@ -243,6 +264,17 @@ b2396b2c413af93a471b3f14ff6f0076630cc27f2e8a181cc982ac0d23d91b34  whisper-large-
 ```
 78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae  Inkling-2-Mini-UD-Q4_K_M.gguf
 82456e0707c6e02b0a331a014de2fb53e0a6b57dae611116b81207ff9ac11a07  inkling-2-mini-ud-q4km.jns   (gguf2jns)
+```
+
+**Qwen3.5-4B, NVIDIA Nemotron-3.5-Bolt-E4B and Gemma-4-31B-it**, dense, added on 28 December 2026, from [`unsloth/Qwen3.5-4B-GGUF`](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) (revision `e87f176479d0855a907a41277aca2f8ee7a09523`), [`unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF`](https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) (revision `b738967d6da3441a7d1c71fcec15e49e32e16ecd`; unsloth's UD-Q4_K_XL mix, on Gemma 4's architecture, under NVIDIA's OpenMDW-1.1 as the 74B below) and [`unsloth/gemma-4-31B-it-GGUF`](https://huggingface.co/unsloth/gemma-4-31B-it-GGUF) (revision `c1ac76e99d5513b141e8adde7288b85c3f9c32ec`); the SHA-256 of each GGUF as published there. Each converted once, in one step, by `gguf2jns`; Janas-LLM gives the same logits from the JNS as from the GGUF it was converted from (200 tokens, no difference). Text only so far: their vision and their drafts have not been tried.
+
+```
+00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4  Qwen3.5-4B-Q4_K_M.gguf
+2793444ce1bc22c912bf8d0f1144269e245d767fe14f0b255b7328c67903bbef  qwen3.5-4b-q4km.jns   (gguf2jns)
+84ff34f5834b929043f5ae74799e8d562d4056998f6a5923ceb44831e8ad84d6  NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf
+7acc7db8482f3a74e89ed8365eefad426aed8154673e523d9203c37a6bba0730  nemotron-3.5-bolt-e4b-udq4kxl.jns   (gguf2jns)
+38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84  gemma-4-31B-it-Q4_K_M.gguf
+d3b4a06e2297a8d81704ced53f982c2857ed1be1a484e376c9720ff21ed6d31f  gemma-4-31b-it-q4km.jns   (gguf2jns)
 ```
 
 **NVIDIA Nemotron-3.5-Bolt-74B-A9B (24GB)**, from [`nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF) (SHA-256 of the GGUF as published there, 91d63363...99af75), converted on 28 October 2026 by `gguf2jns` into a 22.0 GB file, and again on 14 November 2026: the same bytes. Its layers without experts (Mamba-2 and attention) get an empty slot, its experts no gate, and the table of experts is as wide as the layer with the most (496), the others' extra slots absent. Its licence is NVIDIA's OpenMDW-1.1 (on the model's page), which lets anyone pass the model on with a copy of the licence and NVIDIA's notices of origin: the converted file is published so, in [`prabanta-dev/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-JNS`](https://huggingface.co/prabanta-dev/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-JNS), with the licence and NVIDIA's model card beside it (`janas-get nemotron-3.5-bolt-74b`).

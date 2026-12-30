@@ -1244,6 +1244,67 @@ static void random_blocks(int type, unsigned char *w, size_t n)
     }
 }
 
+/* n finite bf16 weights, as a float's high half */
+static void random_bf16(unsigned char *w, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        float f = rndf(-0.05f, 0.05f);
+        uint32_t u;
+        memcpy(&u, &f, 4);
+        uint16_t h = (uint16_t)(u >> 16);
+        memcpy(w + 2 * i, &h, 2);
+    }
+}
+
+/*
+ * BF16 among the products' types (quant_bf16.c, issue #104): 512 bytes a
+ * group, rows of whole groups only; the weights read back as they are; a
+ * product the bits of janas_bf16_dot on the activations taken back to
+ * floats by their scales of 32, and near the same sum in double (the rows
+ * and the vectors together are test_multi_rows_long's).
+ */
+static void test_dot_bf16(void)
+{
+    enum { NB = 3, N = NB * JANAS_QK };
+    CHECK(janas_qtype_block_size(JANAS_BF16) == 512 &&
+              janas_qtype_row_bytes(JANAS_BF16, N) == 2 * N &&
+              janas_qtype_row_bytes(JANAS_BF16, 640) == 0,
+          "bf16 sizes: %zu, %zu, %zu", janas_qtype_block_size(JANAS_BF16),
+          janas_qtype_row_bytes(JANAS_BF16, N),
+          janas_qtype_row_bytes(JANAS_BF16, 640));
+    static unsigned char w[2 * N];
+    static float wf[N], xf[N], back[N];
+    static struct janas_block_q8k x[NB];
+    for (int it = 0; it < 50; it++) {
+        random_bf16(w, N);
+        janas_dequantize(JANAS_BF16, w, wf, N);
+        for (int i = 0; i < N; i++) {
+            uint32_t u;
+            uint16_t h;
+            memcpy(&u, wf + i, 4);
+            memcpy(&h, w + 2 * i, 2);
+            CHECK(u == (uint32_t)h << 16, "bf16 weight %d read as %08x", i, u);
+            xf[i] = rndf(-1.0f, 1.0f) * (i < 40 ? 30.0f : 1.0f);
+        }
+        janas_q8k_quantize(xf, x, N);
+        janas_q8k_to_f32(x, NB, back);
+        double ref = 0, mag = 0;
+        for (int i = 0; i < N; i++) {
+            CHECK(back[i] == (float)x[i / 256].qs32[i % 256] *
+                                 x[i / 256].d32[i % 256 / 32],
+                  "activation %d back as %g", i, back[i]);
+            ref += (double)wf[i] * back[i];
+            mag += fabs((double)wf[i] * back[i]);
+        }
+        float fast = janas_dot(JANAS_BF16, w, x, NB);
+        CHECK(fast == janas_bf16_dot((const uint16_t *)w, back, N),
+              "bf16 product %g, bf16.h's %g", fast,
+              janas_bf16_dot((const uint16_t *)w, back, N));
+        CHECK(fabs(fast - ref) <= 1e-5 * mag, "bf16 product %g, in double %g",
+              fast, ref);
+    }
+}
+
 /*
  * janas_dot_multi_rows on Q2_0 and the K types, on long rows: the vectors
  * reordered (Q2_0) or their scales and sums made ready (Q4_K, Q5_K, Q6_K) a few
@@ -1263,7 +1324,7 @@ static void test_multi_rows_long(void)
         JANAS_Q4_0,    JANAS_Q5_0,    JANAS_IQ4_NL, JANAS_MXFP4, JANAS_Q4_1,
         JANAS_Q5_1,    JANAS_Q3_K,    JANAS_IQ4_XS, JANAS_Q2_K,  JANAS_IQ3_S,
         JANAS_IQ3_XXS, JANAS_IQ2_XXS, JANAS_IQ2_XS, JANAS_IQ2_S, JANAS_IQ1_S,
-        JANAS_IQ1_M,   JANAS_NVFP4};
+        JANAS_IQ1_M,   JANAS_NVFP4,   JANAS_BF16};
     for (unsigned ti = 0; ti < sizeof(types) / sizeof(*types); ti++)
         for (unsigned li = 0; li < sizeof(lens) / sizeof(*lens); li++) {
             int t = types[ti];
@@ -1276,6 +1337,8 @@ static void test_multi_rows_long(void)
                 if (t == JANAS_Q2_0 || t == JANAS_Q8_0 || t == JANAS_Q4_0 ||
                     t == JANAS_Q5_0 || t == JANAS_IQ4_NL)
                     random_blocks(t, w + r * rb, n);
+                else if (t == JANAS_BF16)
+                    random_bf16(w + r * rb, n);
                 else if (t == JANAS_NVFP4) {
                     /* four UE4M3 scales a block of 64, from 2^-9 to 2^-2 */
                     unsigned char *q = w + r * rb;
@@ -2935,11 +2998,45 @@ static void test_dot_q2k(void)
     free(w2);
 }
 
+/* janas_q8k_quantize and its deterministic twin on a count that is no
+   multiple of 256: the groups of the same values with zeros after them,
+   and nothing written past them (before 30 Dec 2026 the count had to be a
+   multiple: 896 values made three groups and left 128 values out). */
+static void quantize_padded(void)
+{
+    enum { N = 896, NP = 1024 };
+    static float x[NP];
+    struct janas_block_q8k a[NP / JANAS_QK + 1], b[NP / JANAS_QK];
+    for (int det = 0; det < 2; det++) {
+        for (int i = 0; i < NP; i++)
+            x[i] = i < N ? (float)((i * 37 % 201) - 100) / 64.f : 0.f;
+        memset(a, 0x5a, sizeof a);
+        if (det) {
+            janas_q8k_quantize_det(x, a, N);
+            janas_q8k_quantize_det(x, b, NP);
+        } else {
+            janas_q8k_quantize(x, a, N);
+            janas_q8k_quantize(x, b, NP);
+        }
+        int same = !memcmp(a, b, sizeof b), kept = 1;
+        const uint8_t *past = (const uint8_t *)&a[NP / JANAS_QK];
+        for (size_t i = 0; i < sizeof a[0]; i++)
+            kept &= past[i] == 0x5a;
+        if (!same || !kept) {
+            fprintf(stderr, "FAIL: 896 values quantized (det %d): %s\n", det,
+                    same ? "wrote past its groups"
+                         : "not the groups of the values and zeros");
+            failures++;
+        }
+    }
+}
+
 int main(void)
 {
     /* a test that deadlocks must fail, not hold the suite for ever */
     alarm(600);
     test_fp16();
+    quantize_padded();
     test_dot();
     test_dot_q6k();
     test_q6k_planes();
@@ -2960,6 +3057,7 @@ int main(void)
     test_hadamard();
     test_ptq1p();
     test_multi_rows_long();
+    test_dot_bf16();
     test_q6k_tiles();
     test_row_tails();
     test_dot_q3k();

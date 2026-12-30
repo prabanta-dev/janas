@@ -46,6 +46,11 @@ struct layer {
     /* wv NULL: V is K (Gemma 4's full layers) */
     const struct janas_jns_tensor *attn_norm, *wq, *wk, *wv, *wo, *q_norm,
         *k_norm, *ffn_norm, *gate_inp;
+    const struct zaya_layer *zyl; /* ZAYA's own weights (model_zaya.c) */
+    /* Qwen2: added to q, k and v after their products; NULL elsewhere */
+    const struct janas_jns_tensor *q_bias, *k_bias, *v_bias;
+    /* Muse-Glimmer: the attention's output gate, d_model -> heads * head */
+    const struct janas_jns_tensor *wgate;
     /* sandwich norms of attention's and the FFN's outputs, and the layer's
        output scale (1 if none) */
     const struct janas_jns_tensor *post_attn, *post_ffn;
@@ -95,6 +100,8 @@ struct layer {
     /* qwen4exp's sparse attention (model_qsa.c): the indexer's query and key
        projections (bf16) and their norms */
     const struct janas_jns_tensor *ix_q, *ix_k, *ix_qn, *ix_kn;
+    /* NemoChonk's indexer: its norms' biases, the heads' weights' product */
+    const struct janas_jns_tensor *ix_qnb, *ix_knb, *ix_proj;
     /* Nemotron-H (model_nh.c): what the layer is (JANAS_NH_*); a Mamba-2
        mixer's conv bias, D, and its projections' scales (the file's
        per-tensor ones of NVFP4); a mixture's experts (the router's rows),
@@ -106,6 +113,17 @@ struct layer {
     uint32_t n_exp;
     const float *exp_bias;
     const struct janas_jns_tensor *lat_down, *lat_up, *sh_up, *sh_down;
+    /* NemoChonk (model_nc.c): the layer's feed-forward (JANAS_NC_*); how
+       the mixer, the feed-forward and the experts' shortcut read the three
+       streams (3 weights each; the shortcut's NULL without a mixture), how
+       the two outputs are written (3 weights) after the streams are mixed
+       (3 x 3); the shortcut's norm, the norm of the experts' latent sum;
+       a dense feed-forward's up and down; a recurrent layer's alpha and
+       beta products (model_gdp.c) */
+    int nc_ffn;
+    const float *nc_read[3], *nc_write[2], *nc_mix[2];
+    const struct janas_jns_tensor *pre_exp_norm, *routed_norm, *nc_up, *nc_down,
+        *nc_alpha, *nc_beta;
     /* DeepSeek-V4 (model_ds4.c): the layer's own tensors there */
     struct ds4_layer *ds4l;
     /* Inkling-2-Mini (model_ink.c) */
@@ -113,6 +131,7 @@ struct layer {
 };
 
 enum { JANAS_NH_MAMBA, JANAS_NH_ATTN, JANAS_NH_MOE };
+enum { JANAS_NC_NONE, JANAS_NC_DENSE, JANAS_NC_MOE };
 
 _Static_assert(JANAS_ATTN_MAX_BLOCK == JANAS_LLM_MAX_BLOCK, "block size");
 
@@ -179,6 +198,7 @@ struct janas_seq {
     /* DeepSeek-V4's (model_ds4.c), made when first used */
     struct janas_ds4_seq *ds4;
     struct janas_ink_seq *ink; /* Inkling-2-Mini's (model_ink.c) */
+    struct janas_zaya_seq *zy; /* ZAYA's (model_zaya.c), made when used */
     /* qwen4exp's (model_hc.c, model_qsa.c): the n-gram rings - tokens and
        the conv's inputs by position, ng_cap of them, ng_hi one past the
        last written - and its sparse attention's raw keys of every position
@@ -289,6 +309,9 @@ struct janas_llm_model {
        none), the widest head and KV row of any layer */
     uint32_t head_swa, n_rot_swa, n_kv_swa, window, hd_max, kvd_max;
     float rope_base_swa, softcap;
+    /* the epsilon of the sandwich's output norms (eps, but Muse-Glimmer's
+       1e-8) and the factor of the logits before their soft cap (1: none) */
+    float post_eps, logit_scale;
     const float *rope_freqs;
     /* pictures in the sequence (model_media.c): where each begins, its
        grid of tokens and their embeddings; the multimodal RoPE's sections
@@ -352,12 +375,22 @@ struct janas_llm_model {
     float swiglu_limit;
     /* DeepSeek-V4 (model_ds4.c): its tensors, mixes and scratch */
     struct janas_ds4 *ds4;
-    struct janas_ink *ink; /* Inkling-2-Mini's (model_ink.c) */
+    struct janas_ink *ink;   /* Inkling-2-Mini's (model_ink.c) */
+    struct janas_zaya *zaya; /* ZAYA's (model_zaya.c) */
     /* the layer's scale of each expert's gate and up, for the moe_block
        call under way (Inkling's NVFP4 files), or NULL */
     const float *moe_gu_scale;
     const struct janas_block_q8k *moe_xq;
     float *moe_out, *lat, *lat_acc, *sh_h;
+    /* NemoChonk: relu^2's soft clamp (0: none: relu(c tanh(x / c))^2), the
+       recurrent layers' lowest log-decay (0: none), the streams of a block
+       (token, stream, d_model), the experts' shortcut kept across the
+       mixer (floats and blocks), the feed-forward's own input's blocks
+       while the experts read the shortcut, the last read's weights */
+    float relu_clamp, decay_min;
+    float *nc_s, *nc_sc_xn;
+    struct janas_block_q8k *nc_sc_xq, *nc_xq;
+    const float *nc_head_read;
     struct janas_block_q8k *latq, *sh_hq;
     uint32_t sh_ff;
     int avx2; /* AVX2 and FMA: the vector kernels of this file */
@@ -400,6 +433,8 @@ struct janas_llm_model {
     const int32_t *gtok_tokens;
     float *gtok_att_in;
     int gtok_ng_in, gtok_ix_in;
+    int gtok_zy_in;                       /* ZAYA's log imported */
+    struct janas_gpu_tok_zaya *gtok_zaya; /* its layers' own, for the GPU */
     float *gtok_ix_rope;
     /* the aligned copy of its Q6_K weights for the GPU (JANAS_GPU_REPACK),
        in the GPU driver's memory, kept for a rebuild */
@@ -451,6 +486,14 @@ struct janas_llm_model {
     struct janas_jns mtp_j;
     /* Gemma 4's assistant, in place of an MTP block (model_assist.c) */
     struct janas_assist *asst;
+    /* a DFlash-2 drafter, in place of an MTP block (model_dflash.c) */
+    struct janas_dflash *dfl;
+    /* a ZAYA's draft heads, in their place (model_zaya_draft.c) */
+    struct janas_zaya_draft *zdr;
+    float draft_temp; /* the reply's temperature, for its drafts' chances */
+    /* not 0: a drafter that can draws its drafts with its own
+       probabilities, from this (janas_llm_mtp_seed) */
+    uint64_t draft_seed;
     uint8_t *mtp_res;
     struct layer mtp_layer;
     struct janas_expert_cache *mtp_cache;
@@ -659,6 +702,12 @@ struct janas_llm_model {
        keys, its input at bf16, a query's blocks' scores, a selection, the
        positions chosen */
     uint32_t ix_heads, ix_dim, ix_top, ix_ratio;
+    /* NemoChonk's indexer (model_qsa_nc.c): a key a position (ix_ratio 1),
+       normalized when it is made and kept so, no RoPE; a query's heads
+       weighted (ix_w, ix_heads a token of the block); its layer norms'
+       epsilon */
+    int ix_plain;
+    float *ix_w, ix_eps;
     float *ix_qs, *ix_kb, *ix_xb, *ix_score;
     uint32_t *ix_sel, *ix_pos;
     /* a token's scores of each head, its heads' sums; each thread's scratch
@@ -946,6 +995,25 @@ int janas_m_npu_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
  */
 int janas_m_npu_hc(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
                    uint32_t pos0);
+/*
+ * ZAYA's layers on the NPU (model_npu_zaya.c; JANAS_NPU_LAYERS=0 not): each
+ * layer two graphs - the residual, its norm and q, k, v; the output
+ * product, the residual and the mixture's norm - the convolutions and the
+ * attention, then the router and the experts, on the CPU between them, the
+ * block in two halves taking turns. 0 done (m->x the residual after the
+ * last layer), -1 not done: the CPU's path, from the block's embeddings.
+ */
+int janas_m_npu_zaya(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+/* What it needs of model_zaya.c: the layer a pass is in, said; the
+   router's state and the experts' sum of a block exchanged with the
+   caller's buffers (and back, by the same call); layer l's residual
+   vectors - the output's scale, the residual's, the bias - the
+   attention's (ffn 0) or the mixture's (1); the router's width. */
+void janas_m_zaya_at_layer(struct janas_llm_model *m, uint32_t l);
+void janas_m_zaya_bufs(struct janas_llm_model *m, float **state, float **acc);
+void janas_m_zaya_res(const struct janas_llm_model *m, uint32_t l, int ffn,
+                      const float *v[3]);
+uint32_t janas_m_zaya_rw(const struct janas_llm_model *m);
 /* A prompt's group of nt tokens (embeddings X) layer by layer through the
    same graphs, its RoPE tables for all of them in m->rope_cos and
    m->rope_sin: the streams after the last layer into R (nt x hc_n x dm).
@@ -1029,6 +1097,9 @@ void janas_m_rec_core(struct janas_llm_model *m, const struct layer *ly,
 void janas_m_rec_ba(struct janas_llm_model *m, const struct layer *ly,
                     const float *xn, uint32_t n);
 void janas_m_embed(struct janas_llm_model *m, int32_t token, float *x);
+/* the table's row as it is, without the scale or norm the model's own
+   input gets (a drafter embeds with the table alone) */
+void janas_m_embed_raw(struct janas_llm_model *m, int32_t token, float *x);
 /* sum of exp(l[i] - mx), i < n, vectorized where the CPU can */
 double janas_m_exp_sum(const float *l, uint32_t n, float mx);
 /* the draft head: the first base rows of the head src (rows of row_bytes) */
@@ -1038,6 +1109,27 @@ int janas_m_init_draft_head(struct janas_llm_model *m, const uint8_t *src,
    panels (cols wide) as a PTQ1_0 row if panels */
 void janas_m_head_row(const uint8_t *src, size_t row_bytes, int panels,
                       size_t cols, uint32_t t, uint8_t *dst);
+/* model_dflash.c: a DFlash-2 drafter (a file of architecture "dflash"),
+   behind the MTP block's calls. keep: the layers' inputs it reads, from
+   std_layer; fc: those fused into the rows janas_llm_model_hidden gives;
+   forward: n context rows at pos0 into its caches; draft: the same, then
+   the block after tokens[n - 1] - or, chained (hidden not the model's own
+   rows), the block's next token */
+int janas_m_dflash_is(const char *path);
+int janas_m_dflash_load(struct janas_llm_model *m, const char *path,
+                        int attn_scores, char *err, size_t err_len);
+void janas_m_dflash_free(struct janas_llm_model *m);
+/* the drafts a block gives: its size less the token it starts from */
+uint32_t janas_m_dflash_drafts(const struct janas_llm_model *m);
+uint32_t janas_m_dflash_proposal(const struct janas_llm_model *m, uint32_t i,
+                                 const int32_t **ids, const float **probs);
+void janas_m_dflash_keep(struct janas_llm_model *m, uint32_t l, uint32_t n);
+void janas_m_dflash_fc(struct janas_llm_model *m, uint32_t n);
+int janas_m_dflash_forward(struct janas_llm_model *m, const float *hidden,
+                           uint32_t n, uint32_t pos0);
+int janas_m_dflash_draft(struct janas_llm_model *m, const int32_t *tokens,
+                         const float *hidden, uint32_t n, uint32_t pos0,
+                         int32_t *token, float *conf);
 int janas_m_assist_is(const char *path);
 int janas_m_assist_load(struct janas_llm_model *m, const char *path,
                         int attn_scores, char *err, size_t err_len);
@@ -1131,6 +1223,25 @@ int janas_m_hc_shift(struct janas_llm_model *m, uint32_t keep, uint32_t drop,
    over the positions chosen */
 int janas_m_qsa_load(struct janas_llm_model *m, char *err, size_t err_len);
 void janas_m_qsa_free(struct janas_llm_model *m);
+/* the buffers of the sizes in m->ix_*: 0, or -1 with why */
+int janas_m_qsa_alloc(struct janas_llm_model *m, char *err, size_t err_len);
+/* model_qsa_nc.c: NemoChonk's indexer - its sizes and tensors; a block's
+   keys (ix_kb), queries (ix_qs) and heads' weights (ix_w) from the layer's
+   normalized input */
+int janas_m_qsa_nc_load(struct janas_llm_model *m, char *err, size_t err_len);
+void janas_m_qsa_nc_prep(struct janas_llm_model *m, const struct layer *ly,
+                         uint32_t n);
+/* ... a layer's indexer tensors, layer l of file j (the model's, or its
+   draft head's) */
+int janas_m_qsa_nc_layer(struct janas_llm_model *m, const struct janas_jns *j,
+                         uint32_t l, struct layer *ly, char *err,
+                         size_t err_len);
+/* The slots of indexer keys a sequence holds: the attention layers', and
+   with NemoChonk's draft head one more for its layer. */
+static inline uint32_t janas_m_ix_slots(const struct janas_llm_model *m)
+{
+    return m->n_attn + (m->ix_plain && m->mtp ? 1u : 0u);
+}
 /* a sequence's raw and pooled keys (the model's own: janas_m_qsa_load),
    and their end: 0, or -1 out of memory */
 int janas_m_qsa_seq_alloc(struct janas_llm_model *m, struct janas_seq *s);
@@ -1181,6 +1292,119 @@ void janas_m_ink_free(struct janas_llm_model *m);
 void janas_m_ink_seq_free(struct janas_llm_model *m, struct janas_seq *sq);
 int janas_m_ink_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
 int janas_m_ink_rewind_ok(const struct janas_llm_model *m, uint32_t n);
+
+/* ZAYA1 (model_zaya.c). A layer's tensors; the model's buffers; a
+   sequence's kept positions (begin: 0, or -1 without memory; check: 0
+   where a pass from pos0 finds what it needs; end: the pass done; stand:
+   the log at position pos, from now on called now_called, nothing after
+   it; renumber: the same with what is kept left as it is); the log itself
+   and the slot of a position in a layer's ring, for the GPU's whole pass,
+   and a layer's and the model's own for it (gpu_token.h); the embedding's
+   scale; in the attention, the queries, keys and
+   values after their products made what the attention reads, and its
+   residual; in the mixture, the zeroed sum the experts add to and the
+   routing - the pairs written, their count returned, UINT32_MAX without
+   memory (observed: the model's own experts, shown to a route observer:
+   every token's best expert, taken or not); the layers of a pass. */
+enum { JANAS_ZAYA_MAX_ROWS = 1024 };
+int janas_m_zaya_layer_load(struct janas_llm_model *m, uint32_t l,
+                            struct layer *ly, char *err, size_t err_len);
+int janas_m_zaya_alloc(struct janas_llm_model *m);
+void janas_m_zaya_free(struct janas_llm_model *m);
+void janas_m_zaya_seq_free(struct janas_llm_model *m, struct janas_seq *s);
+size_t janas_m_zaya_seq_bytes(const struct janas_llm_model *m);
+int janas_m_zaya_check(const struct janas_seq *s, uint32_t pos0);
+int janas_m_zaya_begin(struct janas_llm_model *m, struct janas_seq *s,
+                       uint32_t pos0);
+void janas_m_zaya_end(struct janas_seq *s, uint32_t pos0, uint32_t n);
+void janas_m_zaya_stand(struct janas_llm_model *m, struct janas_seq *s,
+                        uint32_t pos, uint32_t now_called);
+void janas_m_zaya_renumber(struct janas_llm_model *m, struct janas_seq *s,
+                           uint32_t pos, uint32_t now_called);
+float *janas_m_zaya_log(const struct janas_llm_model *m,
+                        const struct janas_seq *s, size_t *bytes);
+uint32_t janas_m_zaya_slot(const struct janas_llm_model *m,
+                           const struct janas_seq *s, uint32_t pos);
+struct janas_gpu_tok_zaya;
+struct janas_gpu_tok_model;
+void janas_m_zaya_gpu_layer(const struct janas_llm_model *m,
+                            const struct janas_seq *s, uint32_t l,
+                            struct janas_gpu_tok_zaya *out);
+void janas_m_zaya_gpu_model(const struct janas_llm_model *m,
+                            struct janas_gpu_tok_model *md);
+/* what a state of n positions keeps of them (the two before n, every
+   layer's: state_floats numbers), copied out - -1 where the sequence does
+   not hold them - and put back, the sequence then standing at n */
+size_t janas_m_zaya_state_floats(const struct janas_llm_model *m);
+int janas_m_zaya_state_get(const struct janas_llm_model *m,
+                           const struct janas_seq *s, uint32_t n, float *out);
+int janas_m_zaya_state_put(struct janas_llm_model *m, struct janas_seq *s,
+                           uint32_t n, const float *in);
+void janas_m_zaya_embed(const struct janas_llm_model *m, float *x);
+void janas_m_zaya_cca(struct janas_llm_model *m, const struct layer *ly,
+                      uint32_t n, uint32_t pos0);
+void janas_m_zaya_attn_residual(struct janas_llm_model *m,
+                                const struct layer *ly, uint32_t n);
+float *janas_m_zaya_acc(struct janas_llm_model *m, uint32_t n);
+uint32_t janas_m_zaya_route(struct janas_llm_model *m, const struct layer *ly,
+                            uint32_t l, uint32_t n, int observed);
+int janas_m_zaya_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+/* The mask rows of a pass (model_zaya_draft.c's drafts): canvas says how
+   many ride the pass of n tokens from pos0 after its own rows - none
+   unless it checks drafts and has the room - and their token; masks how
+   many ride the pass being made; mask_attn, after the block's attention,
+   their queries, keys and values and their attention, into rows n .. of
+   the block's. */
+uint32_t janas_m_zaya_canvas(struct janas_llm_model *m, uint32_t n,
+                             uint32_t pos0, int all_logits, uint32_t *mask);
+/* ... the same count, nothing set: what a pass will carry */
+uint32_t janas_m_zaya_canvas_rows(const struct janas_llm_model *m, uint32_t n,
+                                  uint32_t pos0, int all_logits,
+                                  uint32_t *mask);
+uint32_t janas_m_zaya_masks(const struct janas_llm_model *m);
+void janas_m_zaya_mask_attn(struct janas_llm_model *m, const struct layer *ly,
+                            uint32_t n);
+/* model_attn.c: rows row0 .. row0 + n - 1 of the block (n <=
+   JANAS_ATTN_MAX_BLOCK) as a span the cache does not keep, at positions
+   pos0 .. of the model's current sequence: their queries and keys turned,
+   their keys and values put at those positions for the span's attention -
+   each row sees the cache before pos0 and the whole span - into m->att,
+   and what the cache held there put back. */
+void janas_m_attn_span(struct janas_llm_model *m, const struct layer *ly,
+                       uint32_t row0, uint32_t n, uint32_t pos0);
+/* model_zaya_draft.c: a ZAYA "Diffusion" model's draft heads (a file of
+   their own, tools/hf2jns_zaya.c), behind the MTP block's calls. is: the
+   file is one; want: whether the next passes that check drafts carry the
+   mask rows; rows: how many they carry now and their token (0: none);
+   none: the last pass's are no more; keep: their final states x (rows of
+   d_model, before the output norm) of the pass anchored at position pos;
+   count: the drafts a pass gives at most; draft and proposal as
+   janas_m_dflash_draft and _proposal (a pass without mask rows: no draft,
+   a chance of -1). */
+int janas_m_zaya_draft_is(const char *path);
+int janas_m_zaya_draft_load(struct janas_llm_model *m, const char *path,
+                            uint32_t draft_vocab, char *err, size_t len);
+/* tokens the conversation shows: drafted over from now on, beside the
+   lowest draft_vocab ids */
+void janas_m_zaya_draft_note(struct janas_llm_model *m, const int32_t *tokens,
+                             uint32_t n);
+void janas_m_zaya_draft_free(struct janas_llm_model *m);
+/* (want: 1 when the rows will ride; rest: not for that many of the passes
+   that ask for them) */
+int janas_m_zaya_draft_want(struct janas_llm_model *m, int on);
+void janas_m_zaya_draft_rest(struct janas_llm_model *m, uint32_t passes);
+uint32_t janas_m_zaya_draft_rows(const struct janas_llm_model *m,
+                                 uint32_t *mask);
+void janas_m_zaya_draft_none(struct janas_llm_model *m);
+void janas_m_zaya_draft_keep(struct janas_llm_model *m, const float *x,
+                             uint32_t pos);
+uint32_t janas_m_zaya_draft_count(const struct janas_llm_model *m);
+uint32_t janas_m_zaya_draft_proposal(const struct janas_llm_model *m,
+                                     uint32_t i, const int32_t **ids,
+                                     const float **probs);
+int janas_m_zaya_draft(struct janas_llm_model *m, const int32_t *tokens,
+                       const float *hidden, uint32_t n, uint32_t pos0,
+                       int32_t *token, float *conf);
 /* which experts a moe_block call runs */
 enum { MOE_ALL, MOE_SHARED, MOE_ROUTED };
 
@@ -1192,6 +1416,33 @@ int janas_m_nh_layer_load(struct janas_llm_model *m, uint32_t l,
 int janas_m_nh_alloc(struct janas_llm_model *m);
 void janas_m_nh_free(struct janas_llm_model *m);
 int janas_m_nh_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+/* up, relu^2 (with the model's clamp), down on the normalized block's
+   blocks (xq), added to x: Nemotron-H's shared expert, NemoChonk's too and
+   its dense feed-forwards */
+void janas_m_nh_updown(struct janas_llm_model *m,
+                       const struct janas_jns_tensor *up,
+                       const struct janas_jns_tensor *down, uint32_t n);
+/* model_nc.c: NemoChonk, behind model_nh.c's calls */
+int janas_m_nc_kind(struct janas_llm_model *m, uint32_t l);
+int janas_m_nc_params(struct janas_llm_model *m);
+int janas_m_nc_layer_load(struct janas_llm_model *m, uint32_t l,
+                          struct layer *ly, char *err, size_t err_len);
+int janas_m_nc_alloc(struct janas_llm_model *m);
+void janas_m_nc_free(struct janas_llm_model *m);
+int janas_m_nc_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+/* its draft head (MTP): the layer's tensors from the head's file; the
+   experts' shortcut from x before the attention; the mixture on the
+   normalized block, added to x */
+int janas_m_nc_mtp_load(struct janas_llm_model *m, struct layer *ly, char *err,
+                        size_t err_len);
+void janas_m_nc_mtp_shortcut(struct janas_llm_model *m, const struct layer *ly,
+                             uint32_t n);
+int janas_m_nc_mtp_ffn(struct janas_llm_model *m, const struct layer *ly,
+                       uint32_t n);
+/* model_gdp.c: a recurrent layer of NemoChonk on the normalized block,
+   added to x */
+void janas_m_gdp_layer(struct janas_llm_model *m, const struct layer *ly,
+                       uint32_t n);
 void janas_m_mamba_layer(struct janas_llm_model *m, const struct layer *ly,
                          uint32_t n);
 /* The router of layer l applied ahead to the state x (for the predictor

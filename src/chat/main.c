@@ -35,6 +35,7 @@
 #include "common/sysinfo.h"
 #include "common/words.h"
 #include "audio_cmd.h"
+#include "video_cmd.h"
 #include "chats_menu.h"
 #include "edit.h"
 #include "layout.h"
@@ -68,10 +69,10 @@ static struct chat_monitor mon;
 
 /* The commands, for Tab and for the help. */
 static const char *const commands[] = {
-    "/help",   "/about",   "/stats", "/monitor", "/reset",   "/system",
-    "/temp",   "/spec",    "/think", "/mode",    "/experts", "/markdown",
-    "/mcp",    "/context", "/image", "/audio",   "/resume",  "/rename",
-    "/export", "/import",  "/quit",  "/exit",    NULL};
+    "/help",   "/about",   "/stats",  "/monitor", "/reset",   "/system",
+    "/temp",   "/spec",    "/think",  "/mode",    "/experts", "/markdown",
+    "/mcp",    "/context", "/image",  "/video",   "/audio",   "/resume",
+    "/rename", "/export",  "/import", "/quit",    "/exit",    NULL};
 
 /* a line /audio says, on the terminal */
 static void say_line(void *user, const char *line)
@@ -171,6 +172,29 @@ static int prep_pct(void)
 {
     int t = atomic_load(&prep.total), d = atomic_load(&prep.done);
     return t > 0 ? (int)(100LL * d / t) : 0;
+}
+
+/* Reasoning nobody spoke of: neither the command line nor the
+   configuration file. No value of janas_llm_chat_params.thinking. */
+#define THINK_UNSAID (-2)
+/* said to whoever turns reasoning off on a model that needs it */
+#define THINK_OFF_WARNING                                                      \
+    "warning: turning reasoning off is not advised for this model, it "        \
+    "answers better with it"
+
+/* The chat's own default for reasoning, once the model is known: off, but
+   on for a model that answers better with it (janas_llm_reasoning_advised),
+   and then said, since it is a choice the user did not make. */
+static void think_settle(const janas_llm *llm, struct janas_llm_chat_params *cp)
+{
+    int advised = janas_llm_reasoning_advised(llm);
+    if (cp->thinking == THINK_UNSAID) {
+        cp->thinking = advised ? 1 : 0;
+        if (advised)
+            fprintf(stderr, "reasoning on: this model answers better with "
+                            "it (--think off turns it off)\n");
+    } else if (advised && cp->thinking == 0)
+        fprintf(stderr, "%s\n", THINK_OFF_WARNING);
 }
 
 /* The line at the bottom: what is worth having under the eye while the
@@ -533,6 +557,11 @@ static const struct {
     {"/image <file>",
      "a picture (PNG or JPEG) for your next message, for models that see "
      "(their vision file beside them)"},
+    {"/video <file>",
+     "a video (MP4, MOV, Matroska or WebM; H.264, HEVC or VP9) for your next "
+     "message, for models that read video (Muse-Glimmer 1.5); or /video "
+     "<folder> [frames a second]: its frames as PNG or JPEG files, in the "
+     "order of their names"},
     {"/audio [translate] <file>",
      "a recording (WAV, FLAC, MP3, Ogg, M4A, WebM) transcribed, or translated "
      "into English, for your next message: by --speech-model's Whisper "
@@ -2524,8 +2553,10 @@ int main(int argc, char **argv)
        own default is the model's, which for Qwen3 is to reason: on a small
        model that is two hundred tokens of rough work before the first word
        of an answer to "what is seventeen times three". --think on, /think
-       on, or --think on in the configuration file bring it back. */
-    cp.thinking = 0;
+       on, or --think on in the configuration file bring it back. Until
+       one of them speaks it is THINK_UNSAID: the model, once open, may be
+       one that answers better reasoning (think_settle). */
+    cp.thinking = THINK_UNSAID;
     asked = &cp;
     const char *system_arg = NULL;
     int stats = 0;
@@ -2822,6 +2853,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "janas-chat: %s\n", janas_llm_last_error());
         return 1;
     }
+    think_settle(llm, &cp);
     /* the calibration, when chosen and not made yet (or stopped half way),
        a new one offered on changed hardware */
     chat_calib_engine(llm, calib, tune, interactive);
@@ -3236,6 +3268,11 @@ int main(int argc, char **argv)
                     term_printf(&term, "the picture goes with your next "
                                        "message\n");
                 free(data);
+            } else if (strcmp(msg, "/video") == 0) {
+                /* a video for the next message, as a folder of frames */
+                char said[8400];
+                chat_video_run(c, arg, said, sizeof said);
+                term_printf(&term, "%s\n", said);
             } else if (strcmp(msg, "/audio") == 0) {
                 char *t =
                     audio ? chat_audio_run(audio, arg, say_line, &term) : NULL;
@@ -3298,6 +3335,8 @@ int main(int argc, char **argv)
                     if (strcmp(arg, "on") == 0)
                         cp.max_reasoning = 0;
                 }
+                if (!cp.thinking && janas_llm_reasoning_advised(llm))
+                    term_printf(&term, "%s\n", THINK_OFF_WARNING);
                 if (janas_llm_chat_set_params(c, &cp) != JANAS_LLM_OK)
                     term_printf(&term, "%s\n", janas_llm_last_error());
                 else if (cp.thinking && cp.max_reasoning > 0)

@@ -286,9 +286,11 @@ int janas_api_reply_setup(janas_llm_chat *c)
     const janas_llm *llm = c->llm;
     /* DeepSeek's DSML calls are read as the reply goes, without a grammar
        (their marker is no token of its own): a choice of "required" is not
-       held to */
+       held to. Muse-Glimmer's the same */
     int tools = c->tools && llm->tools != JANAS_TOOLS_NONE &&
-                llm->tools != JANAS_TOOLS_DSML && c->reply_at != UINT32_MAX;
+                llm->tools != JANAS_TOOLS_DSML &&
+                llm->tools != JANAS_TOOLS_ATEM &&
+                llm->tools != JANAS_TOOLS_MISTRAL && c->reply_at != UINT32_MAX;
     int choice = tools ? c->tool_choice : JANAS_LLM_TOOLS_NONE;
     /* Inkling's calls follow a message mark and the function's name, which
        the grammar of a whole reply does not write: a call required is not
@@ -408,11 +410,12 @@ void janas_api_close_call(janas_llm_chat *c, struct janas_buf *text)
         c->calls[c->n_calls++] = (struct rcall){.name = name.p, .args = args.p};
     } else {
         /* not a call after all: it stays in the text as it was written */
-        int ink = c->llm->tools == JANAS_TOOLS_INK;
+        int ink = c->llm->tools == JANAS_TOOLS_INK,
+            mis = c->llm->tools == JANAS_TOOLS_MISTRAL;
         if (!ink)
-            janas_buf_puts(text, "<tool_call>");
+            janas_buf_puts(text, mis ? "[TOOL_CALLS]" : "<tool_call>");
         janas_buf_put(text, c->body.p ? c->body.p : "", c->body.n);
-        if (!ink)
+        if (!ink && !mis)
             janas_buf_puts(text, "</tool_call>");
         janas_buf_free(&name);
         janas_buf_free(&args);
@@ -430,28 +433,30 @@ static const char *find_in(const char *p, size_t n, const char *s, size_t sn)
     return NULL;
 }
 
-void janas_api_close_dsml(janas_llm_chat *c, struct janas_buf *text)
+/* The block of calls in c->body read: each invoke, from inv to inv_end, a
+   call of dialect d; a block with none, or one that does not read, goes to
+   *text as it was written. */
+static void close_invokes(janas_llm_chat *c, struct janas_buf *text,
+                          enum janas_tool_dialect d, const char *inv,
+                          const char *inv_end)
 {
-    /* each <｜DSML｜invoke ...>...</｜DSML｜invoke> of the block a call */
-    static const char inv[] = "<｜DSML｜invoke",
-                      inv_end[] = "</｜DSML｜invoke>";
+    size_t inv_n = strlen(inv), end_n = strlen(inv_end);
     const char *p = c->body.p ? c->body.p : "", *end = p + c->body.n;
     size_t before = c->n_calls;
     int bad = 0;
     for (;;) {
-        const char *a = find_in(p, (size_t)(end - p), inv, sizeof(inv) - 1);
+        const char *a = find_in(p, (size_t)(end - p), inv, inv_n);
         if (!a)
             break;
-        const char *b =
-            find_in(a, (size_t)(end - a), inv_end, sizeof(inv_end) - 1);
+        const char *b = find_in(a, (size_t)(end - a), inv_end, end_n);
         if (!b) {
             bad = 1;
             break;
         }
-        b += sizeof(inv_end) - 1;
+        b += end_n;
         struct janas_buf name = {0}, args = {0};
-        int ok = janas_tools_parse(JANAS_TOOLS_DSML, c->tools, a,
-                                   (size_t)(b - a), &name, &args) == 0 &&
+        int ok = janas_tools_parse(d, c->tools, a, (size_t)(b - a), &name,
+                                   &args) == 0 &&
                  !name.oom && !args.oom;
         if (ok && c->n_calls == c->cap_calls) {
             size_t cap = c->cap_calls ? 2 * c->cap_calls : 4;
@@ -485,6 +490,19 @@ void janas_api_close_dsml(janas_llm_chat *c, struct janas_buf *text)
     }
     c->body.n = 0;
     c->in_call = 0;
+}
+
+void janas_api_close_dsml(janas_llm_chat *c, struct janas_buf *text)
+{
+    /* each <｜DSML｜invoke ...>...</｜DSML｜invoke> of the block a call */
+    close_invokes(c, text, JANAS_TOOLS_DSML, "<｜DSML｜invoke",
+                  "</｜DSML｜invoke>");
+}
+
+void janas_api_close_atem(janas_llm_chat *c, struct janas_buf *text)
+{
+    /* Muse-Glimmer: the message's <atem:invoke ...>...</atem:invoke> */
+    close_invokes(c, text, JANAS_TOOLS_ATEM, "<atem:invoke", "</atem:invoke>");
 }
 
 int32_t janas_llm_chat_calls(const janas_llm_chat *c)

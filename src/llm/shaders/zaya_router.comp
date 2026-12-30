@@ -1,0 +1,167 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// ZAYA's router (model_zaya.c route_token), the steps between its dense
+// products (dense_lanes.comp, janas_dot_f32's order) and its norm
+// (norm_quant.comp), by mode:
+// 0  the router's state: the product of the layer's normalized input (a,
+//    rw floats a token) plus its bias (b), plus the state the layer before
+//    left times a vector (c, if set), stored as this layer's state (st);
+// 1  a layer of the router's network: a plus its bias (b) through GELU in
+//    its exact form (vmath.h janas_gelu_erf_det), in place;
+// 2  the choice: the softmax of a token's ne + 1 scores (a), the expert
+//    whose share plus its bias (b) is largest - the first of equals - into
+//    pe, its share into pw; where the last score's share plus its bias is
+//    larger than that, no expert: the weight zero, so that the mixture's
+//    sum is the zero the CPU leaves there.
+// The same bits as the CPU: sums and products one by one, the exponential
+// and the reciprocal vmath.h's, the divisions correctly rounded. Modes 0
+// and 1 a workgroup 256 of a token's floats; mode 2 a workgroup a token,
+// its first thread alone.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer UO { uint v[]; };
+
+layout(push_constant) uniform P { uvec2 a, b, c, st, pe, pw; uint rw, ne, mode; } p;
+
+const uint MAXE = 64u; // ne <= 64 (gpu_token.c check_model)
+
+/* e^x as vmath.h janas_exp_det (moe_topk.comp's) */
+float exp_det(float x)
+{
+    precise float xc = clamp(x, -88.0, 88.0);
+    precise float n = roundEven(xc * 1.44269504088896341);
+    precise float r = fma(-n, 0.693359375, xc);
+    r = fma(-n, -2.12194440e-4, r);
+    precise float y = 1.9875691500e-4;
+    y = fma(y, r, 1.3981999507e-3);
+    y = fma(y, r, 8.3334519073e-3);
+    y = fma(y, r, 4.1665795894e-2);
+    y = fma(y, r, 1.6666665459e-1);
+    y = fma(y, r, 5.0000001201e-1);
+    precise float rr = r * r;
+    y = fma(y, rr, r);
+    y = y + 1.0;
+    /* precise does not cross a return */
+    precise float e = y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    return e;
+}
+
+/* 1 / d as vmath.h janas_recip_det */
+float recip_det(float d)
+{
+    precise float y = uintBitsToFloat(0x7EF311C3u - floatBitsToUint(d));
+    for (int i = 0; i < 3; i++) {
+        precise float e = fma(-d, y, 1.0);
+        y = fma(y, e, y);
+    }
+    return y;
+}
+
+/* a / b correctly rounded (a >= 0, b > 0, the quotient normal or zero):
+   norm_quant.comp's, checked by tests/test_det.c */
+float div_cr(float a, float b)
+{
+    int ea, eb;
+    float ma = frexp(a, ea), mb = frexp(b, eb);
+    precise float r = recip_det(mb);
+    precise float q = ma * r;
+    precise float e = fma(-q, mb, ma);
+    precise float d = fma(e, r, q);
+    precise float e2 = fma(-d, mb, ma);
+    precise float dn = uintBitsToFloat(floatBitsToUint(d) + (e2 > 0.0 ? 1u : 0xffffffffu));
+    precise float en = fma(-dn, mb, ma);
+    float c = e2 != 0.0 && abs(en) < abs(e2) ? dn : d;
+    return ldexp(c, ea - eb);
+}
+
+/* erfc(x) as vmath.h janas_erfc_det */
+float erfc_det(float x)
+{
+    precise float z = min(abs(x), 12.0);
+    precise float t = recip_det(fma(0.5, z, 1.0));
+    precise float y = 0.17087277;
+    y = fma(y, t, -0.82215223);
+    y = fma(y, t, 1.48851587);
+    y = fma(y, t, -1.13520398);
+    y = fma(y, t, 0.27886807);
+    y = fma(y, t, -0.18628806);
+    y = fma(y, t, 0.09678418);
+    y = fma(y, t, 0.37409196);
+    y = fma(y, t, 1.00002368);
+    y = fma(y, t, -1.26551223);
+    precise float ex = exp_det(fma(-z, z, y));
+    precise float r = t * ex;
+    precise float o = x >= 0.0 ? r : 2.0 - r;
+    return o;
+}
+
+/* GELU as vmath.h janas_gelu_erf_det: 0.5 x erfc(-x / sqrt(2)) */
+float gelu_det(float x)
+{
+    precise float h = 0.5 * x;
+    precise float a = -x * 0.70710678118654752440;
+    precise float e = erfc_det(a);
+    precise float o = h * e;
+    return o;
+}
+
+void choose(uint j)
+{
+    R S = R(p.a), B = R(p.b);
+    uint ne = p.ne, base = j * (ne + 1u);
+    float w[MAXE + 1u];
+    float mx = S.v[base];
+    for (uint e = 1u; e <= ne; e++)
+        mx = max(mx, S.v[base + e]);
+    precise float sum = 0.0;
+    for (uint e = 0u; e <= ne; e++) {
+        precise float d = S.v[base + e] - mx;
+        w[e] = exp_det(d);
+        sum = sum + w[e];
+    }
+    uint best = 0u;
+    precise float bv = div_cr(w[0], sum) + B.v[0];
+    for (uint e = 1u; e < ne; e++) {
+        precise float v = div_cr(w[e], sum) + B.v[e];
+        if (v > bv) {
+            bv = v;
+            best = e;
+        }
+    }
+    precise float skip = div_cr(w[ne], sum) + B.v[ne];
+    UO(p.pe).v[j] = best;
+    F(p.pw).v[j] = skip > bv ? 0.0 : div_cr(w[best], sum);
+}
+
+void main()
+{
+    uint j = gl_WorkGroupID.y;
+    if (p.mode == 2u) {
+        if (gl_LocalInvocationID.x == 0u)
+            choose(gl_WorkGroupID.x);
+        return;
+    }
+    uint r = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (r >= p.rw)
+        return;
+    F A = F(p.a);
+    R B = R(p.b);
+    uint i = j * p.rw + r;
+    if (p.mode == 0u) {
+        precise float v = A.v[i] + B.v[r];
+        if (p.c.x != 0u || p.c.y != 0u) {
+            precise float s = F(p.st).v[i] * R(p.c).v[r];
+            v = v + s;
+        }
+        F(p.st).v[i] = v;
+    } else {
+        precise float v = A.v[i] + B.v[r];
+        A.v[i] = gelu_det(v);
+    }
+}

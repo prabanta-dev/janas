@@ -56,6 +56,7 @@ static const char script[] =
     "  assert.throws(() => janas.Speech.prototype.transcribe.call({}), "
     "TypeError);\n"
     "  assert.throws(() => janas.Chat.prototype.image.call({}), TypeError);\n"
+    "  assert.throws(() => janas.Chat.prototype.video.call({}), TypeError);\n"
     "  assert.throws(() => janas.Model.prototype.chat.call({}), TypeError);\n"
     "  assert.throws(() => janas.Reply.prototype.next.call("
     "janas.Chat.prototype), TypeError);\n"

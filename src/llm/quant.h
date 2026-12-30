@@ -27,6 +27,9 @@
 #include <stdint.h>
 
 #define JANAS_QK 256 /* weights per super-block */
+/* the groups of JANAS_QK that n activations take: a width that is no
+   multiple of it (Qwen2.5-0.5B's 896) ends with a group padded with zeros */
+#define JANAS_QKN(n) (((n) + JANAS_QK - 1) / JANAS_QK)
 
 struct janas_block_q4k {
     uint16_t d;    /* fp16 */
@@ -396,6 +399,7 @@ enum janas_qtype {
     JANAS_Q5_0 = 6, /* 8 blocks, 176 bytes */
     JANAS_Q5_1 = 7, /* 8 blocks, 192 bytes */
     JANAS_Q8_0 = 8,
+    JANAS_BF16 = 30, /* floats of sixteen bits, 512 bytes (quant_bf16.c) */
     JANAS_Q2_K = 10, /* 84 bytes per 256 weights */
     JANAS_Q3_K = 11, /* sizes counted per 256 weights: 8 blocks, 272 bytes */
     JANAS_Q4_K = 12,
@@ -457,6 +461,24 @@ enum janas_qtype {
 void janas_ptq1_p_row(const void *panels, size_t cols, size_t r, void *dst);
 void janas_ptq1_0_to_panels(const void *src, size_t rows, size_t cols,
                             void *dst);
+
+/*
+ * BF16 weights among the products' types (quant_bf16.c): xf the
+ * activations back in floats, qs32[i] * d32[i / 32], and the product
+ * bf16.h's janas_bf16_dot(w, xf, n); rows and vectors together give the
+ * same bits. Rows of whole groups of 256 only.
+ */
+void janas_q8k_to_f32(const struct janas_block_q8k *x, size_t nb, float *y);
+void janas_bf16w_dequantize(const void *w, float *y, size_t n);
+float janas_bf16w_dot(const void *w, const struct janas_block_q8k *x,
+                      size_t nb);
+void janas_bf16w_rows(const void *w, size_t row_bytes,
+                      const struct janas_block_q8k *x, size_t nb, size_t rows,
+                      float *y);
+void janas_bf16w_multi_rows(const void *w, size_t row_bytes,
+                            const struct janas_block_q8k *x, size_t x_stride,
+                            size_t nv, size_t nb, size_t rows, float *y,
+                            size_t y_stride);
 
 /* Bytes of one 256-weight block of the type, 0 if unsupported. */
 size_t janas_qtype_block_size(int type);
@@ -579,7 +601,9 @@ uint16_t janas_fp32_to_fp16(float f);
 int janas_mxfp4_to_q8_0(const uint8_t *in, struct janas_block_q8_0 *out,
                         size_t n, size_t *tiny);
 
-/* Quantizes n floats (n multiple of JANAS_QK) into n / JANAS_QK blocks. */
+/* Quantizes n floats into JANAS_QKN(n) blocks: where n is no multiple of
+   JANAS_QK the last block is of the values left and zeros after them (a
+   row of weights that ends inside a group reads it: janas_dot_rows_n). */
 void janas_q8k_quantize(const float *x, struct janas_block_q8k *y, size_t n);
 
 /* The same with deterministic operations only (no division): what the

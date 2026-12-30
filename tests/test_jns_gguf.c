@@ -8,7 +8,8 @@
  * whole number of pages an expert, so its slots are made through a
  * buffered read; a layer whose gate and up are fused and whose matrices are
  * all whole pages, read straight into its slots; an MXFP4 tensor and a
- * BF16 attention matrix rewritten as Q8_0; tensors copied as they are. In
+ * BF16 attention matrix copied as it is, or rewritten as Q8_0 with
+ * JANAS_BF16=q8; tensors copied as they are. In
  * both layouts every slot's matrices must be the experts' bytes of the
  * GGUF; the direct reads, done as the cache does them (pages of the part
  * into the slot), must give the same matrices as the buffered read; the
@@ -231,8 +232,13 @@ static void mtp_case(const char *path)
     free(h.p);
 }
 
-int main(void)
+/* The plan of a GGUF written here, read every way. eof: the tensors in
+   another order, a matrix of experts the file's last, so the file ends
+   inside the last page of the last expert's direct read (issue #108). */
+static int run_case(int eof, int bf16_q8)
 {
+    /* a BF16 matrix of the attention: as the file keeps it, or as Q8_0 */
+    setenv("JANAS_BF16", bf16_q8 ? "q8" : "file", 1);
     char path[512];
     const char *tmp = getenv("TMPDIR");
     if (tmp)
@@ -288,10 +294,17 @@ int main(void)
     kv_u32(&h, "qwen3moe.embedding_length", D);
     kv_u32(&h, "qwen3moe.expert_count", NE);
     kv_u32(&h, "qwen3moe.expert_used_count", 2);
+    /* where each tensor's data lies: in the order of the list, or the
+       head's matrix before the second layer's experts */
+    static const int ORDER[2][8] = {{0, 1, 2, 3, 4, 5, 6, 7},
+                                    {0, 1, 2, 3, 4, 7, 5, 6}};
     uint64_t at = 0;
-    for (int i = 0; i < nt; i++) {
+    for (int k = 0; k < nt; k++) {
+        int i = ORDER[eof][k];
         t[i].off = at;
         at = (at + t[i].bytes + 31) / 32 * 32;
+    }
+    for (int i = 0; i < nt; i++) {
         put_str(&h, t[i].name);
         put(&h, &t[i].n_dims, 4);
         put(&h, t[i].dims, 8 * t[i].n_dims);
@@ -366,6 +379,12 @@ int main(void)
                 }
                 /* the direct reads, as the cache does them */
                 int n = janas_gg_slot_reads(g, l, e, sb, rd);
+                /* the expert the file ends in is not read by pages: its
+                   last page would go past the end */
+                if (eof && layout == JANAS_GG_DIRECT && l == 1)
+                    CHECK(n == (e == NE - 1 ? 0 : 3),
+                          "expert %u of the last matrix: %d direct reads", e,
+                          n);
                 if (n) {
                     free(dir);
                     dir = calloc(1, sb);
@@ -375,11 +394,12 @@ int main(void)
                                   rd[i].at % 4096 == 0 &&
                                   rd[i].at + rd[i].len <= sb,
                               "a direct read not on pages");
-                        /* the file ends before the last page: what is
-                           past it reads short, as O_DIRECT's does */
+                        /* whole: the cache takes a read cut short by the
+                           file's end for a failed one */
                         ssize_t r = pread(fd, dir + rd[i].at, rd[i].len,
                                           (off_t)rd[i].off);
-                        CHECK(r > 0, "direct read");
+                        CHECK(r == (ssize_t)rd[i].len,
+                              "a direct read past the end of the file");
                     }
                     close(fd);
                     for (int p = 0; p < 3; p++) {
@@ -395,7 +415,7 @@ int main(void)
             free(slot);
             free(dir);
         }
-        /* the resident tensors: copied, BF16 and MXFP4 made Q8_0 */
+        /* the resident tensors: copied, MXFP4 made Q8_0, BF16 as asked */
         const struct janas_jns_tensor *emb =
             janas_jns_tensor(&j, "token_embd.weight");
         const struct janas_jns_tensor *ak =
@@ -411,8 +431,9 @@ int main(void)
             CHECK(!memcmp(r + (emb->offset - j.h.resident_offset), t[0].data,
                           t[0].bytes),
                   "token_embd not copied");
-            CHECK(ak->type == JANAS_Q8_0 && out->type == JANAS_Q8_0,
-                  "not made Q8_0");
+            CHECK(ak->type == (bf16_q8 ? JANAS_Q8_0 : JANAS_BF16) &&
+                      out->type == JANAS_Q8_0,
+                  "attn_k of type %u, output of type %u", ak->type, out->type);
             size_t nb = (size_t)t[1].bytes / 64;
             float *fl = malloc(nb * 32 * sizeof(float));
             struct janas_block_q8_0 *q = malloc(nb * sizeof(*q));
@@ -423,9 +444,15 @@ int main(void)
                 memcpy(&fl[i], &u, 4);
             }
             janas_q8_0_quantize(fl, q, nb * 32);
-            CHECK(!memcmp(r + (ak->offset - j.h.resident_offset), q,
-                          nb * sizeof(*q)),
-                  "BF16 not the library's Q8_0");
+            if (bf16_q8)
+                CHECK(!memcmp(r + (ak->offset - j.h.resident_offset), q,
+                              nb * sizeof(*q)),
+                      "BF16 not the library's Q8_0");
+            else
+                CHECK(ak->bytes == t[1].bytes &&
+                          !memcmp(r + (ak->offset - j.h.resident_offset),
+                                  t[1].data, t[1].bytes),
+                      "BF16 not copied as it is");
             free(fl);
             free(q);
             size_t mb = (size_t)t[7].bytes / 17, tiny = 0;
@@ -471,10 +498,18 @@ int main(void)
     }
     CHECK(janas_gg_is_gguf(path) == 1, "not taken for a GGUF");
     unlink(path);
-    mtp_case(path);
+    if (!eof)
+        mtp_case(path);
     for (int i = 0; i < nt; i++)
         free(t[i].data);
     free(h.p);
+    return 0;
+}
+
+int main(void)
+{
+    if (run_case(0, 0) != 0 || run_case(1, 0) != 0 || run_case(0, 1) != 0)
+        return 1;
     if (failures) {
         fprintf(stderr, "test_jns_gguf: %d failures\n", failures);
         return 1;

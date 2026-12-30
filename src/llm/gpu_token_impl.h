@@ -27,6 +27,21 @@ struct push_nq {
     /* 0: the CPU's rms_norm and janas_q8k_quantize, bit for bit; 1: the
        deterministic quantization (an activation, janas_q8k_quantize_det) */
     uint32_t det;
+    uint32_t pad;   /* rs on 8 bytes, as the GLSL block puts it */
+    uint32_t rs[2]; /* ZAYA's residual: three vectors of d (or 0) */
+};
+struct push_zl { /* zaya_log.comp */
+    uint32_t qkv[2], ring[2], pos[2];
+    uint32_t n_qk, entry, cap, qs, v2;
+};
+struct push_zc { /* zaya_cca.comp */
+    uint32_t qkv[2], ring[2], pos[2], dw[2], dwb[2], grp[2], grpb[2], temp[2];
+    uint32_t n_head, n_kv, hd, entry, cap, qs;
+    float sq, inv_rep;
+};
+struct push_zr { /* zaya_router.comp */
+    uint32_t a[2], b[2], c[2], st[2], pe[2], pw[2];
+    uint32_t rw, ne, mode;
 };
 struct push_qk {
     uint32_t qkv[2], qn[2], kn[2], rope[2], kc[2], vc[2], ks[2], vs[2];
@@ -35,9 +50,11 @@ struct push_qk {
     /* bit 0: q's heads not normalized, bit 1: k's (llama); bit 2: q at
        sixteen bits for attn_decode.comp (JANAS_GPU_Q16=1); Gemma 4's: bit
        3 keys and values at sixteen bits (q left in float), bit 4 a ring
-       of positions, bit 5 V is K, bit 6 V normalized without weights */
+       of positions, bit 5 V is K, bit 6 V normalized without weights;
+       bit 10: RoPE on adjacent pairs (Muse-Glimmer) */
     uint32_t flags;
     uint32_t pos[2]; /* the position's buffer, 8-byte aligned */
+    uint32_t vb[2];  /* bit 11: v's bias (q's at qn, k's at kn: Qwen2) */
 };
 struct push_at {
     uint32_t q[2], kc[2], vc[2], ks[2], vs[2], part[2];
@@ -243,6 +260,8 @@ _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(offsetof(struct push_qk, pos) % 8 == 0, "push layout");
 _Static_assert(offsetof(struct push_at, pos) % 8 == 0, "push layout");
 _Static_assert(offsetof(struct push_am, pos) % 8 == 0, "push layout");
+_Static_assert(offsetof(struct push_nq, rs) % 8 == 0, "push layout");
+_Static_assert(sizeof(struct push_zc) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(sizeof(struct push_grec) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(sizeof(struct push_ggate) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(sizeof(struct push_cb) <= JANAS_G_PUSH_BYTES, "push size");
@@ -468,12 +487,31 @@ struct janas_gpu_tok {
     uint32_t ix_nbs, ix_ls, ix_runs;
     VkShaderModule sm_ixp, sm_ixl, sm_ixs, sm_ixc;
     VkPipeline p_ixp, p_ixl, p_ixs, p_ixc;
+    /* ZAYA (gpu_token_zaya.c): the router's input product, its state (the
+       layer before's, then this one's), its network's two buffers, a
+       quantized block norm_quant.comp writes beside the router's norm
+       (not read); its shaders */
+    size_t o_zr, o_zst, o_za, o_zb, o_zq;
+    VkShaderModule sm_zl, sm_zc, sm_zr;
+    VkPipeline p_zl, p_zc, p_zr;
 };
 
 /* A recurrent layer's parameters copied into buf: beta then alpha (2 nv x
    dm), the convolution (d_conv x conv_ch), dt, A (nv), the norm (ds); a
    mixture's router as f32 (n_expert rows, then the shared expert's gate) */
-enum { PAR_BA, PAR_CONV, PAR_DT, PAR_A, PAR_NORM, PAR_R, PAR_N };
+enum {
+    PAR_BA,
+    PAR_CONV,
+    PAR_DT,
+    PAR_A,
+    PAR_NORM,
+    PAR_R,
+    /* ZAYA's residuals, three vectors of dm each: the attention's, the
+       mixture's */
+    PAR_ZA,
+    PAR_ZF,
+    PAR_N
+};
 
 /* The GPU's address of host memory in one of its regions, 0 if none. */
 VkDeviceAddress janas_gt_addr_of(const struct janas_gpu *g, const void *p,
@@ -522,6 +560,14 @@ void janas_gt_rec_norm_quant_p(struct janas_gpu *g, struct janas_gpu_tok *t,
                                VkDeviceAddress xo, VkDeviceAddress xn,
                                uint32_t d, float eps, uint32_t n, float os,
                                float ps);
+/* ... with ZAYA's residual, add * rs[0] + (x * rs[1] + rs[2]): rs three
+   vectors of d floats (0: x + add) */
+void janas_gt_rec_norm_quant_r(struct janas_gpu *g, struct janas_gpu_tok *t,
+                               VkPipeline *bound, VkDeviceAddress x,
+                               VkDeviceAddress add, VkDeviceAddress w,
+                               VkDeviceAddress xo, VkDeviceAddress xn,
+                               uint32_t d, float eps, uint32_t n,
+                               VkDeviceAddress rs);
 void janas_gt_rec_hd(struct janas_gpu *g, struct janas_gpu_tok *t,
                      VkPipeline *bound, VkDeviceAddress x, uint32_t d,
                      uint32_t n, int perm, VkDeviceAddress q256,
@@ -616,6 +662,26 @@ int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
                      VkDeviceAddress xb, uint32_t n);
 int janas_gt_qsa_create(struct janas_gpu *g, struct janas_gpu_tok *t);
 void janas_gt_qsa_destroy(struct janas_gpu *g, struct janas_gpu_tok *t);
+
+/* gpu_token_zaya.c: ZAYA's own. Its shaders and parameters made (0, or
+   -1) and freed; whether the model's pieces are where the GPU reads them
+   (NULL, or why not); after a layer's q, k and v products, what they gave
+   kept in the layer's ring and the queries, keys and second value head
+   the attention reads made of it; its router up to the choice of an
+   expert a token (pe, pw), as janas_gt_rec_router */
+int janas_gt_zaya_create(struct janas_gpu *g, struct janas_gpu_tok *t,
+                         const struct janas_gpu_tok_model *md);
+void janas_gt_zaya_destroy(struct janas_gpu *g, struct janas_gpu_tok *t);
+const char *janas_gt_zaya_check(const struct janas_gpu *g,
+                                const struct janas_gpu_tok_model *md);
+void janas_gt_rec_zaya_cca(struct janas_gpu *g, struct janas_gpu_tok *t,
+                           const struct janas_gpu_tok_model *md,
+                           const struct janas_gpu_tok_layer *ly,
+                           VkPipeline *bound, uint32_t n);
+void janas_gt_rec_zaya_router(struct janas_gpu *g, struct janas_gpu_tok *t,
+                              const struct janas_gpu_tok_model *md,
+                              const struct janas_gpu_tok_layer *ly,
+                              VkPipeline *bound, uint32_t n);
 
 /* gpu_token_moe.c: a mixture's layers */
 int janas_gt_rec_router(struct janas_gpu *g, struct janas_gpu_tok *t,

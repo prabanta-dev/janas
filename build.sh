@@ -1082,6 +1082,16 @@ if [ "$ACTION" = test ]; then
     if [ "$VARIANT" = tsan ]; then
         export TSAN_OPTIONS="suppressions=$PWD/tests/tsan.supp ${TSAN_OPTIONS:-}"
     fi
+    # a test that crashes leaves no record with the system: on Linux a core
+    # limit of one byte is the kernel's word for "no dump at all" when the
+    # dumps go to a program (systemd-coredump), and the desktop's crash
+    # handler then hears nothing. A limit of 0 (ulimit -c 0) is not enough:
+    # the dump is not kept but the crash is still recorded (tried 28 Dec
+    # 2026, KDE's DrKonqi: one record with 0, none with 1). The soft limit
+    # only, for this shell and the tests it starts.
+    if [ "$(uname -s)" = Linux ] && command -v prlimit >/dev/null 2>&1; then
+        prlimit --core=1: --pid $$ 2>/dev/null || true
+    fi
     for t in "$BIN"/test_*"$SUFFIX$EXE"; do
         # in release, skip the sanitizer builds (test_x-asan and the like)
         [ -n "$SUFFIX" ] || [[ "$(basename "$t" "$EXE")" != *-* ]] || continue

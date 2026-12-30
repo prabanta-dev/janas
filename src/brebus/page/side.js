@@ -475,8 +475,12 @@ const reasonsOf = {};
 function thinkNow() {
   if (cur && cur.think !== undefined) return cur.think;
   const s = settings[server.model];
-  return !!(s && s.think === true);
+  if (s && s.think !== undefined) return s.think === true;
+  return thinkAdvised(); /* nobody said: on where the model needs it */
 }
+/* a model that answers better reasoning (My models' think_advised): its
+   chats start with it on, and turning it off is said to be unwise */
+function thinkAdvised(name) { return !!(modelInfo[name || server.model] || {}).think_advised; }
 /* how much it reasons, for a model whose template lists efforts (Qwen4's
    low, high, xhigh): the chat's choice, else the last one chosen for the
    model on this browser, else the model's own (none sent) */
@@ -550,6 +554,7 @@ $("#thinkbtn").onclick = async () => {
   if (!cur) newConv();
   cur.think = !thinkNow();
   thinkButton();
+  if (!cur.think && thinkAdvised()) say(T("Turning reasoning off is not advised for this model: it answers better with it."));
   if (cur.messages.length) await saveConv(cur); /* a new chat: with its first message */
 };
 /* a reply's words, without its marks, its code or its artifacts */

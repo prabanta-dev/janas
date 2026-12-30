@@ -40,6 +40,27 @@ static void rope_neox(float *v, uint32_t n, const float *cs, const float *sn)
     }
 }
 
+/* The same turn on adjacent pairs (2i, 2i + 1): llama.cpp's "norm" RoPE,
+   Muse-Glimmer's. */
+static void rope_adj(float *v, uint32_t n, const float *cs, const float *sn)
+{
+    for (uint32_t i = 0; i < n / 2; i++) {
+        float a = v[2 * i], b = v[2 * i + 1];
+        v[2 * i] = a * cs[i] - b * sn[i];
+        v[2 * i + 1] = a * sn[i] + b * cs[i];
+    }
+}
+
+/* a head's first n dimensions turned as the architecture pairs them */
+static void rope_turn(const struct janas_llm_model *m, float *v, uint32_t n,
+                      const float *cs, const float *sn)
+{
+    if (m->a->rope_adj)
+        rope_adj(v, n, cs, sn);
+    else
+        rope_neox(v, n, cs, sn);
+}
+
 /* rms norm of x into xn, then xn to Q8_K in xq, tokens first .. n - 1 */
 static void norm_quant_tok(struct janas_llm_model *m, const float *w,
                            uint32_t j)
@@ -48,9 +69,9 @@ static void norm_quant_tok(struct janas_llm_model *m, const float *w,
     rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm, w, dm, m->eps);
     if (m->hd.block && !m->hd_off) /* rotated: xn stays (beta, alpha) */
         janas_hadamard_quantize(&m->hd, m->xn + (size_t)j * dm,
-                                m->xq + j * (dm / JANAS_QK), dm, 0, 0);
+                                m->xq + j * (JANAS_QKN(dm)), dm, 0, 0);
     else
-        janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * (dm / JANAS_QK),
+        janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * (JANAS_QKN(dm)),
                            dm);
 }
 
@@ -130,7 +151,7 @@ void janas_m_norm_quant(struct janas_llm_model *m, const float *w,
                      m->eps);
         if (n > first)
             janas_m_hd_quantize(m, m->xn + (size_t)first * dm, dm, NULL, 0,
-                                m->xq + first * (dm / JANAS_QK), dm / JANAS_QK,
+                                m->xq + first * (JANAS_QKN(dm)), JANAS_QKN(dm),
                                 dm, n - first, 0, 0);
         return;
     }
@@ -141,6 +162,13 @@ void janas_m_norm_quant(struct janas_llm_model *m, const float *w,
     }
     struct tok_job t = {.m = m, .w = w, .first = first, .n = n};
     janas_pool_run(m->compute, norm_quant_worker, &t);
+}
+
+/* a head's bias added (Qwen2) */
+static void add_bias(float *v, const float *b, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+        v[i] += b[i];
 }
 
 /*
@@ -166,20 +194,28 @@ static void qkv_item(const struct tok_job *t, uint32_t j, uint32_t h)
             memcpy(m->qgate + (size_t)j * qd + (size_t)h * hd, src + hd,
                    hd * sizeof(float));
         }
+        if (ly->q_bias)
+            add_bias(v, f32(m, ly->q_bias) + (size_t)h * hd, hd);
         if (ly->q_norm)
             rms_norm(v, v, f32(m, ly->q_norm), hd, m->eps);
-        rope_neox(v, ly->n_rot, cs, sn);
+        rope_turn(m, v, ly->n_rot, cs, sn);
         return;
     }
     h -= m->n_head;
     float *kv = m->kk + (size_t)j * kvd + (size_t)h * hd;
+    if (ly->k_bias) {
+        add_bias(kv, f32(m, ly->k_bias) + (size_t)h * hd, hd);
+        add_bias(m->vv + (size_t)j * kvd + (size_t)h * hd,
+                 f32(m, ly->v_bias) + (size_t)h * hd, hd);
+    }
     if (ly->k_norm)
         rms_norm(kv, kv, f32(m, ly->k_norm), hd, m->eps);
-    rope_neox(kv, ly->n_rot, cs, sn);
+    rope_turn(m, kv, ly->n_rot, cs, sn);
     uint32_t p = t->pos0 + (j - t->first), row = t->ring ? p % t->cap : p;
     size_t as = (size_t)h * t->cap + row;
     float *vr = m->vv + (size_t)j * kvd + (size_t)h * hd;
-    if (m->a->swa) { /* Gemma 4: V normalized, without weights */
+    if (m->a->swa && !m->a->swa_same) { /* Gemma 4: V normalized, without
+                                           weights */
         float sc = janas_rms_scale(vr, hd, m->eps);
         for (uint32_t i = 0; i < hd; i++)
             vr[i] *= sc;
@@ -211,22 +247,47 @@ static void qkv_worker(void *arg, int tid, int n_threads)
         qkv_item(t, t->first + i / nh, i % nh);
 }
 
+/* The output gates of a block: beside the queries (qwen3next, qwen3.5), or
+   Muse-Glimmer's own product, in big; NULL where the model has none. */
+static const float *gates_of(const struct janas_llm_model *m)
+{
+    return m->a->gate_own ? m->big : m->a->attn_gate ? m->qgate : NULL;
+}
+
+#if defined(__x86_64__)
+/* a = a gated by g, 8 lanes at a time; returns how many were done */
+__attribute__((target("avx2,fma"))) static uint32_t
+gate_avx2(float *a, const float *g, uint32_t n)
+{
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(a + i, janas_gate_det8(_mm256_loadu_ps(a + i),
+                                                _mm256_loadu_ps(g + i)));
+    return i;
+}
+#endif
+
 /* the attention output of token j gated (qwen3next) and put in Q8_K */
 static void att_out_tok(struct janas_llm_model *m, const struct layer *ly,
                         uint32_t j)
 {
     uint32_t qd = m->n_head * ly->hd;
     float *a = m->att + (size_t)j * qd;
-    if (m->a->attn_gate) {
-        const float *g = m->qgate + (size_t)j * qd;
-        for (uint32_t i = 0; i < qd; i++)
+    if (m->a->attn_gate || m->a->gate_own) {
+        const float *g = gates_of(m) + (size_t)j * qd;
+        uint32_t i = 0;
+#if defined(__x86_64__)
+        if (m->avx2)
+            i = gate_avx2(a, g, qd);
+#endif
+        for (; i < qd; i++)
             a[i] = janas_gate_det(a[i], g[i]);
     }
     if (m->hd.block && !m->hd_off)
-        janas_hadamard_quantize(&m->hd, a, m->attq + j * (qd / JANAS_QK), qd, 0,
+        janas_hadamard_quantize(&m->hd, a, m->attq + j * (JANAS_QKN(qd)), qd, 0,
                                 0);
     else
-        janas_q8k_quantize(a, m->attq + j * (qd / JANAS_QK), qd);
+        janas_q8k_quantize(a, m->attq + j * (JANAS_QKN(qd)), qd);
 }
 
 static void att_out_worker(void *arg, int tid, int n_threads)
@@ -243,7 +304,7 @@ static void post_norm_worker(void *arg, int tid, int n_threads)
     uint32_t dm = t->m->d_model;
     for (uint32_t j = (uint32_t)tid; j < t->n; j += (uint32_t)n_threads) {
         float *v = t->m->xn + (size_t)j * dm;
-        rms_norm(v, v, t->w, dm, t->m->eps);
+        rms_norm(v, v, t->w, dm, t->m->post_eps);
     }
 }
 
@@ -292,34 +353,45 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
     double ta = now();
     /* qwen3next: each query head is followed by its output gate */
     float *qout = m->a->attn_gate ? m->big : m->q;
+    /* ZAYA's mask rows, after the block's own: through the products and the
+       output with them, their attention apart (model_zaya.c) */
+    uint32_t nx = m->a->zaya ? janas_m_zaya_masks(m) : 0, na = n + nx;
     /* no k: the keys and values of an earlier layer, already cached */
     int nt = !ly->wk ? 1 : ly->wv ? 3 : 2;
     /* an EAGLE-3 head's layer reads its input twice as wide, from catq */
     const void *in = ly->wide_in ? (const void *)m->catq : (const void *)m->xq;
     uint32_t cin = ly->wide_in ? 2 * dm : dm;
-    struct janas_matvec_task t[3] = {{.type = (int)ly->wq->type,
+    struct janas_matvec_task t[4] = {{.type = (int)ly->wq->type,
                                       .w = data(m, ly->wq),
                                       .x = in,
                                       .y = qout,
                                       .rows = m->a->attn_gate ? 2 * qd : qd,
                                       .cols = cin,
-                                      .n_vec = n},
+                                      .n_vec = na},
                                      {.type = ly->wk ? (int)ly->wk->type : 0,
                                       .w = ly->wk ? data(m, ly->wk) : NULL,
                                       .x = in,
                                       .y = m->kk,
                                       .rows = kvd,
                                       .cols = cin,
-                                      .n_vec = n},
+                                      .n_vec = na},
                                      {.type = ly->wv ? (int)ly->wv->type : 0,
                                       .w = ly->wv ? data(m, ly->wv) : NULL,
                                       .x = in,
                                       .y = m->vv,
                                       .rows = kvd,
                                       .cols = cin,
-                                      .n_vec = n}};
+                                      .n_vec = na}};
+    if (ly->wgate) /* Muse-Glimmer: the output gates from the same input */
+        t[nt++] = (struct janas_matvec_task){.type = (int)ly->wgate->type,
+                                             .w = data(m, ly->wgate),
+                                             .x = in,
+                                             .y = m->big,
+                                             .rows = qd,
+                                             .cols = cin,
+                                             .n_vec = n};
     janas_m_products(m, janas_m_gpu(m, 0), t, (size_t)nt);
-    if (nt == 2) /* Gemma 4's full layers: V is K, before K's norm */
+    if (ly->wk && !ly->wv) /* Gemma 4's full layers: V is K, before K's norm */
         memcpy(m->vv, m->kk, (size_t)n * kvd * sizeof(float));
     /* qwen4exp: past its budget, the sparse attention - not in its MTP
        block, whose indexer is left unused: dense, as llama.cpp's. The
@@ -332,19 +404,23 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
             (uint64_t)(m->ix_top / m->ix_ratio + 1) * m->ix_ratio - 1;
         dense = pos0 >= lim ? 0 : lim - pos0 < n ? (uint32_t)(lim - pos0) : n;
     }
+    if (m->a->zaya) /* its convolutions, shortcuts and delayed value */
+        janas_m_zaya_cca(m, ly, n, pos0);
     attn_core(m, ly, n, pos0, ta, dense);
+    if (nx) /* the mask rows': the text up to their anchor, and themselves */
+        janas_m_zaya_mask_attn(m, ly, n);
     if (m->ix_heads && ly->ix_q)
         janas_m_qsa(m, ly, n, pos0);
     if (m->npu) /* the NPU's calibration (JANAS_NPU_A8=1) */
         janas_m_npu_calib(m, 0, m->ana_layer, m->att, n, qd, qd);
     double tc = now();
     /* the output gate (qwen3next) goes with the quantization now */
-    struct tok_job tj = {.m = m, .ly = ly, .n = n};
-    if (n < 2 && m->hd.block && !m->hd_off)
-        janas_m_hd_quantize(m, m->att, qd, m->a->attn_gate ? m->qgate : NULL,
-                            qd, m->attq, qd / JANAS_QK, qd, n, 0, 0);
-    else if (n < 2)
-        for (uint32_t j = 0; j < n; j++)
+    struct tok_job tj = {.m = m, .ly = ly, .n = na};
+    if (na < 2 && m->hd.block && !m->hd_off)
+        janas_m_hd_quantize(m, m->att, qd, gates_of(m), qd, m->attq,
+                            JANAS_QKN(qd), qd, n, 0, 0);
+    else if (na < 2)
+        for (uint32_t j = 0; j < na; j++)
             att_out_tok(m, ly, j);
     else
         janas_pool_run(m->compute, att_out_worker, &tj);
@@ -354,11 +430,14 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                                    .y = m->xn,
                                    .rows = dm,
                                    .cols = qd,
-                                   .n_vec = n};
+                                   .n_vec = na};
     janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
     if (ly->post_attn)
         janas_m_post_norm(m, f32(m, ly->post_attn), n);
-    janas_m_residual(m, n);
+    if (m->a->zaya) /* its own: scaled by vectors */
+        janas_m_zaya_attn_residual(m, ly, n);
+    else
+        janas_m_residual(m, n);
     m->phase[JANAS_PH_WO] += now() - tc;
 }
 
@@ -435,6 +514,67 @@ static void attn_core(struct janas_llm_model *m, const struct layer *ly,
     }
     m->phase[JANAS_PH_ATTN] += now() - tb;
     trace_row(m, "kqv_out", m->att + (size_t)(n - 1) * qd, qd);
+}
+
+void janas_m_attn_span(struct janas_llm_model *m, const struct layer *ly,
+                       uint32_t row0, uint32_t n, uint32_t pos0)
+{
+    uint32_t hd = ly->hd, qd = m->n_head * hd, nkv = ly->n_kv;
+    uint32_t cap = m->kv_cap[ly->slot];
+    struct janas_seq *sq = m->cur;
+    int8_t *kc = sq->kcache + m->kv_off[ly->slot];
+    int8_t *vc = sq->vcache + m->vv_off[ly->slot];
+    float *kcs = sq->kscale + m->ks_off[ly->slot];
+    float *vcs = sq->vscale + m->ks_off[ly->slot];
+    size_t kb = janas_kv_row_bytes(m->kt, hd),
+           vb = janas_kv_row_bytes(m->vt, hd);
+    /* what the cache holds at the span's positions, kept aside */
+    size_t per = (size_t)n * (kb + vb + 2 * sizeof(float));
+    uint8_t *keep = malloc(nkv * per);
+    uint32_t last[JANAS_ATTN_MAX_BLOCK];
+    if (!keep || n > JANAS_ATTN_MAX_BLOCK || pos0 + n > cap ||
+        m->kv_ring[ly->slot]) {
+        /* no room: rows that say nothing, which nothing reads as drafts
+           (janas_m_zaya_canvas asks for the room before) */
+        memset(m->att + (size_t)row0 * qd, 0, (size_t)n * qd * sizeof(float));
+        free(keep);
+        return;
+    }
+    for (int back = 0; back < 2; back++) {
+        for (uint32_t h = 0; h < nkv; h++) {
+            size_t at = (size_t)h * cap + pos0;
+            uint8_t *b = keep + h * per;
+            void *part[4] = {kc + at * kb, vc + at * vb, kcs + at, vcs + at};
+            size_t len[4] = {n * kb, n * vb, n * sizeof(float),
+                             n * sizeof(float)};
+            for (int i = 0; i < 4; b += len[i], i++) {
+                if (back)
+                    memcpy(part[i], b, len[i]);
+                else
+                    memcpy(b, part[i], len[i]);
+            }
+        }
+        if (back)
+            break;
+        struct tok_job tj = {.m = m,
+                             .ly = ly,
+                             .first = row0,
+                             .n = row0 + n,
+                             .pos0 = pos0,
+                             .kc_scale = kcs,
+                             .vc_scale = vcs,
+                             .kc = kc,
+                             .vc = vc,
+                             .cap = cap,
+                             .ring = 0};
+        janas_pool_run(m->compute, qkv_worker, &tj);
+        for (uint32_t j = 0; j < n; j++)
+            last[j] = pos0 + n - 1;
+        janas_attn_set_last(m->attn, last);
+        janas_attn_run(m->attn, m->compute, m->q + (size_t)row0 * qd, kc, kcs,
+                       vc, vcs, n, pos0, m->att + (size_t)row0 * qd);
+    }
+    free(keep);
 }
 
 void janas_m_attn_core(struct janas_llm_model *m, const struct layer *ly,

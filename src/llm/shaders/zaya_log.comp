@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// ZAYA's attention, after the q, k, v products of a block (model_zaya.c
+// janas_m_zaya_cca's first step): what each token's products gave - its
+// queries and keys, n_qk floats, then its second value head, hd - kept in
+// the layer's ring of positions, token j in slot (the position buffer's
+// word 1 + j) mod cap, entry floats a slot. zaya_cca.comp reads them, of
+// this token and of the two before it; the CPU's passes read and write the
+// same ring. A workgroup 256 of a token's floats.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+
+// qkv: a token's q, k, v side by side, qs floats a token; v2: where its
+// second value head starts in them
+layout(push_constant) uniform P { uvec2 qkv, ring, pos; uint n_qk, entry, cap, qs, v2; } p;
+
+void main()
+{
+    uint j = gl_WorkGroupID.y, c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (c >= p.entry)
+        return;
+    uint slot = (RP(p.pos).v[1] + j) % p.cap;
+    uint from = c < p.n_qk ? c : p.v2 + (c - p.n_qk);
+    FO(p.ring).v[slot * p.entry + c] = F(p.qkv).v[j * p.qs + from];
+}

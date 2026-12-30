@@ -38,16 +38,16 @@ body:
   - type: input
     id: system
     attributes:
-      label: Distribution and kernel
-      description: The distribution, and what `uname -a` prints.
-      placeholder: Debian 13, Linux 6.12.43+deb13-amd64 x86_64
+      label: System
+      description: "On Linux the distribution and what `uname -srm` prints (`uname -a` adds the machine's name: leave it out). On Windows the version and OS build that `winver` shows. On macOS what `sw_vers` prints."
+      placeholder: Debian 13, Linux 6.12.43+deb13-amd64 x86_64 - or Windows 11 24H2, OS build 26100.2605
     validations:
       required: true
   - type: input
     id: memory
     attributes:
       label: Memory
-      description: How much the machine has, and how much was free when the benchmark ran (`free -g`).
+      description: "How much the machine has, and how much was available when the benchmark ran: `free -g` on Linux, Task Manager > Performance > Memory (In use, Available) on Windows, Activity Monitor > Memory on macOS."
       placeholder: 32 GB, 21 GB free
     validations:
       required: true

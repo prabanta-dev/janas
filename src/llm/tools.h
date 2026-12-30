@@ -50,6 +50,22 @@ enum janas_tool_dialect {
        <|message_tool|>f<|content_text|>...<|end_message|>. The marks are
        tokens of their own, written by the caller (api_chat.c, api_load.c) */
     JANAS_TOOLS_INK,
+    /* Muse-Glimmer: the tools and the earlier calls written by its chat
+       template alone; a call is a message of the model's to the function,
+       "<|start|>assistant to=f<|message|>", holding
+       <atem:function_calls><atem:invoke name="f"><atem:parameter name="k">
+       value</atem:parameter>...</atem:invoke></atem:function_calls>, strings
+       and scalars as they are, lists and objects as JSON; one call a
+       message. All of it text, read as the reply goes, without a grammar */
+    JANAS_TOOLS_ATEM,
+    /* Mistral's (NemoChonk): the tools, the earlier calls and their answers
+       written by its chat template alone ([AVAILABLE_TOOLS][...]
+       [/AVAILABLE_TOOLS], [TOOL_RESULTS]...[/TOOL_RESULTS]); a call is
+       [TOOL_CALLS]f[ARGS]{...}, its arguments a JSON object, one call
+       after the other, the last ended by the reply's end. [TOOL_CALLS] and
+       [ARGS] are tokens of their own; read as the reply goes, without a
+       grammar */
+    JANAS_TOOLS_MISTRAL,
 };
 
 /* The dialect of a chat template (NONE when it has no tools). */

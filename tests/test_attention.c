@@ -567,6 +567,52 @@ static void fmt_unit(void)
            bad_h ? "WRONG" : "exact", bad_b ? "WRONG" : "exact", worst);
 }
 
+/* A block longer than the attention's buffers (JANAS_ATTN_MAX_BLOCK, 64)
+   gives what its tokens give one by one: 70 tokens wrote past the
+   sixteen-bit queries' room before 30 Dec 2026. Not fed to the checksum. */
+static void long_block(struct janas_pool *pool)
+{
+    enum { NH = 32, NKV = 2, HD = 128, CTX = 512, POS0 = 300, N = 70 };
+    struct janas_attn *a = janas_attn_create(
+        NH, NKV, HD, CTX, janas_pool_size(pool), JANAS_ATTN_INT16);
+    size_t qd = (size_t)NH * HD, kv = (size_t)NKV * CTX * HD;
+    size_t nsc = (size_t)NKV * CTX;
+    int8_t *K = malloc(kv), *V = malloc(kv);
+    float *ks = malloc(nsc * sizeof(float)), *vs = malloc(nsc * sizeof(float));
+    float *q = malloc(N * qd * sizeof(float));
+    float *blk = malloc(N * qd * sizeof(float));
+    float *one = malloc(qd * sizeof(float));
+    if (!a || !K || !V || !ks || !vs || !q || !blk || !one) {
+        CHECK(0, "a long block: out of memory");
+        return;
+    }
+    for (size_t i = 0; i < kv; i++) {
+        K[i] = (int8_t)(int)(rndf(-127, 127));
+        V[i] = (int8_t)(int)(rndf(-127, 127));
+    }
+    for (size_t i = 0; i < nsc; i++) {
+        ks[i] = rndf(0.001f, 0.02f);
+        vs[i] = rndf(0.001f, 0.02f);
+    }
+    for (size_t i = 0; i < N * qd; i++)
+        q[i] = rndf(-3, 3);
+    janas_attn_run(a, pool, q, K, ks, V, vs, N, POS0, blk);
+    int same = 1;
+    for (uint32_t j = 0; j < N; j++) {
+        janas_attn_run(a, pool, q + j * qd, K, ks, V, vs, 1, POS0 + j, one);
+        same &= !memcmp(one, blk + j * qd, qd * sizeof(float));
+    }
+    CHECK(same, "a block of %d tokens differs from token by token", N);
+    janas_attn_destroy(a);
+    free(K);
+    free(V);
+    free(ks);
+    free(vs);
+    free(q);
+    free(blk);
+    free(one);
+}
+
 int main(void)
 {
     /* a test that deadlocks must fail, not hold the suite for ever */
@@ -649,6 +695,7 @@ int main(void)
             run_fmt(pool, 16, 8, 256, 2048, 700, 64, 256, kt, vt, sc);
             run_fmt(pool, 16, 1, 512, 1024, 250, 17, 0, kt, vt, sc);
         }
+    long_block(pool); /* last: it draws random numbers of its own */
     janas_pool_destroy(pool);
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);

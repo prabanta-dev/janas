@@ -96,6 +96,8 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
     /* Gemma 4's dense layers (sliding windows, sandwich norms, GELU,
        sixteen-bit keys and values, the soft cap on the CPU after); not yet
        its per-layer embeddings (E2B, E4B) */
+    /* Muse-Glimmer's: Gemma 4's with one geometry, its output gates a
+       product of their own (attn_merge.comp gates as it does qwen3.5's) */
     if ((m->a->rec && !q35) || (m->a->attn_gate && !q35))
         return "an architecture the token's shaders do not take yet";
     /* per-layer embeddings: the branch's matrices f32, as E2B's and E4B's */
@@ -165,7 +167,7 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
         if (janas_expert_cache_slots(m->cache) < m->n_expert)
             return "an expert cache smaller than a layer's experts";
         for (uint32_t l = 0; l < m->n_layer; l++)
-            if (!m->layers[l].router16 ||
+            if ((!m->layers[l].router16 && !m->a->zaya) ||
                 (m->layers[l].exp_scale && !m->layers[l].pre_norm2))
                 return "a mixture the token's shaders do not take yet";
     }
@@ -620,6 +622,13 @@ static int sync_state(struct janas_llm_model *m, int to_device)
                        (size_t)m->ng_cap * m->hc_n * m->d_model * 4,
                        to_device) != 0)
         return -1;
+    /* ZAYA's kept positions, written by the passes of both */
+    if (m->gtok_zy_in) {
+        size_t zb;
+        float *zl = janas_m_zaya_log(m, &m->seq0, &zb);
+        if (janas_gpu_sync(g, zl, zb, to_device) != 0)
+            return -1;
+    }
     if (m->gtok_ix_in && to_device) {
         size_t nbk = (m->n_ctx + m->ix_ratio - 1) / m->ix_ratio;
         if (janas_gpu_sync(g, m->seq0.ix_raw,
@@ -863,6 +872,23 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         snprintf(err, len, "out of memory");
         return -1;
     }
+    /* ZAYA: its layers' own, the sequence's kept positions imported once */
+    if (m->a->zaya) {
+        size_t zb;
+        float *zl = janas_m_zaya_log(m, &m->seq0, &zb);
+        if (!m->gtok_zaya)
+            m->gtok_zaya = calloc(m->n_layer, sizeof(*m->gtok_zaya));
+        if (!zl || !m->gtok_zaya ||
+            (!m->gtok_zy_in && janas_gpu_import(m->gpu, zl, zb) != 0)) {
+            snprintf(err, len, "ZAYA's kept positions cannot be imported");
+            return -1;
+        }
+        m->gtok_zy_in = 1;
+        for (uint32_t l = 0; l < m->n_layer; l++) {
+            janas_m_zaya_gpu_layer(m, &m->seq0, l, &m->gtok_zaya[l]);
+            m->gtok_layers[l].zaya = &m->gtok_zaya[l];
+        }
+    }
     uint32_t ff = 0, eff = 0;
     int moe = m->n_expert > 1;
     for (uint32_t l = 0; l < m->n_layer; l++) {
@@ -939,6 +965,9 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
             g->slot = ly->slot; /* its KV slot: att_in's row (qwen4exp) */
             g->q_norm = ly->q_norm ? f32(m, ly->q_norm) : NULL; /* llama */
             g->k_norm = ly->k_norm ? f32(m, ly->k_norm) : NULL;
+            g->q_bias = ly->q_bias ? f32(m, ly->q_bias) : NULL;
+            g->k_bias = ly->k_bias ? f32(m, ly->k_bias) : NULL;
+            g->v_bias = ly->v_bias ? f32(m, ly->v_bias) : NULL;
             g->wq = task_of(m, ly->wq, m->a->attn_gate ? 2 * qd : qd, dm);
             /* none (type 0): another layer's keys and values (Gemma 4's
                E2B, E4B); V is K (its full layers) */
@@ -952,6 +981,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
                 g->ple_post = f32(m, ly->ple_post);
             }
             g->wo = task_of(m, ly->wo, dm, qd);
+            if (ly->wgate)
+                g->agate = task_of(m, ly->wgate, qd, dm);
             if (m->ix_heads && ly->ix_q) {
                 size_t nbk = (m->n_ctx + m->ix_ratio - 1) / m->ix_ratio;
                 g->ix_q = data(m, ly->ix_q);
@@ -1074,11 +1105,14 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .cap = m->a->swa ? m->n_ctx : m->kv_cap[m->layers[a0].slot],
         .eps = m->eps,
         /* Gemma 4: the q and k norms scale the scores */
-        .attn_scale = m->a->swa ? 1.0f : 1.0f / sqrtf((float)hd),
+        .attn_scale =
+            m->a->swa && !m->a->swa_same ? 1.0f : 1.0f / sqrtf((float)hd),
         .gelu = m->a->gelu,
         .kt = m->kt,
         .vt = m->vt,
-        .vnorm = m->a->swa,
+        .vnorm = m->a->swa && !m->a->swa_same,
+        .rope_adj = m->a->rope_adj,
+        .post_eps = m->post_eps,
         .n_rot_swa = m->a->swa ? m->n_rot_swa : 0,
         .ring_room = room,
         .ple_dim = m->ple_dim,
@@ -1113,7 +1147,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
                 ? gtok_prefetch
                 : NULL,
         /* JANAS_PREFETCH=0 keeps reads ahead off here too */
-        .rank_ahead = moe && m->pf_mode && m->pf_rank &&
+        /* (not ZAYA's router, a network: no ranking from the input) */
+        .rank_ahead = moe && m->pf_mode && m->pf_rank && !m->a->zaya &&
                               janas_expert_cache_can_prefetch(m->cache)
                           ? gtok_rank_ahead
                           : NULL,
@@ -1130,6 +1165,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .ng_layer = m->n_layer};
     if (m->a->hc && hc_build(m, err, len) != 0)
         return -1;
+    if (m->a->zaya)
+        janas_m_zaya_gpu_model(m, &m->gtok_md);
     if (m->hd.block && hd_for_gpu(m, &m->gtok_md, err, len) != 0)
         return -1;
     free(m->gblk_layers);
@@ -1224,6 +1261,8 @@ static int whole_ready(struct janas_llm_model *m, uint32_t pos, uint32_t n)
     /* an EAGLE-3 head reads layers' inputs on the CPU's layer loop */
     if (m->eg)
         return quiet_no("an EAGLE-3 head reads its layers on the CPU");
+    if (m->dfl)
+        return quiet_no("a DFlash-2 drafter reads its layers on the CPU");
     /* LookAtMyQuant's weights: their products on the GPU (gpu_lamq.c),
        the token's shaders do not read them */
     if (m->lamq)
@@ -1378,7 +1417,7 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
     if (whole_ready(m, pos0, n) != 0)
         return 1;
     /* from here the whole pass takes the prompt: 2 where not as a group */
-    if (m->hc_n || m->ple_dim || m->a->swa)
+    if (m->hc_n || m->ple_dim || m->a->swa || m->a->zaya)
         return 2;
     /* the pieces block by block would have: the CPU's blocks of m->blk,
        each in pieces as long as the GPU takes them (janas_m_gpu_token) */
@@ -1454,7 +1493,7 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
     uint32_t src = m->cur->src, dst = 1 - m->cur->src,
              rows = m->a->rec ? m->d_conv : 1;
     int logged = m->a->rec && n <= JANAS_LLM_MAX_BLOCK;
-    float *hid = m->mtp || m->asst ? m->hid : NULL;
+    float *hid = m->mtp || m->asst || m->dfl ? m->hid : NULL;
     size_t hw = (size_t)(m->hc_n ? m->hc_n : 1) * m->d_model; /* hidden's */
     /* qwen4exp's n-gram embeddings: the block's rows of the table */
     if (m->hc_n && janas_m_hc_ng_begin(m, m->gtok_tokens, n, pos) != 0)
@@ -1483,16 +1522,21 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
         int rc =
             fat >= (long)(pos + j) && fat < (long)(pos + j + k)
                 ? -1
-                : janas_gpu_tok_run(m->gpu, m->gtok, &m->gtok_md,
-                                    m->x + (size_t)j * m->d_model,
-                                    m->rope_cos + (size_t)j * half,
-                                    m->rope_sin + (size_t)j * half, pos + j, k,
-                                    j + k < n ? 2
-                                    : all     ? 1
-                                              : 0,
-                                    logits, hid ? hid + (size_t)j * hw : NULL,
-                                    j ? dst : src, dst, j ? 0 : m->cur->replay,
-                                    logged ? j : UINT32_MAX);
+                : janas_gpu_tok_run(
+                      m->gpu, m->gtok, &m->gtok_md,
+                      m->x + (size_t)j * m->d_model,
+                      m->rope_cos + (size_t)j * half,
+                      m->rope_sin + (size_t)j * half, pos + j, k,
+                      j + k < n ? 2
+                      : all     ? 1
+                                : 0,
+                      logits, hid ? hid + (size_t)j * hw : NULL,
+                      /* ZAYA: the piece's first slot in its
+                         rings (gpu_token.h) */
+                      m->a->zaya ? janas_m_zaya_slot(m, m->cur, pos + j)
+                      : j        ? dst
+                                 : src,
+                      dst, j ? 0 : m->cur->replay, logged ? j : UINT32_MAX);
         /* -2, or any failure after a first piece that replayed: the base
            was updated in place, the CPU cannot replay on it again */
         if (rc != 0) {

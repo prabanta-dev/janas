@@ -3,12 +3,14 @@
 /*
  * test_pool.c - the thread pool: every run reaches exactly the active
  * threads, each once, with n_threads equal to their count, through changes
- * of the active count in both directions; and the CPUs a thread pinned by
- * a first model still offers a second one.
+ * of the active count in both directions; the CPUs a thread pinned by
+ * a first model still offers a second one; and a worker that waits spins
+ * for the time asked, whatever its core makes of a turn.
  */
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "common/pool.h"
@@ -30,6 +32,74 @@ static void fn(void *arg, int tid, int n_threads)
         atomic_fetch_add(&bad_n, 1);
     else
         atomic_fetch_add(&calls[tid], 1);
+}
+
+static double seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void nap(long ms)
+{
+    struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = ms % 1000 * 1000000};
+    nanosleep(&ts, NULL);
+}
+
+/* Waits for n workers asleep, at most 10 s. Whether they got there. */
+static int asleep(const struct janas_pool *p, int n)
+{
+    double end = seconds() + 10;
+    while (janas_pool_sleepers(p) != n && seconds() < end)
+        nap(1);
+    return janas_pool_sleepers(p) == n;
+}
+
+/*
+ * The spin is a time. Asked for 300 ms, the workers of a run are all still
+ * awake 30 ms after it and asleep some time after the 300: counted in turns,
+ * as it was, 300000 of them were over in 12 ms on one kind of core and in 7
+ * on another. Asked for none, they sleep at once.
+ */
+static int spin_is_a_time(void)
+{
+    enum { W = 4, SPIN_MS = 300 };
+    struct janas_pool *p = janas_pool_create(W, NULL);
+    if (!p) {
+        printf("spin: no pool\n");
+        return 1;
+    }
+    int failures = 0;
+    struct job j = {.expect_n = W};
+    janas_pool_set_spin(p, SPIN_MS * 1000);
+    janas_pool_run(p, fn, &j);
+    double t0 = seconds();
+    nap(30);
+    /* only a wait cut short fails here: a slow machine makes it longer */
+    if (seconds() - t0 < SPIN_MS * 1e-3 * 0.8 && janas_pool_sleepers(p) != 0) {
+        printf("spin: %d workers asleep %.0f ms into a spin of %d ms\n",
+               janas_pool_sleepers(p), (seconds() - t0) * 1e3, SPIN_MS);
+        failures++;
+    }
+    if (!asleep(p, W - 1)) {
+        printf("spin: %d of %d workers asleep 10 s after a spin of %d ms\n",
+               janas_pool_sleepers(p), W - 1, SPIN_MS);
+        failures++;
+    } else if (seconds() - t0 < SPIN_MS * 1e-3 * 0.9) {
+        printf("spin: all asleep after %.0f ms of %d\n", (seconds() - t0) * 1e3,
+               SPIN_MS);
+        failures++;
+    }
+    janas_pool_set_spin(p, 0);
+    janas_pool_run(p, fn, &j);
+    if (!asleep(p, W - 1)) {
+        printf("spin: %d of %d workers asleep with no spin asked\n",
+               janas_pool_sleepers(p), W - 1);
+        failures++;
+    }
+    janas_pool_destroy(p);
+    return failures;
 }
 
 int main(void)
@@ -61,6 +131,7 @@ int main(void)
         failures++;
     }
     janas_pool_destroy(p);
+    failures += spin_is_a_time();
     /* a model pins its caller to one CPU and gives it back when freed: while
        pinned, the CPUs a second model sees are still the thread's own */
     struct janas_cpu_layout before, during, after;

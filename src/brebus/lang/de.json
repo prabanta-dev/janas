@@ -544,6 +544,7 @@
     "{size}: Janas's own": "{size}: Standard von Janas",
     "{size}: the most this model takes": "{size}: das Maximum dieses Modells",
     "More is remembered with more, but it takes more memory and the first answer of a long chat comes later. When it fills up, the earlier messages are summarized to make room (the ring under the field shows how full it is).": "Je größer, desto mehr merkt es sich, aber es braucht mehr Speicher, und in einem langen Chat kommt die erste Antwort später. Wenn es voll ist, werden die früheren Nachrichten zusammengefasst, um Platz zu schaffen (der Ring unter dem Feld zeigt, wie voll es ist).",
+    "Turning reasoning off is not advised for this model: it answers better with it.": "Das Nachdenken abzuschalten ist für dieses Modell nicht empfohlen: Es antwortet besser, wenn es nachdenkt.",
     "Think before answering": "Vor dem Antworten nachdenken",
     "no": "nein",
     "yes": "ja",

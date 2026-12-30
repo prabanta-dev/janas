@@ -8,8 +8,12 @@
  * chain (struct janas_sample_more): Janas's order asked as stages draws
  * what the plain draw does; DRY, the repetition penalty and top-n-sigma
  * change what they should; mirostat and XTC draw again the same after a
- * rewind; the stages' names read as llama.cpp writes them.
+ * rewind; the stages' names read as llama.cpp writes them. A drafter's
+ * proposal (janas_sampler_propose): the tokens picked with it are
+ * distributed as those picked without, whatever it proposes, and its draft
+ * is taken as often as the two distributions agree.
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,6 +176,153 @@ static void chain(void)
     janas_sampler_destroy(b);
 }
 
+/* ---- a drafter's proposal (janas_sampler_propose) ---- */
+
+#define MANY 200000
+
+static uint64_t lcg = 88172645463325252ULL;
+
+static double uniform(void)
+{
+    lcg ^= lcg << 13, lcg ^= lcg >> 7, lcg ^= lcg << 17;
+    return (double)(lcg >> 11) * 0x1.0p-53;
+}
+
+static int32_t draw_from(const int32_t *id, const float *q, uint32_t n)
+{
+    double u = uniform();
+    for (uint32_t i = 0; i + 1 < n; i++)
+        if ((u -= q[i]) < 0)
+            return id[i];
+    return id[n - 1];
+}
+
+/* Tokens picked with drafts drawn from q against tokens picked without:
+   the two must be distributed alike, whatever q; returns how often the
+   draft was the token. */
+static double proposed_alike(const char *what,
+                             const struct janas_sample_params *sp,
+                             const int32_t *id, const float *q, uint32_t n)
+{
+    static uint32_t plain[NV], with[NV];
+    memset(plain, 0, sizeof plain);
+    memset(with, 0, sizeof with);
+    struct janas_sampler *a = janas_sampler_create(NV);
+    struct janas_sampler *b = janas_sampler_create(NV);
+    janas_sampler_set(a, sp, 99);
+    janas_sampler_set(b, sp, 4242);
+    float lg[NV];
+    fill(lg, 3);
+    uint32_t taken = 0;
+    for (int i = 0; i < MANY; i++) {
+        /* the mark: no history, so the penalties' state stays out of it */
+        janas_sampler_mark(a);
+        janas_sampler_mark(b);
+        int32_t ta = janas_sampler_pick(a, lg, NULL);
+        int32_t draft = draw_from(id, q, n);
+        janas_sampler_propose(b, draft, id, q, n);
+        int32_t tb = janas_sampler_pick(b, lg, NULL);
+        if (ta < 0 || tb < 0 || ta >= NV || tb >= NV) {
+            CHECK(0, "%s: a pick out of the vocabulary", what);
+            break;
+        }
+        plain[ta]++;
+        with[tb]++;
+        taken += tb == draft;
+    }
+    for (int t = 0; t < NV; t++) {
+        /* five deviations of the difference of two counts, and a little */
+        double tol = 5.0 * sqrt((double)plain[t] + (double)with[t]) + 8.0;
+        CHECK(fabs((double)plain[t] - (double)with[t]) <= tol,
+              "%s: token %d picked %u times without the proposal, %u with",
+              what, t, plain[t], with[t]);
+    }
+    janas_sampler_destroy(a);
+    janas_sampler_destroy(b);
+    return (double)taken / MANY;
+}
+
+static void proposal(void)
+{
+    float lg[NV], p[NV];
+    fill(lg, 3);
+    double sum = 0;
+    for (int i = 0; i < NV; i++)
+        sum += exp(lg[i]);
+    for (int i = 0; i < NV; i++)
+        p[i] = (float)(exp(lg[i]) / sum);
+    /* the six likeliest tokens of that row (logits 63/16 down to 58/16) */
+    int32_t top[6];
+    float q6[6], qsum = 0;
+    for (int k = 0; k < 6; k++) {
+        int best = -1;
+        for (int i = 0; i < NV; i++) {
+            int used = 0;
+            for (int j = 0; j < k; j++)
+                used |= top[j] == i;
+            if (!used && (best < 0 || lg[i] > lg[best]))
+                best = i;
+        }
+        top[k] = best;
+        qsum += q6[k] = (float)exp(2.0 * lg[best]); /* sharper than p */
+    }
+    for (int k = 0; k < 6; k++)
+        q6[k] /= qsum;
+    const struct janas_sample_params warm = {.temperature = 1.0f};
+    double rate = proposed_alike("six sharp candidates", &warm, top, q6, 6);
+    /* how often the draft is taken: the sum of min(p, q) */
+    double agree = 0;
+    for (int k = 0; k < 6; k++)
+        agree += p[top[k]] < q6[k] ? p[top[k]] : q6[k];
+    CHECK(fabs(rate - agree) < 0.01,
+          "six sharp candidates: the draft taken %.4f of the times, not %.4f",
+          rate, agree);
+    /* candidates the sampler itself has cut: never taken, and no harm */
+    const struct janas_sample_params cut = {
+        .temperature = 0.7f, .top_k = 4, .top_p = 0.9f};
+    proposed_alike("candidates the sampler cut", &cut, top, q6, 6);
+    /* the chain's own draw */
+    struct janas_sample_params ch = {.temperature = 1.0f, .top_k = 12};
+    ch.more.n_stage =
+        janas_sample_stages("top_k;temperature;top_p;min_p", ch.more.stage,
+                            JANAS_SAMPLE_MAX_STAGES);
+    proposed_alike("the chain", &ch, top, q6, 6);
+    /* the drafter's probabilities the sampler's own: always the draft */
+    int32_t all[NV];
+    for (int i = 0; i < NV; i++)
+        all[i] = i;
+    rate = proposed_alike("the sampler's own probabilities", &warm, all, p, NV);
+    CHECK(rate > 0.999, "the sampler's own probabilities: taken %.4f", rate);
+
+    /* one step of the sequence a pick, proposal or not, and the same
+       token again after going back */
+    struct janas_sampler *a = janas_sampler_create(NV);
+    struct janas_sampler *b = janas_sampler_create(NV);
+    janas_sampler_set(a, &warm, 5);
+    janas_sampler_set(b, &warm, 5);
+    janas_sampler_propose(a, top[1], top, q6, 6);
+    int32_t first = janas_sampler_pick(a, lg, NULL);
+    janas_sampler_pick(b, lg, NULL);
+    int32_t ta[8], tb[8];
+    picks(a, 10, 8, ta);
+    picks(b, 10, 8, tb);
+    for (int i = 0; i < 8; i++)
+        CHECK(ta[i] == tb[i], "after a proposal, draw %d: %d against %d", i,
+              ta[i], tb[i]);
+    janas_sampler_rewind(a, 9);
+    janas_sampler_propose(a, top[1], top, q6, 6);
+    CHECK(janas_sampler_pick(a, lg, NULL) == first,
+          "a proposed pick is another after going back");
+    /* a greedy pick takes no proposal */
+    const struct janas_sample_params cold = {.temperature = 0.0f};
+    janas_sampler_set(a, &cold, 5);
+    janas_sampler_propose(a, top[5], top, q6, 6);
+    CHECK(janas_sampler_pick(a, lg, NULL) == top[0],
+          "a greedy pick took a draft");
+    janas_sampler_destroy(a);
+    janas_sampler_destroy(b);
+}
+
 int main(void)
 {
     alarm(60);
@@ -228,6 +379,7 @@ int main(void)
     janas_sampler_destroy(a);
     janas_sampler_destroy(b);
     chain();
+    proposal();
     if (failures) {
         printf("test_sample: %d failures\n", failures);
         return 1;

@@ -19,6 +19,10 @@
 #include "llm/gpu.h"
 #include "llm/gpu_impl.h"
 
+/* gpu_impl.h declares the GPU only in a build with Vulkan: without it
+   there is nothing to check, and nothing here would compile (issue #109) */
+#if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
+
 int main(void)
 {
     const char *home = getenv("HOME");
@@ -81,3 +85,10 @@ int main(void)
         printf("test_gpu_selfcheck_cache: ok\n");
     return fail;
 }
+#else
+int main(void)
+{
+    printf("test_gpu_selfcheck_cache: built without Vulkan, skipped\n");
+    return 0;
+}
+#endif

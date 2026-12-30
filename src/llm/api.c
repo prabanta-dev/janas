@@ -135,6 +135,30 @@ static void find_think_note(janas_llm *llm, const char *tmpl)
     llm->think_note[q - s] = 0;
 }
 
+/* The system message a ChatML template writes by itself when the
+   conversation has none: the literal after <|im_start|>system\n, up to
+   <|im_end|>, where it is plain text. */
+static void find_sys_default(janas_llm *llm, const char *tmpl)
+{
+    static const char OPEN[] = "<|im_start|>system\\n", CLOSE[] = "<|im_end|>";
+    llm->sys_default[0] = 0;
+    for (const char *s = strstr(tmpl, OPEN); s; s = strstr(s, OPEN)) {
+        s += sizeof OPEN - 1;
+        const char *e = strstr(s, CLOSE);
+        if (!e || e == s || (size_t)(e - s) >= sizeof llm->sys_default)
+            continue;
+        size_t n = (size_t)(e - s), i = 0;
+        while (i < n && s[i] != '\'' && s[i] != '"' && s[i] != '\\' &&
+               s[i] != '{' && s[i] != '\n')
+            i++;
+        if (i < n)
+            continue; /* not one literal: built of other things */
+        memcpy(llm->sys_default, s, n);
+        llm->sys_default[n] = 0;
+        return;
+    }
+}
+
 /* Recognizes the chat format from the template in tmpl; returns 0 or an
    error code. */
 /* a token that ends a reply, once, while there is room (the model's file
@@ -144,6 +168,31 @@ static void add_stop(janas_llm *llm, int32_t t)
     if (t >= 0 && llm->n_stop < JANAS_GEN_MAX_STOP &&
         !janas_api_is_stop(llm, t))
         llm->stop[llm->n_stop++] = t;
+}
+
+/*
+ * Replies made of messages with a recipient (chat.h, rcp_start), where a
+ * family with no format of its own has a template that writes them and the
+ * vocabulary has the three marks: Muse-Glimmer's. Elsewhere none.
+ */
+static void find_recipients(janas_llm *llm, const char *tmpl)
+{
+    llm->rcp_start = llm->rcp_message = llm->rcp_eom = -1;
+    if (llm->format != FORMAT_OTHER ||
+        !strstr(tmpl, "<|start|>assistant to=self<|message|>") ||
+        !strstr(tmpl, "<|eom|>"))
+        return;
+    int32_t start = janas_tokenizer_find(llm->tok, "<|start|>"),
+            message = janas_tokenizer_find(llm->tok, "<|message|>"),
+            eom = janas_tokenizer_find(llm->tok, "<|eom|>");
+    if (start < 0 || message < 0 || eom < 0)
+        return;
+    llm->rcp_start = start;
+    llm->rcp_message = message;
+    llm->rcp_eom = eom;
+    /* its calls: messages to a function, the template writes the rest */
+    if (janas_tools_dialect(tmpl) == JANAS_TOOLS_ATEM)
+        llm->tools = JANAS_TOOLS_ATEM;
 }
 
 static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
@@ -289,9 +338,24 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
         llm->call_close = janas_tokenizer_find(llm->tok, "</tool_call>");
         llm->resp_open = janas_tokenizer_find(llm->tok, "<tool_response>");
         llm->resp_close = janas_tokenizer_find(llm->tok, "</tool_response>");
+        /* ZAYA: the same marks under its maker's name, tokens too */
+        if (llm->call_open < 0 && strstr(tmpl, "<zyphra_tool_call>")) {
+            llm->call_open =
+                janas_tokenizer_find(llm->tok, "<zyphra_tool_call>");
+            llm->call_close =
+                janas_tokenizer_find(llm->tok, "</zyphra_tool_call>");
+            llm->resp_open =
+                janas_tokenizer_find(llm->tok, "<zyphra_tool_response>");
+            llm->resp_close =
+                janas_tokenizer_find(llm->tok, "</zyphra_tool_response>");
+        }
+        find_sys_default(llm, tmpl);
+        llm->tools_braces2 =
+            strstr(tmpl, "{{\\\"name\\\": <function-name>") != NULL;
         llm->tools = janas_tools_dialect(tmpl);
-        if (llm->call_open < 0 || llm->call_close < 0 || llm->resp_open < 0 ||
-            llm->resp_close < 0)
+        /* the answers' marks are text where the vocabulary has no token
+           for them (Qwen2.5), as that model's own template writes them */
+        if (llm->call_open < 0 || llm->call_close < 0)
             llm->tools = JANAS_TOOLS_NONE;
     } else if (tmpl[0]) {
         /* a family of its own: its template writes its chats, its end of
@@ -304,17 +368,32 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
         llm->think_close = strstr(tmpl, "</think>")
                                ? janas_tokenizer_find(llm->tok, "</think>")
                                : -1;
+        /* Mistral's marks (NemoChonk): [THINK] ... [/THINK] */
+        if (llm->think_open < 0 && strstr(tmpl, "[THINK]") &&
+            strstr(tmpl, "[/THINK]")) {
+            llm->think_open = janas_tokenizer_find(llm->tok, "[THINK]");
+            llm->think_close = janas_tokenizer_find(llm->tok, "[/THINK]");
+        }
         llm->thinker = llm->think_open >= 0 && llm->think_close >= 0 &&
                        (strstr(tmpl, "enable_thinking") ||
                         strstr(tmpl, "reasoning_effort"));
         llm->call_open = llm->call_close = -1;
         llm->resp_open = llm->resp_close = -1;
         llm->tools = JANAS_TOOLS_NONE;
+        /* Mistral's calls (NemoChonk): [TOOL_CALLS]f[ARGS]{...}, its two
+           marks tokens; the template writes the tools and the answers */
+        if (janas_tools_dialect(tmpl) == JANAS_TOOLS_MISTRAL &&
+            janas_tokenizer_find(llm->tok, "[ARGS]") >= 0) {
+            llm->call_open = janas_tokenizer_find(llm->tok, "[TOOL_CALLS]");
+            if (llm->call_open >= 0)
+                llm->tools = JANAS_TOOLS_MISTRAL;
+        }
     } else {
         return janas_api_fail(JANAS_LLM_EMODEL,
                               "chat format not supported, and the model's "
                               "file has no chat template");
     }
+    find_recipients(llm, tmpl);
     uint32_t cs;
     llm->clean_spaces =
         janas_jns_meta_u32(j, "tokenizer.ggml.clean_spaces", &cs) == 0 && cs;
@@ -324,8 +403,9 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
     if (janas_jns_meta_u32(j, "tokenizer.ggml.eot_token_id", &endt) == 0 &&
         endt <= INT32_MAX)
         add_stop(llm, (int32_t)endt);
+    /* not where a message's end is not the reply's (find_recipients) */
     if (janas_jns_meta_u32(j, "tokenizer.ggml.eom_token_id", &endt) == 0 &&
-        endt <= INT32_MAX)
+        endt <= INT32_MAX && (int32_t)endt != llm->rcp_eom)
         add_stop(llm, (int32_t)endt);
     /* an embedding model: how its states make one vector */
     char arch[32] = "", key[96];
@@ -517,7 +597,12 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
     snprintf(key, sizeof(key), "%.32s.attention.head_count_kv", arch);
     janas_jns_meta_u32(j, key, &kv_heads);
     snprintf(key, sizeof(key), "%.32s.attention.key_length", arch);
-    janas_jns_meta_u32(j, key, &kv_len);
+    if (janas_jns_meta_u32(j, key, &kv_len) != 0) { /* Qwen2: not said */
+        uint32_t heads = 0;
+        snprintf(key, sizeof(key), "%.32s.attention.head_count", arch);
+        if (janas_jns_meta_u32(j, key, &heads) == 0 && heads)
+            kv_len = j->h.d_model / heads;
+    }
     snprintf(key, sizeof(key), "%.32s.context_length", arch);
     janas_jns_meta_u32(j, key, &train);
     uint64_t kv_token = (uint64_t)n_layer * kv_heads * kv_pos(kv_mode, kv_len);
@@ -737,7 +822,8 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
          (strcmp(pre, "qwen2") == 0 || strcmp(pre, "qwen35") == 0 ||
           strcmp(pre, "qwen4") == 0 || strcmp(pre, "llama-bpe") == 0 ||
           strcmp(pre, "pixtral") == 0 || strcmp(pre, "deepseek-v3") == 0 ||
-          strcmp(pre, "joyai-llm") == 0 || strcmp(pre, "inkling2") == 0)) ||
+          strcmp(pre, "joyai-llm") == 0 || strcmp(pre, "inkling2") == 0 ||
+          strcmp(pre, "tekken-num3") == 0)) ||
         strcmp(kind, "gemma4") == 0;
     if (!known)
         rc = janas_api_fail(JANAS_LLM_EMODEL, "tokenizer %s/%s not supported",

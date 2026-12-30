@@ -41,6 +41,10 @@ int janas_gt_rec_router(struct janas_gpu *g, struct janas_gpu_tok *t,
 {
     VkDeviceAddress B = t->buf.addr;
     uint32_t ne = md->n_expert;
+    if (ly->zaya) { /* a network of its own, one expert a token or none */
+        janas_gt_rec_zaya_router(g, t, md, ly, bound, n);
+        return 0;
+    }
     if (ly->sh_gate_w.type &&
         janas_gt_rec_ffn(g, t, bound, &ly->sh_gate_w, &ly->sh_up, &ly->sh_down,
                          n, B + t->o_sh) != 0)

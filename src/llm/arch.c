@@ -12,6 +12,16 @@ static const struct janas_arch archs[] = {
     /* Llama 3: Qwen3's dense layers without the heads' norms; its RoPE
        factors (rope_freqs, rope_scaling of type llama3) as Gemma 4's */
     {.name = "llama", .rec = JANAS_REC_NONE, .no_qk_norm = 1},
+    /* Qwen2 and Qwen2.5 (and what is distilled into them): Llama's layers,
+       a bias on q, k and v */
+    /* its keys and values at sixteen bits: at eight Qwen2.5-1.5B agrees
+       with llama.cpp at 180 of 200 most likely tokens (mean difference
+       0.40, largest 15.5), at sixteen at 188 (0.14, 1.5) */
+    {.name = "qwen2",
+     .rec = JANAS_REC_NONE,
+     .no_qk_norm = 1,
+     .qkv_bias = 1,
+     .kv16 = 1},
     {.name = "qwen3moe", .rec = JANAS_REC_NONE},
     {.name = "qwen3next",
      .rec = JANAS_REC_NEXT,
@@ -44,10 +54,24 @@ static const struct janas_arch archs[] = {
      .rec = JANAS_REC_MAMBA2,
      .no_qk_norm = 1,
      .nh = 1},
+    /* Mistral's NemoChonk-Nano: Nemotron-H's frame with three streams */
+    {.name = "nemochonk",
+     .rec = JANAS_REC_GDP,
+     .no_qk_norm = 1,
+     .nh = 1,
+     .nc = 1},
     /* DeepSeek-V4-Flash */
     {.name = "deepseek4", .rec = JANAS_REC_NONE, .ds4 = 1},
     /* Thinking Machines' Inkling-2-Mini */
     {.name = "inkling2_loop", .rec = JANAS_REC_NONE, .ink = 1},
+    /* Zyphra's ZAYA1 and ZAYA1.5: keys of length sqrt(head) times a
+       temperature, not scaled down: at sixteen bits, as its own engine's
+       BF16 cache */
+    {.name = "zaya1",
+     .rec = JANAS_REC_NONE,
+     .zaya = 1,
+     .kv16 = 1,
+     .think_chat = 1},
     /* its scores are not scaled down, and an eight-bit key moves them: at
        eight bits llama.cpp agrees with its own f16 cache at 169 of 200 most
        likely tokens */
@@ -57,12 +81,28 @@ static const struct janas_arch archs[] = {
      .sandwich = 1,
      .swa = 1,
      .kv16 = 1},
+    /* Meta's Muse-Glimmer 1.5: dense, SiLU */
+    {.name = "muse-glimmer",
+     .rec = JANAS_REC_NONE,
+     .sandwich = 1,
+     .swa = 1,
+     .gate_own = 1,
+     .swa_same = 1,
+     .rope_adj = 1,
+     .embd_norm = 1},
 };
 
+/*
+ * The whole name, not its beginning: compared over the length given, a
+ * file's "gemma" (Gemma 1) was gemma4, "qwen" qwen3 and "deepseek"
+ * deepseek4, and Brebus said of such a file that it was likely to run (28
+ * Dec 2026; the loader, which gives the header's whole field, was right).
+ */
 const struct janas_arch *janas_arch_find(const char *name, unsigned len)
 {
+    size_t n = strnlen(name, len);
     for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); i++)
-        if (strncmp(name, archs[i].name, len) == 0)
+        if (strlen(archs[i].name) == n && memcmp(name, archs[i].name, n) == 0)
             return &archs[i];
     return NULL;
 }

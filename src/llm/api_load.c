@@ -338,7 +338,8 @@ static int render(janas_llm_chat *c, uint32_t *reply_off)
         if (c->msgs[i].role == JANAS_LLM_ROLE_USER)
             last_q = i;
     int err = janas_api_begin_sequence(c);
-    if ((llm->format == FORMAT_GEMMA || janas_api_think_note(c)) &&
+    if ((llm->format == FORMAT_GEMMA || janas_api_think_note(c) ||
+         janas_api_sys_default(c)) &&
         !c->tools_sys && c->msgs[0].role != JANAS_LLM_ROLE_SYSTEM)
         err |= janas_api_add_system(c, NULL, 0); /* <|think|>, or the words
                                                     on reasoning, if asked */

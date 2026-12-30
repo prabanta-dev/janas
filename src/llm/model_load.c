@@ -5,6 +5,7 @@
  * block, the buffers, and closing it (see model.h).
  */
 #define _GNU_SOURCE
+#include "res_hole.h"
 #include "common/io_chunk.h"
 #include "model.h"
 
@@ -42,6 +43,18 @@ static int meta_u32(struct janas_llm_model *m, const char *suffix, uint32_t *v)
     char key[128];
     snprintf(key, sizeof(key), "%.32s.%s", m->j.h.arch, suffix);
     return janas_jns_meta_u32(&m->j, key, v);
+}
+
+/* the size of a head: the file's, or where it says none (Qwen2's files)
+   the model's width shared among the heads */
+static int key_length(struct janas_llm_model *m)
+{
+    if (meta_u32(m, "attention.key_length", &m->head_dim) == 0)
+        return 0;
+    if (!m->n_head || m->d_model % m->n_head)
+        return -1;
+    m->head_dim = m->d_model / m->n_head;
+    return 0;
 }
 
 static int meta_f32(struct janas_llm_model *m, const char *suffix, float *v)
@@ -86,13 +99,47 @@ static const struct janas_jns_tensor *need(const struct janas_jns *j,
     else /* the bit planes are the experts' alone: a resident tensor in
             them could be neither unpacked (janas_dequantize) nor read */
         ok = ok && ((janas_qtype_block_size((int)t->type) != 0 &&
-                     t->type != JANAS_Q6_K_P && t->type != JANAS_Q6_K_PN) ||
+                     t->type != JANAS_Q6_K_P && t->type != JANAS_Q6_K_PN &&
+                     /* rows that end inside a group of 256: only the types
+                        in blocks of 32 or 64 have them */
+                     (d0 % JANAS_QK == 0 ||
+                      janas_qtype_row_bytes((int)t->type, d0) != 0)) ||
                     t->type == JANAS_LAMQ || t->type == JANAS_LAMQ_TABLE);
     if (!ok) {
-        snprintf(err, err_len, "tensor %s: unexpected type or shape", name);
+        /* a matrix kept in F32 or F16 where the engine reads it quantized
+           or in BF16: said as it is (BF16, which unsloth's UD-..._XL files
+           keep the attention and the shared experts in, is one of the
+           products' types: quant_bf16.c, issue #104) */
+        const char *fl = t->type == 0    ? "F32"
+                         : t->type == 1  ? "F16"
+                         : t->type == 30 ? "BF16"
+                                         : NULL;
+        if (kind == T_QUANT && fl && t->dims[0] == d0 &&
+            (d1 == 0 || t->dims[1] == d1))
+            snprintf(err, err_len,
+                     "tensor %s is kept in %s, and the engine reads this "
+                     "matrix quantized or in BF16: take the same model's "
+                     "plain quantization (Q8_0, Q6_K, Q5_K, Q4_K_M)",
+                     name, fl);
+        else
+            snprintf(err, err_len, "tensor %s: unexpected type or shape", name);
         return NULL;
     }
     return t;
+}
+
+/* A width (the model's, or its heads' together) that is no multiple of
+   256 - Qwen2.5-0.5B's 896, whose matrices llama.cpp's quantizer leaves in
+   blocks of 32 - is read where the layers are the plain ones: attention
+   and a feed-forward over one residual. 1 where it is not. */
+static int narrow_refused(const struct janas_llm_model *m)
+{
+    const struct janas_arch *a = m->a;
+    if (m->d_model % JANAS_QK == 0 && (m->n_head * m->head_dim) % JANAS_QK == 0)
+        return 0;
+    return a->rec != JANAS_REC_NONE || a->hc || a->nh || a->ds4 || a->ink ||
+           a->nc || a->swa || a->sandwich || a->shared_expert || a->zaya ||
+           a->attn_gate || a->gate_own || m->n_expert > 1;
 }
 
 /* Hyperparameters of the Gated DeltaNet layers. */
@@ -121,6 +168,37 @@ static int load_ssm_params(struct janas_llm_model *m)
  * and have to be the same within a kind (one attention per kind). *pat:
  * the pattern, one byte per layer, nonzero for a sliding-window layer.
  */
+/* Muse-Glimmer: the pattern and the window alone - its sliding layers have
+   the full layers' heads and RoPE, set once those are read (swa_same_geometry)
+ */
+static int load_swa_same(struct janas_llm_model *m, const uint8_t **pat)
+{
+    char key[128];
+    uint64_t np = 0;
+    snprintf(key, sizeof(key), "%.32s.attention.sliding_window_pattern",
+             m->j.h.arch);
+    if (janas_jns_meta_bytes(&m->j, key, &np, pat) || np < m->n_layer)
+        return -1;
+    m->softcap = 0.0f;
+    meta_f32(m, "final_logit_softcapping", &m->softcap);
+    meta_f32(m, "logit_scale", &m->logit_scale);
+    if (meta_u32(m, "attention.head_count_kv", &m->n_head_kv) ||
+        meta_u32(m, "attention.sliding_window", &m->window) || m->window == 0 ||
+        !(m->logit_scale > 0.0f) ||
+        /* the scale is applied with the cap (softcap_worker) */
+        (m->logit_scale != 1.0f && !(m->softcap > 0.0f)))
+        return -1;
+    return 0;
+}
+
+static void swa_same_geometry(struct janas_llm_model *m)
+{
+    m->n_kv_swa = m->n_head_kv;
+    m->head_swa = m->head_dim;
+    m->n_rot_swa = m->n_rot;
+    m->rope_base_swa = m->rope_base;
+}
+
 static int load_swa_params(struct janas_llm_model *m, const uint8_t **pat)
 {
     char key[128];
@@ -484,15 +562,23 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
     } else {
         NEED(wq, "attn_q.weight", T_QUANT, dm, qd * (m->a->attn_gate ? 2 : 1))
         NEED(wo, "attn_output.weight", T_QUANT, qd, dm)
+        if (m->a->gate_own) {
+            NEED(wgate, "attn_gate.weight", T_QUANT, dm, qd)
+        }
         if (!m->a->no_qk_norm) {
             NEED(q_norm, "attn_q_norm.weight", T_F32, ly->hd, 0)
+        }
+        if (m->a->qkv_bias) {
+            NEED(q_bias, "attn_q.bias", T_F32, qd, 0)
+            NEED(k_bias, "attn_k.bias", T_F32, kvd, 0)
+            NEED(v_bias, "attn_v.bias", T_F32, kvd, 0)
         }
         /* a layer reading an earlier one's keys and values has no use for
            its k and v, even where the file has them */
         if (!m->n_kv_layers || l < m->n_kv_layers) {
             NEED(wk, "attn_k.weight", T_QUANT, dm, kvd)
             snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
-            if (!m->a->swa || janas_jns_tensor(j, name)) {
+            if (!m->a->swa || m->a->swa_same || janas_jns_tensor(j, name)) {
                 NEED(wv, "attn_v.weight", T_QUANT, dm, kvd)
             }
             if (!m->a->no_qk_norm) {
@@ -671,6 +757,13 @@ static int mtp_experts_ok(const struct janas_llm_model *m,
             (ly->m[p].type &&
              !janas_qtype_row_bytes((int)ly->m[p].type, ly->m[p].cols)))
             return 0;
+    /* Nemotron-H's and NemoChonk's: no gate, the experts in the latent
+       space, no wider than the model's own (model_nh.c, model_nc.c) */
+    if (m->a->nh)
+        return gt->type == 0 && up->type != 0 && dn->type != 0 &&
+               up->cols == m->moe_lat && dn->rows == m->moe_lat &&
+               up->rows == dn->cols && up->rows <= m->d_ff &&
+               up->rows % JANAS_QK == 0;
     int by_neuron = dn->type == JANAS_Q6_K_PN;
     return gt->type != 0 && gt->rows == m->d_ff && gt->cols == m->d_model &&
            up->type != 0 && up->rows == m->d_ff && up->cols == m->d_model &&
@@ -742,9 +835,10 @@ static int load_mtp(struct janas_llm_model *m, const char *path, char *err,
     m->mtp_cl = 0;
     m->mtp_layer.rec = 0;
     m->mtp_layer.slot = m->n_attn; /* the KV slot after the main model's */
-    if ((m->a->ds4
-             ? janas_m_ds4_layer_load(m, &m->mtp_j, 0, &m->mtp_layer, err,
-                                      err_len)
+    if ((m->a->ds4 ? janas_m_ds4_layer_load(m, &m->mtp_j, 0, &m->mtp_layer, err,
+                                            err_len)
+         : m->a->nc
+             ? janas_m_nc_mtp_load(m, &m->mtp_layer, err, err_len)
              : load_layer(m, &m->mtp_j, 0, &m->mtp_layer, err, err_len)) != 0 ||
         !(m->eh_proj = need(&m->mtp_j, "mtp.eh_proj.weight", T_QUANT, 2 * dm,
                             dm, err, err_len)) ||
@@ -828,8 +922,8 @@ static int init_draft_head(struct janas_llm_model *m, uint32_t base)
             m->d_model / 32 * sizeof(struct janas_block_q8_0), base, 2);
     return janas_m_init_draft_head(
         m, data(m, m->output),
-        m->d_model / JANAS_QK * janas_qtype_block_size((int)m->output->type),
-        base, m->output->type == JANAS_PTQ1_P);
+        janas_qtype_row_bytes((int)m->output->type, m->d_model), base,
+        m->output->type == JANAS_PTQ1_P);
 }
 
 void janas_m_head_row(const uint8_t *src, size_t row_bytes, int panels,
@@ -979,6 +1073,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                                              char *err, size_t err_len)
 {
     struct janas_llm_model *m = calloc(1, sizeof(*m));
+    if (m)
+        m->logit_scale = 1.0f;
     if (!m)
         return NULL;
     m->cur = &m->seq0;
@@ -1011,19 +1107,25 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         : m->a->ink
             ? janas_m_ink_params(m) != 0
             : meta_u32(m, "attention.head_count", &m->n_head) ||
-                  (m->a->swa ? load_swa_params(m, &swa_pat)
-                             : meta_u32(m, "attention.head_count_kv",
-                                        &m->n_head_kv)) ||
-                  meta_u32(m, "attention.key_length", &m->head_dim) ||
+                  (m->a->swa_same ? load_swa_same(m, &swa_pat)
+                   : m->a->swa    ? load_swa_params(m, &swa_pat)
+                                  : meta_u32(m, "attention.head_count_kv",
+                                             &m->n_head_kv)) ||
+                  key_length(m) ||
                   meta_f32(m, "attention.layer_norm_rms_epsilon", &m->eps) ||
                   meta_f32(m, "rope.freq_base", &m->rope_base) ||
                   m->k > MAX_K || m->n_head_kv == 0 ||
                   m->n_head % m->n_head_kv || m->head_dim % 8 ||
-                  m->d_model % JANAS_QK ||
-                  (m->n_head * m->head_dim) % JANAS_QK ||
-                  (m->d_ff % JANAS_QK && !m->a->hc) ||
+                  narrow_refused(m) || (m->d_ff % JANAS_QK && !m->a->hc) ||
                   (m->a->rec && load_ssm_params(m) != 0)) {
-        snprintf(err, err_len, "missing or inconsistent hyperparameters");
+        if (narrow_refused(m))
+            snprintf(err, err_len,
+                     "a model %u wide: the engine's blocks are of %d, and of "
+                     "this architecture it reads widths that are multiples "
+                     "of them",
+                     m->d_model, JANAS_QK);
+        else
+            snprintf(err, err_len, "missing or inconsistent hyperparameters");
         goto fail;
     }
     /* bounds on what the buffers are sized from: n_head * head_dim is
@@ -1036,6 +1138,9 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     }
     if (meta_u32(m, "rope.dimension_count", &m->n_rot) != 0 || m->a->ink)
         m->n_rot = m->head_dim; /* Inkling: no RoPE, the tables unused */
+    if (m->a->swa_same)
+        swa_same_geometry(m);
+    m->post_eps = m->a->embd_norm ? 1e-8f : m->eps;
     if (m->a->ds4 && janas_m_ds4_params(m) != 0) {
         snprintf(err, err_len, "missing or inconsistent hyperparameters");
         goto fail;
@@ -1194,12 +1299,13 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->ple_ram = m->ple_tok && (pre ? atoi(pre) > 0 : o->ple_ram);
     uint64_t skip_a = m->j.h.resident_bytes, skip_b = skip_a;
     if (m->ple_tok && m->ple_tok->offset >= m->j.h.resident_offset) {
-        skip_a = (m->ple_tok->offset - m->j.h.resident_offset) & ~4095ull;
-        skip_b =
-            (m->ple_tok->offset - m->j.h.resident_offset + m->ple_tok->bytes) &
-            ~4095ull;
-        if (skip_b < skip_a)
-            skip_b = skip_a;
+        /* its whole pages only: one it shares with the tensor before it
+           is read (issue #110: the start rounded down left that tensor's
+           last bytes unread, where a table begins inside a page) */
+        uint64_t hole[2];
+        janas_res_hole(m->ple_tok->offset - m->j.h.resident_offset,
+                       m->ple_tok->bytes, hole);
+        skip_a = hole[0], skip_b = hole[1];
         m->res_hole[0] = skip_a, m->res_hole[1] = skip_b;
     }
     for (uint64_t done = 0; done < m->j.h.resident_bytes;) {
@@ -1273,6 +1379,15 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                 goto fail;
             continue;
         }
+        if (m->a->zaya) { /* an attention and a mixture (model_zaya.c) */
+            ly->hd = m->head_dim;
+            ly->n_kv = (uint32_t)m->n_head_kv;
+            ly->n_rot = m->n_rot;
+            ly->slot = m->n_attn++;
+            if (janas_m_zaya_layer_load(m, l, ly, err, err_len) != 0)
+                goto fail;
+            continue;
+        }
         if (m->a->nh) {
             /* one part a layer: only the Mamba-2 ones keep a state, only
                the attentions keys and values */
@@ -1292,7 +1407,9 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             ly->swa = swa_pat[l] != 0;
             ly->hd = ly->swa ? m->head_swa : m->head_dim;
             ly->n_kv = ly->swa ? m->n_kv_swa : m->n_head_kv;
-            ly->n_rot = ly->swa ? m->n_rot_swa : m->n_rot;
+            ly->n_rot = ly->swa          ? m->n_rot_swa
+                        : m->a->swa_same ? 0 /* Muse-Glimmer: not rotated */
+                                         : m->n_rot;
         }
         if (m->n_kv_layers && l >= m->n_kv_layers) {
             /* the slot of the last layer of its kind that has one, as
@@ -1339,12 +1456,17 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         m->n_ctx = m->n_ctx_train;
     /* Gemma 4's assistant is opened last, over the caches it reads */
     int assist = o->mtp_path && !o->no_mtp && janas_m_assist_is(o->mtp_path);
+    /* a DFlash-2 drafter the same, with caches of its own */
+    int dflash = o->mtp_path && !o->no_mtp && janas_m_dflash_is(o->mtp_path);
+    /* a ZAYA's draft heads: no block of their own, the model's own pass */
+    int zdraft =
+        o->mtp_path && !o->no_mtp && janas_m_zaya_draft_is(o->mtp_path);
     /* the draft head's lowest token ids: the caller's, JANAS_DRAFT_VOCAB
        (to experiment), or 32768 */
     uint32_t dvocab = o->draft_vocab ? o->draft_vocab : 32768;
     if (getenv("JANAS_DRAFT_VOCAB") && atol(getenv("JANAS_DRAFT_VOCAB")) > 0)
         dvocab = (uint32_t)atol(getenv("JANAS_DRAFT_VOCAB"));
-    if (o->mtp_path && !assist && !o->no_mtp &&
+    if (o->mtp_path && !assist && !dflash && !zdraft && !o->no_mtp &&
         load_mtp(m, o->mtp_path, err, err_len) != 0)
         goto fail;
     if (!m->mtp && !o->no_mtp && m->j.h.n_layer > m->n_layer &&
@@ -1508,8 +1630,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             goto fail;
         }
     }
-    m->xq = malloc(B * dm / JANAS_QK * sizeof(*m->xq));
-    m->attq = malloc(B * inner / JANAS_QK * sizeof(*m->attq));
+    m->xq = malloc(B * JANAS_QKN(dm) * sizeof(*m->xq));
+    m->attq = malloc(B * JANAS_QKN(inner) * sizeof(*m->attq));
     m->pair_tok = malloc(P * sizeof(uint32_t));
     m->pair_exp = malloc(P * sizeof(uint32_t));
     m->order = malloc(P * sizeof(uint32_t));
@@ -1533,7 +1655,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         goto fail;
     }
     m->dout = out_alloc(m, P * dm * sizeof(float));
-    m->xg = malloc(P * dm / JANAS_QK * sizeof(*m->xg));
+    m->xg = malloc(P * JANAS_QKN(dm) * sizeof(*m->xg));
     m->hq = malloc(P * ff / JANAS_QK * sizeof(*m->hq));
     m->hlen = malloc(P * sizeof(uint32_t));
     m->tok_first = malloc((B + 1) * sizeof(uint32_t));
@@ -1633,6 +1755,13 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
 #if defined(__x86_64__)
     m->f16c = __builtin_cpu_supports("f16c");
 #endif
+    if (m->a->gate_own) { /* the gates, a product's output of their own */
+        m->big = out_alloc(m, B * qd * sizeof(float));
+        if (!m->big) {
+            snprintf(err, err_len, "out of memory");
+            goto fail;
+        }
+    }
     if (m->a->attn_gate || m->a->rec) {
         /* the gated queries, and the DeltaNet's fused projections */
         m->big = out_alloc(m, B * bigw * sizeof(float));
@@ -1649,7 +1778,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->moe_out = m->x;
     if ((m->a->nh && janas_m_nh_alloc(m) != 0) ||
         (m->a->ds4 && janas_m_ds4_alloc(m) != 0) ||
-        (m->a->ink && janas_m_ink_alloc(m) != 0)) {
+        (m->a->ink && janas_m_ink_alloc(m) != 0) ||
+        (m->a->zaya && janas_m_zaya_alloc(m) != 0)) {
         snprintf(err, err_len, "out of memory");
         goto fail;
     }
@@ -1721,14 +1851,16 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     if (m->attn && m->a->swa) {
         /* Gemma 4: the q and k norms scale the scores; the sliding-window
            layers have an attention of their own */
-        janas_attn_set_scale(m->attn, 1.0f);
+        if (!m->a->swa_same)
+            janas_attn_set_scale(m->attn, 1.0f);
         m->attn_swa = janas_attn_create(
             m->n_head, m->n_kv_swa, m->head_swa, ring_cap ? ring_cap : m->n_ctx,
             janas_pool_size(m->compute), o->attn_scores);
         if (m->attn_swa) {
             janas_attn_set_ring(m->attn_swa, ring_cap != 0);
             janas_attn_set_kv(m->attn_swa, m->kt, m->vt);
-            janas_attn_set_scale(m->attn_swa, 1.0f);
+            if (!m->a->swa_same)
+                janas_attn_set_scale(m->attn_swa, 1.0f);
             janas_attn_set_window(m->attn_swa, m->window);
         }
     }
@@ -1736,6 +1868,12 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         snprintf(err, err_len, "out of memory");
         goto fail;
     }
+    if (dflash &&
+        janas_m_dflash_load(m, o->mtp_path, o->attn_scores, err, err_len) != 0)
+        goto fail;
+    if (zdraft &&
+        janas_m_zaya_draft_load(m, o->mtp_path, dvocab, err, err_len) != 0)
+        goto fail;
     if (assist && (janas_m_assist_load(m, o->mtp_path, o->attn_scores, err,
                                        err_len) != 0 ||
                    janas_m_assist_head(m, dvocab) != 0))
@@ -2066,6 +2204,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     m->ngl = NULL;
     janas_gpu_tok_destroy(m->gpu, m->gtok);
     free(m->gtok_layers);
+    free(m->gtok_zaya);
     free(m->gblk_layers);
     free(m->ahead_x);
     janas_gpu_destroy(m->gpu); /* before the memory it imported; frees
@@ -2087,6 +2226,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     janas_m_nh_free(m);
     janas_m_ds4_free(m);
     janas_m_ink_free(m);
+    janas_m_zaya_free(m);
     janas_m_qsa_free(m);
     if (m->layers)
         for (uint32_t l = 0; l < m->n_layer; l++) {
@@ -2162,6 +2302,8 @@ void janas_llm_model_free(struct janas_llm_model *m)
     free(m->tok_fill);
     free(m->tok_list);
     janas_m_assist_free(m);
+    janas_m_dflash_free(m);
+    janas_m_zaya_draft_free(m);
     if (m->mtp_open)
         janas_jns_close(&m->mtp_j);
     janas_aligned_free(m->mtp_res);

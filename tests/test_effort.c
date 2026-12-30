@@ -46,7 +46,39 @@ int main(void)
     same("brackets: medium", janas_api_effort_level(&t, "medium"), "medium");
     same("brackets: none, nearest", janas_api_effort_level(&t, "none"), "low");
     same("brackets: xhigh", janas_api_effort_level(&t, "xhigh"), "high");
+    /* Muse-Glimmer's: a map from each level to its strength, the level
+       checked against the map */
+    janas_api_template_levels(
+        &t, "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': "
+            "256, 'xhigh': 512} -%}{%- if not (reasoning_effort is string and "
+            "reasoning_effort in reasoning_effort_map) -%}");
+    if (t.n_levels != 4) {
+        printf("FAIL a map's keys: %d levels\n", t.n_levels);
+        fails++;
+    }
+    same("a map: none, nearest", janas_api_effort_level(&t, "none"), "low");
+    same("a map: xhigh", janas_api_effort_level(&t, "xhigh"), "xhigh");
+    same("a map: max", janas_api_effort_level(&t, "max"), "xhigh");
     /* no list: nothing to map to */
+    /* NemoChonk's: the effort copied with its default, then checked */
+    janas_api_template_levels(
+        &t, "{%- set effort = reasoning_effort | default('high', true) -%}"
+            "{%- if effort not in ['low', 'high', 'max'] -%}"
+            "{{- raise_exception('x') -}}{%- endif -%}");
+    if (t.n_levels != 3) {
+        printf("FAIL NemoChonk's levels: %d, wanted 3\n", t.n_levels);
+        fails++;
+    }
+    same("NemoChonk, no reasoning", janas_api_effort_level(&t, "off"), "low");
+    same("NemoChonk, medium", janas_api_effort_level(&t, "medium"), "high");
+    same("NemoChonk, xhigh", janas_api_effort_level(&t, "xhigh"), "max");
+    /* ... and another variable called effort is not the caller's */
+    janas_api_template_levels(
+        &t, "{%- if effort not in ['low', 'high'] -%}x{%- endif -%}");
+    if (t.n_levels != 0) {
+        printf("FAIL an effort of the template's own: %d levels\n", t.n_levels);
+        fails++;
+    }
     janas_api_template_levels(&t, "{{ reasoning_effort|default('high') }}");
     if (t.n_levels != 0) {
         printf("FAIL no list: %d levels\n", t.n_levels);

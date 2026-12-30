@@ -116,19 +116,27 @@ static void tmpl_free(struct janas_tmpl *t)
 }
 
 /* the efforts a template takes, from the list it checks
-   reasoning_effort against: "reasoning_effort not in (...)" or
-   "reasoning_effort in [...]" */
+   reasoning_effort against: "reasoning_effort not in (...)",
+   "reasoning_effort in [...]", or the keys of a map from each level to a
+   number, "reasoning_effort_map = {'low': 8, ...}" (Muse-Glimmer's); or
+   a copy of it with its default, checked under a shorter name: "set effort
+   = reasoning_effort | default(...)" then "effort not in [...]"
+   (NemoChonk's, Mistral's template) */
 void janas_api_template_levels(struct janas_tmpl *t, const char *src)
 {
-    static const char *const at[] = {"reasoning_effort not in ",
-                                     "reasoning_effort in "};
+    static const char *const at[] = {
+        "reasoning_effort not in ", "reasoning_effort in ",
+        "reasoning_effort_map = ", " effort not in "};
     t->n_levels = 0;
-    for (int a = 0; a < 2 && !t->n_levels; a++) {
+    for (int a = 0; a < 4 && !t->n_levels; a++) {
+        /* the shorter name only where it is the caller's effort */
+        if (a == 3 && !strstr(src, "set effort = reasoning_effort"))
+            continue;
         const char *p = strstr(src, at[a]);
         if (!p)
             continue;
         p += strlen(at[a]);
-        char close = *p == '(' ? ')' : *p == '[' ? ']' : 0;
+        char close = *p == '(' ? ')' : *p == '[' ? ']' : *p == '{' ? '}' : 0;
         if (!close)
             continue;
         for (p++; *p && *p != close && t->n_levels < 8;) {
@@ -438,17 +446,42 @@ static int has_tools(const janas_llm_chat *c)
     return n || m;
 }
 
+/* The function a tool's answer m answers: the call, of the assistant's
+   message before, at the answer's own place among the answers after it;
+   NULL where m is no such answer. */
+static const struct janas_tool_call *answered_call(const janas_llm_chat *c,
+                                                   const struct cmsg *m)
+{
+    if (m->role != JANAS_LLM_ROLE_TOOL || m < c->msgs ||
+        m >= c->msgs + c->n_msgs)
+        return NULL;
+    const struct cmsg *a = m;
+    while (a > c->msgs && a->role == JANAS_LLM_ROLE_TOOL)
+        a--;
+    size_t k = (size_t)(m - a) - 1;
+    return a->role == JANAS_LLM_ROLE_ASSISTANT && k < a->n_calls ? &a->calls[k]
+                                                                 : NULL;
+}
+
 static void put_message(const janas_llm_chat *c, const struct cmsg *m,
                         struct janas_buf *d)
 {
     janas_buf_puts(d, "{\"role\": ");
     put_str(d, role_name(m->role), strlen(role_name(m->role)));
+    /* Muse-Glimmer's template names each answer after its function */
+    const struct janas_tool_call *call =
+        c->llm->tools == JANAS_TOOLS_ATEM ? answered_call(c, m) : NULL;
+    if (call) {
+        janas_buf_puts(d, ", \"name\": ");
+        put_str(d, call->name, call->name_n);
+    }
     janas_buf_puts(d, ", \"content\": ");
     if (m->n_pics) {
         /* its pictures, then its text, as a list of parts */
         janas_buf_puts(d, "[");
         for (size_t k = 0; k < m->n_pics; k++)
-            janas_buf_puts(d, "{\"type\": \"image\"}, ");
+            janas_buf_puts(d, m->pics[k].groups ? "{\"type\": \"video\"}, "
+                                                : "{\"type\": \"image\"}, ");
         janas_buf_puts(d, "{\"type\": \"text\", \"text\": ");
         put_str(d, m->text, m->n);
         janas_buf_puts(d, "}]");
@@ -521,6 +554,10 @@ int janas_api_template_vars(const janas_llm_chat *c, size_t upto, int gen,
        default */
     const struct janas_tmpl *t = tmpl_of(c);
     int tv = t ? t->think_var : 0, think = c->p.thinking;
+    /* nobody said: on for a model that answers better reasoning, whose
+       template left alone would not */
+    if (think < 0 && janas_llm_reasoning_advised(c->llm))
+        think = 1;
     /* a template with its efforts listed: the one asked (the caller's
        reasoning_effort) made one of them, and no reasoning its "off" -
        Qwen4's raises on a name it does not list, and on reasoning asked
@@ -684,7 +721,8 @@ static int tids_picture(const janas_llm *llm, struct tids *o,
 {
     int32_t img, vs, ve;
     janas_vision_tokens(llm->vis, &img, &vs, &ve);
-    int framed = o->n && o->v[o->n - 1] == vs;
+    /* a start the model has no token for (-1) is not written, nor an end */
+    int framed = vs < 0 || (o->n && o->v[o->n - 1] == vs);
     if (!framed && tids_put(o, &vs, 1))
         return -1;
     struct ppic *t = realloc(o->pp, (o->npp + 1) * sizeof *t);
@@ -695,7 +733,36 @@ static int tids_picture(const janas_llm *llm, struct tids *o,
     for (uint32_t k = 0; k < pic->nx * pic->ny; k++)
         if (tids_put(o, &img, 1))
             return -1;
-    return framed ? 0 : tids_put(o, &ve, 1);
+    return framed || ve < 0 ? 0 : tids_put(o, &ve, 1);
+}
+
+/* A video where the template put its placeholder: its start, then each
+   group of frames - the time it begins at as text, after the separator
+   from the second on, and the group's tokens - and its end. */
+static int tids_video(const janas_llm *llm, struct tids *o,
+                      const struct cpic *pic)
+{
+    int32_t img, vs, ve, vid[4];
+    janas_vision_tokens(llm->vis, &img, &vs, &ve);
+    if (!janas_vision_video(llm->vis, vid))
+        return -1;
+    int err = tids_put(o, &vid[1], 1);
+    for (uint32_t g = 0; g < pic->groups && !err; g++) {
+        char at[48];
+        int n = snprintf(at, sizeof at, "Time: %.1fs", (double)pic->times[g]);
+        if (g)
+            err |= tids_put(o, &vid[3], 1);
+        err |= tids_run(llm, o, at, (size_t)n);
+        struct ppic *t = realloc(o->pp, (o->npp + 1) * sizeof *t);
+        if (!t)
+            return -1;
+        o->pp = t;
+        o->pp[o->npp++] =
+            (struct ppic){.off = (uint32_t)o->n, .pic = pic, .g = g};
+        for (uint32_t k = 0; k < pic->nx * pic->ny && !err; k++)
+            err |= tids_put(o, &img, 1);
+    }
+    return err || tids_put(o, &vid[2], 1) ? -1 : 0;
 }
 
 /* The template's text in tokens; the pictures of msgs[0..upto) in the
@@ -706,9 +773,11 @@ static int32_t text_tokens(const janas_llm_chat *c, size_t upto,
 {
     const janas_llm *llm = c->llm;
     const struct janas_tspecials *sp = llm->tsp;
-    int32_t img = -1, vs, ve;
-    if (llm->vis)
+    int32_t img = -1, vs, ve, vid[4] = {-1, -1, -1, -1};
+    if (llm->vis) {
         janas_vision_tokens(llm->vis, &img, &vs, &ve);
+        janas_vision_video(llm->vis, vid);
+    }
     size_t mi = 0, pi = 0; /* the next picture: message, index */
     int err = 0;
     size_t run = 0;
@@ -736,14 +805,22 @@ static int32_t text_tokens(const janas_llm_chat *c, size_t upto,
             continue;
         }
         err |= tids_run(llm, o, text + run, i - run);
-        if (hit == img && img >= 0) {
+        if ((hit == img && img >= 0) || (hit == vid[0] && vid[0] >= 0)) {
             while (mi < upto && pi >= c->msgs[mi].n_pics)
                 mi++, pi = 0;
             if (mi >= upto)
                 return janas_api_fail(JANAS_LLM_EINVAL,
                                       "the chat template places more "
                                       "pictures than the conversation has");
-            err |= tids_picture(llm, o, &c->msgs[mi].pics[pi++]);
+            const struct cpic *pic = &c->msgs[mi].pics[pi++];
+            /* a picture where a picture goes, a video where a video */
+            if ((pic->groups != 0) != (hit == vid[0]))
+                return janas_api_fail(JANAS_LLM_EINVAL,
+                                      "the chat template places a picture "
+                                      "where the conversation has a video, "
+                                      "or the other way");
+            err |= pic->groups ? tids_video(llm, o, pic)
+                               : tids_picture(llm, o, pic);
         } else {
             err |= tids_put(o, &hit, 1);
         }
@@ -873,6 +950,9 @@ int32_t janas_api_template_build(janas_llm_chat *c, uint32_t *reply_off)
     c->last_at = last;
     /* the reply inside its reasoning when the template opened it */
     c->in_think = c->in_turn = c->chan_label = 0;
+    /* messages with a recipient: the prompt ends inside the reply's first
+       header ("<|start|>assistant") */
+    janas_rcp_begin(&c->rcp);
     for (size_t i = *reply_off; i < c->n_ids; i++)
         if (llm->think_open >= 0 && c->ids[i] == llm->think_open)
             c->in_think = 1;

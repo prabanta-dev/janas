@@ -36,12 +36,37 @@ struct janas_gpu_tok_mix {
     struct janas_matvec_task q;
 };
 
+/* ZAYA's own of a layer (model_zaya.c), all f32 in regions the GPU holds:
+   the convolution by channel (two taps a channel, n_qk of them) and its
+   bias, the one by head (hd x hd a head, the heads of the tap before then
+   this one's) and its bias, the key heads' temperatures; the attention's
+   and the mixture's residuals, each three vectors of dm (the output's
+   scale, the residual's, a bias); the router: its input product (rw x dm)
+   and bias, the vector on the state of the layer before (NULL in the
+   first), its norm, its two layers (rw x rw) and their biases, its scores
+   ((n_expert + 1) x rw) and their biases; the layer's ring of kept
+   positions (zaya_cap slots of zaya_entry floats, the sequence's: the
+   CPU's passes read and write it too). */
+struct janas_gpu_tok_zaya {
+    const float *dw, *dw_b, *grp, *grp_b, *temp;
+    const float *a_res[3], *f_res[3];
+    const float *r_in, *r_in_b, *r_eda, *r_norm;
+    const float *fc1, *fc1_b, *fc2, *fc2_b, *r_out, *r_bias;
+    float *log;
+};
+
 /* One layer: host pointers, all in regions the GPU holds. The products'
    tasks give type, weights (and planes), rows and cols; their x, y and
    n_vec are the GPU's own. */
 struct janas_gpu_tok_layer {
     const float *attn_norm, *q_norm, *k_norm, *ffn_norm;
+    /* Qwen2: added to q (all its heads), k and v after their products;
+       NULL elsewhere. Only where the heads have no norms */
+    const float *q_bias, *k_bias, *v_bias;
     struct janas_matvec_task wq, wk, wv, wo, gate, up, down;
+    /* Muse-Glimmer: the attention's output gates from a matrix of their
+       own (n_head hd x dm, on the layer's normalized input; type 0: none) */
+    struct janas_matvec_task agate;
     /* the attention's geometry, the model's or the layer's kind's (Gemma
        4: sliding-window layers and full ones): head size, KV heads, RoPE
        dimensions, the positions its cache holds (a ring of them where
@@ -110,6 +135,8 @@ struct janas_gpu_tok_layer {
     const float *ix_qn, *ix_kn;
     uint16_t *ix_raw;
     float *ix_pool;
+    /* ZAYA's (the model's zaya_rw; NULL elsewhere): then no router16 */
+    const struct janas_gpu_tok_zaya *zaya;
 };
 
 struct janas_gpu_tok_model {
@@ -125,6 +152,10 @@ struct janas_gpu_tok_model {
        / 2 cos and sin a token, set before each run), the most tokens a
        block the rings leave room for (0: no ring) */
     int gelu, kt, vt, vnorm;
+    /* Muse-Glimmer: RoPE on the pairs (2i, 2i + 1), not (i, i + n_rot / 2);
+       the epsilon of the sandwich's output norms (eps elsewhere) */
+    int rope_adj;
+    float post_eps;
     uint32_t n_rot_swa, ring_room;
     const float *cs_swa, *sn_swa;
     /* Gemma 4's per-layer embeddings: ple_dim numbers a layer and token
@@ -240,6 +271,12 @@ struct janas_gpu_tok_model {
        att_in */
     uint32_t ix_heads, ix_dim, ix_top, ix_ratio;
     const float *ix_rope;
+    /* ZAYA (zaya_rw 0: not): its router's width, the floats a position
+       keeps in a layer's ring (the queries and keys, then a value head)
+       and the ring's slots. A run's src is then the slot of its first
+       token (model_zaya.c janas_m_zaya_slot), token j in slot (src + j)
+       mod zaya_cap; one expert a token, or none */
+    uint32_t zaya_rw, zaya_entry, zaya_cap;
 };
 
 struct janas_gpu_tok;

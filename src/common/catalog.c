@@ -91,6 +91,53 @@ const struct janas_model_entry janas_catalog[] = {
      .ram_gb = 8,
      .draft = "qwen3-0.6b",
      .fast = "--head 4 --attention fast"},
+    /* Qwen2.5 (qwen2): against llama.cpp on the same file the most likely
+       token at 188 of 200 positions, mean difference 0.144 (30 Dec 2026) */
+    {.name = "qwen2.5-1.5b",
+     .what = "Qwen2.5-1.5B-Instruct, dense - small and quick",
+     .repo = "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+     .parts = {"qwen2.5-1.5b-instruct-q4_k_m.gguf"},
+     .part_sha =
+         {"6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e"},
+     .gguf_gb = 1.12,
+     .out = "qwen2.5-1.5b-instruct-q4km.jns",
+     .jns_repo = "prabanta-dev/Qwen2.5-1.5B-Instruct-JNS",
+     .jns_gb = 1.12,
+     .flat_sha =
+         "9025ec47402d5569f23fb27d41683b6b9b18d0bcd030ced1d22325ac669805f8",
+     .ram_gb = 4},
+    /* 896 wide: its rows end inside a group of 256. Against llama.cpp the
+       most likely token at 190 of 200 positions, mean difference 0.097 */
+    {.name = "qwen2.5-0.5b",
+     .what = "Qwen2.5-0.5B-Instruct, dense - the smallest that chats",
+     .repo = "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+     .parts = {"qwen2.5-0.5b-instruct-q4_k_m.gguf"},
+     .part_sha =
+         {"74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"},
+     .gguf_gb = 0.49,
+     .out = "qwen2.5-0.5b-instruct-q4km.jns",
+     .jns_repo = "prabanta-dev/Qwen2.5-0.5B-Instruct-JNS",
+     .jns_gb = 0.49,
+     .flat_sha =
+         "52a96a34da1ce69eea1f016362f68495e968ea270943b34d913dce30769a5631",
+     .ram_gb = 2},
+    /* Zyphra's ZAYA1.5 (zaya1): against llama.cpp over a conversation of
+       300 tokens the most likely token at 296, the same perplexity (30 Dec
+       2026); read token by token, its decoding by diffusion not yet */
+    {.name = "zaya1.5-8b",
+     .what = "ZAYA1.5-8B-Diffusion, 16 experts a layer, one a token - small, "
+             "for code and tools",
+     .repo = "Zyphra/ZAYA1.5-8B-Diffusion-GGUF",
+     .parts = {"Zaya1.5-8B-Diffusion-Q4_K_M.gguf"},
+     .part_sha =
+         {"bc3200b06c84314d1cf08e03df7cd632cadee3c78572664b96a755ec3c87e0e1"},
+     .gguf_gb = 5.61,
+     .out = "zaya1.5-8b-diffusion-q4km.jns",
+     .jns_repo = "prabanta-dev/ZAYA1.5-8B-Diffusion-JNS",
+     .jns_gb = 5.62,
+     .flat_sha =
+         "6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51",
+     .ram_gb = 8},
     {.name = "qwen3.5-0.8b",
      .what = "Qwen3.5-0.8B, dense - a test model of the Qwen3.5 architecture, "
              "not for chatting",
@@ -127,6 +174,19 @@ const struct janas_model_entry janas_catalog[] = {
          "19c2d7eba1800acb10a06d7b38709ec92776e852cb2f25032ddd8977d17f2b05",
      .ram_gb = 4,
      .fast = "--head 4"},
+    {.name = "qwen3.5-4b",
+     .what = "Qwen3.5-4B, dense",
+     .repo = "unsloth/Qwen3.5-4B-GGUF",
+     .parts = {"Qwen3.5-4B-Q4_K_M.gguf"},
+     .part_sha =
+         {"00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"},
+     .gguf_gb = 2.74,
+     .out = "qwen3.5-4b-q4km.jns",
+     .jns_repo = "prabanta-dev/Qwen3.5-4B-JNS",
+     .jns_gb = 2.74,
+     .flat_sha =
+         "2793444ce1bc22c912bf8d0f1144269e245d767fe14f0b255b7328c67903bbef",
+     .ram_gb = 8},
     {.name = "qwen3.5-9b",
      .what = "Qwen3.5-9B, dense, with its MTP block",
      .repo = "unsloth/Qwen3.5-9B-GGUF",
@@ -541,6 +601,22 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "82456e0707c6e02b0a331a014de2fb53e0a6b57dae611116b81207ff9ac11a07",
      .ram_gb = 16},
+    /* the small one of the family, on Gemma 4's architecture (a table for
+       each layer, a shared KV cache); unsloth's UD-Q4_K_XL, under the same
+       OpenMDW-1.1 as the 74B below */
+    {.name = "nemotron-3.5-bolt-e4b",
+     .what = "NVIDIA Nemotron-3.5-Bolt-E4B, dense",
+     .repo = "unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
+     .parts = {"NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf"},
+     .part_sha =
+         {"84ff34f5834b929043f5ae74799e8d562d4056998f6a5923ceb44831e8ad84d6"},
+     .gguf_gb = 5.06,
+     .out = "nemotron-3.5-bolt-e4b-udq4kxl.jns",
+     .jns_repo = "prabanta-dev/NVIDIA-Nemotron-3.5-Bolt-E4B-JNS",
+     .jns_gb = 5.06,
+     .flat_sha =
+         "7acc7db8482f3a74e89ed8365eefad426aed8154673e523d9203c37a6bba0730",
+     .ram_gb = 8},
     /* NVIDIA's own 24GB GGUF, in one step (no planes: its experts are
        IQ2_XXS); under NVIDIA's OpenMDW-1.1, which lets it be passed on
        with the licence and NVIDIA's notices (MODELS.md) */
@@ -678,6 +754,21 @@ const struct janas_model_entry janas_catalog[] = {
      .extra_sha =
          "6ba24ee91fe6fe904b29919acbb654a66d9caa0aba67db1df9f921a76e5bcedf",
      .ram_gb = 16},
+    /* the largest dense one: 19.2 GB in memory at a context of 4096 tokens
+       (28 Dec 2026), so not for a machine of 16 GB */
+    {.name = "gemma-4-31b",
+     .what = "Gemma-4-31B-it, dense",
+     .repo = "unsloth/gemma-4-31B-it-GGUF",
+     .parts = {"gemma-4-31B-it-Q4_K_M.gguf"},
+     .part_sha =
+         {"38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84"},
+     .gguf_gb = 18.32,
+     .out = "gemma-4-31b-it-q4km.jns",
+     .jns_repo = "prabanta-dev/gemma-4-31B-it-JNS",
+     .jns_gb = 18.33,
+     .flat_sha =
+         "d3b4a06e2297a8d81704ced53f982c2857ed1be1a484e376c9720ff21ed6d31f",
+     .ram_gb = 32},
 };
 
 const int janas_catalog_n =

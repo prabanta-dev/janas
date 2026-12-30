@@ -78,7 +78,7 @@ void janas_llm_model_phase_times(const struct janas_llm_model *m,
     memcpy(out, m->phase, sizeof(m->phase));
 }
 
-static void embed(struct janas_llm_model *m, int32_t token, float *x)
+static void embed_raw(struct janas_llm_model *m, int32_t token, float *x)
 {
     uint32_t dm = m->d_model;
     /* LookAtMyQuant's table: the row decoded and turned back (lamq.h) */
@@ -86,18 +86,50 @@ static void embed(struct janas_llm_model *m, int32_t token, float *x)
         janas_lamq_table_row(data(m, m->tok_embd), (uint32_t)token, x);
         return;
     }
-    size_t row_bytes =
-        dm / JANAS_QK * janas_qtype_block_size((int)m->tok_embd->type);
+    size_t row_bytes = janas_qtype_row_bytes((int)m->tok_embd->type, dm);
     const uint8_t *row =
         (const uint8_t *)data(m, m->tok_embd) + (size_t)token * row_bytes;
     janas_dequantize((int)m->tok_embd->type, (const void *)row, x, dm);
     if (m->hd.inverse_embd) /* the table's rows stored rotated */
         janas_hadamard_inverse(&m->hd, x, dm);
-    if (m->a->sandwich) { /* Gemma: the embedding scaled by sqrt(d_model) */
+}
+
+/* a token's row as the model's input: scaled or normalized as its
+   architecture asks */
+static void embed(struct janas_llm_model *m, int32_t token, float *x)
+{
+    uint32_t dm = m->d_model;
+    embed_raw(m, token, x);
+    if (m->a->embd_norm) { /* Muse-Glimmer: normalized, without weights */
+        float s = janas_rms_scale(x, dm, m->eps);
+        for (uint32_t i = 0; i < dm; i++)
+            x[i] *= s;
+    } else if (m->a->sandwich) { /* Gemma: scaled by sqrt(d_model) */
         float s = sqrtf((float)dm);
         for (uint32_t i = 0; i < dm; i++)
             x[i] *= s;
+    } else if (m->a->zaya) { /* (row + bias) * scale */
+        janas_m_zaya_embed(m, x);
     }
+}
+
+/* a picture's row from its encoder: as it is, but normalized where the
+   model normalizes every input (Muse-Glimmer) */
+static void embed_picture(const struct janas_llm_model *m, const float *pic,
+                          float *x)
+{
+    uint32_t dm = m->d_model;
+    memcpy(x, pic, sizeof(float) * dm);
+    if (m->a->embd_norm) {
+        float s = janas_rms_scale(x, dm, m->eps);
+        for (uint32_t i = 0; i < dm; i++)
+            x[i] *= s;
+    }
+}
+
+void janas_m_embed_raw(struct janas_llm_model *m, int32_t token, float *x)
+{
+    embed_raw(m, token, x);
 }
 
 void janas_m_embed(struct janas_llm_model *m, int32_t token, float *x)
@@ -188,7 +220,7 @@ static void sandwich_worker(void *arg, int tid, int n_threads)
     for (uint32_t j = (uint32_t)tid; j < t->n; j += (uint32_t)n_threads) {
         float *x = m->x + (size_t)j * dm;
         const float *r = m->xres + (size_t)j * dm;
-        rms_norm(x, x, t->w, dm, m->eps);
+        rms_norm(x, x, t->w, dm, m->post_eps);
         /* with per-layer embeddings the scale comes after their branch */
         float s = m->ple_dim ? 1.0f : t->ly->out_scale;
         for (uint32_t i = 0; i < dm; i++)
@@ -221,7 +253,7 @@ static void prep2_worker(void *arg, int tid, int n_threads)
         float *xn = m->xn + (size_t)j * dm;
         /* the experts' input, to Q8_K through xn */
         rms_norm(xn, r, f32(m, t->ly->pre_norm2), dm, m->eps);
-        janas_q8k_quantize(xn, m->xq + j * (dm / JANAS_QK), dm);
+        janas_q8k_quantize(xn, m->xq + j * JANAS_QKN(dm), dm);
         /* the router's: the residual normalized without weights, scaled
            by 1 / sqrt(d_model) and per dimension */
         float sc = janas_rms_scale(r, dm, m->eps);
@@ -263,10 +295,13 @@ static int mask_to_vocab(struct janas_llm_model *m, float *logits, uint32_t n);
 static void softcap_worker(void *arg, int tid, int n_threads)
 {
     struct tok_job *t = arg;
-    float c = t->m->softcap, *l = t->out;
+    float c = t->m->softcap, *l = t->out, ls = t->m->logit_scale;
     size_t len = (size_t)t->n * t->m->n_vocab;
     size_t per = (len + (size_t)n_threads - 1) / (size_t)n_threads;
     size_t a = (size_t)tid * per, b = a + per < len ? a + per : len;
+    if (ls != 1.0f) /* Muse-Glimmer: the logits scaled first */
+        for (size_t i = a; i < b; i++)
+            l[i] *= ls;
     for (size_t i = a; i < b; i++)
         l[i] = c * janas_tanhf(l[i] / c);
 }
@@ -275,14 +310,16 @@ static void softcap_worker(void *arg, int tid, int n_threads)
    in its bits again: a rotation can take a pair past the largest number of
    the row, so the scale is found anew. row: int8 or int16 (wide). */
 static void unrotate_row(void *row, float *scale, uint32_t hd, uint32_t half,
-                         const float *cs, const float *sn, int type)
+                         const float *cs, const float *sn, int type, int adj)
 {
     float tmp[512];
     janas_kv_get(type, row, *scale, hd, tmp);
     for (uint32_t i = 0; i < half; i++) {
-        float a = tmp[i], b = tmp[i + half];
-        tmp[i] = a * cs[i] + b * sn[i];
-        tmp[i + half] = b * cs[i] - a * sn[i];
+        /* the pair's two places: (i, i + half), or adjacent (rope_adj) */
+        uint32_t ia = adj ? 2 * i : i, ib = adj ? 2 * i + 1 : i + half;
+        float a = tmp[ia], b = tmp[ib];
+        tmp[ia] = a * cs[i] + b * sn[i];
+        tmp[ib] = b * cs[i] - a * sn[i];
     }
     *scale = janas_kv_put(type, tmp, hd, row, NULL);
 }
@@ -345,7 +382,10 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
         int swa = m->kv_swa[sl];
         /* Nemotron-H's attention has no RoPE (its n_rot is the buffers'):
            the keys move, nothing to turn back */
-        uint32_t n_rot = m->a->nh ? 0 : swa ? m->n_rot_swa : m->n_rot;
+        /* nor Muse-Glimmer's full layers */
+        uint32_t n_rot = m->a->nh || (m->a->swa_same && !swa) ? 0
+                         : swa                                ? m->n_rot_swa
+                                                              : m->n_rot;
         uint32_t half = n_rot / 2;
         float base = swa ? m->rope_base_swa : m->rope_base;
         const float *ff = swa ? NULL : m->rope_freqs;
@@ -375,7 +415,8 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
                     memmove(vz + keep, vz + keep + drop, move * sizeof(float));
                 }
                 for (uint32_t p = keep; p < keep + move && half; p++)
-                    unrotate_row(k + p * row, kz + p, hd, half, cs, sn, m->kt);
+                    unrotate_row(k + p * row, kz + p, hd, half, cs, sn, m->kt,
+                                 m->a->rope_adj);
                 continue;
             }
             /* a ring: the positions it still has, from a copy of it, each
@@ -402,7 +443,7 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
                 vz[dst] = tvz[src];
                 if (half)
                     unrotate_row(k + dst * row, kz + dst, hd, half, cs, sn,
-                                 m->kt);
+                                 m->kt, m->a->rope_adj);
             }
         }
     }
@@ -420,9 +461,16 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
        moves with everything else */
     if (m->cur->base_pos != UINT32_MAX) {
         uint32_t b = m->cur->base_pos, t = b + m->cur->log_n;
-        if (b >= keep + drop)
+        if (b >= keep + drop) {
             m->cur->base_pos = b - drop;
-        else if (m->cur->log_n && t > keep) {
+            if (m->a->zaya) /* its ring's positions by their new numbers */
+                janas_m_zaya_renumber(m, m->cur, b, b - drop);
+        } else if (m->a->zaya) {
+            /* its kept positions run into what is dropped, or past it: it
+               goes on from the last of them, called by its new number */
+            janas_m_zaya_stand(m, m->cur, t,
+                               t >= keep + drop ? t - drop : keep);
+        } else if (m->cur->log_n && t > keep) {
             /* the log runs into what is dropped (or past it): replaying
                it would count the dropped tokens and land short of the
                tip, so the state goes on from the tip, the other buffer */
@@ -664,9 +712,16 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
         long_prompt_begin(m, pos0);
     /* each pass measured for the tuner: the configuration never changes
        the results */
-    int cls = janas_tune_class(n), cand = janas_tuner_pick(&m->tuner, cls);
+    /* the rows the pass carries: with a ZAYA's mask rows, a pass of that
+       many - its threads and its measure those of such a pass, not of the
+       tokens it was asked */
+    uint32_t rows =
+        n + (m->zdr && logits
+                 ? janas_m_zaya_canvas_rows(m, n, pos0, all_logits, NULL)
+                 : 0);
+    int cls = janas_tune_class(rows), cand = janas_tuner_pick(&m->tuner, cls);
     m->cal_last_cand = cand;
-    janas_m_apply_candidate(m, cand, n);
+    janas_m_apply_candidate(m, cand, rows);
     /* a token, and a pass of a few (a reply's drafts verified), measured
        without the time spent waiting for experts read from disk: it
        depends on the cache, not on the configuration, and the draft
@@ -714,7 +769,7 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
                         m->gtok_runs[2] > runs0);
     if (r == 0 && dt > 0 && !janas_llm_model_settling(m) &&
         !(busy && janas_tuner_busy(&m->tuner, cls, cand)))
-        janas_tuner_record_block(&m->tuner, cls, cand, dt / n, pos0, n);
+        janas_tuner_record_block(&m->tuner, cls, cand, dt / rows, pos0, rows);
     if (r == 0 && n == 1 && m->pf_mode == 1)
         prefetch_decide(m, &c0, &c1);
     if (r == 0 && n >= PFB_MIN_N && m->pfb_mode == 1)
@@ -743,6 +798,8 @@ static int std_layer(struct janas_llm_model *m, uint32_t l, uint32_t n,
     const struct layer *ly = &m->layers[l];
     if (m->eg) /* an EAGLE-3 head reads some layers' inputs */
         janas_m_eagle_keep(m, l, n);
+    if (m->dfl) /* and so does a DFlash-2 drafter */
+        janas_m_dflash_keep(m, l, n);
     janas_m_norm_quant(m, f32(m, ly->attn_norm), 0, n);
     if (m->npu) /* the NPU's calibration (JANAS_NPU_A8=1) */
         janas_m_npu_calib(m, 3, l, m->xn, n, dm, dm);
@@ -837,10 +894,19 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
                                ? janas_m_media_row(m, pos0 + j)
                                : NULL;
         if (pic)
-            memcpy(m->x + (size_t)j * dm, pic, sizeof(float) * dm);
+            embed_picture(m, pic, m->x + (size_t)j * dm);
         else
             embed(m, tokens[j], m->x + (size_t)j * dm);
     }
+    /* ZAYA's drafts: rows of its mask token after the pass's own, anchored
+       on its first token (model_zaya_draft.c) */
+    uint32_t mask_tok = 0,
+             n_mask =
+                 m->a->zaya && logits
+                     ? janas_m_zaya_canvas(m, n, pos0, all_logits, &mask_tok)
+                     : 0;
+    for (uint32_t c = 0; c < n_mask; c++)
+        embed(m, (int32_t)mask_tok, m->x + (size_t)(n + c) * dm);
     if (m->trace >= 2) {
         fprintf(stderr, "tokens:");
         for (uint32_t j = 0; j < n; j++)
@@ -864,7 +930,19 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
         for (uint32_t i = 0; i < m->n_parts; i++)
             rec_begin(m, m->parts[i].seq, m->parts[i].pos0);
     }
+    if (m->a->zaya) { /* what its convolutions read of the positions before */
+        for (uint32_t i = 0; i < m->n_parts; i++)
+            if (janas_m_zaya_check(m->parts[i].seq, m->parts[i].pos0) != 0)
+                return -1; /* before the last call: not kept */
+        for (uint32_t i = 0; i < m->n_parts; i++)
+            if (janas_m_zaya_begin(m, m->parts[i].seq, m->parts[i].pos0) != 0)
+                return -1;
+    }
     set_rope(m, n, pos0);
+    if (n_mask) /* the mask rows at the positions after the first token's */
+        rope_table(m->rope_cos + (size_t)n * (m->n_rot / 2),
+                   m->rope_sin + (size_t)n * (m->n_rot / 2), n_mask, pos0 + 1,
+                   m->n_rot, m->rope_base, m->rope_freqs);
     /* a token (or, with JANAS_GPU_BLOCK=1, a block) on the GPU, whole,
        where it can (model_gpu.c) */
     /* not where the NPU takes this pass's products: then the block goes
@@ -872,7 +950,9 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
     m->gtok_tokens = tokens; /* qwen4exp's n-gram embeddings */
     /* not with the language correction (langfix.h), which needs the
        output norm's rows the GPU's whole pass keeps to itself */
-    int gpu = logits && janas_m_on_cur(m) && !janas_m_npu_takes(m, n) && !m->lfx
+    /* nor with ZAYA's mask rows, which the CPU's layer loop carries */
+    int gpu = logits && janas_m_on_cur(m) && !janas_m_npu_takes(m, n) &&
+                      !m->lfx && !n_mask
                   ? janas_m_gpu_token(m, pos0, n, all_logits, logits)
                   : -1;
     if (gpu == -2)
@@ -894,6 +974,8 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
         ring_written(m, pos0, n);
         if (m->a->rec) /* replayed and logged by the GPU: as at the end */
             rec_end(m->cur, pos0, n);
+        if (m->a->zaya) /* its ring written by the GPU: as at the end */
+            janas_m_zaya_end(m->cur, pos0, n);
         return 0;
     }
     /* DeepSeek-V4: its streams and attention (model_ds4.c) */
@@ -905,6 +987,12 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
     /* Inkling-2-Mini: its looped layers (model_ink.c) */
     if (m->a->ink) {
         if (janas_m_ink_layers(m, n, pos0) != 0)
+            return -1;
+        goto output;
+    }
+    /* ZAYA: its attention and its router (model_zaya.c) */
+    if (m->a->zaya) {
+        if (janas_m_zaya_layers(m, n, pos0) != 0)
             return -1;
         goto output;
     }
@@ -923,8 +1011,9 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
     /* a dense block's first layers on the NPU, graph by graph, as many as
        it holds (model_npu.c); the others here */
     /* (not with an EAGLE-3 head, which reads layers' inputs here) */
-    int npu_layers =
-        janas_m_on_cur(m) && !m->eg ? janas_m_npu_layers(m, n, pos0) : 0;
+    int npu_layers = janas_m_on_cur(m) && !m->eg && !m->dfl
+                         ? janas_m_npu_layers(m, n, pos0)
+                         : 0;
     if (npu_layers == -2)
         return -1; /* the NPU failed halfway: no state to go on from */
     for (uint32_t l = npu_layers > 0 ? (uint32_t)npu_layers : 0; l < m->n_layer;
@@ -949,7 +1038,7 @@ static int forward_output(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
                           float *logits, int all_logits, int fin)
 {
     uint32_t dm = m->d_model;
-    size_t nbd = dm / JANAS_QK;
+    size_t nbd = JANAS_QKN(dm);
     if (fin)
         ring_written(m, pos0, n); /* the rings hold up to here */
     double td = now();
@@ -962,7 +1051,7 @@ static int forward_output(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
     /* with an MTP block, every token's final hidden state is kept for it:
        qwen4exp's is its residual's streams before the last mix, which is
        the output norm (llama.cpp's h_nextn) */
-    int keep = m->mtp || m->asst;
+    int keep = m->mtp || m->asst || m->dfl;
     if (m->hc_n && keep)
         memcpy(m->hid, m->hc_res, (size_t)n * m->hc_n * dm * sizeof(float));
     if (m->hc_n) {
@@ -972,6 +1061,8 @@ static int forward_output(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
         janas_m_norm_quant(m, f32(m, m->out_norm), keep ? 0 : first, n);
     if (m->eg) /* an EAGLE-3 head's: the layers' inputs, fused */
         janas_m_eagle_fc(m, n);
+    else if (m->dfl) /* a DFlash-2 drafter's the same */
+        janas_m_dflash_fc(m, n);
     else if (keep && !m->hc_n && !m->a->ds4) /* DeepSeek-V4's: its streams */
         memcpy(m->hid, m->xn, (size_t)n * dm * sizeof(float));
     uint32_t n_out = n - first;
@@ -1035,6 +1126,9 @@ static int forward_output(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
     if (fin && m->a->rec)
         for (uint32_t i = 0; i < m->n_parts; i++)
             rec_end(m->parts[i].seq, m->parts[i].pos0, m->parts[i].n);
+    if (fin && m->a->zaya)
+        for (uint32_t i = 0; i < m->n_parts; i++)
+            janas_m_zaya_end(m->parts[i].seq, m->parts[i].pos0, m->parts[i].n);
     return 0;
 }
 
@@ -1203,7 +1297,7 @@ int janas_llm_model_forward_group(
     /* an EAGLE-3 head keeps layers' inputs of a block's rows: block by
        block */
     if (n <= B || n > group_tokens(m, pos0) || pos0 + n > m->n_ctx ||
-        (m->cur && m->cur->n_media) || m->eg ||
+        (m->cur && m->cur->n_media) || m->eg || m->dfl || m->a->zaya ||
         (m->a->rec && rec_check(m->cur, pos0)))
         return 1;
     for (uint32_t j = 0; j < n; j++)
@@ -1374,7 +1468,17 @@ uint32_t janas_llm_model_max_block(const struct janas_llm_model *m)
 
 int janas_llm_model_has_mtp(const struct janas_llm_model *m)
 {
-    return m->mtp || m->asst;
+    return m->mtp || m->asst || m->dfl || m->zdr;
+}
+
+int janas_llm_mtp_canvas(struct janas_llm_model *m, int on)
+{
+    return janas_m_zaya_draft_want(m, on);
+}
+
+void janas_llm_mtp_rest(struct janas_llm_model *m, uint32_t passes)
+{
+    janas_m_zaya_draft_rest(m, passes);
 }
 
 int janas_llm_model_is_eagle(const struct janas_llm_model *m)
@@ -1392,9 +1496,35 @@ int janas_llm_mtp_chain_fixed(const struct janas_llm_model *m)
     return m->asst != NULL;
 }
 
+uint32_t janas_llm_mtp_block_drafts(const struct janas_llm_model *m)
+{
+    return m->dfl   ? janas_m_dflash_drafts(m)
+           : m->zdr ? janas_m_zaya_draft_count(m)
+                    : 0;
+}
+
+void janas_llm_mtp_temperature(struct janas_llm_model *m, float temperature)
+{
+    m->draft_temp = temperature;
+}
+
+void janas_llm_mtp_seed(struct janas_llm_model *m, uint64_t seed)
+{
+    m->draft_seed = seed;
+}
+
+uint32_t janas_llm_mtp_proposal(const struct janas_llm_model *m, uint32_t i,
+                                const int32_t **ids, const float **probs)
+{
+    return m->dfl   ? janas_m_dflash_proposal(m, i, ids, probs)
+           : m->zdr ? janas_m_zaya_draft_proposal(m, i, ids, probs)
+                    : 0;
+}
+
 int janas_llm_model_recurrent(const struct janas_llm_model *m)
 {
-    return m->a->rec != JANAS_REC_NONE;
+    /* ZAYA too: its convolutions read the positions before a pass */
+    return m->a->rec != JANAS_REC_NONE || m->a->zaya;
 }
 
 int janas_llm_model_has_rings(const struct janas_llm_model *m)
@@ -1491,7 +1621,7 @@ int janas_llm_model_set_vocab(struct janas_llm_model *m, const int32_t *ids,
     if (type == JANAS_Q6_K_P || !janas_qtype_block_size(type))
         return -1;
     int panels = type == JANAS_PTQ1_P; /* rows taken out as PTQ1_0 */
-    size_t row = m->d_model / JANAS_QK * janas_qtype_block_size(type);
+    size_t row = janas_qtype_row_bytes(type, m->d_model);
     uint8_t *w = realloc(m->vs_w, (size_t)n * row);
     if (!w)
         return -1;
@@ -1572,7 +1702,8 @@ static int head_of_vocab(struct janas_llm_model *m,
     janas_matvec_q4k_group(m->compute, &t, 1);
     if (m->softcap > 0.0f) /* as softcap_worker, on the rows computed */
         for (size_t i = 0; i < (size_t)n * m->vs_n; i++)
-            m->vs_y[i] = m->softcap * janas_tanhf(m->vs_y[i] / m->softcap);
+            m->vs_y[i] = m->softcap *
+                         janas_tanhf(m->vs_y[i] * m->logit_scale / m->softcap);
     scatter_vocab(m, logits, n);
     return 0;
 }
@@ -1580,6 +1711,8 @@ static int head_of_vocab(struct janas_llm_model *m,
 void janas_llm_mtp_note_tokens(struct janas_llm_model *m, const int32_t *tokens,
                                uint32_t n)
 {
+    if (m->zdr) /* a ZAYA's draft heads: their rows of these tokens */
+        janas_m_zaya_draft_note(m, tokens, n);
     if (!m->dh_w)
         return;
     for (uint32_t j = 0; j < n; j++) {
@@ -1598,6 +1731,15 @@ int janas_llm_mtp_draft(struct janas_llm_model *m, const int32_t *tokens,
                         const float *hidden, uint32_t n, uint32_t pos0,
                         int32_t *token, float *conf)
 {
+    if (m->zdr) /* a ZAYA's own drafts, from the mask rows of its last pass */
+        return janas_m_zaya_draft(m, tokens, hidden, n, pos0, token, conf);
+    if (m->dfl) { /* a DFlash-2 drafter: a block of drafts in one pass */
+        if (n < 1 || n > m->blk)
+            return -1;
+        /* the threads of a pass of the block's size, which is its work */
+        /* (its block's threads are its own choice: model_dflash.c) */
+        return janas_m_dflash_draft(m, tokens, hidden, n, pos0, token, conf);
+    }
     if (m->asst) { /* Gemma 4's assistant: the last row alone */
         uint32_t dm = m->d_model;
         if (n < 1 || n > m->blk)
@@ -1621,7 +1763,7 @@ int janas_llm_mtp_draft(struct janas_llm_model *m, const int32_t *tokens,
     janas_m_apply_candidate(m, janas_tuner_best(&m->tuner, 0),
                             1); /* one-row head */
     double td = now();
-    size_t nbd = m->d_model / JANAS_QK;
+    size_t nbd = JANAS_QKN(m->d_model);
     struct janas_matvec_task t = {.type = m->dh_panels == 2 ? JANAS_Q8_0
                                           : m->dh_panels    ? JANAS_PTQ1_0
                                                          : (int)m->output->type,
@@ -1657,8 +1799,15 @@ int janas_llm_mtp_forward(struct janas_llm_model *m, const int32_t *tokens,
                           const float *hidden, uint32_t n, uint32_t pos0,
                           float *logits, int all_logits)
 {
-    if (m->asst) /* no keys and values of its own: nothing to fill */
+    if (m->asst || m->zdr) /* no keys and values of its own: nothing to fill */
         return logits || n < 1 || n > m->blk ? -1 : 0;
+    if (m->dfl) { /* its caches' rows of these positions */
+        if (logits || n < 1 || n > m->blk)
+            return -1;
+        janas_m_apply_candidate(
+            m, janas_tuner_best(&m->tuner, janas_tune_class(n)), n);
+        return janas_m_dflash_forward(m, hidden, n, pos0);
+    }
     if (!m->mtp || n < 1 || n > m->blk || pos0 + n > m->n_ctx)
         return -1;
     for (uint32_t j = 0; j < n; j++)
@@ -1739,14 +1888,17 @@ int janas_llm_mtp_forward(struct janas_llm_model *m, const int32_t *tokens,
     /* a head grafted on a model with rotated weights (Qwen3.8-27B's on
        PrismML's Bonsai): the block's weights are the head's own */
     m->hd_off = 1;
+    if (m->a->nc) /* its experts read x as it is here (model_nc.c) */
+        janas_m_nc_mtp_shortcut(m, ly, n);
     janas_m_attn_layer(m, ly, n, pos0);
     for (uint32_t j = 0; j < n; j++) {
         rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm,
                  f32(m, ly->ffn_norm), dm, m->eps);
         janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
     }
-    int moe = janas_m_moe_block(m, ly, m->mtp_cache, m->mtp_jl, m->mtp_cl, n,
-                                MOE_ALL);
+    int moe = m->a->nc ? janas_m_nc_mtp_ffn(m, ly, n)
+                       : janas_m_moe_block(m, ly, m->mtp_cache, m->mtp_jl,
+                                           m->mtp_cl, n, MOE_ALL);
     m->hd_off = 0;
     if (moe != 0)
         return -1;

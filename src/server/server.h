@@ -116,6 +116,7 @@ int srv_data_url(const char *url, size_t len, size_t max, unsigned char **data,
 struct srv_img {
     char *ref;
     int is_file;
+    int is_video; /* a video file, not a picture */
     unsigned char *data;
     size_t n;
 };
@@ -131,7 +132,8 @@ struct srv_msg {
 };
 
 /* images.c: a part that is a picture (chat's image_url, the Responses'
-   input_image) added to imgs: 1, 0 when the part is not a picture, -1 with
+   input_image) or a video (video_url, input_video) added to imgs: 1, 0
+   when the part is neither, -1 with
    the reason; the pictures of a job's messages fetched (0, or -1 with the
    reason); a list freed */
 int srv_image_part(yyjson_val *part, const char *type, struct srv_img **imgs,

@@ -63,6 +63,8 @@ static uint64_t meta_at(struct janas_llm_model *m, const char *suffix,
 
 int janas_m_nh_kind(struct janas_llm_model *m, uint32_t l)
 {
+    if (m->a->nc)
+        return janas_m_nc_kind(m, l);
     if (meta_at(m, "attention.head_count_kv", l))
         return JANAS_NH_ATTN;
     if (meta_at(m, "feed_forward_length", l))
@@ -72,6 +74,8 @@ int janas_m_nh_kind(struct janas_llm_model *m, uint32_t l)
 
 int janas_m_nh_params(struct janas_llm_model *m)
 {
+    if (m->a->nc)
+        return janas_m_nc_params(m);
     uint32_t heads_kv = 0;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         uint32_t h = (uint32_t)meta_at(m, "attention.head_count_kv", l);
@@ -155,6 +159,8 @@ static float scale_of(struct janas_llm_model *m, uint32_t l, const char *suffix)
 int janas_m_nh_layer_load(struct janas_llm_model *m, uint32_t l,
                           struct layer *ly, char *err, size_t err_len)
 {
+    if (m->a->nc)
+        return janas_m_nc_layer_load(m, l, ly, err, err_len);
     uint32_t dm = m->d_model;
 #define NEED(var, suffix, type, d0, d1)                                        \
     if (!(var = need(m, l, suffix, type, d0, d1, err, err_len)))               \
@@ -236,6 +242,8 @@ int janas_m_nh_alloc(struct janas_llm_model *m)
     m->latq = malloc(B * L / JANAS_QK * sizeof(*m->latq));
     m->sh_h = malloc(B * S * sizeof(float));
     m->sh_hq = malloc(B * S / JANAS_QK * sizeof(*m->sh_hq));
+    if (m->a->nc && janas_m_nc_alloc(m) != 0)
+        return -1;
     return m->lat && m->lat_acc && m->latq && m->sh_h && m->sh_hq ? 0 : -1;
 }
 
@@ -246,41 +254,47 @@ void janas_m_nh_free(struct janas_llm_model *m)
     free(m->latq);
     free(m->sh_h);
     free(m->sh_hq);
+    janas_m_nc_free(m);
 }
 
+/* relu^2 of a block's rows of sf numbers (tok_job's first), quantized;
+   with the model's clamp c, of c tanh(x / c): llama.cpp's build_relu_clamp */
 static void relu2_worker(void *arg, int tid, int n_threads)
 {
     struct tok_job *t = arg;
     struct janas_llm_model *m = t->m;
-    uint32_t sf = (uint32_t)t->ly->sh_up->dims[1];
+    uint32_t sf = t->first;
+    float c = m->relu_clamp, ic = c > 0.0f ? 1.0f / c : 0.0f;
     for (uint32_t j = (uint32_t)tid; j < t->n; j += (uint32_t)n_threads) {
         float *h = m->sh_h + (size_t)j * sf;
-        for (uint32_t i = 0; i < sf; i++)
-            h[i] = h[i] > 0.0f ? h[i] * h[i] : 0.0f;
+        for (uint32_t i = 0; i < sf; i++) {
+            float v = c > 0.0f ? c * tanhf(h[i] * ic) : h[i];
+            h[i] = v > 0.0f ? v * v : 0.0f;
+        }
         janas_q8k_quantize(h, m->sh_hq + (size_t)j * (sf / JANAS_QK), sf);
     }
 }
 
-/* The shared expert on the normalized block (xq), added to x. */
-static void shared_expert(struct janas_llm_model *m, const struct layer *ly,
-                          uint32_t n)
+void janas_m_nh_updown(struct janas_llm_model *m,
+                       const struct janas_jns_tensor *tup,
+                       const struct janas_jns_tensor *tdown, uint32_t n)
 {
-    uint32_t dm = m->d_model, sf = (uint32_t)ly->sh_up->dims[1];
-    struct janas_matvec_task up = {.type = (int)ly->sh_up->type,
-                                   .w = data(m, ly->sh_up),
+    uint32_t dm = m->d_model, sf = (uint32_t)tup->dims[1];
+    struct janas_matvec_task up = {.type = (int)tup->type,
+                                   .w = data(m, tup),
                                    .x = m->xq,
                                    .y = m->sh_h,
                                    .rows = sf,
                                    .cols = dm,
                                    .n_vec = n};
     janas_m_products(m, janas_m_gpu(m, 1), &up, 1);
-    struct tok_job t = {.m = m, .ly = ly, .n = n};
+    struct tok_job t = {.m = m, .first = sf, .n = n};
     if (n < 2)
         relu2_worker(&t, 0, 1);
     else
         janas_pool_run(m->compute, relu2_worker, &t);
-    struct janas_matvec_task down = {.type = (int)ly->sh_down->type,
-                                     .w = data(m, ly->sh_down),
+    struct janas_matvec_task down = {.type = (int)tdown->type,
+                                     .w = data(m, tdown),
                                      .x = m->sh_hq,
                                      .y = m->xn,
                                      .rows = dm,
@@ -293,6 +307,8 @@ static void shared_expert(struct janas_llm_model *m, const struct layer *ly,
 
 int janas_m_nh_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
 {
+    if (m->a->nc)
+        return janas_m_nc_layers(m, n, pos0);
     uint32_t dm = m->d_model;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
@@ -309,7 +325,7 @@ int janas_m_nh_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
             if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n,
                                   MOE_ROUTED) != 0)
                 return -1;
-            shared_expert(m, ly, n);
+            janas_m_nh_updown(m, ly->sh_up, ly->sh_down, n);
         }
         if (m->trace) {
             const float *v = m->x + (size_t)(n - 1) * dm;

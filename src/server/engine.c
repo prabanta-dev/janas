@@ -431,8 +431,11 @@ static int32_t load(struct srv_engine *e, janas_llm_chat *c, struct srv_job *j,
         const struct srv_msg *m = &j->msg[i];
         /* its pictures first: they go with the message added next */
         for (int k = 0; rc == JANAS_LLM_OK && k < m->n_imgs; k++)
-            rc =
-                janas_llm_chat_image(c, m->imgs[k].data, (int64_t)m->imgs[k].n);
+            rc = m->imgs[k].is_video
+                     ? janas_llm_chat_video(c, m->imgs[k].data,
+                                            (int64_t)m->imgs[k].n)
+                     : janas_llm_chat_image(c, m->imgs[k].data,
+                                            (int64_t)m->imgs[k].n);
         if (rc == JANAS_LLM_OK)
             rc = janas_llm_chat_add(c, m->role, m->text, (int32_t)m->n);
         for (int k = 0; rc == JANAS_LLM_OK && k < m->n_calls; k++)
@@ -637,8 +640,11 @@ static int32_t count(struct srv_engine *e, struct srv_job *j)
         const struct srv_msg *m = &j->msg[i];
         /* its pictures first: they go with the message added next */
         for (int k = 0; rc == JANAS_LLM_OK && k < m->n_imgs; k++)
-            rc =
-                janas_llm_chat_image(c, m->imgs[k].data, (int64_t)m->imgs[k].n);
+            rc = m->imgs[k].is_video
+                     ? janas_llm_chat_video(c, m->imgs[k].data,
+                                            (int64_t)m->imgs[k].n)
+                     : janas_llm_chat_image(c, m->imgs[k].data,
+                                            (int64_t)m->imgs[k].n);
         if (rc == JANAS_LLM_OK)
             rc = janas_llm_chat_add(c, m->role, m->text, (int32_t)m->n);
         for (int k = 0; rc == JANAS_LLM_OK && k < m->n_calls; k++)
@@ -1419,6 +1425,9 @@ struct srv_engine *srv_engine_start(const struct srv_config *cfg, char *err,
     janas_llm_default_system(e->llm, e->system, sizeof(e->system), &n);
     e->created = (int64_t)time(NULL);
     model_info(e);
+    if (cfg->thinking == 0 && janas_llm_reasoning_advised(e->llm))
+        fprintf(stderr, "janas-server: warning: --think off is not advised "
+                        "for this model, it answers better reasoning\n");
     e->fim = srv_fim_new(cfg->fim_prefix, cfg->fim_suffix);
     e->fim_max = cfg->fim_max;
     /* replies at once: as asked, or as many as half the memory free now

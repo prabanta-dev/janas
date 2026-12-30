@@ -12,10 +12,11 @@
 
 /* The recurrent layers, if any: Gated DeltaNet in two layouts. */
 enum janas_rec {
-    JANAS_REC_NONE,  /* attention in every layer */
-    JANAS_REC_NEXT,  /* qwen3next: q|k|v|z and b|a from two fused matrices */
-    JANAS_REC_Q35,   /* qwen35: q|k|v, z, alpha, beta from four */
-    JANAS_REC_MAMBA2 /* nemotron_h_moe: Mamba-2 (model_mamba.c) */
+    JANAS_REC_NONE,   /* attention in every layer */
+    JANAS_REC_NEXT,   /* qwen3next: q|k|v|z and b|a from two fused matrices */
+    JANAS_REC_Q35,    /* qwen35: q|k|v, z, alpha, beta from four */
+    JANAS_REC_MAMBA2, /* nemotron_h_moe: Mamba-2 (model_mamba.c) */
+    JANAS_REC_GDP     /* nemochonk: gated delta product (model_gdp.c) */
 };
 
 struct janas_arch {
@@ -40,6 +41,9 @@ struct janas_arch {
     /* Llama 3: no norm on the heads of q and k; the file's queries and keys
        in the checkpoint's row order (gguf2jns), rotated by halves */
     int no_qk_norm;
+    /* Qwen2 and 2.5: Llama's layers with a bias added to the queries, the
+       keys and the values after their products (attn_q.bias and such) */
+    int qkv_bias;
     /* Qwen3.8-Flash-Next (qwen4exp, model_hc.c): hyper-connections - the
        residual in several streams, mixed into each sublayer's input by a
        gate of low rank, in place of its norm, and each sublayer's output
@@ -65,9 +69,37 @@ struct janas_arch {
        position bias of the query's own, sinks, an output gate), short
        convs, experts 4 tanh(g/4) sigmoid(g) 25 tanh(u/25) */
     int ink;
+    /* Zyphra's ZAYA1 and ZAYA1.5 (zaya1, model_zaya.c): an attention whose
+       queries and keys go through two causal convolutions over the
+       positions, a second value head delayed by a token, a router that is
+       a small network with a state from layer to layer and a class for
+       "no expert", one expert a token, residuals scaled by vectors */
+    int zaya;
+    /* a chat with the model does better with its reasoning on (ZAYA1.5:
+       with it off, a long system message draws an introduction of itself
+       in place of the answer). Where nobody says, it is on
+       (janas_llm_reasoning_advised); off stays a choice, with a warning */
+    int think_chat;
+    int nc; /* Mistral's NemoChonk (model_nc.c), on Nemotron-H's frame (nh
+               set too): three streams of the residual, a mixer and a
+               feed-forward a layer, the recurrent layers model_gdp.c's */
+    /* Meta's Muse-Glimmer (muse-glimmer): Gemma 4's sandwich norms and
+       sliding windows with parts of its own */
+    int gate_own;  /* the attention's output gate from a matrix of its own
+                      (attn_gate), sigmoid(gate) * output before attn_output */
+    int swa_same;  /* the sliding layers have the full layers' geometry
+                      (heads, KV heads): V has a matrix in every layer and is
+                      not normalized, the scores are scaled by 1/sqrt(head);
+                      the sliding layers alone are rotated (RoPE), the full
+                      ones see no positions */
+    int rope_adj;  /* RoPE turns the pairs (2i, 2i + 1), not (i, i + n/2) */
+    int embd_norm; /* the embedding normalized without weights, not scaled;
+                      the sandwich's output norms at epsilon 1e-8; the
+                      logits times logit_scale before their soft cap */
 };
 
-/* The architecture called name, or NULL if Janas does not know it. */
+/* The architecture called name - its first len bytes, or up to its end if
+   that comes sooner - or NULL if Janas does not know it. */
 const struct janas_arch *janas_arch_find(const char *name, unsigned len);
 
 #endif

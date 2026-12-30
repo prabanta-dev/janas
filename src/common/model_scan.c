@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "llm/arch.h"
 #include "llm/chat.h"
 #include "llm/jns.h"
 
@@ -22,11 +23,13 @@ static int ends(const char *s, const char *tail)
 }
 
 /* files beside the models that are not chat models of their own */
-static int not_chat(const char *file)
+int janas_model_file_not_chat(const char *file)
 {
+    /* "-draft.": a model's draft heads (ZAYA's, tools/hf2jns_zaya.c), which
+       carry the model's template and are no model */
     static const char *const words[] = {"-mtp",    ".vision", "embedding",
                                         "whisper", "silero",  "wespeaker",
-                                        ".flat",   "deepnsm"};
+                                        ".flat",   "deepnsm", "-draft."};
     for (size_t i = 0; i < sizeof words / sizeof *words; i++)
         if (strstr(file, words[i]))
             return 1;
@@ -154,7 +157,8 @@ int janas_models_scan(const char *dir, struct janas_model_file *out, int max)
             ends(e->d_name, ".gguf") &&
             !(sp && sp - e->d_name >= 6 && strncmp(sp - 6, "-00001", 6) != 0) &&
             strncmp(e->d_name, "mtp-", 4) != 0;
-        if ((!ends(e->d_name, ".jns") && !gguf) || not_chat(e->d_name))
+        if ((!ends(e->d_name, ".jns") && !gguf) ||
+            janas_model_file_not_chat(e->d_name))
             continue;
         struct janas_model_file *m = &out[n];
         memset(m, 0, sizeof *m);
@@ -183,6 +187,9 @@ int janas_models_scan(const char *dir, struct janas_model_file *out, int max)
                  has_token(&j, "<|fim_suffix|>") &&
                  has_token(&j, "<|fim_middle|>");
         m->thinks = chat && thinks(&j, m->efforts, sizeof m->efforts);
+        const struct janas_arch *ar =
+            janas_arch_find(j.h.arch, sizeof(j.h.arch));
+        m->think_advised = m->thinks && ar && ar->think_chat;
         recommended(&j, m->sampling, sizeof m->sampling);
         janas_jns_close(&j);
         if (!chat)

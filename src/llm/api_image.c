@@ -73,10 +73,39 @@ uint32_t janas_api_picture_block(const char *path)
     return both && most && most <= 4096 ? (most + 63) / 64 * 64 : 0;
 }
 
+/* Pictures go where the model's own template puts them; without one, in
+   the two formats written by hand. */
+static int format_sees(const janas_llm *llm)
+{
+    return llm->format == FORMAT_CHATML || llm->format == FORMAT_GEMMA ||
+           (llm->tsp && (llm->tover.t || llm->tfile.t));
+}
+
+/* The tokens the encoder's file names by their text, numbered by the
+   model's vocabulary: 0, or -1 when the picture's own is not there. */
+static int name_tokens(janas_llm *llm)
+{
+    int32_t id[3];
+    janas_vision_tokens(llm->vis, &id[0], &id[1], &id[2]);
+    for (int k = 0; k < 3; k++) {
+        const char *text = janas_vision_token_text(llm->vis, k);
+        if (text)
+            id[k] = janas_tokenizer_find(llm->tok, text);
+    }
+    janas_vision_set_tokens(llm->vis, id[0], id[1], id[2]);
+    /* a video's four: all of them, or the model takes no video */
+    int32_t vid[4];
+    for (int k = 0; k < 4; k++) {
+        const char *text = janas_vision_token_text(llm->vis, 3 + k);
+        vid[k] = text ? janas_tokenizer_find(llm->tok, text) : -1;
+    }
+    janas_vision_set_video_tokens(llm->vis, vid);
+    return id[0] < 0 ? -1 : 0;
+}
+
 int32_t janas_llm_sees(const janas_llm *llm)
 {
-    if (!llm || !llm->path ||
-        (llm->format != FORMAT_CHATML && llm->format != FORMAT_GEMMA))
+    if (!llm || !llm->path || !format_sees(llm))
         return 0;
     if (llm->vis)
         return 1;
@@ -87,7 +116,7 @@ int32_t janas_llm_sees(const janas_llm *llm)
 
 /* The encoder beside the model: 0, or -1 with the reason in the library's
    error. */
-static int vision_of(janas_llm *llm)
+int janas_api_vision(janas_llm *llm)
 {
     if (llm->vis)
         return 0;
@@ -96,9 +125,10 @@ static int vision_of(janas_llm *llm)
     char best[8448];
     vision_path(llm->path, best, sizeof best);
     if (!best[0])
-        return janas_api_fail(JANAS_LLM_EMODEL,
-                              "this model has no vision encoder beside it "
-                              "(a <model>.vision.jns, made by hf2jns_vision)"),
+        return janas_api_fail(
+                   JANAS_LLM_EMODEL,
+                   "this model has no vision encoder beside it "
+                   "(a <model>.vision.jns, made by hf2jns_vision or mmproj2jns)"),
                -1;
     char err[300];
     llm->vis = janas_vision_open(best, err, sizeof err);
@@ -112,6 +142,15 @@ static int vision_of(janas_llm *llm)
                               best),
                -1;
     }
+    if (name_tokens(llm) != 0) {
+        janas_vision_close(llm->vis);
+        llm->vis = NULL;
+        return janas_api_fail(JANAS_LLM_EMODEL,
+                              "%s: the model's vocabulary lacks the "
+                              "picture's token",
+                              best),
+               -1;
+    }
     return 0;
 }
 
@@ -119,11 +158,11 @@ int32_t janas_llm_chat_image(janas_llm_chat *c, const void *data, int64_t n)
 {
     if (!c || !data || n <= 0)
         return janas_api_fail(JANAS_LLM_EINVAL, "invalid argument");
-    if (c->llm->format != FORMAT_CHATML && c->llm->format != FORMAT_GEMMA)
+    if (!format_sees(c->llm))
         return janas_api_fail(JANAS_LLM_EMODEL,
-                              "pictures are read with ChatML and Gemma "
-                              "models only, for now");
-    if (vision_of(c->llm) != 0)
+                              "pictures are read with a model's own chat "
+                              "template, or with ChatML and Gemma models");
+    if (janas_api_vision(c->llm) != 0)
         return JANAS_LLM_EMODEL;
     struct janas_image im;
     char why[200];
@@ -154,8 +193,10 @@ int32_t janas_llm_chat_image(janas_llm_chat *c, const void *data, int64_t n)
 
 void janas_api_pics_free(struct cpic *p, size_t n)
 {
-    for (size_t i = 0; i < n; i++)
+    for (size_t i = 0; i < n; i++) {
         free(p[i].embd);
+        free(p[i].times);
+    }
     free(p);
 }
 
@@ -196,9 +237,12 @@ int janas_api_media_register(janas_llm_chat *c, uint32_t base, uint32_t from)
         const struct ppic *p = &c->idpics[i];
         if (p->off < from)
             continue; /* in the session already, as it was */
-        if (janas_llm_model_media_add(c->llm->m, base + p->off, p->pic->embd,
-                                      p->pic->nx, p->pic->ny,
-                                      janas_vision_both_ways(c->llm->vis)) != 0)
+        /* a video's group: its rows after those of the groups before */
+        size_t skip = (size_t)p->g * p->pic->nx * p->pic->ny *
+                      janas_vision_dim(c->llm->vis);
+        if (janas_llm_model_media_add(
+                c->llm->m, base + p->off, p->pic->embd + skip, p->pic->nx,
+                p->pic->ny, janas_vision_both_ways(c->llm->vis)) != 0)
             return -1;
     }
     return 0;

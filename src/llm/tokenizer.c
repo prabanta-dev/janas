@@ -36,6 +36,8 @@ struct janas_tokenizer {
                    and a pre-token in the vocabulary taken whole, unmerged */
     int o200k;  /* with tekken: o200k's (pre "inkling2"): a word takes an
                    English contraction after it, digits go three by three */
+    int num3;   /* with tekken (pre "tekken-num3": NemoChonk): a number's
+                   digits in groups of three counted from its end */
     int gpt2;   /* GPT-2's expression (pre "whisper") */
     int ds3;    /* DeepSeek-V3's splits (pre "deepseek-v3", "joyai-llm") */
 };
@@ -230,8 +232,9 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
     t->digits = strcmp(pre, "llama-bpe") == 0 ? 3 : 1;
     t->spm = strcmp(model, "gemma4") == 0;
     t->o200k = strcmp(pre, "inkling2") == 0;
-    t->tekken =
-        strcmp(pre, "pixtral") == 0 || strcmp(pre, "tekken") == 0 || t->o200k;
+    t->num3 = strcmp(pre, "tekken-num3") == 0;
+    t->tekken = strcmp(pre, "pixtral") == 0 || strcmp(pre, "tekken") == 0 ||
+                t->o200k || t->num3;
     t->gpt2 = strcmp(pre, "whisper") == 0 || strcmp(pre, "gpt-2") == 0;
     /* DeepSeek-V3's, and V4's, which llama.cpp calls joyai-llm */
     t->ds3 = strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0;
@@ -519,8 +522,12 @@ static size_t contraction(const uint32_t *cp, size_t n, size_t e)
    contraction after it and a number's digits go up to three together:
  *   [^\r\n\p{L}\p{N}]?U*W+C? | [^\r\n\p{L}\p{N}]?U+W*C? | \p{N}{1,3} | ...
  * (C the contraction; the rest as Tekken's) */
-static size_t tekken_end(const uint32_t *cp, size_t n, size_t i, int o200k)
+/* tekken-num3 (kind 2): Tekken's, but a run of digits is cut in groups of
+   three aligned on its end, \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): the first
+   group takes what is left over */
+static size_t tekken_end(const uint32_t *cp, size_t n, size_t i, int kind)
 {
+    int o200k = kind == 1;
 #define LM(c) (is_letter(c) || is_mark(c))
 #define UP(c) (LM(c) && !((c) >= 'a' && (c) <= 'z'))
 #define LO(c) (LM(c) && !((c) >= 'A' && (c) <= 'Z'))
@@ -550,6 +557,12 @@ static size_t tekken_end(const uint32_t *cp, size_t n, size_t i, int o200k)
     }
     if (is_number(c)) {
         size_t e = i + 1;
+        if (kind == 2) { /* the digits up to the run's end, in threes */
+            size_t r = i;
+            while (r < n && is_number(cp[r]))
+                r++;
+            return i + (r - i - 1) % 3 + 1;
+        }
         while (o200k && e < n && e < i + 3 && is_number(cp[e]))
             e++;
         return e;
@@ -900,7 +913,10 @@ static int encode_plain(const struct janas_tokenizer *t, const char *text,
     at[n] = len;
     size_t split = 0; /* DeepSeek's: the next digit or CJK character */
     for (size_t i = 0; i < n;) {
-        size_t e = t->tekken ? tekken_end(cp, n, i, t->o200k)
+        size_t e = t->tekken ? tekken_end(cp, n, i,
+                                          t->o200k  ? 1
+                                          : t->num3 ? 2
+                                                    : 0)
                    : t->gpt2 ? gpt2_end(cp, n, i)
                    : t->ds3  ? ds3_piece(cp, n, i, &split)
                              : pretoken_end(cp, n, i, t->marks, t->digits);

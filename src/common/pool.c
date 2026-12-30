@@ -16,14 +16,30 @@
 #include <string.h>
 #include <time.h>
 
+/* One turn of a wait: a word to the core that this thread only waits, so
+   that it gives its pipeline to the thread sharing the core and draws less.
+   On ARM "yield" does nothing on most cores, and "isb" is what waits there
+   (some tens of cycles); elsewhere the loop is bare. */
 #if defined(__x86_64__)
 #include <immintrin.h>
 #define cpu_relax() _mm_pause()
+#elif defined(__aarch64__)
+#define cpu_relax() __asm__ __volatile__("isb")
 #else
 #define cpu_relax() ((void)0)
 #endif
 
-#define SPIN_ITERATIONS 200000
+/*
+ * How long a worker spins before it sleeps, in microseconds, and how many
+ * turns pass between two looks at the clock. In time, not in turns: a turn
+ * is as long as the core makes it. The 200000 turns this was until 28 Dec
+ * 2026 lasted 7.9 ms on a Core Ultra 9 185H's performance core, 5.0 on its
+ * efficiency cores and 13.5 on the low-power ones (39.4, 24.9 and 67.7 ns a
+ * turn, timed that day); on ARM, where a turn was an empty loop, a fraction
+ * of a millisecond. 8 ms is what the performance cores had.
+ */
+#define SPIN_US 8000
+#define SPIN_CHECK 64
 
 /*
  * The end of a run is where twenty threads meet, and a single counter that
@@ -37,13 +53,20 @@
  * under the caller's own share of the work - but it is what makes it certain
  * that dispatching is not where the time goes.
  */
-#define LINE 64
+/*
+ * 128 bytes apart, not 64: a line of cache is 128 bytes on Apple's cores,
+ * and where it is 64 the processor may fetch the line next to the one
+ * asked for. Two threads' flags in one line are the transfers above again.
+ */
+#define LINE 128
 
 struct done_flag {
     _Alignas(LINE) atomic_ullong run;
     double work; /* seconds inside fn, this thread; the trace only */
     char pad[LINE - sizeof(atomic_ullong) - sizeof(double)];
 };
+_Static_assert(sizeof(struct done_flag) == LINE && LINE >= 128,
+               "a thread's flag: a line of its own on every machine");
 
 /*
  * JANAS_POOLTRACE=1: for every call site, how long its runs last, how many
@@ -122,7 +145,7 @@ struct janas_pool {
     unsigned trace_epoch;
     struct trace_gaps *trace_gap; /* allocated by the first traced run */
     atomic_bool stop;
-    atomic_int spin;      /* pause iterations before a worker sleeps */
+    atomic_int spin;      /* microseconds a worker spins before it sleeps */
     int active;           /* threads that take part in the next runs */
     int skip_lo, skip_hi; /* ... but for these, [lo, hi) (none if equal) */
 
@@ -165,6 +188,26 @@ struct worker_arg {
     int tid;
 };
 
+/*
+ * Whether a waiting worker spins one turn more: until the pool's spin time
+ * has passed since its first turn (*end, 0 before it). The clock is read
+ * once in SPIN_CHECK turns: the ticket is looked at every turn, the time
+ * need not be.
+ */
+static int spin_goes_on(const struct janas_pool *p, unsigned *turns,
+                        double *end)
+{
+    int us = atomic_load_explicit(&p->spin, memory_order_relaxed);
+    if (us <= 0)
+        return 0;
+    if ((*turns)++ % SPIN_CHECK)
+        return 1;
+    double t = now();
+    if (*end == 0)
+        *end = t + us * 1e-6;
+    return t < *end;
+}
+
 static void *worker(void *v)
 {
     struct worker_arg wa = *(struct worker_arg *)v;
@@ -176,7 +219,8 @@ static void *worker(void *v)
     unsigned long long seen = 0;
     for (;;) {
         unsigned long long t;
-        int spins = 0;
+        unsigned turns = 0;
+        double spin_end = 0;
         /* a thread left out of the last run sleeps at once, and apart, on
            wake_idle: spinning would take resources from the busy thread
            sharing its core. Before the first run there is no such thing as
@@ -186,8 +230,7 @@ static void *worker(void *v)
         while ((t = atomic_load_explicit(&p->ticket, memory_order_acquire)) ==
                    seen &&
                !atomic_load(&p->stop)) {
-            if (!idle && ++spins < atomic_load_explicit(&p->spin,
-                                                        memory_order_relaxed)) {
+            if (!idle && spin_goes_on(p, &turns, &spin_end)) {
                 cpu_relax();
                 continue;
             }
@@ -225,7 +268,7 @@ struct janas_pool *janas_pool_create(int n_threads, const int *cpus)
     p->n_threads = n_threads;
     p->active = n_threads;
     atomic_init(&p->ticket, 0);
-    atomic_init(&p->spin, SPIN_ITERATIONS);
+    atomic_init(&p->spin, SPIN_US);
     p->threads = calloc((size_t)n_threads, sizeof(pthread_t));
     p->done = janas_aligned_alloc(LINE, (size_t)n_threads * sizeof(*p->done));
     if (p->done)
@@ -458,9 +501,15 @@ int janas_pool_get_spin(const struct janas_pool *p)
                                 memory_order_relaxed);
 }
 
-void janas_pool_set_spin(struct janas_pool *p, int iterations)
+void janas_pool_set_spin(struct janas_pool *p, int microseconds)
 {
-    atomic_store_explicit(&p->spin, iterations, memory_order_relaxed);
+    atomic_store_explicit(&p->spin, microseconds, memory_order_relaxed);
+}
+
+int janas_pool_sleepers(const struct janas_pool *p)
+{
+    return atomic_load_explicit(&((struct janas_pool *)p)->sleepers,
+                                memory_order_relaxed);
 }
 
 int janas_pool_size(const struct janas_pool *p)

@@ -41,8 +41,13 @@ layout(push_constant) uniform P {
                    bits, q in float - bits 7 and 8 their kind: 0
                    integers, 1 half floats, 2 bfloat16; bit 4: a ring;
                    bit 5: V is K; bit 6: V normalized; bit 9: values at
-                   four bits (kv_format.h Q4R) */
+                   four bits (kv_format.h Q4R); bit 10: RoPE on the
+                   pairs (2i, 2i + 1), pair i's cos and sin (Muse-Glimmer,
+                   model_attn.c rope_adj) */
     uvec2 pos; /* the token's position, read at run time: row pos */
+    uvec2 vb;  /* bit 11 (Qwen2): a bias added to q (at qn: all its heads),
+                  to k (at kn) and to v (here) before anything else; such a
+                  model has no norms on its heads (bits 0 and 1) */
 } p;
 
 shared float sv[512], sw[512];
@@ -289,6 +294,11 @@ void main()
     uint o = qo + (isq ? h * hd : qd + kh * hd);
     for (uint i = t; i < hd; i += 128u)
         sv[i] = QKV.v[o + i];
+    if ((p.flags & 2048u) != 0u)
+        for (uint i = t; i < hd; i += 128u) {
+            precise float v = sv[i] + (isq ? QN.v[h * hd + i] : KN.v[kh * hd + i]);
+            sv[i] = v;
+        }
     /* the same for the whole workgroup (one head): its barriers too */
     if ((p.flags & (isq ? 1u : 2u)) == 0u) {
         barrier(); /* sv whole */
@@ -304,7 +314,17 @@ void main()
         /* precise: a * c - b * s rounded twice, as the CPU's (never one
            fma, which a driver may make of it) */
         precise float r = sv[i];
-        if (i < half_) {
+        if ((p.flags & 1024u) != 0u) {
+            if (i < p.n_rot) {
+                uint k = i / 2u;
+                float a = sv[2u * k], b = sv[2u * k + 1u];
+                float c = R.v[ro + k], s = R.v[ro + half_ + k];
+                if ((i & 1u) == 0u)
+                    r = a * c - b * s;
+                else
+                    r = a * s + b * c;
+            }
+        } else if (i < half_) {
             float a = sv[i], b = sv[i + half_];
             r = a * R.v[ro + i] - b * R.v[ro + half_ + i];
         } else if (i < p.n_rot) {
@@ -367,6 +387,13 @@ void main()
     uint ov = qo + qd + ((p.flags & 32u) != 0u ? 0u : kvd) + kh * hd;
     for (uint i = t; i < hd; i += 128u)
         sv[i] = QKV.v[ov + i];
+    if ((p.flags & 2048u) != 0u) {
+        F VB = F(p.vb);
+        for (uint i = t; i < hd; i += 128u) {
+            precise float v = sv[i] + VB.v[kh * hd + i];
+            sv[i] = v;
+        }
+    }
     if ((p.flags & 64u) != 0u) { /* V normalized, no weights */
         barrier(); /* sv whole */
         precise float scale = rms_scale(hd);

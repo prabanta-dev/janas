@@ -38,6 +38,11 @@
                           baseline a measurement of the work at hand */
 #define AUTO_FRESH 128 /* passes: how old the plain cost may be */
 #define AUTO_WARM 16   /* speculative passes to learn before judging */
+/* a drafter that rides the model's passes (janas_llm_mtp_canvas): judged
+   not to win, it rests for AUTO_REST passes of the model, across
+   conversations - trying again every few dozen passes cost a reply of 400
+   tokens a fifth of its pace on ZAYA1.5 (30 Dec 2026) */
+#define AUTO_REST 4096
 
 static double now(void)
 {
@@ -302,6 +307,11 @@ struct janas_llm_session {
     int32_t mdraft[MAX_SPEC_K];
     float msurv[MAX_SPEC_K];
     int n_mdraft; /* MTP drafts ready for the next pass */
+    /* what each of them was drawn among (mprop_n 0: not drawn), for the
+       sampler to verify it by (janas_sampler_propose) */
+    int32_t mprop_id[MAX_SPEC_K][JANAS_SAMPLE_MAX_PROP];
+    float mprop_p[MAX_SPEC_K][JANAS_SAMPLE_MAX_PROP];
+    uint32_t mprop_n[MAX_SPEC_K];
     /* the drafting model: the last position whose KV it holds for certain,
        and room for its logits */
     uint32_t dpos;
@@ -435,10 +445,24 @@ static int valid_options(const struct janas_llm_model *m,
  * Without it every chat starts by finding out again which guesses are worth
  * verifying, and pays for the finding out.
  */
+/* The record's name. A drafter whose drafts' chances are computed at the
+   reply's temperature (a DFlash-2 drafter) keeps a greedy reply's apart:
+   what a chance was worth there says nothing of a sampled reply's, and one
+   record for both taught each the other's (Muse-Glimmer 1.5 wrote a greedy
+   reply at 6.2 tokens a second, then at 5.2 after a sampled one; 29 Dec
+   2026). */
+static const char *planner_record(const struct janas_llm_session *s)
+{
+    return janas_llm_mtp_block_drafts(s->m) && s->o.temperature == 0.0f
+               ? "drafts0"
+               : "drafts";
+}
+
 static void planner_load(struct janas_llm_session *s)
 {
     char path[1024];
-    if (janas_llm_model_cache_file(s->m, "drafts", path, sizeof(path), 0) != 0)
+    if (janas_llm_model_cache_file(s->m, planner_record(s), path, sizeof(path),
+                                   0) != 0)
         return;
     FILE *f = fopen(path, "rb");
     if (!f)
@@ -457,7 +481,8 @@ static void planner_load(struct janas_llm_session *s)
 static void planner_save(const struct janas_llm_session *s)
 {
     char path[1024];
-    if (janas_llm_model_cache_file(s->m, "drafts", path, sizeof(path), 1) != 0)
+    if (janas_llm_model_cache_file(s->m, planner_record(s), path, sizeof(path),
+                                   1) != 0)
         return;
     double v[2 * CAL_BINS];
     double most = 0;
@@ -532,8 +557,19 @@ float janas_llm_session_temperature(struct janas_llm_session *s, float t)
 {
     float was = s->o.temperature;
     if (t >= 0.0f) {
+        /* the planner's record of the other kind of reply, where they are
+           kept apart (planner_record) */
+        int other = (was == 0.0f) != (t == 0.0f) &&
+                    janas_llm_mtp_block_drafts(s->m) > 0;
+        if (other)
+            planner_save(s);
         s->o.temperature = t;
         janas_sampler_temperature(s->smp, t);
+        if (other) {
+            memset(s->pl.tried, 0, sizeof(s->pl.tried));
+            memset(s->pl.won, 0, sizeof(s->pl.won));
+            planner_load(s);
+        }
     }
     return was;
 }
@@ -998,6 +1034,23 @@ int janas_llm_session_logprob(const struct janas_llm_session *s, uint32_t pos,
     return 0;
 }
 
+/* what the drafts just made were drawn among, beside them */
+static void keep_proposals(struct janas_llm_session *s)
+{
+    for (int i = 0; i < s->n_mdraft; i++) {
+        const int32_t *ids = NULL;
+        const float *probs = NULL;
+        uint32_t n = janas_llm_mtp_proposal(s->m, (uint32_t)i, &ids, &probs);
+        if (n > JANAS_SAMPLE_MAX_PROP)
+            n = 0;
+        s->mprop_n[i] = n;
+        if (n) {
+            memcpy(s->mprop_id[i], ids, n * sizeof *ids);
+            memcpy(s->mprop_p[i], probs, n * sizeof *probs);
+        }
+    }
+}
+
 /* The token at position at, from its row of logits; -1 when the filter
    allows none. */
 static int32_t sample(struct janas_llm_session *s, const float *lg, uint32_t at)
@@ -1098,6 +1151,7 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
     int32_t block[MAX_SPEC_K + 1];
     block[0] = s->hist[pos];
     int nd = 0;
+    int from_block = 0; /* the drafts are the MTP block's or the drafter's */
     /*
      * spec_auto needs the cost of a plain pass to compare the drafts with,
      * and it must be a pass of the same work: one in AUTO_PROBE makes no
@@ -1108,8 +1162,15 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
      * Only where the drafts come from the text itself: with an MTP block
      * the planner decides how many to use and this judgement never runs.
      */
+    /* A drafter that makes a block of drafts in one pass of its own (a
+       DFlash-2 drafter) is judged too, planner or not: the planner counts
+       what verifying a draft costs, and that pass is paid before any draft
+       is there to count - at the model's own temperature Muse-Glimmer 1.5
+       wrote at 4.0 tokens a second with its drafter and 4.9 without (29 Dec
+       2026). */
+    int judged = !plan || janas_llm_mtp_block_drafts(m) > 0;
     int probe =
-        o->spec_auto && !plan &&
+        o->spec_auto && judged &&
         (s->single_cost == 0 || s->st.passes - s->single_at >= AUTO_PROBE);
     /* drafting again after a spell without it: what was learned then was
        learned of other work, and judging on it is how the drafts used to
@@ -1173,6 +1234,7 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
         if (plan && nd == 0 && s->n_mdraft > 0 && s->st.passes % 16 == 0)
             nd = 1;
         memcpy(block + 1, s->mdraft, (size_t)nd * sizeof(int32_t));
+        from_block = 1;
     }
     if ((uint32_t)nd > s->cap - s->n)
         nd = (int)(s->cap - s->n); /* the context ends */
@@ -1180,6 +1242,11 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
         s->off_left--;
         s->st.auto_off_passes++;
     }
+    /* a model that drafts in its own pass: with what the next drafts are
+       made from where they will be asked for, and not in a pass timed as a
+       plain one */
+    int canvas = janas_llm_mtp_canvas(m, s->mtp && drafts_wanted &&
+                                             s->off_left == 0 && !probe);
     double tp = now();
     if (janas_llm_model_forward(m, block, (uint32_t)nd + 1, pos, s->logits,
                                 1) != 0)
@@ -1204,6 +1271,9 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
     int32_t t;
     for (;;) {
         double ts = now();
+        if (from_block && acc < nd && s->mprop_n[acc])
+            janas_sampler_propose(s->smp, block[acc + 1], s->mprop_id[acc],
+                                  s->mprop_p[acc], s->mprop_n[acc]);
         t = sample(s, s->logits + (size_t)acc * nv, s->n);
         s->st.sample_seconds += now() - ts;
         if (t < 0)
@@ -1268,11 +1338,20 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
         }
         /* worth it only if tokens per second beat single passes, and only
            on evidence fresh enough to be about the same work (see above) */
-        if (o->spec_auto && !plan && !settling && s->single_cost > 0 &&
+        if (o->spec_auto && judged && !settling && s->single_cost > 0 &&
             s->spec_seen >= AUTO_WARM &&
             s->st.passes - s->single_at <= AUTO_FRESH) {
-            if (s->gain / s->spec_cost < AUTO_MARGIN / s->single_cost) {
+            /* with the drafter's own pass, where it makes a block */
+            double made = janas_llm_mtp_block_drafts(m) ? s->pl.dcost : 0.0;
+            /* a drafter whose rows ride the model's own passes must win,
+               not lose by little: its cost is the pass itself, which no
+               later text makes cheaper */
+            if (s->gain / (s->spec_cost + made) <
+                (canvas ? 1.0 : AUTO_MARGIN) / s->single_cost) {
                 if (++s->strikes >= AUTO_STRIKES) {
+                    if (canvas) /* and rests for long, whatever conversation
+                                   asks next */
+                        janas_llm_mtp_rest(m, AUTO_REST);
                     s->off_left = s->retry;
                     s->retry = s->retry * 2 > AUTO_RETRY_MAX ? AUTO_RETRY_MAX
                                                              : s->retry * 2;
@@ -1283,8 +1362,11 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
                 s->retry = AUTO_RETRY_MIN;
             }
         }
-    } else if (settling || !learn) {
-        /* nothing learned while the cache fills, nor from a try */
+    } else if (settling || !learn || canvas) {
+        /* nothing learned while the cache fills, nor from a try; nor from
+           a pass that carried a drafter's rows without checking a draft:
+           taken for a plain pass's cost, it made every pass with drafts
+           look cheap */
     } else {
         s->single_cost =
             s->single_cost ? 0.8 * s->single_cost + 0.2 * cost : cost;
@@ -1293,12 +1375,24 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
     /* the MTP rows of the new tokens always (the block's KV cache must stay
        complete for later turns), drafts only when generation goes on */
     if (s->mtp) {
+        janas_llm_mtp_temperature(m, o->temperature);
+        /* a sampled reply's drafts drawn, from where the sampler's own
+           sequence stands: the same reply for the same seed */
+        janas_llm_mtp_seed(m, o->temperature > 0 ? janas_sampler_rng(s->smp) | 1
+                                                 : 0);
+        double tm = now();
         if (mtp_step(m, s->hist, pos, (uint32_t)acc,
                      plan ? drafts_cap(m, o->spec_k) : o->spec_k,
                      s->off_left == 0 && !is_stop(o, t), o->spec_min_conf,
                      plan ? &s->pl : NULL, s->hrow, s->mdraft, s->msurv,
                      &s->n_mdraft) != 0)
             return -1;
+        keep_proposals(s);
+        /* what a block of drafts costs to make, for the judgement above */
+        if (janas_llm_mtp_block_drafts(m) && s->n_mdraft > 0) {
+            double d = now() - tm;
+            s->pl.dcost = s->pl.dcost ? 0.8 * s->pl.dcost + 0.2 * d : d;
+        }
     }
     s->st.decode_seconds += now() - t0;
     *token = s->hist[s->ret++];

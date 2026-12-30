@@ -8,6 +8,7 @@
 #include "vision_kernels.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -279,6 +280,317 @@ void vk_matmul_f16(struct janas_pool *pool, const uint16_t *wt, const float *b,
     matmul(pool, 2, wt, b, x, y, rows, cols, n, ldy);
 }
 
+/* ---- the products of a wide matrix, by its rows ----
+
+   C[j][i] = sum_k W[i][k] B[j][k] (+ bias[i]), the weights as the
+   checkpoint has them (a row an output). Read in place, a tile's rows are
+   as many streams, 8192 bytes apart for 2048 columns: they fall in the
+   same sets of the first-level cache and no prefetcher follows them all.
+   So both sides are copied into the order the sums read them:
+     - the tokens four by four, the four numbers of a column together
+       (once a call, on the pool);
+     - a panel of twenty-four rows widened to float, the twenty-four
+       numbers of a column together (a thread's own, once a panel).
+   A tile is then two streams read straight through: three vectors of
+   weights a column, four numbers of tokens broadcast, twelve sums in
+   registers - the sums being the outputs themselves, so the columns can
+   be taken a stretch at a time with the tokens' stretch in the
+   first-level cache and the panels' in the second. The threads take
+   panels from one counter, so a faster core does more of them. */
+
+enum {
+    RG_ROWS = 24,  /* rows of a panel */
+    RG_TOKENS = 4, /* tokens of a group */
+    RG_K = 2048,   /* columns of a stretch */
+    RG_PANELS = 3  /* panels a thread takes at a time */
+};
+
+#define RG_WS_THREADS 64
+
+struct vk_rows_ws {
+    float *xp; /* the tokens copied */
+    size_t xp_cap;
+    float *ap[RG_WS_THREADS]; /* a thread's panels */
+    size_t ap_cap[RG_WS_THREADS];
+};
+
+struct vk_rows_ws *vk_rows_ws_new(void)
+{
+    return calloc(1, sizeof(struct vk_rows_ws));
+}
+
+void vk_rows_ws_free(struct vk_rows_ws *ws)
+{
+    if (!ws)
+        return;
+    for (int i = 0; i < RG_WS_THREADS; i++)
+        free(ws->ap[i]);
+    free(ws->xp);
+    free(ws);
+}
+
+/* room for n floats at *p (now *cap): the pointer, or NULL */
+static float *ws_room(float **p, size_t *cap, size_t n)
+{
+    if (*cap < n) {
+        free(*p);
+        *p = malloc(sizeof(float) * n);
+        *cap = *p ? n : 0;
+    }
+    return *p;
+}
+
+struct rgemm {
+    struct vk_rows_ws *ws; /* NULL: none */
+    const uint16_t *w;     /* rows x cols */
+    const float *x;        /* n x cols */
+    float *xp;             /* groups x cols x RG_TOKENS: the tokens copied */
+    float *y;              /* y[j * ldy + i] */
+    size_t ldy;
+    const float *bias;
+    uint32_t rows, cols, n;
+    _Atomic uint32_t next; /* the first row not taken yet */
+};
+
+static void rgemm_plain(const struct rgemm *g, uint32_t i0, uint32_t i1)
+{
+    for (uint32_t j = 0; j < g->n; j++)
+        for (uint32_t i = i0; i < i1; i++) {
+            const uint16_t *w = g->w + (size_t)i * g->cols;
+            const float *x = g->x + (size_t)j * g->cols;
+            float s = 0;
+            for (uint32_t k = 0; k < g->cols; k++)
+                s += vk_bf(w[k]) * x[k];
+            g->y[(size_t)j * g->ldy + i] = s + (g->bias ? g->bias[i] : 0);
+        }
+}
+
+/* the tokens copied group by group; a group past the last token is
+   filled with zeros */
+static void rgemm_pack_tokens(void *arg, int tid, int nt)
+{
+    const struct rgemm *g = arg;
+    uint32_t groups = (g->n + RG_TOKENS - 1) / RG_TOKENS;
+    for (uint32_t q = (uint32_t)tid; q < groups; q += (uint32_t)nt) {
+        float *o = g->xp + (size_t)q * g->cols * RG_TOKENS;
+        for (uint32_t t = 0; t < RG_TOKENS; t++) {
+            uint32_t j = q * RG_TOKENS + t;
+            const float *x = j < g->n ? g->x + (size_t)j * g->cols : NULL;
+            for (uint32_t k = 0; k < g->cols; k++)
+                o[(size_t)k * RG_TOKENS + t] = x ? x[k] : 0;
+        }
+    }
+}
+
+#if defined(__x86_64__)
+/* Eight columns from k of up to eight rows from i (the rest zeros) into
+   the panel: eight vectors of a row's numbers turned into eight of a
+   column's. */
+AVX2 static void pack8(const struct rgemm *g, uint32_t i, uint32_t nr,
+                       uint32_t k, float *o)
+{
+    __m256 v[8], t[8];
+    for (uint32_t q = 0; q < 8; q++)
+        v[q] = q < nr
+                   ? _mm256_castsi256_ps(_mm256_slli_epi32(
+                         _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                             (const __m128i *)(g->w +
+                                               (size_t)(i + q) * g->cols + k))),
+                         16))
+                   : _mm256_setzero_ps();
+    for (uint32_t q = 0; q < 8; q += 2) {
+        t[q] = _mm256_unpacklo_ps(v[q], v[q + 1]);
+        t[q + 1] = _mm256_unpackhi_ps(v[q], v[q + 1]);
+    }
+    for (uint32_t q = 0; q < 8; q += 4) {
+        v[q] = _mm256_shuffle_ps(t[q], t[q + 2], 0x44);
+        v[q + 1] = _mm256_shuffle_ps(t[q], t[q + 2], 0xee);
+        v[q + 2] = _mm256_shuffle_ps(t[q + 1], t[q + 3], 0x44);
+        v[q + 3] = _mm256_shuffle_ps(t[q + 1], t[q + 3], 0xee);
+    }
+    for (uint32_t q = 0; q < 4; q++) {
+        _mm256_storeu_ps(o + (size_t)q * RG_ROWS,
+                         _mm256_permute2f128_ps(v[q], v[q + 4], 0x20));
+        _mm256_storeu_ps(o + (size_t)(q + 4) * RG_ROWS,
+                         _mm256_permute2f128_ps(v[q], v[q + 4], 0x31));
+    }
+}
+#endif
+
+/* rows i0 .. i0 + nr of W into a panel: ap[k * RG_ROWS + r], the rows
+   past nr zeros */
+static void rgemm_pack_panel(const struct rgemm *g, uint32_t i0, uint32_t nr,
+                             float *ap)
+{
+    uint32_t k = 0;
+#if defined(__x86_64__)
+    if (fast_cpu())
+        for (; k + 8 <= g->cols; k += 8)
+            for (uint32_t r = 0; r < RG_ROWS; r += 8)
+                pack8(g, i0 + r, nr > r ? nr - r : 0, k,
+                      ap + (size_t)k * RG_ROWS + r);
+#endif
+    for (; k < g->cols; k++)
+        for (uint32_t r = 0; r < RG_ROWS; r++)
+            ap[(size_t)k * RG_ROWS + r] =
+                r < nr ? vk_bf(g->w[(size_t)(i0 + r) * g->cols + k]) : 0;
+}
+
+#if defined(__x86_64__)
+/* kn columns of a panel (ap) by a group of tokens (bp): added to the four
+   tokens' twenty-four outputs at c0 .. c3 */
+AVX2 static void rtile(const float *ap, const float *bp, uint32_t kn, float *c0,
+                       float *c1, float *c2, float *c3)
+{
+    __m256 c00 = _mm256_loadu_ps(c0), c01 = _mm256_loadu_ps(c0 + 8);
+    __m256 c02 = _mm256_loadu_ps(c0 + 16);
+    __m256 c10 = _mm256_loadu_ps(c1), c11 = _mm256_loadu_ps(c1 + 8);
+    __m256 c12 = _mm256_loadu_ps(c1 + 16);
+    __m256 c20 = _mm256_loadu_ps(c2), c21 = _mm256_loadu_ps(c2 + 8);
+    __m256 c22 = _mm256_loadu_ps(c2 + 16);
+    __m256 c30 = _mm256_loadu_ps(c3), c31 = _mm256_loadu_ps(c3 + 8);
+    __m256 c32 = _mm256_loadu_ps(c3 + 16);
+    for (uint32_t k = 0; k < kn; k++, ap += RG_ROWS, bp += RG_TOKENS) {
+        __m256 a0 = _mm256_loadu_ps(ap), a1 = _mm256_loadu_ps(ap + 8);
+        __m256 a2 = _mm256_loadu_ps(ap + 16);
+        __m256 b = _mm256_broadcast_ss(bp);
+        c00 = _mm256_fmadd_ps(a0, b, c00);
+        c01 = _mm256_fmadd_ps(a1, b, c01);
+        c02 = _mm256_fmadd_ps(a2, b, c02);
+        b = _mm256_broadcast_ss(bp + 1);
+        c10 = _mm256_fmadd_ps(a0, b, c10);
+        c11 = _mm256_fmadd_ps(a1, b, c11);
+        c12 = _mm256_fmadd_ps(a2, b, c12);
+        b = _mm256_broadcast_ss(bp + 2);
+        c20 = _mm256_fmadd_ps(a0, b, c20);
+        c21 = _mm256_fmadd_ps(a1, b, c21);
+        c22 = _mm256_fmadd_ps(a2, b, c22);
+        b = _mm256_broadcast_ss(bp + 3);
+        c30 = _mm256_fmadd_ps(a0, b, c30);
+        c31 = _mm256_fmadd_ps(a1, b, c31);
+        c32 = _mm256_fmadd_ps(a2, b, c32);
+    }
+    _mm256_storeu_ps(c0, c00), _mm256_storeu_ps(c0 + 8, c01);
+    _mm256_storeu_ps(c0 + 16, c02);
+    _mm256_storeu_ps(c1, c10), _mm256_storeu_ps(c1 + 8, c11);
+    _mm256_storeu_ps(c1 + 16, c12);
+    _mm256_storeu_ps(c2, c20), _mm256_storeu_ps(c2 + 8, c21);
+    _mm256_storeu_ps(c2 + 16, c22);
+    _mm256_storeu_ps(c3, c30), _mm256_storeu_ps(c3 + 8, c31);
+    _mm256_storeu_ps(c3 + 16, c32);
+}
+#endif
+
+/* the same without vectors */
+static void rtile_plain(const float *ap, const float *bp, uint32_t kn,
+                        float *c0, float *c1, float *c2, float *c3)
+{
+    float *c[RG_TOKENS] = {c0, c1, c2, c3};
+    for (uint32_t k = 0; k < kn; k++, ap += RG_ROWS, bp += RG_TOKENS)
+        for (uint32_t t = 0; t < RG_TOKENS; t++)
+            for (uint32_t r = 0; r < RG_ROWS; r++)
+                c[t][r] += ap[r] * bp[t];
+}
+
+/* np panels (packed at ap, one after the other; the first row i0, nr rows
+   in all) by every token */
+static void rgemm_panels(const struct rgemm *g, const float *ap, uint32_t i0,
+                         uint32_t nr, int fast)
+{
+    uint32_t groups = (g->n + RG_TOKENS - 1) / RG_TOKENS;
+    size_t panel = (size_t)g->cols * RG_ROWS;
+    for (uint32_t j = 0; j < g->n; j++) /* the sums start at the bias */
+        for (uint32_t r = 0; r < nr; r++)
+            g->y[(size_t)j * g->ldy + i0 + r] = g->bias ? g->bias[i0 + r] : 0;
+    for (uint32_t k0 = 0; k0 < g->cols; k0 += RG_K) {
+        uint32_t kn = k0 + RG_K < g->cols ? RG_K : g->cols - k0;
+        for (uint32_t q = 0; q < groups; q++) {
+            const float *bp = g->xp + ((size_t)q * g->cols + k0) * RG_TOKENS;
+            uint32_t j = q * RG_TOKENS;
+            for (uint32_t r = 0; r < nr; r += RG_ROWS) {
+                const float *a =
+                    ap + r / RG_ROWS * panel + (size_t)k0 * RG_ROWS;
+                float *c[RG_TOKENS], tmp[RG_TOKENS][RG_ROWS];
+                /* a tile at the edge: fewer rows or tokens than it has */
+                int edge = r + RG_ROWS > nr || j + RG_TOKENS > g->n;
+                uint32_t w = r + RG_ROWS > nr ? nr - r : RG_ROWS;
+                for (uint32_t t = 0; t < RG_TOKENS; t++) {
+                    c[t] = g->y + (size_t)(j + t) * g->ldy + i0 + r;
+                    if (!edge)
+                        continue;
+                    memset(tmp[t], 0, sizeof tmp[t]);
+                    if (j + t < g->n)
+                        memcpy(tmp[t], c[t], sizeof(float) * w);
+                }
+                float **o = c, *e[RG_TOKENS] = {tmp[0], tmp[1], tmp[2], tmp[3]};
+                if (edge)
+                    o = e;
+#if defined(__x86_64__)
+                if (fast)
+                    rtile(a, bp, kn, o[0], o[1], o[2], o[3]);
+                else
+#endif
+                    rtile_plain(a, bp, kn, o[0], o[1], o[2], o[3]);
+                for (uint32_t t = 0; edge && t < RG_TOKENS; t++)
+                    if (j + t < g->n)
+                        memcpy(c[t], tmp[t], sizeof(float) * w);
+            }
+        }
+    }
+}
+
+static void rgemm_worker(void *arg, int tid, int nt)
+{
+    struct rgemm *g = arg;
+    (void)nt;
+    uint32_t take = RG_PANELS * RG_ROWS;
+    size_t room = (size_t)take * g->cols;
+    int kept = g->ws && tid < RG_WS_THREADS; /* the thread's, kept */
+    float *ap = !g->xp ? NULL
+                : kept ? ws_room(&g->ws->ap[tid], &g->ws->ap_cap[tid], room)
+                       : malloc(sizeof(float) * room);
+    for (;;) {
+        uint32_t i0 = atomic_fetch_add(&g->next, take);
+        if (i0 >= g->rows)
+            break;
+        uint32_t i1 = i0 + take < g->rows ? i0 + take : g->rows;
+        if (!ap) { /* no memory for the copies: in place */
+            rgemm_plain(g, i0, i1);
+            continue;
+        }
+        for (uint32_t i = i0; i < i1; i += RG_ROWS)
+            rgemm_pack_panel(g, i, i + RG_ROWS < i1 ? RG_ROWS : i1 - i,
+                             ap + (size_t)(i - i0) * g->cols);
+        rgemm_panels(g, ap, i0, i1 - i0, fast_cpu());
+    }
+    if (!kept)
+        free(ap);
+}
+
+void vk_matmul_rows(struct janas_pool *pool, struct vk_rows_ws *ws,
+                    const uint16_t *w, const float *b, const float *x, float *y,
+                    uint32_t rows, uint32_t cols, uint32_t n, size_t ldy)
+{
+    uint32_t groups = (n + RG_TOKENS - 1) / RG_TOKENS;
+    size_t room = (size_t)groups * cols * RG_TOKENS;
+    struct rgemm g = {.ws = ws,
+                      .w = w,
+                      .x = x,
+                      .xp = ws ? ws_room(&ws->xp, &ws->xp_cap, room)
+                               : malloc(sizeof(float) * room),
+                      .y = y,
+                      .ldy = ldy ? ldy : rows,
+                      .bias = b,
+                      .rows = rows,
+                      .cols = cols,
+                      .n = n};
+    if (g.xp)
+        janas_pool_run(pool, rgemm_pack_tokens, &g);
+    janas_pool_run(pool, rgemm_worker, &g);
+    if (!ws)
+        free(g.xp);
+}
+
 /* ---- attention over every patch, a block of queries at a time ---- */
 
 #define QB 128 /* queries a block: keys and values read once for them */
@@ -407,6 +719,16 @@ float vk_bf(uint16_t b)
     float f;
     memcpy(&f, &u, 4);
     return f;
+}
+
+void vk_round_bf(float *x, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint32_t u;
+        memcpy(&u, &x[i], 4);
+        u = (u + (0x7fff + ((u >> 16) & 1))) & 0xffff0000u;
+        memcpy(&x[i], &u, 4);
+    }
 }
 
 void vk_attention(struct janas_pool *pool, const float *qkv, float *buf,

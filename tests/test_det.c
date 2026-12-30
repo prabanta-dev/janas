@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "llm/vmath.h"
+
 static int failures;
 
 static float u2f(uint32_t u)
@@ -97,6 +99,24 @@ static void check(const char *what, long bad, long n)
 
 int main(void)
 {
+    /* janas_erfc_det against the library's erfc: relative, the tail too,
+       down to 1e-36 (x = 9: in single precision x^2 itself is rounded to
+       4e-6 of the exponent there: 5e-6 asked); past it nothing to a router's sum */
+    {
+        long bad = 0, n = 0;
+        double worst = 0;
+        for (int i = -60000; i <= 90000; i++, n++) {
+            float x = (float)i * 1e-4f;
+            double want = erfc((double)x);
+            double d = fabs((double)janas_erfc_det(x) - want) / want;
+            worst = d > worst ? d : worst;
+            bad += d > 5e-6;
+        }
+        bad += janas_erfc_det(20.0f) > 1e-36f || janas_erfc_det(-20.0f) != 2.0f;
+        printf("erfc_det: worst relative error %.2e\n", worst);
+        check("janas_erfc_det within a relative 5e-6 of erfc", bad, n);
+    }
+
     /* every mantissa of the divisor (frexp leaves only the mantissas to
        the arithmetic: one exponent stands for all) */
     static const float nums[] = {1.0f, 127.0f, 32767.0f, 0.7f, 3.0e30f};

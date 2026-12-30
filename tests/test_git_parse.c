@@ -237,9 +237,12 @@ static void hostile_repo(void)
     CHECK(rc == 0 && rc2 == 0 && access(mark, F_OK) != 0,
           "a repository's own program run by git (%d %d): %s", rc, rc2,
           e.p ? e.p : "");
-    /* and git alone runs it: the test sees what it means to */
+    /* and git alone runs it: the test sees what it means to. The program
+       reads its input to the end: an empty one, not the test's own, which
+       may be a socket nobody closes */
     snprintf(cmd, sizeof cmd,
-             "cd '%s' && git status --porcelain >/dev/null 2>&1", dir);
+             "cd '%s' && git status --porcelain </dev/null >/dev/null 2>&1",
+             dir);
     CHECK(system(cmd) == 0 && access(mark, F_OK) == 0,
           "git alone did not run the repository's program: the test is void");
     janas_buf_free(&o);

@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
 /*
- * image_resize.c - bicubic resampling of 8-bit RGB (image.h), as Pillow's
- * resize(BICUBIC) computes it, so a vision model gets the pixels its
- * processor gave it in training: separable, rows first then columns, each
- * pass rounded to 8 bits; for each output sample the source span around its
- * centre, the cubic kernel (a = -0.5) widened by the scale when shrinking,
+ * image_resize.c - resampling of 8-bit RGB (image.h), as Pillow's
+ * resize(BICUBIC) and resize(LANCZOS) compute it, so a vision model gets
+ * the pixels its processor gave it in training: separable, rows first then
+ * columns, each pass rounded to 8 bits; for each output sample the source
+ * span around its centre, the kernel (the cubic with a = -0.5, support 2;
+ * Lanczos with three lobes, support 3) widened by the scale when shrinking,
  * the weights normalised to sum 1 and turned into 22-bit fixed point.
  */
 #include "image.h"
@@ -27,6 +28,17 @@ static double cubic(double x)
     return 0;
 }
 
+/* sinc(x) sinc(x / 3) within three samples of the centre */
+static double lanczos3(double x)
+{
+    const double pi = 3.141592653589793238462643383279502884;
+    if (x < -3.0 || x >= 3.0)
+        return 0;
+    if (x == 0)
+        return 1;
+    return sin(pi * x) / (pi * x) * (sin(pi * x / 3) / (pi * x / 3));
+}
+
 /* each output sample's first source sample and count, and its weights */
 struct taps {
     int ksize;
@@ -34,11 +46,12 @@ struct taps {
     int32_t *w; /* out * ksize */
 };
 
-static int taps_make(struct taps *t, int in, int out)
+static int taps_make(struct taps *t, int in, int out, int filter)
 {
     double scale = (double)in / out;
     double fs = scale < 1 ? 1 : scale;
-    double support = 2.0 * fs;
+    int lz = filter == JANAS_RESIZE_LANCZOS;
+    double support = (lz ? 3.0 : 2.0) * fs;
     t->ksize = (int)ceil(support) * 2 + 1;
     t->first = malloc(sizeof(int) * (size_t)out);
     t->count = malloc(sizeof(int) * (size_t)out);
@@ -58,7 +71,8 @@ static int taps_make(struct taps *t, int in, int out)
             hi = in;
         int n = hi - lo;
         for (int i = 0; i < n; i++) {
-            k[i] = cubic((i + lo - centre + 0.5) / fs);
+            double d = (i + lo - centre + 0.5) / fs;
+            k[i] = lz ? lanczos3(d) : cubic(d);
             sum += k[i];
         }
         for (int i = 0; i < n; i++) {
@@ -89,13 +103,19 @@ static uint8_t clip(int64_t v)
 int janas_image_resize(const struct janas_image *in, int w, int h,
                        struct janas_image *out)
 {
+    return janas_image_resize_with(in, w, h, JANAS_RESIZE_BICUBIC, out);
+}
+
+int janas_image_resize_with(const struct janas_image *in, int w, int h,
+                            int filter, struct janas_image *out)
+{
     memset(out, 0, sizeof(*out));
     if (w <= 0 || h <= 0 || in->w <= 0 || in->h <= 0)
         return -1;
     struct taps tx = {0}, ty = {0};
     uint8_t *mid = NULL;
     int rc = -1;
-    if (taps_make(&tx, in->w, w) || taps_make(&ty, in->h, h))
+    if (taps_make(&tx, in->w, w, filter) || taps_make(&ty, in->h, h, filter))
         goto done;
     /* the rows the columns pass reads: those of any output row's span */
     int y0 = ty.first[0], y1 = ty.first[h - 1] + ty.count[h - 1];

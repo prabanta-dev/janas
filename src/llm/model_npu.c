@@ -211,6 +211,7 @@ void janas_m_npu_close(struct janas_llm_model *m)
                 n->t_layer_wait, n->t_layer_attn, n->layers_compile_s);
     layers_free(n, m->n_layer);
     janas_npu_hc_free(n);
+    janas_npu_zaya_free(n);
     for (size_t i = 0; n->amax && i < (size_t)m->n_layer * N_SITES; i++)
         free(n->amax[i]);
     free(n->amax);
@@ -250,6 +251,7 @@ static int dequant_type(int type)
     case JANAS_IQ1_M:
     case JANAS_IQ1_S:
     case JANAS_IQ1_T:
+    case JANAS_BF16: /* a matrix a file keeps in floats (quant_bf16.c) */
         return 1;
     default:
         return 0;
@@ -1092,6 +1094,18 @@ static struct npu_entry *ffn_entry(struct janas_llm_model *m,
     return NULL;
 }
 
+/* JANAS_NPU_FFN=0: no feed-forward in one run, its three products apart
+   (to tell which of the two a difference from the CPU comes from) */
+static int ffn_whole(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("JANAS_NPU_FFN");
+        on = !e || atoi(e) != 0;
+    }
+    return on;
+}
+
 int janas_m_npu_ffn_begin(struct janas_llm_model *m, const uint8_t *const w[3],
                           const uint8_t *const plane[2],
                           const struct janas_jns_matrix *mx,
@@ -1101,7 +1115,7 @@ int janas_m_npu_ffn_begin(struct janas_llm_model *m, const uint8_t *const w[3],
     struct janas_m_npu *n =
         m->npu_use && m->npu && m->npu->lmode != 1 ? m->npu : NULL;
     job->e = NULL;
-    if (!n || (int)n_vec < n->min_n || (int)n_vec > n->block)
+    if (!n || (int)n_vec < n->min_n || (int)n_vec > n->block || !ffn_whole())
         return -1;
     /* the Ana-Net probes and the down by neuron read the intermediate */
     if (m->ana_mode || m->ana_tok || m->ana_agree || m->ana_coarse ||
@@ -1300,14 +1314,15 @@ static void qkv_part(struct npu_ir *ir, struct janas_llm_model *m,
                      int *ok)
 {
     const struct layer *ly = &m->layers[lq];
-    size_t d = m->d_model, rows[3] = {0}, cols[3] = {0};
+    size_t d = m->d_model, rows[4] = {0}, cols[4] = {0};
     /* Gemma 4: V is K in its full layers, and its last layers have no K,
-       the keys and values of an earlier layer's in the cache */
-    const struct janas_jns_tensor *t[3] = {ly->wq, ly->wk, ly->wv};
-    float *f[3] = {NULL, NULL, NULL}, *wn = malloc(sizeof(float) * d),
+       the keys and values of an earlier layer's in the cache;
+       Muse-Glimmer: the output gates, a fourth product of the same input */
+    const struct janas_jns_tensor *t[4] = {ly->wq, ly->wk, ly->wv, ly->wgate};
+    float *f[4] = {NULL, NULL, NULL, NULL}, *wn = malloc(sizeof(float) * d),
           *s = NULL;
     int bad = !wn;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (t[i] && !(f[i] = deq_tensor(m, t[i], &rows[i], &cols[i])))
             bad = 1;
         unfold(m, f[i], rows[i], cols[i], 0);
@@ -1315,7 +1330,7 @@ static void qkv_part(struct npu_ir *ir, struct janas_llm_model *m,
     if (bad || !f[0]) {
         *ok = 0;
         free(wn);
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 4; i++)
             free(f[i]);
         return;
     }
@@ -1332,7 +1347,7 @@ static void qkv_part(struct npu_ir *ir, struct janas_llm_model *m,
             s = NULL;
             mode = 0;
         }
-        for (int i = 0; wm && s && i < 3; i++)
+        for (int i = 0; wm && s && i < 4; i++)
             col_max(f[i], rows[i], cols[i], wm);
         range = wm && s ? smooth(amax(n, lq, SITE_QKV), wm, d, s) : 0;
         for (size_t c = 0; s && c < d; c++)
@@ -1344,9 +1359,11 @@ static void qkv_part(struct npu_ir *ir, struct janas_llm_model *m,
     int h = npu_ir_convert(ir, "hn16", hn, "f16");
     if (mode == 2)
         h = fq(ir, "hnq", h, range);
-    static const char *nm[3][3] = {
-        {"wq", "q", "q32"}, {"wk", "k", "k32"}, {"wv", "v", "v32"}};
-    for (int i = 0; i < 3; i++)
+    static const char *nm[4][3] = {{"wq", "q", "q32"},
+                                   {"wk", "k", "k32"},
+                                   {"wv", "v", "v32"},
+                                   {"wgt", "gt", "gt32"}};
+    for (int i = 0; i < 4; i++)
         if (f[i])
             npu_ir_result(
                 ir, npu_ir_convert(
@@ -1402,6 +1419,13 @@ static void in_part(struct npu_ir *ir, struct janas_llm_model *m,
 
 /* the arguments in_part's results go to, half h's, from na on: the next
    na */
+/* the results an input part has at most: q, k, v and Muse-Glimmer's gates
+   (a recurrent layer's are two). The graphs' argument lists are sized by
+   it: with room for q, k and v alone the gates' pointer was written past
+   the first graph's list, and the graph's own memory was freed wrong (29
+   Dec 2026). */
+#define IN_ARGS_MAX 4
+
 static int in_args(const struct janas_llm_model *m, struct janas_m_npu *n,
                    uint32_t lq, int h, float **args, int *rows, int *cols,
                    int na)
@@ -1420,6 +1444,8 @@ static int in_args(const struct janas_llm_model *m, struct janas_m_npu *n,
         args[na] = n->k[h], rows[na] = B, cols[na++] = kvn;
     if (ly->wv)
         args[na] = n->v[h], rows[na] = B, cols[na++] = kvn;
+    if (ly->wgate)
+        args[na] = n->gt[h], rows[na] = B, cols[na++] = qd;
     return na;
 }
 
@@ -1479,7 +1505,8 @@ static int layer_graph(struct janas_llm_model *m, struct janas_m_npu *n,
     free(so);
     int o32 = npu_ir_convert(&ir, "o32", o, "f32");
     if (ly->post_attn) /* Gemma 4: the attention's output normalized */
-        o32 = npu_ir_rms_norm(&ir, "on", o32, f32(m, ly->post_attn), d, m->eps);
+        o32 = npu_ir_rms_norm(&ir, "on", o32, f32(m, ly->post_attn), d,
+                              m->post_eps);
     int x1 = npu_ir_add(&ir, "x1", lx, o32);
     /* the FFN */
     float *ff[3];
@@ -1554,8 +1581,8 @@ static int layer_graph(struct janas_llm_model *m, struct janas_m_npu *n,
     int f = npu_ir_matmul_tb(&ir, "dn", hm, wdn, NULL);
     int f32o = npu_ir_convert(&ir, "f32", f, "f32");
     if (ly->post_ffn) /* Gemma 4: the FFN's output normalized */
-        f32o =
-            npu_ir_rms_norm(&ir, "fn", f32o, f32(m, ly->post_ffn), d, m->eps);
+        f32o = npu_ir_rms_norm(&ir, "fn", f32o, f32(m, ly->post_ffn), d,
+                               m->post_eps);
     int x2 = npu_ir_add(&ir, "x2", x1, f32o);
     if (P && ok) {
         /* the per-layer embeddings' branch (janas_m_ple_layer):
@@ -1605,8 +1632,10 @@ static int layer_graph(struct janas_llm_model *m, struct janas_m_npu *n,
         snprintf(err, err_len, "layer %u: a type the NPU does not take", l);
         return -1;
     }
-    float *args[2][10];
-    int rows[10], cols[10], na = 0;
+    /* the attention, x, the per-layer row, the layer's output; then the
+       next layer's input part */
+    float *args[2][4 + IN_ARGS_MAX];
+    int rows[4 + IN_ARGS_MAX], cols[4 + IN_ARGS_MAX], na = 0;
     for (int h = 0; h < 2; h++) {
         na = 0;
         args[h][na] = n->att[h], rows[na] = B, cols[na++] = qd;
@@ -1644,8 +1673,8 @@ static int first_graph(struct janas_llm_model *m, struct janas_m_npu *n,
         snprintf(err, err_len, "the first layer: a type the NPU does not take");
         return -1;
     }
-    float *args[2][4];
-    int rows[4], cols[4], na = 0;
+    float *args[2][1 + IN_ARGS_MAX]; /* x, then the input part's */
+    int rows[1 + IN_ARGS_MAX], cols[1 + IN_ARGS_MAX], na = 0;
     for (int h = 0; h < 2; h++) {
         args[h][0] = n->xs[h][0], rows[0] = B, cols[0] = d;
         na = in_args(m, n, 0, h, args[h], rows, cols, 1);
@@ -1686,10 +1715,12 @@ static int layers_fit(const struct janas_llm_model *m)
     const struct janas_arch *a = m->a;
     /* Gemma 4's dense models too (sandwich norms, windows, per-layer
        embeddings): its mixture keeps the experts on the CPU */
+    /* ... and Muse-Glimmer's, Gemma 4's frame with output gates of their
+       own (a product more of the input part) */
     int gemma = a->sandwich && a->swa && a->rec == JANAS_REC_NONE;
     if ((a->rec != JANAS_REC_NONE && a->rec != JANAS_REC_Q35) ||
         (a->attn_gate && a->rec != JANAS_REC_Q35) || a->shared_expert ||
-        a->hc || ((a->sandwich || a->swa || m->ple_dim) && !gemma) ||
+        a->hc || a->zaya || ((a->sandwich || a->swa || m->ple_dim) && !gemma) ||
         m->n_expert > 1 || m->pred_fn || !m->cache)
         return 0;
     uint32_t qd = 0;
@@ -1710,6 +1741,7 @@ static int layers_fit(const struct janas_llm_model *m)
            in its full layers, and its last layers share an earlier one's;
            its window layers' heads are narrower than its full layers' */
         if (!ly->wq || !ly->wo || (!gemma && (!ly->wk || !ly->wv)) ||
+            (a->gate_own && !ly->wgate) ||
             (!gemma && qd && m->n_head * ly->hd != qd))
             return 0;
         qd = m->n_head * ly->hd;
@@ -1724,7 +1756,7 @@ static size_t in_elems(const struct janas_llm_model *m, uint32_t l)
     if (ly->rec)
         return (size_t)m->qkvz_dim * m->d_model;
     size_t qd = (size_t)m->n_head * ly->hd, kv = (size_t)ly->n_kv * ly->hd;
-    return ((m->a->attn_gate ? 2 : 1) * qd + (ly->wk ? kv : 0) +
+    return ((m->a->attn_gate || ly->wgate ? 2 : 1) * qd + (ly->wk ? kv : 0) +
             (ly->wv ? kv : 0)) *
            m->d_model;
 }
@@ -1804,6 +1836,9 @@ static int layers_make_(struct janas_llm_model *m, struct janas_m_npu *n)
         n->xs[h][0] = janas_npu_alloc(n->u, sizeof(float) * B * d);
         n->xs[h][1] = janas_npu_alloc(n->u, sizeof(float) * B * d);
         n->att[h] = janas_npu_alloc(n->u, sizeof(float) * B * aw);
+        if (qd && m->a->gate_own &&
+            !(n->gt[h] = janas_npu_alloc(n->u, sizeof(float) * B * qd)))
+            return -1;
         if (qd) {
             n->q[h] = janas_npu_alloc(n->u, sizeof(float) * B * qd);
             n->k[h] = janas_npu_alloc(n->u, sizeof(float) * B * kvd);
@@ -1880,6 +1915,7 @@ struct gate_job {
     struct janas_llm_model *m;
     float *att;
     uint32_t qd, n;
+    const float *gates; /* qd a token */
 };
 
 static void npu_gate_worker(void *arg, int tid, int n_threads)
@@ -1887,16 +1923,16 @@ static void npu_gate_worker(void *arg, int tid, int n_threads)
     struct gate_job *g = arg;
     for (uint32_t j = (uint32_t)tid; j < g->n; j += (uint32_t)n_threads) {
         float *a = g->att + (size_t)j * g->qd;
-        const float *q = g->m->qgate + (size_t)j * g->qd;
+        const float *q = g->gates + (size_t)j * g->qd;
         for (uint32_t i = 0; i < g->qd; i++)
             a[i] = janas_gate_det(a[i], q[i]);
     }
 }
 
 static void npu_gate(struct janas_llm_model *m, const struct layer *ly,
-                     float *att, uint32_t n)
+                     float *att, uint32_t n, const float *gates)
 {
-    struct gate_job g = {m, att, m->n_head * ly->hd, n};
+    struct gate_job g = {m, att, m->n_head * ly->hd, n, gates};
     janas_pool_run(m->compute, npu_gate_worker, &g);
 }
 
@@ -2073,7 +2109,9 @@ int janas_m_npu_layers(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
                 janas_m_attn_core(m, ly, c[h], pos0 + (uint32_t)h * hb, ta);
                 *rc_ -= ro, *rs_ -= ro;
                 if (m->a->attn_gate)
-                    npu_gate(m, ly, n->att[h], c[h]);
+                    npu_gate(m, ly, n->att[h], c[h], m->qgate);
+                else if (ly->wgate) /* Muse-Glimmer's own product */
+                    npu_gate(m, ly, n->att[h], c[h], n->gt[h]);
             }
             n->t_layer_attn += now() - ta;
             if (m->ple_dim) { /* this layer's per-layer inputs, half h's */

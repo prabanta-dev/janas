@@ -59,6 +59,41 @@ static inline float janas_recip_det(float d)
     return y;
 }
 
+/* erfc(x) to a relative 5e-6 for 0 <= x <= 9 - 2e-7 up to 4, then what
+   rounding x^2 in single precision leaves - (2 - erfc(-x) below 0), of the
+   deterministic operations alone: t e^(-x^2 + poly(t)), t = 1 / (1 + x/2)
+   (Numerical Recipes' erfcc, a Chebyshev fit: relative, where a formula
+   for erf loses the tail to cancellation), the reciprocal by
+   janas_recip_det and the exponential by janas_exp_det. */
+static inline float janas_erfc_det(float x)
+{
+    float z = fminf(fabsf(x), 12.0f); /* e^-144 is zero to a float */
+    float t = janas_recip_det(fmaf(0.5f, z, 1.0f));
+    float y = 0.17087277f;
+    y = fmaf(y, t, -0.82215223f);
+    y = fmaf(y, t, 1.48851587f);
+    y = fmaf(y, t, -1.13520398f);
+    y = fmaf(y, t, 0.27886807f);
+    y = fmaf(y, t, -0.18628806f);
+    y = fmaf(y, t, 0.09678418f);
+    y = fmaf(y, t, 0.37409196f);
+    y = fmaf(y, t, 1.00002368f);
+    y = fmaf(y, t, -1.26551223f);
+    float r = t * janas_exp_det(fmaf(-z, z, y));
+    return x >= 0.0f ? r : 2.0f - r;
+}
+
+/* GELU in its exact form, 0.5 x (1 + erf(x / sqrt(2))) = 0.5 x erfc(-x /
+   sqrt(2)): through erfc, so that the negative tail keeps its digits -
+   ZAYA's router reads it (with an erf good to 2e-7 absolute, its logits
+   went from llama.cpp's most likely token at 186 positions of 200 to
+   110). A GPU can reproduce it, and it does not change with the C
+   library. */
+static inline float janas_gelu_erf_det(float x)
+{
+    return 0.5f * x * janas_erfc_det(-x * 0.70710678118654752440f);
+}
+
 /* sigmoid(x) = 1 / (1 + e^-x), the attention's output gate (qwen3next,
    qwen3.5): e^-x by janas_exp_det, clamped to e^80 so that the result
    stays a normal number, and the division correctly rounded - what
@@ -161,6 +196,25 @@ janas_gelu_mul_det8(__m256 g, __m256 u)
     for (int i = 0; i < 3; i++)
         y = _mm256_fmadd_ps(y, _mm256_fnmadd_ps(d, y, _mm256_set1_ps(1.0f)), y);
     return _mm256_mul_ps(_mm256_mul_ps(g, y), u);
+}
+
+/* janas_gate_det on 8 lanes: the same operations, the same order (the
+   division is IEEE's, rounded as the scalar one). */
+__attribute__((target("avx2,fma"))) static inline __m256
+janas_gate_det8(__m256 x, __m256 g)
+{
+    __m256 a =
+        _mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(_mm256_setzero_ps(), g),
+                                    _mm256_set1_ps(-88.0f)),
+                      _mm256_set1_ps(80.0f));
+    __m256 s =
+        _mm256_div_ps(_mm256_set1_ps(1.0f),
+                      _mm256_add_ps(_mm256_set1_ps(1.0f), janas_exp8(a)));
+    __m256 y = _mm256_mul_ps(x, s);
+    __m256 sign = _mm256_set1_ps(-0.0f);
+    __m256 tiny = _mm256_cmp_ps(_mm256_andnot_ps(sign, y),
+                                _mm256_set1_ps(1.17549435e-38f), _CMP_LT_OQ);
+    return _mm256_blendv_ps(y, _mm256_and_ps(y, sign), tiny);
 }
 
 /* x / (1 + e^-x) */

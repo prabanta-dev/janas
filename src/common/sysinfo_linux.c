@@ -87,6 +87,14 @@ static long read_long(const char *path)
     return v;
 }
 
+/* A number Linux gives of one CPU (a file under its sysfs folder), or -1. */
+static long cpu_number(int cpu, const char *file)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/%s", cpu, file);
+    return read_long(path);
+}
+
 static int in_list(const int *list, int n, int cpu)
 {
     for (int i = 0; i < n; i++)
@@ -120,34 +128,26 @@ int janas_os_allowed_cpus(int *out, int max)
 
 void janas_os_cpu_kinds(const int *cand, int nc, int *kind, int *leader)
 {
-    /* hybrid processors list their core types */
+    /* Intel's hybrid processors list their core types; ARM's and RISC-V's
+       give each CPU's capacity; every one its top clock */
     int pcores[JANAS_MAX_CPUS], ecores[JANAS_MAX_CPUS];
     int np =
         read_cpu_list("/sys/devices/cpu_core/cpus", pcores, JANAS_MAX_CPUS);
     int ne =
         read_cpu_list("/sys/devices/cpu_atom/cpus", ecores, JANAS_MAX_CPUS);
-    long efreq_max = 0, freq[JANAS_MAX_CPUS];
+    struct janas_cpu_speed speed[JANAS_MAX_CPUS];
     for (int i = 0; i < nc; i++) {
-        char path[128];
-        snprintf(path, sizeof(path),
-                 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq",
-                 cand[i]);
-        freq[i] = read_long(path);
-        kind[i] = np > 0 && !in_list(pcores, np, cand[i]) &&
-                          in_list(ecores, ne, cand[i])
-                      ? 1
-                      : 0;
-        if (kind[i] == 1 && freq[i] > efreq_max)
-            efreq_max = freq[i];
+        speed[i].named = np <= 0                        ? -1
+                         : in_list(pcores, np, cand[i]) ? 0
+                         : in_list(ecores, ne, cand[i]) ? 1
+                                                        : 0;
+        speed[i].capacity = cpu_number(cand[i], "cpu_capacity");
+        speed[i].max_khz = cpu_number(cand[i], "cpufreq/cpuinfo_max_freq");
         leader[i] = core_leader(cand[i]);
         if (leader[i] < 0)
             leader[i] = cand[i];
     }
-    /* efficiency cores well below the others' top clock are the low-power
-       ones (on a separate tile, without the shared L3) */
-    for (int i = 0; i < nc; i++)
-        if (kind[i] == 1 && freq[i] > 0 && freq[i] < efreq_max * 85 / 100)
-            kind[i] = 2;
+    janas_cpu_kinds_by_speed(speed, nc, kind);
 }
 
 int janas_cpus_save(unsigned char save[JANAS_CPU_SAVE_BYTES])

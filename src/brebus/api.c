@@ -110,9 +110,11 @@ static void models_one(struct brebus *b, struct janas_buf *o)
         janas_buf_printf(o,
                          ", \"bytes\": %llu, \"context\": %u, \"fim\": %d, "
                          "\"recurrent\": %d, \"coder\": %d, \"thinks\": %d, "
+                         "\"think_advised\": %d, "
                          "\"vision\": %d, \"recommended\": %s}",
                          (unsigned long long)m[i].bytes, m[i].ctx, m[i].fim,
                          m[i].recurrent, m[i].coder, m[i].thinks,
+                         m[i].think_advised,
                          brebus_model_sees(b->models_dir, m[i].name),
                          m[i].sampling[0] ? m[i].sampling : "{}");
     }

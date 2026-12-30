@@ -21,6 +21,17 @@ void vk_matmul(struct janas_pool *pool, const uint16_t *wt, const float *b,
 void vk_matmul_f16(struct janas_pool *pool, const uint16_t *wt, const float *b,
                    const float *x, float *y, uint32_t rows, uint32_t cols,
                    uint32_t n, size_t ldy);
+/* y[n] (ldy apart, 0: rows) = w x[n] + b, w as a checkpoint has it (rows
+   of cols weights, bfloat16): for wide matrices, where the transposed
+   copy's products walk a page a weight (the ViTs of 1536 and more) */
+struct vk_rows_ws;
+void vk_matmul_rows(struct janas_pool *pool, struct vk_rows_ws *ws,
+                    const uint16_t *w, const float *b, const float *x, float *y,
+                    uint32_t rows, uint32_t cols, uint32_t n, size_t ldy);
+/* the copies those products work on, kept from one call to the next
+   (NULL to vk_matmul_rows: made and freed in the call) */
+struct vk_rows_ws *vk_rows_ws_new(void);
+void vk_rows_ws_free(struct vk_rows_ws *ws);
 /* attention of every patch over every other, qkv n x 3 dim (q, k, v), the
    output n x dim; buf 2 n dim floats of room */
 void vk_attention(struct janas_pool *pool, const float *qkv, float *buf,
@@ -35,5 +46,7 @@ void vk_rms_norm(float *y, const float *x, const float *w, uint32_t n,
 float vk_gelu_tanh(float x);
 float vk_gelu_erf(float x);
 float vk_bf(uint16_t b);
+/* x rounded in place to the nearest bfloat16 (halves to even) */
+void vk_round_bf(float *x, size_t n);
 
 #endif

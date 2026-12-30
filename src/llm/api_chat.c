@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "llm/arch.h"
 #include "llm/chat.h"
 #include "llm/metrics.h"
 
@@ -79,6 +80,11 @@ static int32_t gen_options(const janas_llm_chat *c, struct janas_gen_options *o)
      * five tokens.
      */
     o->spec_k = mtp ? 8 : 4;
+    /* a drafter that proposes a block at once: all of its drafts on offer */
+    uint32_t blockful = janas_llm_mtp_block_drafts(c->llm->m);
+    if (blockful)
+        o->spec_k =
+            blockful < JANAS_GEN_MAX_K ? (int)blockful : JANAS_GEN_MAX_K;
     o->spec_auto = 1;
     o->eos = -1;
     /* the sampling, the model's where the chat leaves it (the chat is
@@ -583,6 +589,35 @@ const char *janas_api_think_note(const janas_llm_chat *c)
                : NULL;
 }
 
+const char *janas_api_sys_default(const janas_llm_chat *c)
+{
+    const janas_llm *llm = c->llm;
+    return llm->format == FORMAT_CHATML && llm->sys_default[0]
+               ? llm->sys_default
+               : NULL;
+}
+
+/* a call's shape shown between two braces, as the model's template does
+   (Qwen2.5): the dialect's text changed in place */
+static void braces_twice(struct janas_buf *b)
+{
+    static const char ONE[] = "<tool_call>\n{\"name\": <function-name>, "
+                              "\"arguments\": <args-json-object>}\n",
+                      TWO[] = "<tool_call>\n{{\"name\": <function-name>, "
+                              "\"arguments\": <args-json-object>}}\n";
+    size_t n1 = sizeof ONE - 1;
+    for (size_t i = 0; b->p && i + n1 <= b->n; i++)
+        if (!memcmp(b->p + i, ONE, n1)) {
+            struct janas_buf o = {0};
+            janas_buf_put(&o, b->p, i);
+            janas_buf_puts(&o, TWO);
+            janas_buf_put(&o, b->p + i + n1, b->n - i - n1);
+            janas_buf_free(b);
+            *b = o;
+            return;
+        }
+}
+
 /* The system message, with the tools when there are: the dialect's
    template writes them into it. While the model reasons, its words on
    reasoning (janas_api_think_note) at the top, before the tools, as its
@@ -591,6 +626,11 @@ int janas_api_add_system(janas_llm_chat *c, const char *sys, size_t n)
 {
     const janas_llm *llm = c->llm;
     c->tools_tokens = 0;
+    /* none said: the template's own, where it has one */
+    if ((!sys || n == 0) && janas_api_sys_default(c)) {
+        sys = janas_api_sys_default(c);
+        n = strlen(sys);
+    }
     const char *note = janas_api_think_note(c);
     struct janas_buf nb = {0};
     if (note && llm->format == FORMAT_CHATML) {
@@ -664,6 +704,8 @@ int janas_api_add_system(janas_llm_chat *c, const char *sys, size_t n)
         janas_buf_put(&b, nb.p, nb.n);
     janas_buf_free(&nb);
     janas_tools_system(&b, llm->tools, c->tools_sys, sys, n);
+    if (llm->tools_braces2 && llm->tools == JANAS_TOOLS_JSON)
+        braces_twice(&b);
     if (llm->format == FORMAT_INKLING) {
         /* the tools' declaration, a message of its own before the system
            message: <|message_system|>tool_declare<|content_xml|>[...] */
@@ -712,6 +754,14 @@ int32_t janas_llm_chat_thinking(const janas_llm_chat *c)
 int32_t janas_llm_reasons(const janas_llm *llm)
 {
     return llm ? llm->thinker : 0;
+}
+
+int32_t janas_llm_reasoning_advised(const janas_llm *llm)
+{
+    if (!llm || !llm->thinker)
+        return 0;
+    const struct janas_arch *a = janas_arch_find(llm->arch, sizeof(llm->arch));
+    return a && a->think_chat;
 }
 
 int32_t janas_llm_uses_tools(const janas_llm *llm)
@@ -859,7 +909,7 @@ int32_t janas_llm_chat_prepare(janas_llm_chat *c, int32_t *done, int32_t *total)
         } else {
             int err = janas_api_begin_sequence(c);
             if (c->system || c->tools_sys || c->llm->format == FORMAT_GEMMA ||
-                janas_api_think_note(c))
+                janas_api_think_note(c) || janas_api_sys_default(c))
                 err |= janas_api_add_system(c, c->system,
                                             c->system ? strlen(c->system) : 0);
             err |= janas_api_flush_text(c);
@@ -1129,7 +1179,7 @@ static int32_t send_turn(janas_llm_chat *c, const char *text, size_t n,
         /* the start: <bos> where the format has one, the system message */
         err |= janas_api_begin_sequence(c);
         if (c->system || c->tools_sys || c->llm->format == FORMAT_GEMMA ||
-            janas_api_think_note(c))
+            janas_api_think_note(c) || janas_api_sys_default(c))
             err |= janas_api_add_system(c, c->system,
                                         c->system ? strlen(c->system) : 0);
         c->sys_tokens = (uint32_t)c->n_ids;

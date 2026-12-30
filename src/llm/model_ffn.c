@@ -209,7 +209,14 @@ static void act_worker(void *arg, int tid, int n_threads)
         /* deterministic operations only, so that a GPU computing an
            expert gives the same bits */
         uint32_t r = 0;
-        if (m->a->nh) { /* relu^2 on up, no gate (Nemotron-H) */
+        if (m->a->nh && m->relu_clamp > 0.0f) {
+            /* NemoChonk's: of c tanh(up / c), as model_nh.c's */
+            float c = m->relu_clamp, ic = 1.0f / c;
+            for (; r < ff; r++) {
+                float v = c * tanhf(u[r] * ic);
+                h[r] = v > 0.0f ? v * v : 0.0f;
+            }
+        } else if (m->a->nh) { /* relu^2 on up, no gate (Nemotron-H) */
             for (; r < ff; r++)
                 h[r] = u[r] > 0.0f ? u[r] * u[r] : 0.0f;
         } else if (m->a->ink) { /* Inkling: soft caps on gate and up */
@@ -332,7 +339,7 @@ static void run_experts(struct janas_llm_model *m,
     /* dm: the experts' input and output width (the latent one of
        Nemotron-H's mixtures), xs their input */
     uint32_t dm = m->moe_w, ff = m->ff_buf;
-    size_t nbd = dm / JANAS_QK, nbf = ff / JANAS_QK;
+    size_t nbd = JANAS_QKN(dm), nbf = ff / JANAS_QK;
     const struct janas_block_q8k *xs = m->moe_xq;
     struct janas_matvec_task t1[2 * MAX_RUNS], t2[MAX_RUNS];
     struct janas_neuron_run nr[MAX_RUNS]; /* down by neuron: no product */
@@ -480,7 +487,7 @@ int janas_m_expert_rows(struct janas_llm_model *m, uint32_t l, uint32_t n,
                         const uint8_t *const *slots, const uint32_t *ra,
                         const uint32_t *rb, const uint32_t *tok, float *out)
 {
-    uint32_t dm = m->d_model, nbd = dm / JANAS_QK;
+    uint32_t dm = m->d_model, nbd = JANAS_QKN(dm);
     if (n > m->blk)
         return -1;
     /* as the GPU quantizes the same values (norm_quant.comp, as the CPU's
@@ -843,7 +850,14 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
     }
     uint32_t np = n * k;
     double t_route = 0;
-    if (k && m->ds4) {
+    if (k && m->a->zaya) {
+        /* ZAYA's router and one expert a token, or none (model_zaya.c);
+           the experts' outputs summed apart, for its residual */
+        m->moe_out = janas_m_zaya_acc(m, n);
+        np = janas_m_zaya_route(m, ly, l, n, cache == m->cache);
+        if (np == UINT32_MAX)
+            return -1;
+    } else if (k && m->ds4) {
         /* DeepSeek-V4's own scores, and its tables by token */
         janas_m_ds4_route(m, ly, l, n);
         if (m->route_fn && cache == m->cache)
@@ -1013,6 +1027,10 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
     }
     if (ly->lat_down) {
         uint32_t L = m->moe_lat;
+        /* NemoChonk: the experts' sum normalized before it is brought up */
+        for (uint32_t j = 0; ly->routed_norm && j < n; j++)
+            rms_norm(m->lat_acc + (size_t)j * L, m->lat_acc + (size_t)j * L,
+                     f32(m, ly->routed_norm), L, m->eps);
         for (uint32_t j = 0; j < n; j++)
             janas_q8k_quantize(m->lat_acc + (size_t)j * L,
                                m->latq + (size_t)j * (L / JANAS_QK), L);

@@ -7,10 +7,12 @@
  * a dense model of one layer that loads, then the same with
  *  - more heads than taken (8388609, whose product with the head's width
  *    wrapped in 32 bits),
- *  - a feed-forward in BF16, which the products have no row for (it
- *    divided by zero at the first prompt),
+ *  - a feed-forward in BF16 (it divided by zero at the first prompt, then
+ *    was refused; since issue #104 BF16 is one of the products' types,
+ *    quant_bf16.c, and it opens),
  *  - a Llama of zero key-value heads (a division by zero at open),
- *  - a Llama's queries and keys in BF16 (left in llama.cpp's row order).
+ *  - a Llama's queries and keys in BF16 (once left in llama.cpp's row
+ *    order; their rows are put back as they are, and it opens).
  * Each opens, or is refused with a reason: never a crash (the sanitizer
  * builds watch the reads).
  */
@@ -22,6 +24,7 @@ int main(void)
     return 0;
 }
 #else
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,6 +116,19 @@ struct shape {
 
 /* the quants every Q8_0 weight holds (1: the default) */
 static int q8_value = 1;
+/* a Qwen2's biases: this, times 1 to 5 by their place */
+static float bias_value = 1.f;
+/* 1: the Q8_0 quants differ by their place (1 to 3 times q8_value), so
+   that tokens, heads and dimensions are not all alike */
+static int q8_vary;
+
+/* not 0: the model's width, and its queries as wide as its heads say */
+static uint32_t narrow_dm;
+/* not 0: of a model narrow_dm wide only this many dimensions are in use -
+   the weights that read or write the others are zero, and the norms'
+   weights are sqrt(live_dm / narrow_dm), which makes their output that of
+   a model live_dm wide */
+static uint32_t live_dm;
 
 #define DM 256u
 #define HD 64u
@@ -124,53 +140,60 @@ static int write_gguf(const char *path, const struct shape *s)
 {
     struct tensor t[24];
     int nt = 0;
-    int q3 = !strncmp(s->arch, "qwen3", 5);
+    int q3 = !strncmp(s->arch, "qwen3", 5), q2 = !strcmp(s->arch, "qwen2");
     uint32_t heads = s->heads, kv = s->kv;
     /* the shapes of a model of 4 heads of 64 and 2 KV heads, whatever the
        metadata says (the cases say wrong counts) */
-    uint32_t qd = 4 * HD, kd = 2 * HD;
+    uint32_t qd = narrow_dm ? heads * HD : 4 * HD;
+    uint32_t kd = narrow_dm ? kv * HD : 2 * HD;
+    uint32_t dm = narrow_dm ? narrow_dm : DM;
 #define T(nm, a, b, ty)                                                        \
     do {                                                                       \
         snprintf(t[nt].name, sizeof t[nt].name, "%s", nm);                     \
         t[nt].d0 = a, t[nt].d1 = b, t[nt].d2 = 0, t[nt].type = ty;             \
         nt++;                                                                  \
     } while (0)
-    T("token_embd.weight", DM, NV, Q8_0);
-    T("output_norm.weight", DM, 0, F32);
-    T("output.weight", DM, NV, Q8_0);
-    T("blk.0.attn_norm.weight", DM, 0, F32);
-    T("blk.0.attn_q.weight", DM, qd, s->attn_type);
-    T("blk.0.attn_k.weight", DM, kd, s->attn_type);
-    T("blk.0.attn_v.weight", DM, kd, Q8_0);
-    T("blk.0.attn_output.weight", qd, DM, Q8_0);
+    T("token_embd.weight", dm, NV, Q8_0);
+    T("output_norm.weight", dm, 0, F32);
+    T("output.weight", dm, NV, Q8_0);
+    T("blk.0.attn_norm.weight", dm, 0, F32);
+    T("blk.0.attn_q.weight", dm, qd, s->attn_type);
+    T("blk.0.attn_k.weight", dm, kd, s->attn_type);
+    T("blk.0.attn_v.weight", dm, kd, Q8_0);
+    T("blk.0.attn_output.weight", qd, dm, Q8_0);
     if (q3) {
         T("blk.0.attn_q_norm.weight", HD, 0, F32);
         T("blk.0.attn_k_norm.weight", HD, 0, F32);
     }
-    T("blk.0.ffn_norm.weight", DM, 0, F32);
+    if (q2) { /* Qwen2: a bias on q, k and v, and no key_length said */
+        T("blk.0.attn_q.bias", qd, 0, F32);
+        T("blk.0.attn_k.bias", kd, 0, F32);
+        T("blk.0.attn_v.bias", kd, 0, F32);
+    }
+    T("blk.0.ffn_norm.weight", dm, 0, F32);
     if (s->experts) {
-        T("blk.0.ffn_gate_inp.weight", DM, s->experts, F32);
-        T("blk.0.ffn_gate_exps.weight", DM, FF, s->ffn_type);
+        T("blk.0.ffn_gate_inp.weight", dm, s->experts, F32);
+        T("blk.0.ffn_gate_exps.weight", dm, FF, s->ffn_type);
         t[nt - 1].d2 = s->experts;
-        T("blk.0.ffn_up_exps.weight", DM, FF, s->ffn_type);
+        T("blk.0.ffn_up_exps.weight", dm, FF, s->ffn_type);
         t[nt - 1].d2 = s->experts;
-        T("blk.0.ffn_down_exps.weight", FF, DM, s->ffn_type);
+        T("blk.0.ffn_down_exps.weight", FF, dm, s->ffn_type);
         t[nt - 1].d2 = s->experts;
     } else {
-        T("blk.0.ffn_gate.weight", DM, FF, s->ffn_type);
-        T("blk.0.ffn_up.weight", DM, FF, s->ffn_type);
-        T("blk.0.ffn_down.weight", FF, DM, s->ffn_type);
+        T("blk.0.ffn_gate.weight", dm, FF, s->ffn_type);
+        T("blk.0.ffn_up.weight", dm, FF, s->ffn_type);
+        T("blk.0.ffn_down.weight", FF, dm, s->ffn_type);
     }
     if (!strcmp(s->arch, "qwen4exp")) { /* the streams' final mix */
-        T("output_hc_norm.weight", 2 * DM, 0, F32);
-        T("output_hc_down.weight", 2 * DM, 256, Q8_0);
-        T("output_hc_up.weight", 256, 2 * DM, Q8_0);
+        T("output_hc_norm.weight", 2 * dm, 0, F32);
+        T("output_hc_down.weight", 2 * dm, 256, Q8_0);
+        T("output_hc_up.weight", 256, 2 * dm, Q8_0);
     }
     if (s->mtp) {
-        T("mtp.eh_proj.weight", 2 * DM, DM, Q8_0);
-        T("mtp.enorm.weight", DM, 0, F32);
-        T("mtp.hnorm.weight", DM, 0, F32);
-        T("mtp.norm.weight", DM, 0, F32);
+        T("mtp.eh_proj.weight", 2 * dm, dm, Q8_0);
+        T("mtp.enorm.weight", dm, 0, F32);
+        T("mtp.hnorm.weight", dm, 0, F32);
+        T("mtp.norm.weight", dm, 0, F32);
     }
 #undef T
     struct buf b = {0};
@@ -180,17 +203,18 @@ static int write_gguf(const char *path, const struct shape *s)
     size_t n_extra = 0;
     while (s->extra && s->extra[n_extra])
         n_extra++;
-    u64(&b, (s->experts ? 14 : 11) + n_extra);
+    u64(&b, (s->experts ? 14 : 11) + n_extra - (q2 ? 1 : 0));
     char k[96];
     kv_str(&b, "general.architecture", s->arch);
 #define KU(name, v) snprintf(k, sizeof k, "%s." name, s->arch), kv_u32(&b, k, v)
     KU("block_count", 1);
     KU("context_length", 4096);
-    KU("embedding_length", DM);
+    KU("embedding_length", dm);
     KU("feed_forward_length", FF);
     KU("attention.head_count", heads);
     KU("attention.head_count_kv", kv);
-    KU("attention.key_length", s->hd ? s->hd : HD);
+    if (!q2)
+        KU("attention.key_length", s->hd ? s->hd : HD);
     KU("attention.value_length", s->hd ? s->hd : HD);
     if (s->experts) {
         KU("expert_count", s->experts);
@@ -237,17 +261,35 @@ static int write_gguf(const char *path, const struct shape *s)
             return -1;
         if (t[i].type == Q8_0)
             for (uint64_t j = 0; j + 34 <= n; j += 34) {
+                uint64_t per_row = t[i].d0 / 32, blk = j / 34;
+                if (live_dm &&
+                    ((t[i].d0 == dm && blk % per_row * 32 >= live_dm) ||
+                     (t[i].d1 == dm && blk / per_row >= live_dm)))
+                    continue; /* a dimension not in use: zeros */
+                /* by row and column where widths are compared: the same
+                   weight in a narrow model and in its wide twin */
+                uint64_t place =
+                    narrow_dm ? blk / per_row * 5 + blk % per_row : blk;
                 w[j] = 0x00, w[j + 1] = 0x24; /* fp16 1/64 */
                 memset(w + j + 2, q8_value, 32);
+                for (int e = 0; q8_vary && e < 32; e++)
+                    w[j + 2 + e] =
+                        (uint8_t)(q8_value *
+                                  (1 + (int)((place * 7 + (uint64_t)e) % 3)));
             }
         else if (t[i].type == F32)
             for (uint64_t j = 0; j + 4 <= n; j += 4) {
-                float one = 1.f;
+                float one = strstr(t[i].name, ".bias")
+                                ? bias_value * (float)(1 + j / 4 % 5)
+                                : 1.f;
+                if (live_dm && t[i].d0 == dm && !t[i].d1)
+                    one = j / 4 < live_dm ? sqrtf((float)live_dm / (float)dm)
+                                          : 0.f;
                 memcpy(w + j, &one, 4);
             }
         else
             for (uint64_t j = 0; j + 2 <= n; j += 2)
-                w[j + 1] = 0x3c; /* bf16 1/128 */
+                w[j] = 0x80, w[j + 1] = 0x3c; /* bf16 1/64, as the Q8_0's */
         put(&b, w, padded);
         free(w);
     }
@@ -274,6 +316,167 @@ static int opens(const char *path, char *err, size_t len)
         return 0;
     janas_llm_model_free(m);
     return 1;
+}
+
+/* The logits after four tokens of the model at path into out (NV of them):
+   1, or 0 with the reason. */
+static int last_logits(const char *path, float *out, char *err, size_t len)
+{
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, len);
+    if (!m)
+        return 0;
+    int ok = janas_llm_model_n_vocab(m) == NV &&
+             janas_llm_model_forward(m, tok, 4, 0, out, 0) == 0;
+    janas_llm_model_free(m);
+    if (!ok)
+        snprintf(err, len, "the pass failed");
+    return ok;
+}
+
+/*
+ * BF16 among the products' types (issue #104): a model whose feed-forward,
+ * or whose attention, the file keeps in BF16 gives the logits of its twin
+ * in Q8_0 - the same weights, 1/64 each, exact in both - but for the last
+ * bits of sums made in another order.
+ */
+static void bf16_cases(const char *path)
+{
+    static const struct {
+        const char *what, *arch;
+        uint32_t ffn, attn;
+    } c[] = {{"a feed-forward in BF16", "qwen3", BF16, Q8_0},
+             {"an attention in BF16", "qwen3", Q8_0, BF16},
+             {"a Llama's queries and keys in BF16", "llama", Q8_0, BF16}};
+    static float ref[NV], got[NV];
+    char err[512];
+    setenv("JANAS_BF16", "file", 1);
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        struct shape q8 = {c[i].arch, 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL};
+        struct shape bf = {c[i].arch, 4, 2, c[i].ffn, c[i].attn, 0, 0, 0, NULL};
+        err[0] = 0;
+        if (write_gguf(path, &q8) != 0 ||
+            !last_logits(path, ref, err, sizeof err) ||
+            write_gguf(path, &bf) != 0 ||
+            !last_logits(path, got, err, sizeof err)) {
+            CHECK(0, "%s: no logits (%s)", c[i].what, err);
+            continue;
+        }
+        double worst = 0, mag = 0;
+        for (uint32_t v = 0; v < NV; v++) {
+            double d = fabs((double)got[v] - ref[v]);
+            CHECK(isfinite(got[v]), "%s: logit %u is %g", c[i].what, v, got[v]);
+            worst = d > worst ? d : worst;
+            mag = fabs(ref[v]) > mag ? fabs(ref[v]) : mag;
+        }
+        CHECK(mag > 0 && worst <= 1e-4 * mag,
+              "%s: logits %g from the Q8_0 twin's (largest %g)", c[i].what,
+              worst, mag);
+    }
+    unsetenv("JANAS_BF16");
+}
+
+/*
+ * Qwen2 (and 2.5): Llama's layers with a bias added to the queries, keys
+ * and values, in a file that does not say the heads' size. With biases of
+ * zero its logits are the Llama twin's; with others they are not.
+ */
+static void qwen2_case(const char *path)
+{
+    static float ref[NV], zero[NV], one[NV];
+    struct shape ll = {"llama", 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL};
+    struct shape q2 = {"qwen2", 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL};
+    char err[512] = "";
+    q8_vary = 1;
+    int ok =
+        write_gguf(path, &ll) == 0 && last_logits(path, ref, err, sizeof err);
+    bias_value = 0.f;
+    ok = ok && write_gguf(path, &q2) == 0 &&
+         last_logits(path, zero, err, sizeof err);
+    bias_value = 64.f;
+    ok = ok && write_gguf(path, &q2) == 0 &&
+         last_logits(path, one, err, sizeof err);
+    bias_value = 1.f;
+    q8_vary = 0;
+    CHECK(ok, "a Qwen2 of one layer: no logits (%s)", err);
+    if (!ok)
+        return;
+    double off = 0, moved = 0, mag = 0;
+    for (uint32_t v = 0; v < NV; v++) {
+        mag = fmax(mag, fabs((double)ref[v]));
+        off = fmax(off, fabs((double)zero[v] - ref[v]));
+        moved = fmax(moved, fabs((double)one[v] - zero[v]));
+        CHECK(isfinite(one[v]), "a Qwen2's logit %u is %g", v, one[v]);
+    }
+    /* the twin keeps its keys and values at eight bits, Qwen2 at sixteen */
+    CHECK(mag > 0 && off <= 1e-3 * mag,
+          "a Qwen2 with biases of zero: %g from its Llama twin (largest %g)",
+          off, mag);
+    CHECK(moved > 100 * off && moved > 1e-3 * mag,
+          "a Qwen2's biases change too little: %g (largest logit %g)", moved,
+          mag);
+}
+
+/*
+ * A width that is no multiple of 256 (Qwen2.5-0.5B's 896; refused before
+ * 30 Dec 2026): the activations' last group is padded with zeros and the
+ * rows end inside it. A Llama 320 wide gives the logits of its twin 768
+ * wide of which 320 dimensions are in use (whole groups everywhere); and
+ * a Qwen2 of five heads, whose queries are 320 wide too, gives a block the
+ * logits of its tokens one by one.
+ */
+static void narrow_case(const char *path)
+{
+    static float nar[NV], wide[NV], blk[NV], one[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    struct shape ll = {"llama", 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL};
+    struct shape q2 = {"qwen2", 5, 1, Q8_0, Q8_0, 0, 0, 0, NULL};
+    char err[512] = "";
+    q8_vary = 1;
+    narrow_dm = 768, live_dm = 320;
+    int ok =
+        write_gguf(path, &ll) == 0 && last_logits(path, wide, err, sizeof err);
+    narrow_dm = 320, live_dm = 0;
+    ok = ok && write_gguf(path, &ll) == 0 &&
+         last_logits(path, nar, err, sizeof err);
+    CHECK(ok, "a Llama 320 wide: no logits (%s)", err);
+    double worst = 0, mag = 0;
+    for (uint32_t v = 0; ok && v < NV; v++) {
+        mag = fmax(mag, fabs((double)nar[v]));
+        worst = fmax(worst, fabs((double)nar[v] - wide[v]));
+    }
+    CHECK(!ok || (mag > 0 && worst <= 2e-3 * mag),
+          "a Llama 320 wide: %g from its twin 768 wide (largest logit %g)",
+          worst, mag);
+    ok = write_gguf(path, &q2) == 0 && last_logits(path, blk, err, sizeof err);
+    narrow_dm = 0;
+    q8_vary = 0;
+    CHECK(ok, "a Qwen2 320 wide: no logits (%s)", err);
+    if (!ok)
+        return;
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, sizeof err);
+    ok = m != NULL;
+    for (uint32_t j = 0; ok && j < 4; j++)
+        ok = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+    CHECK(ok && !memcmp(one, blk, sizeof one),
+          "a Qwen2 320 wide: a block's logits differ from its tokens' one "
+          "by one");
+    if (m)
+        janas_llm_model_free(m);
 }
 
 /* ---- JNS files: a mixture of experts written here as a GGUF, made a JNS
@@ -839,8 +1042,8 @@ int main(void)
          NULL},
         {"a feed-forward in BF16",
          {"qwen3", 4, 2, BF16, Q8_0, 0, 0, 0, NULL},
-         0,
-         "type"},
+         1,
+         NULL},
         {"a Llama of one layer",
          {"llama", 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL},
          1,
@@ -851,7 +1054,7 @@ int main(void)
          NULL},
         {"a Llama's queries and keys in BF16",
          {"llama", 4, 2, Q8_0, BF16, 0, 0, 0, NULL},
-         0,
+         1,
          NULL},
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
@@ -867,6 +1070,9 @@ int main(void)
             CHECK(strstr(err, cases[i].why),
                   "%s: refused for another reason: %s", cases[i].what, err);
     }
+    bf16_cases(path);
+    qwen2_case(path);
+    narrow_case(path);
     if (!getenv("KEEP"))
         remove(path);
     jns_cases(dir);

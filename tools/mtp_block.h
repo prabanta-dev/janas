@@ -235,11 +235,22 @@ mtp_gguf_collect(const struct janas_jns *main_j, const char *const *path, int n,
             mtp_split_fused(o, main_j->h.arch, path[pi]);
         }
     }
+    /* experts with no gate, in a latent space (nemotron_h_moe's and
+       nemochonk's: up, relu^2, down): the gate's matrix left empty, as
+       gguf2jns writes those models' */
+    const int no_gate =
+        !dense && !mtp_exp[0] &&
+        (!strncmp(main_j->h.arch, "nemochonk", sizeof(main_j->h.arch)) ||
+         !strncmp(main_j->h.arch, "nemotron_h_moe", sizeof(main_j->h.arch)));
     uint64_t off = 0;
-    for (int p = 0; p < 3; p++) {
+    for (int p = no_gate ? 1 : 0; p < 3; p++) {
         const struct janas_gguf_tensor *t = mtp_exp[p];
         uint64_t ne = dense ? 1 : t ? t->dims[2] : 0;
-        if (!t || t->n_dims != (dense ? 2u : 3u) || ne != main_j->h.n_expert)
+        /* three dimensions, or (NemoChonk's head) four, the last 1 */
+        int shape = t && (dense ? t->n_dims == 2
+                                : t->n_dims == 3 ||
+                                      (t->n_dims == 4 && t->dims[3] == 1));
+        if (!shape || ne != main_j->h.n_expert)
             mtp_die("experts missing or not as many as the main model's",
                     ex[p]);
         uint64_t per = t->bytes / ne;
@@ -254,8 +265,10 @@ mtp_gguf_collect(const struct janas_jns *main_j, const char *const *path, int n,
                                              .bytes = per};
         off += per;
     }
-    if (ly->m[0].cols != main_j->h.d_model ||
-        ly->m[2].rows != main_j->h.d_model)
+    if (no_gate
+            ? ly->m[1].cols != ly->m[2].rows || ly->m[1].rows != ly->m[2].cols
+            : ly->m[0].cols != main_j->h.d_model ||
+                  ly->m[2].rows != main_j->h.d_model)
         mtp_die("experts of another width than the main model's", path[0]);
     ly->slot_bytes = mtp_align_up(off, JANAS_JNS_ALIGN);
     for (int i = 0; i < 3; i++)
@@ -267,8 +280,9 @@ __attribute__((unused)) static void
 mtp_gguf_slot(const struct janas_jns_layer *ly, uint32_t e, uint8_t *slot)
 {
     for (int p = 0; p < 3; p++)
-        mtp_read(mtp_exp_part[p], mtp_exp[p]->offset + e * ly->m[p].bytes,
-                 slot + ly->m[p].offset, ly->m[p].bytes, "an expert");
+        if (mtp_exp[p]) /* none: experts without a gate */
+            mtp_read(mtp_exp_part[p], mtp_exp[p]->offset + e * ly->m[p].bytes,
+                     slot + ly->m[p].offset, ly->m[p].bytes, "an expert");
 }
 
 __attribute__((unused)) static void mtp_gguf_close(void)

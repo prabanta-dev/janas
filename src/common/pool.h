@@ -56,13 +56,16 @@ void janas_pool_set_active_skip(struct janas_pool *p, int n, int lo, int hi);
 int janas_pool_active(const struct janas_pool *p);
 
 /*
- * How long an idle worker spins (pause iterations) before sleeping on a
- * condition variable. Spinning answers a new job within a microsecond but
- * keeps the core busy: fine for compute threads fed every few microseconds,
- * a waste of package power for threads that wait on the disk.
+ * How long an idle worker spins, in microseconds, before sleeping on a
+ * condition variable (0: it sleeps at once). The same time on every kind of
+ * core. Spinning answers a new job within a microsecond but keeps the core
+ * busy: fine for compute threads fed every few microseconds, a waste of
+ * package power for threads that wait on the disk.
  */
-void janas_pool_set_spin(struct janas_pool *p, int iterations);
+void janas_pool_set_spin(struct janas_pool *p, int microseconds);
 int janas_pool_get_spin(const struct janas_pool *p);
+/* The workers asleep on a condition variable now (the tests). */
+int janas_pool_sleepers(const struct janas_pool *p);
 void janas_pool_destroy(struct janas_pool *p);
 
 /* Pins the calling thread to one CPU. Returns 0 or -1. */

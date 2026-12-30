@@ -1378,7 +1378,20 @@ void janas_attn_run(struct janas_attn *A, struct janas_pool *pool,
                     const int8_t *v, const float *vs, uint32_t n, uint32_t pos0,
                     float *out)
 {
-    run_way(A, pool, q, k, ks, v, vs, n, pos0, out);
+    /* the buffers hold JANAS_ATTN_MAX_BLOCK tokens: a longer block is
+       taken that many at a time, each token seeing what it would (a block
+       of 70 wrote past the sixteen-bit queries and their scales: found by
+       tests/test_gpu_attn.c's Muse-Glimmer geometry, 30 Dec 2026) */
+    const uint32_t *last = A->last;
+    size_t qd = (size_t)A->n_head * A->hd;
+    for (uint32_t at = 0; at < n; at += JANAS_ATTN_MAX_BLOCK) {
+        uint32_t m =
+            n - at < JANAS_ATTN_MAX_BLOCK ? n - at : JANAS_ATTN_MAX_BLOCK;
+        A->last = last ? last + at : NULL;
+        run_way(A, pool, q + at * qd, k, ks, v, vs, m, pos0 + at,
+                out + at * qd);
+    }
+    A->last = NULL;
 }
 
 static void run_way(struct janas_attn *A, struct janas_pool *pool,

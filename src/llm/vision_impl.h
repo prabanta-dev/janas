@@ -17,7 +17,21 @@
 
 #define MAX_BLOCKS 64
 
-enum { VISION_QWEN = 1, VISION_GEMMA = 2 };
+enum { VISION_QWEN = 1, VISION_GEMMA = 2, VISION_GLIM = 3, VISION_PIXTRAL = 4 };
+
+/* the tokens a file names by their text: the picture's, its start, its end;
+   then a video's: where the template puts it, its start, its end and what
+   comes between its groups of frames */
+enum {
+    VTOK_IMAGE,
+    VTOK_START,
+    VTOK_END,
+    VTOK_VIDEO,
+    VTOK_VSTART,
+    VTOK_VEND,
+    VTOK_VSEP,
+    VTOK_N
+};
 
 /* a block of Qwen's ViT */
 struct vlayer {
@@ -47,6 +61,10 @@ struct janas_vision {
     uint32_t min_pixels, max_pixels;
     float eps, theta, mean[3], stdv[3];
     int32_t tok_image, tok_start, tok_end;
+    char tok_text[VTOK_N][48]; /* "": numbered in the file, or none */
+    int32_t tok_video[4];      /* VTOK_VIDEO .. VTOK_VSEP, numbered; -1: none */
+    uint32_t video_frames;     /* a video's frames at most; 0: no video */
+    void *own;                 /* the state of the kinds with their own file */
     /* Qwen */
     const uint16_t *patch_w, *pos, *m_fc1, *m_fc2;
     const float *patch_b, *m_ln_w, *m_ln_b, *m_fc1_b, *m_fc2_b;
@@ -83,6 +101,22 @@ int janas_vg_encode(struct janas_vision *v, const struct janas_image *im,
                     int max_tokens, struct janas_pool *pool, float **out,
                     int *nx, int *ny, char *err, size_t err_len);
 void janas_vg_close(struct janas_vision *v);
+/* vision_glim.c: the same for Muse-Glimmer 1.5's; second: the other frame
+   of a video's pair (NULL: a still picture) */
+const char *janas_vgl_open(struct janas_vision *v);
+void janas_vgl_size(const struct janas_vision *v, int w, int h, int max_tokens,
+                    int *rw, int *rh, int *nx, int *ny);
+int janas_vgl_encode(struct janas_vision *v, const struct janas_image *im,
+                     const struct janas_image *second, int max_tokens,
+                     struct janas_pool *pool, float **out, int *nx, int *ny,
+                     char *err, size_t err_len);
+/* vision_pixtral.c: the same for Pixtral's (Mistral's models) */
+const char *janas_vpx_open(struct janas_vision *v);
+void janas_vpx_size(const struct janas_vision *v, int w, int h, int max_tokens,
+                    int *rw, int *rh, int *nx, int *ny);
+int janas_vpx_encode(struct janas_vision *v, const struct janas_image *im,
+                     int max_tokens, struct janas_pool *pool, float **out,
+                     int *nx, int *ny, char *err, size_t err_len);
 /* vision_gemma_u.c: the same for Gemma 4 12B's encoder without blocks */
 const char *janas_vgu_open(struct janas_vision *v);
 int janas_vgu_encode(struct janas_vision *v, const struct janas_image *im,

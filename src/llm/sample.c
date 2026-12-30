@@ -46,6 +46,15 @@ struct janas_sampler {
     float mu;
     float mu_ring[64];
     uint32_t n_draws;
+    /* a drafter's proposal for the next pick (janas_sampler_propose) */
+    struct {
+        int on;
+        int32_t draft;
+        uint32_t n;
+        int32_t id[JANAS_SAMPLE_MAX_PROP];
+        float q[JANAS_SAMPLE_MAX_PROP];
+    } prop;
+    float *qrow; /* the proposal's probabilities by token, zeros between */
 };
 
 struct janas_sampler *janas_sampler_create(uint32_t nv)
@@ -78,6 +87,7 @@ void janas_sampler_destroy(struct janas_sampler *s)
     free(s->hist);
     free(s->wcount);
     free(s->prob);
+    free(s->qrow);
     free(s->alt);
     free(s);
 }
@@ -430,6 +440,8 @@ static void learn(struct janas_sampler *s, const float *lg, int32_t t,
 }
 
 /* The plain draw, as it always was. */
+static int32_t pick_proposed(struct janas_sampler *s, uint32_t nc, double sum);
+
 static int32_t draw_plain(struct janas_sampler *s, const float *lg,
                           int filtered)
 {
@@ -482,7 +494,14 @@ static int32_t draw_plain(struct janas_sampler *s, const float *lg,
         nc = kk;
     }
     if (nc <= 1)
-        s->forced++; /* the draw had no choice to make */
+        s->forced++;  /* the draw had no choice to make */
+    if (s->prop.on) { /* a drafter's proposal: its draft, or what is left */
+        for (uint32_t i = 0; i < nc; i++)
+            s->prob[i] = s->cands[i].logit;
+        int32_t t = pick_proposed(s, nc, sum);
+        if (t >= 0)
+            return t;
+    }
     double u = (double)(splitmix64(&s->rng) >> 11) * 0x1.0p-53 * sum;
     for (uint32_t i = 0; i + 1 < nc; i++) {
         u -= s->cands[i].logit;
@@ -550,11 +569,86 @@ static double aside(const struct janas_sampler *s)
     return (double)(splitmix64(&x) >> 11) * 0x1.0p-53;
 }
 
+void janas_sampler_propose(struct janas_sampler *s, int32_t draft,
+                           const int32_t *ids, const float *probs, uint32_t n)
+{
+    s->prop.on = 0;
+    if (n == 0 || n > JANAS_SAMPLE_MAX_PROP || draft < 0 ||
+        (uint32_t)draft >= s->nv)
+        return;
+    if (!s->qrow && !(s->qrow = calloc(s->nv, sizeof(float))))
+        return;
+    if (!s->prob && !(s->prob = malloc(s->nv * sizeof(float))))
+        return;
+    for (uint32_t i = 0; i < n; i++) {
+        if (ids[i] < 0 || (uint32_t)ids[i] >= s->nv || !(probs[i] >= 0))
+            return;
+        s->prop.id[i] = ids[i];
+        s->prop.q[i] = probs[i];
+    }
+    s->prop.draft = draft;
+    s->prop.n = n;
+    s->prop.on = 1;
+}
+
+/*
+ * The draw with a proposal: the nc candidates' probabilities in prob[]
+ * (unnormalized, their sum given). The draft with probability
+ * min(1, p / q); otherwise a candidate drawn from p - q where that is
+ * positive, which is what makes the token the sampler's own draw:
+ *   P(t) = q(t) min(1, p(t) / q(t)) + (1 - accepted) (p(t) - q(t))+ / rest
+ * and 1 - accepted, the sum of (q - p)+, equals rest, the sum of (p - q)+.
+ * -1 when there is nothing to draw from (the draft out of both, no
+ * candidate above the drafter): the plain draw then.
+ */
+static int32_t pick_proposed(struct janas_sampler *s, uint32_t nc, double sum)
+{
+    int32_t draft = s->prop.draft, t = -1, last = -1;
+    s->prop.on = 0;
+    for (uint32_t i = 0; i < s->prop.n; i++)
+        s->qrow[s->prop.id[i]] += s->prop.q[i];
+    double px = 0, rest = 0, qx = s->qrow[draft];
+    for (uint32_t i = 0; i < nc; i++) {
+        double p = s->prob[i] / sum, d = p - s->qrow[s->cands[i].id];
+        if (s->cands[i].id == draft)
+            px = p;
+        if (d > 0)
+            rest += d;
+    }
+    /* the coin beside the sequence's own number, and not XTC's */
+    uint64_t x = s->rng ^ 0x9e3779b97f4a7c15ull;
+    double coin = (double)(splitmix64(&x) >> 11) * 0x1.0p-53;
+    if (qx > 0 && coin * qx < px) {
+        t = draft;
+        splitmix64(&s->rng); /* a pick is one step, whichever way */
+    } else if (rest > 0) {
+        double u = (double)(splitmix64(&s->rng) >> 11) * 0x1.0p-53 * rest;
+        for (uint32_t i = 0; i < nc && t < 0; i++) {
+            double d = s->prob[i] / sum - s->qrow[s->cands[i].id];
+            if (d <= 0)
+                continue;
+            last = s->cands[i].id;
+            if ((u -= d) < 0)
+                t = last;
+        }
+        if (t < 0)
+            t = last;
+    }
+    for (uint32_t i = 0; i < s->prop.n; i++)
+        s->qrow[s->prop.id[i]] = 0;
+    return t;
+}
+
 static int32_t pick_from(struct janas_sampler *s, uint32_t nc, float inv)
 {
     if (nc <= 1)
         s->forced++;
     double sum = probs(s, nc, inv);
+    if (s->prop.on) {
+        int32_t t = pick_proposed(s, nc, sum);
+        if (t >= 0)
+            return t;
+    }
     double u = (double)(splitmix64(&s->rng) >> 11) * 0x1.0p-53 * sum;
     for (uint32_t i = 0; i + 1 < nc; i++) {
         u -= s->prob[i];
@@ -862,7 +956,10 @@ int32_t janas_sampler_pick(struct janas_sampler *s, const float *logits,
 {
     int filtered = s->has_filter && s->filter.active(s->filter.ctx);
     float mu = s->mu;
+    if (s->p.more.mirostat)
+        s->prop.on = 0; /* its draw is not the candidates' own */
     int32_t t = draw(s, adjusted(s, logits), filtered);
+    s->prop.on = 0; /* for this pick alone, taken or not */
     if (t < 0) {
         s->mu = mu;
         return -1;

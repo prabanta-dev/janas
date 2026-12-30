@@ -9,7 +9,9 @@
  * data: URL decoded from base64, an http(s) one fetched at a public address
  * only (the MCP policy: --mcp-allow names the exceptions), a file read from
  * the store. The engine gives them to the library (janas_llm_chat_image),
- * which reads PNG and JPEG.
+ * which reads PNG and JPEG. A video comes the same ways (chat's video_url
+ * parts, the Responses' input_video) and goes to janas_llm_chat_video,
+ * which decodes it: 64 MiB at most.
  */
 #include "server.h"
 
@@ -22,7 +24,13 @@
 #include "services/common/https_get.h"
 
 #define MAX_IMAGE_BYTES ((size_t)16 << 20)
+#define MAX_VIDEO_BYTES ((size_t)64 << 20)
 #define MAX_IMAGES 16
+
+static size_t max_bytes(const struct srv_img *im)
+{
+    return im->is_video ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+}
 
 void srv_imgs_free(struct srv_img *imgs, int n)
 {
@@ -37,8 +45,20 @@ int srv_image_part(yyjson_val *part, const char *type, struct srv_img **imgs,
                    int *n_imgs, char *err, size_t el)
 {
     const char *ref = NULL;
-    int is_file = 0;
-    if (type && !strcmp(type, "image_url")) { /* chat */
+    int is_file = 0, is_video = 0;
+    if (type && !strcmp(type, "video_url")) { /* chat, as image_url */
+        yyjson_val *vu = yyjson_obj_get(part, "video_url");
+        ref = yyjson_is_str(vu) ? yyjson_get_str(vu)
+                                : yyjson_get_str(yyjson_obj_get(vu, "url"));
+        is_video = 1;
+    } else if (type && !strcmp(type, "input_video")) { /* Responses */
+        ref = yyjson_get_str(yyjson_obj_get(part, "video_url"));
+        if (!ref) {
+            ref = yyjson_get_str(yyjson_obj_get(part, "file_id"));
+            is_file = ref != NULL;
+        }
+        is_video = 1;
+    } else if (type && !strcmp(type, "image_url")) { /* chat */
         yyjson_val *iu = yyjson_obj_get(part, "image_url");
         ref = yyjson_is_str(iu) ? yyjson_get_str(iu)
                                 : yyjson_get_str(yyjson_obj_get(iu, "url"));
@@ -52,7 +72,8 @@ int srv_image_part(yyjson_val *part, const char *type, struct srv_img **imgs,
         return 0;
     }
     if (!ref || !*ref) {
-        snprintf(err, el, "a picture part has no image_url (or file_id)");
+        snprintf(err, el, "a %s part has no %s_url (or file_id)",
+                 is_video ? "video" : "picture", is_video ? "video" : "image");
         return -1;
     }
     if (*n_imgs >= MAX_IMAGES) {
@@ -69,7 +90,8 @@ int srv_image_part(yyjson_val *part, const char *type, struct srv_img **imgs,
         return -1;
     }
     *imgs = t;
-    t[(*n_imgs)++] = (struct srv_img){.ref = r, .is_file = is_file};
+    t[(*n_imgs)++] =
+        (struct srv_img){.ref = r, .is_file = is_file, .is_video = is_video};
     return 1;
 }
 
@@ -133,7 +155,7 @@ int srv_data_url(const char *url, size_t len, size_t max, unsigned char **data,
 /* data:[type][;base64],<data> */
 static int from_data_url(struct srv_img *im, char *err, size_t el)
 {
-    return srv_data_url(im->ref, strlen(im->ref), MAX_IMAGE_BYTES, &im->data,
+    return srv_data_url(im->ref, strlen(im->ref), max_bytes(im), &im->data,
                         &im->n, err, el);
 }
 
@@ -144,8 +166,9 @@ static int from_file(struct srv *s, struct srv_img *im, char *err, size_t el)
         snprintf(err, el, "no file %s here", im->ref);
         return -1;
     }
-    if (f.bytes > MAX_IMAGE_BYTES) {
-        snprintf(err, el, "a picture of more than 16 MiB");
+    if (f.bytes > max_bytes(im)) {
+        snprintf(err, el, "a %s of more than %zu MiB",
+                 im->is_video ? "video" : "picture", max_bytes(im) >> 20);
         return -1;
     }
     int fd = srv_files_open_content(s->files, im->ref);

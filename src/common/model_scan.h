@@ -27,6 +27,8 @@ struct janas_model_file {
     int coder;         /* made for code (its name says so) */
     int thinks;        /* can reason before answering, as the engine reads it
                           (src/llm/api.c, find_format_in) */
+    int think_advised; /* and answers better reasoning than not (arch.h's
+                          think_chat): on unless the user says off */
     char efforts[100]; /* its reasoning efforts, as its template lists
                           them, apart by commas ("xhigh,high,low,off");
                           "" none */
@@ -44,5 +46,10 @@ int janas_models_scan(const char *dir, struct janas_model_file *out, int max);
 /* 1 when it can complete code at the cursor: made for code, it fills in
    the middle and has no recurrent layers. */
 int janas_model_completes(const struct janas_model_file *m);
+
+/* 1 for a file that lies beside the models and is no chat model of its
+   own, by its name: an MTP block, draft heads, a vision part, an embedding
+   or a speech model. */
+int janas_model_file_not_chat(const char *file);
 
 #endif

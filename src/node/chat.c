@@ -721,6 +721,58 @@ static napi_value chat_image(napi_env env, napi_callback_info info)
     return p;
 }
 
+static void video_run(struct janas_node_job *j)
+{
+    struct image_job *ij = j->data;
+    janas_llm_chat *c = j->m->chat;
+    if (!c) {
+        j->rc = JANAS_NODE_ECLOSED;
+        snprintf(j->error, sizeof(j->error), "janas: the chat is closed");
+        return;
+    }
+    j->rc = janas_llm_chat_video(c, ij->data, (int64_t)ij->n);
+    if (j->rc != JANAS_LLM_OK)
+        failed(j);
+}
+
+/* a video file for the next message, as chat.image takes a picture */
+static napi_value chat_video(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    struct janas_node_chat *c = janas_node_self(env, info, &janas_node_chat_tag,
+                                                &argc, argv, "Chat.video");
+    if (!c)
+        return NULL;
+    if (c->closed || c->m->closing)
+        return closed(env, 1, "chat.video");
+    struct image_job *ij = calloc(1, sizeof(*ij));
+    if (!ij)
+        return janas_node_throw(env, JANAS_LLM_ENOMEM, "janas: out of memory");
+    ij->data = argc ? janas_node_bytes(env, argv[0], &ij->n) : NULL;
+    if (!ij->data) {
+        int oom = ij->n == SIZE_MAX;
+        image_drop(ij);
+        return oom ? janas_node_throw(env, JANAS_LLM_ENOMEM,
+                                      "janas: out of memory")
+                   : janas_node_type_error(
+                         env, "janas: chat.video(data): the bytes of a video "
+                              "file, as a Buffer, a Uint8Array or an "
+                              "ArrayBuffer");
+    }
+    struct janas_node_job *j = janas_node_job(c->m, video_run);
+    napi_value p = j ? janas_node_promise(env, &j->deferred) : NULL;
+    if (!p) {
+        image_drop(ij);
+        free(j);
+        return janas_node_throw(env, JANAS_LLM_ENOMEM, "janas: out of memory");
+    }
+    j->data = ij;
+    j->drop = image_drop;
+    janas_node_post(env, j);
+    return p;
+}
+
 static napi_value chat_close(napi_env env, napi_callback_info info)
 {
     struct janas_node_chat *c = janas_node_self(env, info, &janas_node_chat_tag,
@@ -769,6 +821,7 @@ napi_value janas_node_chat_class(napi_env env)
         {.utf8name = "send", .method = chat_send, .attributes = method},
         {.utf8name = "load", .method = chat_load, .attributes = method},
         {.utf8name = "image", .method = chat_image, .attributes = method},
+        {.utf8name = "video", .method = chat_video, .attributes = method},
         {.utf8name = "set", .method = chat_set, .attributes = method},
         {.utf8name = "reset", .method = chat_reset, .attributes = method},
         {.utf8name = "sampling", .method = chat_sampling, .attributes = method},

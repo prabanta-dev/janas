@@ -444,6 +444,36 @@ int janas_llm_model_set_vocab(struct janas_llm_model *m, const int32_t *ids,
    assistant, which reads the main model's cache and has none of its
    own); 0 when each is one position further (an MTP block) */
 int janas_llm_mtp_chain_fixed(const struct janas_llm_model *m);
+/* The drafts one pass of the drafter gives at once: a DFlash-2 drafter's
+   block less its first token; 0 where each draft is a pass of its own (an
+   MTP block, an assistant). */
+uint32_t janas_llm_mtp_block_drafts(const struct janas_llm_model *m);
+/* Whether the next passes that check drafts (all their logits asked for)
+   also carry what the drafts after them are made from, for a model that
+   drafts in its own pass (a ZAYA with its draft heads: sixteen rows more);
+   off, such a pass is a plain one and no draft follows it. Nothing for the
+   other drafters. 1 when the passes will carry them: such a pass is not
+   one to time a plain pass by. */
+int janas_llm_mtp_canvas(struct janas_llm_model *m, int on);
+/* Such a drafter measured not to pay: the next `passes` passes that would
+   carry its rows carry none (janas_llm_mtp_canvas then gives 0), whichever
+   conversation makes them. Nothing for the other drafters. */
+void janas_llm_mtp_rest(struct janas_llm_model *m, uint32_t passes);
+/* The temperature the reply is sampled at (0: greedy), for a drafter whose
+   drafts' chances depend on it (a DFlash-2 drafter: a draft survives when
+   the model's own choice is the same token). */
+void janas_llm_mtp_temperature(struct janas_llm_model *m, float temperature);
+/* Drafts drawn or chosen. With a seed that is not 0 and a temperature
+   above 0, a drafter that makes a block of drafts (DFlash-2) draws each
+   among its candidates with its own probabilities at that temperature,
+   and janas_llm_mtp_proposal gives them: what the sampler needs to take a
+   draft as often as the two distributions agree (janas_sampler_propose).
+   With 0 each draft is the likeliest candidate, as a greedy reply needs. */
+void janas_llm_mtp_seed(struct janas_llm_model *m, uint64_t seed);
+/* The candidates draft i of the last block was drawn among and their
+   probabilities; how many, 0 when it was not drawn. */
+uint32_t janas_llm_mtp_proposal(const struct janas_llm_model *m, uint32_t i,
+                                const int32_t **ids, const float **probs);
 /* 1 when the model carries a recurrent state (qwen3next, qwen35moe): it can
    go back no further than the start of its last forward call. */
 int janas_llm_model_recurrent(const struct janas_llm_model *m);

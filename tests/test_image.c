@@ -5,7 +5,7 @@
  * and JPEGs of every kind (palette with transparency, 16-bit gray, RGBA,
  * Adam7; baseline and progressive, 4:2:0, 4:2:2, 4:4:0, gray, restart
  * intervals) give the pixels Pillow gives, by the hash of their RGB, and
- * so does the bicubic resize, up and down; then
+ * so do the bicubic and Lanczos resizes, up and down; then
  * every truncation and thousands of corrupted copies of each must be read
  * or refused, never crash (the sanitizer builds watch).
  */
@@ -59,17 +59,22 @@ int main(void)
         }
         janas_image_free(&im);
     }
-    /* resized as Pillow's resize(BICUBIC): up and down */
+    /* resized as Pillow's resize(BICUBIC) and resize(LANCZOS): up, down,
+       and stretched one way while shrunk the other */
     static const struct {
-        int pic, w, h;
+        int pic, w, h, filter;
         unsigned long long fnv;
-    } RS[] = {{3, 13, 9, 0x22722aaa28b4a0cfULL},
-              {4, 37, 21, 0xaf2f59852ea157f3ULL}};
+    } RS[] = {{3, 13, 9, JANAS_RESIZE_BICUBIC, 0x22722aaa28b4a0cfULL},
+              {4, 37, 21, JANAS_RESIZE_BICUBIC, 0xaf2f59852ea157f3ULL},
+              {3, 13, 9, JANAS_RESIZE_LANCZOS, 0xfb67894b59d66ea1ULL},
+              {4, 37, 21, JANAS_RESIZE_LANCZOS, 0x7ae47b8a609f1660ULL},
+              {4, 28, 56, JANAS_RESIZE_LANCZOS, 0x1cb9fa2a166ad029ULL}};
     for (size_t i = 0; i < sizeof RS / sizeof RS[0]; i++) {
         const struct pic *p = &PICS[RS[i].pic];
         struct janas_image im, out;
         if (janas_image_decode(p->data, p->n, &im, why, sizeof why) != 0 ||
-            janas_image_resize(&im, RS[i].w, RS[i].h, &out) != 0) {
+            janas_image_resize_with(&im, RS[i].w, RS[i].h, RS[i].filter,
+                                    &out) != 0) {
             fprintf(stderr, "test_image: %s not resized\n", p->name);
             failures++;
             continue;

@@ -382,9 +382,92 @@ static void test_dsml(void)
     janas_toolset_free(t);
 }
 
+/* Muse-Glimmer's calls: a string as it is (a number-looking one too, where
+   the schema says string), a number as JSON, a function not offered refused,
+   a parameter left open refused */
+static void test_atem(void)
+{
+    struct janas_toolset *t = tools();
+    if (!t)
+        return;
+    CHECK(janas_tools_dialect("x <atem:function_calls> y") == JANAS_TOOLS_ATEM,
+          "atem's dialect");
+    struct janas_buf name = {0}, args = {0};
+    const char *a =
+        "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+        "<atem:parameter name=\"city\">New\nYork</atem:parameter>\n"
+        "<atem:parameter name=\"days\">3</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls>";
+    CHECK(janas_tools_parse(JANAS_TOOLS_ATEM, t, a, strlen(a), &name, &args) ==
+                  0 &&
+              strcmp(name.p, "get_weather") == 0 &&
+              strcmp(args.p, "{\"city\": \"New\\nYork\", \"days\": 3}") == 0,
+          "parse atem: %s %s", name.p, args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *num = "<atem:invoke name=\"get_weather\">\n"
+                      "<atem:parameter name=\"city\">10</atem:parameter>\n"
+                      "</atem:invoke>";
+    CHECK(janas_tools_parse(JANAS_TOOLS_ATEM, t, num, strlen(num), &name,
+                            &args) == 0 &&
+              strcmp(args.p, "{\"city\": \"10\"}") == 0,
+          "atem, a string that looks a number: %s", args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *bad[] = {
+        "<atem:invoke name=\"nope\">\n</atem:invoke>",
+        "<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">"
+        "Rome\n</atem:invoke>",
+        "<atem:invoke name=\"get_weather"};
+    for (int i = 0; i < 3; i++) {
+        CHECK(janas_tools_parse(JANAS_TOOLS_ATEM, t, bad[i], strlen(bad[i]),
+                                &name, &args) != 0,
+              "atem, not a call (%d)", i);
+        janas_buf_free(&name);
+        janas_buf_free(&args);
+    }
+    janas_toolset_free(t);
+}
+
+/* Mistral's calls (NemoChonk): the function before [ARGS], a JSON object
+   after it; a function not offered, arguments that are no object or no
+   JSON, a call without [ARGS] refused */
+static void test_mistral(void)
+{
+    struct janas_toolset *t = tools();
+    if (!t)
+        return;
+    CHECK(janas_tools_dialect("[AVAILABLE_TOOLS][ x [TOOL_CALLS] y [ARGS]") ==
+              JANAS_TOOLS_MISTRAL,
+          "mistral's dialect");
+    CHECK(janas_tools_dialect("[TOOL_CALLS] alone") == JANAS_TOOLS_NONE,
+          "not mistral's without the tools' list");
+    struct janas_buf name = {0}, args = {0};
+    const char *a = "get_weather[ARGS]{\"city\": \"New\\nYork\", \"days\":3}";
+    CHECK(janas_tools_parse(JANAS_TOOLS_MISTRAL, t, a, strlen(a), &name,
+                            &args) == 0 &&
+              strcmp(name.p, "get_weather") == 0 &&
+              strcmp(args.p, "{\"city\": \"New\\nYork\", \"days\": 3}") == 0,
+          "parse mistral: %s %s", name.p, args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *bad[] = {"nope[ARGS]{}", "get_weather[ARGS][1, 2]",
+                         "get_weather[ARGS]{\"city\": ", "get_weather{}"};
+    for (int i = 0; i < 4; i++) {
+        CHECK(janas_tools_parse(JANAS_TOOLS_MISTRAL, t, bad[i], strlen(bad[i]),
+                                &name, &args) != 0,
+              "mistral, not a call (%d)", i);
+        janas_buf_free(&name);
+        janas_buf_free(&args);
+    }
+    janas_toolset_free(t);
+}
+
 int main(void)
 {
     test_dsml();
+    test_atem();
+    test_mistral();
     test_dialects();
     test_system();
     test_assistant();

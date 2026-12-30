@@ -268,6 +268,13 @@ export declare class Chat {
      */
     image(data: Uint8Array | ArrayBuffer): Promise<void>;
     /**
+     * A video (the bytes of an MP4, MOV, Matroska or WebM file whose pictures
+     * are H.264, HEVC or VP9) for the next message, with a model that reads video
+     * (Muse-Glimmer 1.5): decoded here, its frames picked as the model's
+     * processor picks them.
+     */
+    video(data: Uint8Array | ArrayBuffer): Promise<void>;
+    /**
      * A whole conversation, as an HTTP client keeps it (only the first may be
      * the system's; the last is the user's): what it shares with the one
      * already computed is not read again.

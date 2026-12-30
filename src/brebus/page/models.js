@@ -33,7 +33,8 @@ function setForm(x) {
         ${other ? `<option value="${esc(String(v.context))}" selected>${esc(ctxText(v.context))}</option>` : ""}</select>
       <span class="note">${T("More is remembered with more, but it takes more memory and the first answer of a long chat comes later. When it fills up, the earlier messages are summarized to make room (the ring under the field shows how full it is).")}</span></label>
     <label${x.thinks === false || x.thinks === 0 ? " hidden" : ""}>${T("Think before answering")}
-      <select name="think"><option value="">${T("no")}</option><option value="on"${v.think === true ? " selected" : ""}>${T("yes")}</option></select>
+      <select name="think"><option value="">${T("no")}</option><option value="on"${v.think === true || (v.think === undefined && x.think_advised) ? " selected" : ""}>${T("yes")}</option></select>
+      ${x.think_advised ? `<span class="note">${T("Turning reasoning off is not advised for this model: it answers better with it.")}</span>` : ""}
       <span class="note">${T("Some models can reason step by step before they answer: better on hard questions, slower on every one. The reasoning is shown, folded, above the answer. This is how a new chat starts; the brain under the chat's field turns it on or off for that chat, at any message. Other programs choose with each request.")}</span></label>
     <details><summary>${T("Sampling")}</summary>
       <p class="note">${T("How it chooses its words, for every chat and every program that does not say otherwise; a chat can still change them for itself.")}</p>
@@ -88,6 +89,7 @@ async function saveSettings(f) {
   if (c >= 512) v.context = c;
   if (p >= 1 && p <= 8) v.parallel = p;
   if (f.think.value) v.think = f.think.value === "on";
+  else if ((modelInfo[f.dataset.m] || {}).think_advised) v.think = false; /* a no that is not the model's own start */
   if (f.eco.checked) v.eco = true;
   for (const n of ["prompt_on", "drafts_on", "reply_on", "gpu_api", "kv"]) if (f[n].value) v[n] = f[n].value;
   /* its sampling: what is filled (kept as it was when the breakers are

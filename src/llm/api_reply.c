@@ -216,6 +216,88 @@ static void give(janas_llm_chat *c, const char *s, size_t n)
 }
 
 /*
+ * A reply made of messages with a recipient (recipient.h): a mark or a
+ * header's token is taken here (1), a message's own token is not (0).
+ */
+static int take_recipient(janas_llm_chat *c, int32_t t)
+{
+    const janas_llm *llm = c->llm;
+    enum janas_rcp_token kind = t == llm->rcp_start     ? JANAS_RCP_START
+                                : t == llm->rcp_message ? JANAS_RCP_MESSAGE
+                                : t == llm->rcp_eom     ? JANAS_RCP_EOM
+                                                        : JANAS_RCP_OTHER;
+    char tmp[64];
+    size_t k = 0;
+    if (kind == JANAS_RCP_OTHER && c->rcp.head) {
+        k = janas_tokenizer_decode(llm->tok, t, tmp, sizeof tmp);
+        if (k > sizeof tmp)
+            k = 0;
+    }
+    int paragraph = 0;
+    if (!janas_rcp_step(&c->rcp, kind, tmp, k, &paragraph))
+        return 0;
+    c->in_think = c->rcp.think;
+    if (paragraph)
+        give(c, "\n\n", 2);
+    /* a message to a function: a call, where the chat has tools */
+    if (kind == JANAS_RCP_MESSAGE && c->rcp.tool && c->tools &&
+        llm->tools == JANAS_TOOLS_ATEM) {
+        c->in_call = 1;
+        c->body.n = 0;
+    }
+    janas_api_record(c, t, JANAS_LLM_PART_MARK, "", 0);
+    return 1;
+}
+
+/* A call's message is over (its closing tag, or the message's end without
+   one): its invoke read into a call, or given as the text it was. */
+static void end_call_message(janas_llm_chat *c)
+{
+    struct janas_buf text = {0};
+    janas_api_close_atem(c, &text);
+    if (text.n) {
+        janas_api_rtext_add(c, text.p, text.n);
+        give(c, text.p, text.n);
+    }
+    janas_buf_free(&text);
+}
+
+/* A token inside a call's message (Muse-Glimmer): 1 taken as the call's,
+   0 a mark that ends the message, for take_recipient. */
+static int take_call_message(janas_llm_chat *c, int32_t t)
+{
+    const janas_llm *llm = c->llm;
+    static const char end[] = "</atem:function_calls>";
+    if (t == llm->rcp_eom || t == llm->rcp_start) {
+        end_call_message(c);
+        return 0;
+    }
+    char tmp[1024];
+    size_t k = janas_tokenizer_decode(llm->tok, t, tmp, sizeof tmp);
+    if (k > sizeof tmp)
+        k = sizeof tmp;
+    janas_buf_put(&c->body, tmp, k);
+    janas_api_record(c, t, JANAS_LLM_PART_CALL, tmp, k);
+    size_t e = sizeof(end) - 1;
+    if (c->body.n >= e && !memcmp(c->body.p + c->body.n - e, end, e))
+        end_call_message(c);
+    return 1;
+}
+
+void janas_api_end_calls(janas_llm_chat *c)
+{
+    if (!c->in_call || c->llm->tools != JANAS_TOOLS_MISTRAL)
+        return;
+    struct janas_buf text = {0};
+    janas_api_close_call(c, &text);
+    if (text.n) {
+        janas_api_rtext_add(c, text.p, text.n);
+        give(c, text.p, text.n);
+    }
+    janas_buf_free(&text);
+}
+
+/*
  * A token of the reply, where it belongs. The reasoning markers are not
  * part of the text: the opening one is written into the prompt and never
  * generated, so letting the closing one through printed half a pair; and
@@ -228,6 +310,10 @@ static void take(janas_llm_chat *c, int32_t t)
 {
     const janas_llm *llm = c->llm;
     char tmp[1024];
+    if (llm->rcp_start >= 0 && c->in_call && take_call_message(c, t))
+        return;
+    if (llm->rcp_start >= 0 && !c->in_call && take_recipient(c, t))
+        return;
     if (!c->in_think && t != llm->think_open && t != llm->think_close)
         c->answer_tokens++; /* text or a call: what max_answer counts */
     /* Inkling: its message marks, never text (a call's end is the call's);
@@ -309,6 +395,10 @@ static void take(janas_llm_chat *c, int32_t t)
             return;
         }
     }
+    /* Mistral's calls have no closing mark: the next one's opening ends
+       the one before (the last: the reply's end, janas_api_end_calls) */
+    if (c->in_call && t == llm->call_open && llm->tools == JANAS_TOOLS_MISTRAL)
+        janas_api_end_calls(c);
     if (c->tools && t == llm->call_open && !c->in_think && !c->in_call) {
         c->in_call = 1;
         c->body.n = 0;
@@ -542,6 +632,7 @@ int32_t janas_llm_chat_next(janas_llm_chat *c, char *buf, int32_t cap,
             c->stats.finish =
                 r > 0 ? JANAS_LLM_FINISH_CONTEXT : JANAS_LLM_FINISH_ERROR;
         } else if (got && janas_api_is_stop(c->llm, t)) {
+            janas_api_end_calls(c); /* a call the reply's end closes */
             c->ended = c->closed = 1;
             c->stats.finish =
                 c->n_calls ? JANAS_LLM_FINISH_TOOLS : JANAS_LLM_FINISH_STOP;

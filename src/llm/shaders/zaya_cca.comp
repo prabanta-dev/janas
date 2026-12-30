@@ -1,0 +1,200 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// ZAYA's "compressed convolutional" attention (model_zaya.c cca_token),
+// after zaya_log.comp: a token's queries and keys made from what the
+// products gave for its position and the two before it (the layer's ring:
+// slot s the token's, s - 1 and s - 2 the ones before, mod cap), in place
+// in qkv, and its second value head replaced by the one the position
+// before kept. One workgroup a head (the n_head of q, then the n_kv of k)
+// and token, a thread a number of the head.
+// The same bits as the CPU: the convolution by channel a product, a
+// product, a sum and the bias; the one by head two dot products in
+// janas_dot_f32's order (two chains of fused multiply-adds a lane of 8,
+// the chains added, then the lanes ((0 + 4) + (2 + 6)) + ((1 + 5) + (3 +
+// 7))); the shortcuts plain sums; the head's length the sum of its squares
+// in order, its square root and the division correctly rounded.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+
+// dw: the conv by channel, two taps a channel (before, this), dwb its
+// bias; grp: the conv by head, hd x hd a head, the heads of the tap before
+// then those of this one, grpb its bias; temp: a key head's temperature;
+// sq: sqrt(hd); inv_rep: 1 / the query heads a key head
+layout(push_constant) uniform P {
+    uvec2 qkv, ring, pos, dw, dwb, grp, grpb, temp;
+    uint n_head, n_kv, hd, entry, cap, qs;
+    float sq, inv_rep;
+} p;
+
+shared float sa[256], sb[256], sv[256];
+shared float ssc;
+
+float recip_det(float d)
+{
+    precise float y = uintBitsToFloat(0x7EF311C3u - floatBitsToUint(d));
+    for (int i = 0; i < 3; i++)
+        y = fma(y, fma(-d, y, 1.0), y);
+    return y;
+}
+
+/* a / b correctly rounded (a >= 0, b > 0, the quotient normal or zero):
+   norm_quant.comp's, checked by tests/test_det.c */
+float div_cr(float a, float b)
+{
+    int ea, eb;
+    float ma = frexp(a, ea), mb = frexp(b, eb);
+    precise float r = recip_det(mb);
+    precise float q = ma * r;
+    precise float e = fma(-q, mb, ma);
+    precise float d = fma(e, r, q);
+    precise float e2 = fma(-d, mb, ma);
+    precise float dn = uintBitsToFloat(floatBitsToUint(d) + (e2 > 0.0 ? 1u : 0xffffffffu));
+    precise float en = fma(-dn, mb, ma);
+    float c = e2 != 0.0 && abs(en) < abs(e2) ? dn : d;
+    return ldexp(c, ea - eb);
+}
+
+float rsqrt_det(float a)
+{
+    precise float y = uintBitsToFloat(0x5f3759dfu - (floatBitsToUint(a) >> 1));
+    for (int i = 0; i < 4; i++) {
+        precise float h = 0.5 * a;
+        precise float t = fma(-h * y, y, 1.5);
+        y = y * t;
+    }
+    return y;
+}
+
+/* sqrt(a) correctly rounded (a normal, positive): norm_quant.comp's */
+float sqrt_cr(float a)
+{
+    int e;
+    float m = frexp(a, e);
+    if ((e & 1) != 0) {
+        m = m * 2.0;
+        e = e - 1;
+    }
+    precise float y = rsqrt_det(m);
+    precise float s0 = m * y;
+    precise float h = 0.5 * y;
+    precise float r = fma(-s0, s0, m);
+    precise float s = fma(r, h, s0);
+    precise float e2 = fma(-s, s, m);
+    precise float sn = uintBitsToFloat(floatBitsToUint(s) + (e2 > 0.0 ? 1u : 0xffffffffu));
+    precise float en = fma(-sn, sn, m);
+    float c = e2 != 0.0 && abs(en) < abs(e2) ? sn : s;
+    return ldexp(c, e / 2);
+}
+
+/* the row of hd weights at w0 times the head's hd numbers in shared
+   memory (which: 0 sa, 1 sb), as quant.c janas_dot_f32 */
+float dot_head(uint w0, uint which)
+{
+    R W = R(p.grp);
+    precise float acc[16];
+    for (uint i = 0u; i < 16u; i++)
+        acc[i] = 0.0;
+    uint done = p.hd / 16u * 16u;
+    for (uint i = 0u; i < done; i++) {
+        float x = which == 0u ? sa[i] : sb[i];
+        acc[i % 16u] = fma(W.v[w0 + i], x, acc[i % 16u]);
+    }
+    precise float l[8];
+    for (uint k = 0u; k < 8u; k++)
+        l[k] = acc[k] + acc[8u + k];
+    precise float s = ((l[0] + l[4]) + (l[2] + l[6])) + ((l[1] + l[5]) + (l[3] + l[7]));
+    for (uint i = done; i < p.hd; i++) {
+        float x = which == 0u ? sa[i] : sb[i];
+        precise float t = W.v[w0 + i] * x;
+        s = s + t;
+    }
+    return s;
+}
+
+void main()
+{
+    uint g = gl_WorkGroupID.x, j = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    uint hd = p.hd, ng = p.n_head + p.n_kv, qd = p.n_head * hd, n_qk = ng * hd;
+    uint rep = p.n_head / p.n_kv;
+    bool on = t < hd;
+    uint s0 = (RP(p.pos).v[1] + j) % p.cap;
+    uint e0 = s0 * p.entry, e1 = ((s0 + p.cap - 1u) % p.cap) * p.entry,
+         e2 = ((s0 + p.cap - 2u) % p.cap) * p.entry;
+    R L = R(p.ring), DW = R(p.dw), DB = R(p.dwb);
+    F Q = F(p.qkv);
+    uint c = g * hd + t;
+    if (on) {
+        /* the conv by channel, of the position before and of this one */
+        float w0 = DW.v[2u * c], w1 = DW.v[2u * c + 1u], bc = DB.v[c];
+        float x2 = L.v[e2 + c], x1 = L.v[e1 + c], x0 = L.v[e0 + c];
+        precise float a0 = x2 * w0;
+        precise float a1 = x1 * w1;
+        precise float a = a0 + a1;
+        a = a + bc;
+        precise float b0 = x1 * w0;
+        precise float b1 = x0 * w1;
+        precise float b = b0 + b1;
+        b = b + bc;
+        sa[t] = a;
+        sb[t] = b;
+    }
+    barrier();
+    if (on) {
+        /* the conv by head, then the shortcut */
+        precise float d0 = dot_head((g * hd + t) * hd, 0u);
+        precise float d1 = dot_head(((ng + g) * hd + t) * hd, 1u);
+        precise float y = d0 + d1;
+        y = y + R(p.grpb).v[c];
+        precise float val;
+        if (g < p.n_head) {
+            /* a query: half the sum of itself and its group's key */
+            uint kg = g / rep;
+            precise float res = L.v[e0 + c] + L.v[e0 + qd + kg * hd + t];
+            res = res * 0.5;
+            val = y + res;
+        } else {
+            /* a key: the mean of its group's queries so made */
+            uint kg = g - p.n_head;
+            float kr = L.v[e0 + c];
+            precise float ko = 0.0;
+            for (uint r = 0u; r < rep; r++) {
+                precise float res = L.v[e0 + (kg * rep + r) * hd + t] + kr;
+                res = res * 0.5;
+                ko = ko + res;
+            }
+            precise float m = ko * p.inv_rep;
+            val = y + m;
+        }
+        sv[t] = val;
+    }
+    barrier();
+    if (t == 0u) {
+        /* the head brought to length sqrt(hd), a key times its
+           temperature (the length no less than 1e-6) */
+        precise float ss = 0.0;
+        for (uint i = 0u; i < hd; i++) {
+            precise float q = sv[i] * sv[i];
+            ss = ss + q;
+        }
+        float len = ss > 0.0 ? sqrt_cr(ss) : 0.0;
+        precise float sc = div_cr(p.sq, len > 1e-6 ? len : 1e-6);
+        if (g >= p.n_head)
+            sc = sc * R(p.temp).v[g - p.n_head];
+        ssc = sc;
+    }
+    barrier();
+    if (!on)
+        return;
+    precise float o = sv[t] * ssc;
+    Q.v[j * p.qs + c] = o;
+    /* the second value head: the one the position before kept */
+    if (g == p.n_head)
+        Q.v[j * p.qs + n_qk + hd + t] = L.v[e1 + n_qk + t];
+}

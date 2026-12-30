@@ -39,6 +39,8 @@ size_t janas_llm_model_seq_bytes(const struct janas_llm_model *m)
                  sizeof(float) +
              (size_t)m->n_rec * JANAS_LLM_MAX_BLOCK *
                  (m->conv_ch + 2 * (size_t)m->n_vh) * sizeof(float);
+    if (m->a->zaya) /* the positions its convolutions read */
+        b += janas_m_zaya_seq_bytes(m);
     if (m->hc_n && m->ng_layer < m->n_layer) /* qwen4exp's rings */
         b += (size_t)m->ng_cap *
              (sizeof(int32_t) + (size_t)m->hc_n * m->d_model * sizeof(float));
@@ -110,6 +112,7 @@ void janas_llm_model_seq_free(struct janas_llm_model *m, struct janas_seq *s)
         m->cur = &m->seq0;
     janas_m_ds4_seq_free(m, s);
     janas_m_ink_seq_free(m, s);
+    janas_m_zaya_seq_free(m, s);
     for (uint32_t i = 0; i < s->n_media; i++)
         free(s->media[i].embd);
     free(s->media);

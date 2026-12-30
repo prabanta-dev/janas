@@ -19,6 +19,7 @@
 #include "llm/json.h"
 #include "llm/model.h"
 #include "llm/tokenizer.h"
+#include "llm/recipient.h"
 #include "llm/tools.h"
 
 enum chat_format {
@@ -79,13 +80,19 @@ void janas_api_template_levels(struct janas_tmpl *t, const char *src);
    as near; NULL when none can take its place */
 const char *janas_api_effort_level(const struct janas_tmpl *t,
                                    const char *want);
+/* A picture read by the encoder: nx * ny rows. Or a video (groups not 0):
+   that many groups of frames, each nx * ny rows, one after the other in
+   embd, and the time in seconds each begins at. */
 struct cpic {
     float *embd;
     uint32_t nx, ny;
+    uint32_t groups;
+    float *times;
 };
 struct ppic {
     uint32_t off; /* of its first token in ids */
     const struct cpic *pic;
+    uint32_t g; /* of a video: which group of its frames */
 };
 
 struct janas_llm {
@@ -105,11 +112,23 @@ struct janas_llm {
     /* Inkling's roles (user, model, system, tool), <|content_text|>,
        <|end_message|> and <|content_xml|> (its tools' declaration) */
     int32_t ink_role[4], ink_text, ink_endmsg, ink_xml;
+    /* a template whose replies are messages with a recipient (Muse-Glimmer:
+       "<|start|>assistant to=self<|message|>...<|eom|>", then "to=user" and
+       <|eot|>): the three marks, -1 where the model has no such replies.
+       "self" is the reasoning; "user" and "commentary" are the text */
+    int32_t rcp_start, rcp_message, rcp_eom;
     int thinker; /* the template knows enable_thinking */
     /* the template's words at the top of the system message while the
        model reasons, at its default effort (Qwen3.8: "Reasoning effort is
        set to xhigh. ..."); empty where it has none */
     char think_note[512];
+    /* ChatML: the system message the model's template writes when the
+       conversation has none (Qwen2.5: "You are Qwen, created by ..."); ""
+       where it writes none */
+    char sys_default[512];
+    /* its template shows a call's shape between two braces, {{"name": ...}}
+       (Qwen2.5), not one */
+    int tools_braces2;
     /* the template gives every earlier turn of the assistant its reasoning
        back (Qwen3.8: preserve_thinking unless told otherwise), not only
        those after the user's last question (Qwen3.5 and 3.6) */
@@ -331,6 +350,8 @@ struct janas_llm_chat {
     /* Inkling: after the model's <|message_model|>, before its content's
        mark - a call's function name, not text */
     int ink_head;
+    /* a reply of messages with a recipient (rcp_start): where it is */
+    struct janas_rcp rcp;
     struct janas_buf body;
     struct rcall {
         char *name, *args;
@@ -460,6 +481,9 @@ uint32_t janas_api_media_first(const janas_llm_chat *c);
    tokens rounded up to 64 */
 uint32_t janas_api_picture_block(const char *path);
 int janas_api_media_register(janas_llm_chat *c, uint32_t base, uint32_t from);
+/* api_image.c: the encoder beside the model, opened at the first
+   picture: 0, or -1 with the reason in the library's error */
+int janas_api_vision(janas_llm *llm);
 void janas_api_pics_free(struct cpic *p, size_t n);
 /* the pictures the session holds that will be the same next turn */
 void janas_api_media_held(janas_llm_chat *c);
@@ -470,6 +494,9 @@ int janas_api_add_system(janas_llm_chat *c, const char *sys, size_t n);
    (janas_llm.think_note) when this chat's replies reason, else NULL: where
    it is not NULL there is a system message whatever the caller says. */
 const char *janas_api_think_note(const janas_llm_chat *c);
+/* the template's own system message for a conversation without one, or
+   NULL */
+const char *janas_api_sys_default(const janas_llm_chat *c);
 int janas_api_start_reply(janas_llm_chat *c);
 int janas_api_begin_sequence(janas_llm_chat *c);
 int janas_api_note_turn(janas_llm_chat *c, uint32_t at);
@@ -513,6 +540,10 @@ void janas_api_close_call(janas_llm_chat *c, struct janas_buf *text);
    </｜DSML｜tool_calls>): its invokes into the reply's calls, or the block
    into text when they are not calls */
 void janas_api_close_dsml(janas_llm_chat *c, struct janas_buf *text);
+void janas_api_close_atem(janas_llm_chat *c, struct janas_buf *text);
+/* a call with no closing mark (Mistral's [TOOL_CALLS]f[ARGS]{...}) ended:
+   by the next call's opening or the reply's end; nothing elsewhere */
+void janas_api_end_calls(janas_llm_chat *c);
 
 /* api_load.c: the messages of janas_llm_chat_add, at the chat's end. */
 void janas_api_msgs_free(janas_llm_chat *c);

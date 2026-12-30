@@ -346,9 +346,9 @@ q8k_quantize_det_avx2(const float *x, struct janas_block_q8k *y, size_t n)
 }
 #endif
 
-void janas_q8k_quantize(const float *x, struct janas_block_q8k *y, size_t n)
+static void q8k_quantize_whole(const float *x, struct janas_block_q8k *y,
+                               size_t n)
 {
-    x = janas_sparse_probe(x, n); /* off unless asked: sparse_probe.c */
 #if defined(__x86_64__)
     if (use_avx2_fma) {
         q8k_quantize_avx2(x, y, n);
@@ -358,9 +358,9 @@ void janas_q8k_quantize(const float *x, struct janas_block_q8k *y, size_t n)
     q8k_quantize_ref(x, y, n);
 }
 
-void janas_q8k_quantize_det(const float *x, struct janas_block_q8k *y, size_t n)
+static void q8k_quantize_det_whole(const float *x, struct janas_block_q8k *y,
+                                   size_t n)
 {
-    x = janas_sparse_probe(x, n);
 #if defined(__x86_64__)
     if (use_avx2_fma) {
         q8k_quantize_det_avx2(x, y, n);
@@ -368,6 +368,33 @@ void janas_q8k_quantize_det(const float *x, struct janas_block_q8k *y, size_t n)
     }
 #endif
     q8k_quantize_det_ref(x, y, n);
+}
+
+/* n values in whole groups, then what is left with zeros after it */
+static void q8k_quantize_padded(const float *x, struct janas_block_q8k *y,
+                                size_t n, int det)
+{
+    size_t whole = n / JANAS_QK * JANAS_QK;
+    if (whole)
+        (det ? q8k_quantize_det_whole : q8k_quantize_whole)(x, y, whole);
+    if (whole == n)
+        return;
+    _Alignas(32) float pad[JANAS_QK] = {0};
+    memcpy(pad, x + whole, (n - whole) * sizeof(float));
+    (det ? q8k_quantize_det_whole
+         : q8k_quantize_whole)(pad, y + whole / JANAS_QK, JANAS_QK);
+}
+
+void janas_q8k_quantize(const float *x, struct janas_block_q8k *y, size_t n)
+{
+    x = janas_sparse_probe(x, n); /* off unless asked: sparse_probe.c */
+    q8k_quantize_padded(x, y, n, 0);
+}
+
+void janas_q8k_quantize_det(const float *x, struct janas_block_q8k *y, size_t n)
+{
+    x = janas_sparse_probe(x, n);
+    q8k_quantize_padded(x, y, n, 1);
 }
 
 /* Unpacks the eight 6-bit scales and eight 6-bit mins of a Q4_K block. */
@@ -2609,6 +2636,8 @@ size_t janas_qtype_block_size(int type)
         return sizeof(struct janas_block_q5k);
     case JANAS_Q8_0:
         return 8 * sizeof(struct janas_block_q8_0);
+    case JANAS_BF16:
+        return JANAS_QK * sizeof(uint16_t);
     case JANAS_IQ4_NL:
         return 8 * sizeof(struct janas_block_iq4nl);
     case JANAS_MXFP4:
@@ -2661,6 +2690,9 @@ size_t janas_qtype_block_size(int type)
 void janas_dequantize(int type, const void *w, float *y, size_t n)
 {
     switch (type) {
+    case JANAS_BF16:
+        janas_bf16w_dequantize(w, y, n);
+        return;
     case JANAS_Q4_K:
         janas_q4k_dequantize(w, y, n);
         return;
@@ -2767,6 +2799,8 @@ float janas_dot(int type, const void *w, const struct janas_block_q8k *x,
                 size_t nb)
 {
     switch (type) {
+    case JANAS_BF16:
+        return janas_bf16w_dot(w, x, nb);
     case JANAS_Q4_K:
         return janas_q4k_dot(w, x, nb);
     case JANAS_Q6_K:
@@ -3103,6 +3137,10 @@ void janas_dot_rows(int type, const void *w, size_t row_bytes,
                     const struct janas_block_q8k *x, size_t nb, size_t rows,
                     float *y)
 {
+    if (type == JANAS_BF16) {
+        janas_bf16w_rows(w, row_bytes, x, nb, rows, y);
+        return;
+    }
 #if defined(__x86_64__)
     if (use_avx2_fma && __builtin_cpu_supports("f16c")) {
         typedef void (*rows_fn)(const void *, size_t,
@@ -3237,6 +3275,11 @@ void janas_dot_multi_rows(int type, const void *w, size_t row_bytes,
                           size_t nv, size_t nb, size_t rows, float *y,
                           size_t y_stride)
 {
+    if (type == JANAS_BF16) {
+        janas_bf16w_multi_rows(w, row_bytes, x, x_stride, nv, nb, rows, y,
+                               y_stride);
+        return;
+    }
 #if defined(__x86_64__)
     if (type == JANAS_PTQ1_P && use_avx2_fma &&
         __builtin_cpu_supports("f16c")) {
@@ -3371,6 +3414,11 @@ void janas_dot_multi(int type, const void *w, const struct janas_block_q8k *x,
                      size_t out_stride)
 {
     size_t v = 0;
+    if (type == JANAS_BF16) {
+        janas_bf16w_multi_rows(w, nb * janas_qtype_block_size(type), x,
+                               x_stride, nv, nb, 1, out, out_stride);
+        return;
+    }
 #if defined(__x86_64__)
     if (type == JANAS_NVFP4 && use_avx2_fma) {
         float r[8];

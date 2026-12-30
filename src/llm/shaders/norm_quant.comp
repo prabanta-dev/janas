@@ -3,7 +3,9 @@
 #version 450
 // A vector of d floats on its way into the products: x + add (the
 // residual, if add is set; times os if os is not 0: Gemma 4's output
-// scale) stored at xo (if set), then v = rms_norm(x) * w
+// scale; with rs set ZAYA's, add * rs[0] + (x * rs[1] + rs[2]), three
+// vectors of d floats one after the other, as model_zaya.c's residual)
+// stored at xo (if set), then v = rms_norm(x) * w
 // (if w is set; else v = x), quantized to Q8_K in the product shaders'
 // layouts - q256 (qs, bsums, d: janas_q8k_quantize_det) and q32 (the eight
 // blocks of 32 with a scale each, if q32 is set), and v itself at xn (if
@@ -33,7 +35,7 @@ layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
 
-layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uint d; float eps, os, ps; uint det; } p;
+layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uint d; float eps, os, ps; uint det; uvec2 rs; } p;
 
 /* The workgroup's sum: each subgroup's in one operation, then the
    subgroups' in a fixed order. */
@@ -168,6 +170,24 @@ float rms_of(float hi, float lo, float fn)
 }
 
 
+/* element i of the vector at xo0: the residual with what is added to it */
+float res_at(uint xo0, uint i)
+{
+    precise float xv = F(p.x).v[xo0 + i];
+    if (set(p.rs)) {
+        F S = F(p.rs);
+        precise float o = F(p.add).v[xo0 + i] * S.v[i];
+        precise float r = xv * S.v[p.d + i];
+        r = r + S.v[2u * p.d + i];
+        xv = o + r;
+    } else if (set(p.add)) {
+        xv = xv + F(p.add).v[xo0 + i];
+    }
+    if (p.os != 0.0)
+        xv = xv * p.os;
+    return xv;
+}
+
 int q8(float v, float id)
 {
     precise float q = roundEven(v * id);
@@ -184,7 +204,7 @@ void main()
     uint t = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID,
          b = gl_WorkGroupID.x, d = p.d;
     uint j = gl_WorkGroupID.y, xo0 = j * d;
-    F X = F(p.x), A = F(p.add), Wt = F(p.w), XO = F(p.xo);
+    F Wt = F(p.w), XO = F(p.xo);
     U Q = U(p.q256), Q32 = U(p.q32);
     float scale = 1.0;
     if (set(p.w) && p.det == 0u) {
@@ -192,11 +212,7 @@ void main()
            each thread's then the threads' in order */
         float hi = 0.0, lo = 0.0;
         for (uint i = t; i < d; i += 256u) {
-            precise float xv = X.v[xo0 + i];
-            if (set(p.add))
-                xv = xv + A.v[xo0 + i];
-            if (p.os != 0.0)
-                xv = xv * p.os;
+            precise float xv = res_at(xo0, i);
             precise float sq = xv * xv;
             precise float se = fma(xv, xv, -sq);
             two_sum(hi, lo, sq);
@@ -222,34 +238,30 @@ void main()
     } else if (set(p.w)) {
         float ss = 0.0;
         for (uint i = t; i < d; i += 256u) {
-            precise float xv = X.v[xo0 + i];
-            if (set(p.add))
-                xv = xv + A.v[xo0 + i];
-            if (p.os != 0.0)
-                xv = xv * p.os;
+            precise float xv = res_at(xo0, i);
             ss += xv * xv;
         }
         ss = wg_sum(ss);
         precise float sc = 1.0 / sqrt(ss / float(d) + p.eps);
         scale = sc;
     }
-    /* this thread's value: element 256 b + t */
+    /* this thread's value: element 256 b + t; past the vector's end (a
+       width that is no multiple of 256: Qwen2.5-0.5B's 896) a zero, read
+       from nowhere and written nowhere but in the quantized block, as the
+       CPU pads its last group (janas_q8k_quantize) */
     uint e = 256u * b + t;
-    precise float xv = X.v[xo0 + e];
-    if (set(p.add))
-        xv = xv + A.v[xo0 + e];
-    if (p.os != 0.0)
-        xv = xv * p.os;
-    if (set(p.xo))
+    bool live = e < d;
+    precise float xv = live ? res_at(xo0, e) : 0.0;
+    if (live && set(p.xo))
         XO.v[xo0 + e] = xv;
     float v = xv;
-    if (set(p.w)) {
+    if (live && set(p.w)) {
         precise float vs = xv * scale;
         if (p.ps != 0.0) /* Gemma 4's router: times 1 / sqrt(d) first */
             vs = vs * p.ps;
         v = vs * Wt.v[e];
     }
-    if (set(p.xn))
+    if (live && set(p.xn))
         F(p.xn).v[xo0 + e] = v;
     /* the maxima of the groups of 32 and of the block */
     float mc = subgroupClusteredMax(abs(v), 8u);

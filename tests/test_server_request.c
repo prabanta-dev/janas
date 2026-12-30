@@ -251,6 +251,10 @@ static void invalid(void)
         {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":"
          "\"image_url\"}]}]}",
          1, "invalid_value"},
+        /* a video part without its video */
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":"
+         "\"video_url\"}]}]}",
+         1, "invalid_value"},
         /* a picture in the assistant's message */
         {"{\"messages\":[{\"role\":\"user\",\"content\":\"a\"},"
          "{\"role\":\"assistant\",\"content\":[{\"type\":\"image_url\","
@@ -542,6 +546,30 @@ static void picture_text(void)
     srv_job_release(j);
 }
 
+/* A video part beside a picture and text: both kept in their order, the
+   video marked, its own text field not the message's */
+static void video_part(void)
+{
+    struct srv_job *j = NULL;
+    const char *err = parse(
+        "{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"video_url\",\"video_url\":{\"url\":"
+        "\"data:video/mp4;base64,AA\"},\"text\":\"no\"},"
+        "{\"type\":\"image_url\",\"image_url\":\"data:image/png;base64,AA\"},"
+        "{\"type\":\"text\",\"text\":\"what happens?\"}]}]}",
+        1, &j);
+    CHECK(!err, "a video part refused: %s", err);
+    if (!j)
+        return;
+    CHECK(j->n_msg == 1 && j->msg[0].n_imgs == 2 &&
+              j->msg[0].imgs[0].is_video && !j->msg[0].imgs[1].is_video &&
+              !strcmp(j->msg[0].imgs[0].ref, "data:video/mp4;base64,AA") &&
+              !strcmp(j->msg[0].text, "what happens?"),
+          "a video part: %d parts kept, text '%s'",
+          j->n_msg ? j->msg[0].n_imgs : -1, j->n_msg ? j->msg[0].text : "");
+    srv_job_release(j);
+}
+
 /* A request of nested brackets: refused by the reader (at most 256
    levels), not walked by recursive functions until the stack ends */
 static void deep(void)
@@ -565,6 +593,7 @@ int main(void)
 {
     valid();
     picture_text();
+    video_part();
     deep();
     invalid();
     mangled();

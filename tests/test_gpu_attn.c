@@ -9,7 +9,10 @@
  * floats and cache. Several geometries (2, 4, 8 and 1 query heads a KV
  * head, heads of 64, 128 and 256), single tokens and blocks crossing a
  * chunk's boundary, a sliding window, and a query aligned with a key so
- * that the score's integer sum passes 2^24. Caches of sixteen bits too
+ * that the score's integer sum passes 2^24; the query turned by
+ * qk_rope.comp's RoPE, both pairings (NeoX's, and Muse-Glimmer's adjacent
+ * pairs with its 16 query heads a KV head, window and gate), against the
+ * same turn made here as model_attn.c makes it. Caches of sixteen bits too
  * (Gemma 4's I16, F16, BF16): the query in float, the scores and values in
  * the order of the CPU's AVX2 kernels; and four-bit values (k8v4), turned
  * back after the merge. Skipped without a GPU.
@@ -67,7 +70,22 @@ static float unit(void)
 struct geo {
     uint32_t n_head, n_kv, hd, pos0, n, window;
     int big; /* token 0, head 0's query aligned with a key at full scale */
+    int rot; /* the query turned first (RoPE over the whole head): 1 the
+                pairs (i, i + hd / 2), 2 the pairs (2i, 2i + 1) */
 };
+
+/* RoPE on a head of hd numbers as model_attn.c's rope_neox and rope_adj:
+   pair i by cs[i], sn[i] */
+static void turn_head(float *v, uint32_t hd, const float *cs, const float *sn,
+                      int adj)
+{
+    for (uint32_t i = 0; i < hd / 2; i++) {
+        uint32_t ia = adj ? 2 * i : i, ib = adj ? 2 * i + 1 : i + hd / 2;
+        float a = v[ia], b = v[ib];
+        v[ia] = a * cs[i] - b * sn[i];
+        v[ib] = a * sn[i] + b * cs[i];
+    }
+}
 
 struct gpu_kit {
     struct janas_gpu *g;
@@ -162,6 +180,23 @@ static void one(struct janas_gpu *g, struct janas_pool *pool,
             k[r * hd + i] = q[i] > 0 ? 127 : -127;
         }
     }
+    /* the turn: a token's cos then sin, hd / 2 each, as gpu_token.c lays
+       them out; the CPU's query turned here, the GPU's by qk_rope.comp */
+    float *rope = calloc((size_t)n * hd + 16, sizeof(float));
+    float *qc = malloc(sizeof(float) * n * qd);
+    memcpy(qc, q, sizeof(float) * n * qd);
+    for (uint32_t j = 0; e->rot && j < n; j++) {
+        float *cs = rope + (size_t)j * hd, *sn = cs + hd / 2;
+        for (uint32_t i = 0; i < hd / 2; i++) {
+            float th = (float)(e->pos0 + j) *
+                       powf(10000.0f, -2.0f * (float)i / (float)hd);
+            cs[i] = cosf(th);
+            sn[i] = sinf(th);
+        }
+        for (uint32_t h = 0; h < nh; h++)
+            turn_head(qc + (size_t)j * qd + (size_t)h * hd, hd, cs, sn,
+                      e->rot == 2);
+    }
     /* the CPU */
     struct janas_attn *a =
         janas_attn_create(nh, nkv, hd, cap, 4, JANAS_ATTN_INT16);
@@ -172,7 +207,7 @@ static void one(struct janas_gpu *g, struct janas_pool *pool,
     }
     janas_attn_set_window(a, e->window);
     janas_attn_set_kv(a, kt, vt);
-    janas_attn_run(a, pool, q, k, ks, v, vs, n, e->pos0, out);
+    janas_attn_run(a, pool, qc, k, ks, v, vs, n, e->pos0, out);
     janas_attn_destroy(a);
     if (gate)
         for (size_t i = 0; i < (size_t)n * qd; i++)
@@ -195,7 +230,8 @@ static void one(struct janas_gpu *g, struct janas_pool *pool,
         stage(g, &spart, sizeof(float) * n * ps) == 0 &&
         stage(g, &sq256, (size_t)n * qd / 256 * 320) == 0 &&
         stage(g, &sxf, sizeof(float) * n * qd) == 0 &&
-        stage(g, &spos, 64) == 0 && stage(g, &srope, 64) == 0 &&
+        stage(g, &spos, 64) == 0 &&
+        stage(g, &srope, sizeof(float) * ((size_t)n * hd + 16)) == 0 &&
         stage(g, &sg, sizeof(float) * n * qd) == 0 &&
         janas_g_make_pipeline(g, janas_spv_qk_rope, sizeof(size_qk_rope),
                               &kit.sm_qk, &kit.p_qk, 0) == VK_SUCCESS &&
@@ -222,15 +258,17 @@ static void one(struct janas_gpu *g, struct janas_pool *pool,
     memcpy(svs.map, vs, sizeof(float) * rows);
     memcpy(spos.map, &e->pos0, 4);
     memcpy(sg.map, gv, sizeof(float) * n * qd);
+    memcpy(srope.map, rope, sizeof(float) * (size_t)n * hd);
 
     struct push_qk pq = {.n_head = nh,
                          .n_kv = nkv,
                          .hd = hd,
-                         .n_rot = 0,
+                         .n_rot = e->rot ? hd : 0,
                          .cap = cap,
                          .qs = qd,
                          .eps = 1e-6f,
-                         .flags = exact ? 1u | 2u | 4u : 1u | 2u};
+                         .flags = (exact ? 1u | 2u | 4u : 1u | 2u) |
+                                  (e->rot == 2 ? 1024u : 0u)};
     janas_g_push_addr(pq.qkv, sq.addr);
     janas_g_push_addr(pq.rope, srope.addr);
     janas_g_push_addr(pq.kc, sk.addr);
@@ -331,7 +369,7 @@ static void one(struct janas_gpu *g, struct janas_pool *pool,
                     worst = r;
             }
         printf("%s: %s%s, heads %u/%u, hd %u, pos %u, %u token(s), window "
-               "%u%s%s: %zu of %zu outputs differ",
+               "%u%s%s%s: %zu of %zu outputs differ",
                diff || bad ? "FAIL" : "ok", tile ? "tile" : "decode",
                vt == JANAS_KVT_Q4R    ? ", k8v4"
                : kt == JANAS_KVT_I16  ? ", I16"
@@ -339,8 +377,11 @@ static void one(struct janas_gpu *g, struct janas_pool *pool,
                : kt == JANAS_KVT_BF16 ? ", BF16"
                                       : "",
                nh, nkv, hd, e->pos0, n, e->window,
-               e->big ? ", sum past 2^24" : "", gate ? ", gated" : "", diff,
-               (size_t)n * qd);
+               e->big ? ", sum past 2^24" : "",
+               e->rot == 2 ? ", turned (adjacent)"
+               : e->rot    ? ", turned"
+                           : "",
+               gate ? ", gated" : "", diff, (size_t)n * qd);
         if (diff)
             printf(" (first %zu: GPU %.9g CPU %.9g, worst relative %.3g)",
                    first, gx[first], out[first], worst);
@@ -357,6 +398,8 @@ static void one(struct janas_gpu *g, struct janas_pool *pool,
         janas_g_free_stage(g, all[i]);
     drop(&kit);
     free(q);
+    free(qc);
+    free(rope);
     free(out);
     free(gv);
     free(k);
@@ -375,17 +418,19 @@ int main(void)
     }
     struct janas_pool *pool = janas_pool_create(4, NULL);
     static const struct geo geos[] = {
-        {32, 8, 128, 700, 1, 0, 1},   /* 4 heads a KV head, three runs */
-        {32, 8, 128, 1020, 5, 0, 0},  /* a block across 1024 */
-        {16, 2, 128, 300, 3, 0, 1},   /* 8 heads a KV head */
-        {16, 8, 128, 900, 4, 300, 0}, /* 2 heads, a window */
-        {16, 2, 256, 600, 2, 0, 1},   /* heads of 256 */
-        {8, 8, 64, 255, 1, 0, 0},     /* one head, one whole run */
-        {8, 8, 64, 255, 2, 0, 0},     /* ... and across it */
-        {32, 8, 128, 4000, 1, 0, 0},  /* sixteen runs */
-        {32, 8, 128, 1500, 37, 0, 1}, /* a block of 37: tiles, the last part */
-        {16, 1, 128, 200, 64, 0, 0},  /* 16 heads a KV head: a token a tile */
-        {16, 8, 256, 2000, 20, 700, 0}, /* heads of 256, a window, in tiles */
+        {32, 8, 128, 700, 1, 0, 1, 0},   /* 4 heads a KV head, three runs */
+        {32, 8, 128, 1020, 5, 0, 0, 0},  /* a block across 1024 */
+        {16, 2, 128, 300, 3, 0, 1, 0},   /* 8 heads a KV head */
+        {16, 8, 128, 900, 4, 300, 0, 0}, /* 2 heads, a window */
+        {16, 2, 256, 600, 2, 0, 1, 0},   /* heads of 256 */
+        {8, 8, 64, 255, 1, 0, 0, 0},     /* one head, one whole run */
+        {8, 8, 64, 255, 2, 0, 0, 0},     /* ... and across it */
+        {32, 8, 128, 4000, 1, 0, 0, 0},  /* sixteen runs */
+        {32, 8, 128, 1500, 37, 0, 1,
+         0}, /* a block of 37: tiles, the last part */
+        {16, 1, 128, 200, 64, 0, 0, 0}, /* 16 heads a KV head: a token a tile */
+        {16, 8, 256, 2000, 20, 700, 0,
+         0}, /* heads of 256, a window, in tiles */
     };
     for (size_t i = 0; i < sizeof(geos) / sizeof(geos[0]); i++) {
         /* every third geometry gated too */
@@ -397,14 +442,25 @@ int main(void)
                 one(g, pool, &geos[i], 1, gate, JANAS_KVT_I8, JANAS_KVT_I8);
         }
     }
+    /* the query turned by qk_rope.comp: NeoX's pairs; Muse-Glimmer's
+       adjacent ones with its geometry - 32 heads on 2 KV heads, a window of
+       2,048 passed, gated - a token a tile and by attn_decode.comp */
+    static const struct geo turned[] = {
+        {32, 8, 128, 700, 3, 0, 0, 1},
+        {16, 2, 256, 600, 2, 0, 0, 2},
+        {32, 2, 128, 2300, 70, 2048, 0, 2},
+    };
+    for (size_t i = 0; i < sizeof(turned) / sizeof(turned[0]); i++)
+        for (int tile = 0; tile <= (i == 2); tile++)
+            one(g, pool, &turned[i], tile, i == 2, JANAS_KVT_I8, JANAS_KVT_I8);
     /* caches of sixteen bits (Gemma 4's I16, and F16, BF16): heads of 256
        and 512, 2 and 8 query heads a KV head (8 of 512 split among
        workgroups), blocks across a chunk, a window */
     static const struct geo g16[] = {
-        {16, 8, 256, 600, 3, 0, 0},    /* 2 heads a KV head */
-        {16, 2, 256, 1020, 5, 512, 0}, /* 8 heads, a window, across 1024 */
-        {16, 2, 512, 300, 2, 0, 0},    /* heads of 512 */
-        {32, 8, 128, 4000, 1, 0, 0},   /* sixteen runs */
+        {16, 8, 256, 600, 3, 0, 0, 0},    /* 2 heads a KV head */
+        {16, 2, 256, 1020, 5, 512, 0, 0}, /* 8 heads, a window, across 1024 */
+        {16, 2, 512, 300, 2, 0, 0, 0},    /* heads of 512 */
+        {32, 8, 128, 4000, 1, 0, 0, 0},   /* sixteen runs */
     };
     static const int k16[] = {JANAS_KVT_I16, JANAS_KVT_F16, JANAS_KVT_BF16};
     for (size_t i = 0; i < sizeof(g16) / sizeof(g16[0]); i++)

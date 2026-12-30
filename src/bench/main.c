@@ -70,6 +70,7 @@
 #include "common/words.h"
 #include "janas/llm.h"
 #include "llm/api_internal.h"
+#include "llm/cpu_probe.h"
 #include "llm/expert_cache.h"
 #include "llm/generate.h"
 #include "llm/gpu.h"
@@ -234,6 +235,18 @@ static int measure_chat(janas_llm *llm, uint32_t n_gen,
 /* the report, a file made new: never one planted under the coming name
    in a folder others can write, nor a link followed (S10). NULL: not
    written */
+/* The CPUs as measured (llm/cpu_probe.h), a class of speed a line: what a
+   report from a machine nobody here has tells of its cores. */
+static void out_cores(void)
+{
+    struct janas_cpu_probe probe;
+    char words[1024];
+    if (janas_cpu_probe_get(NULL, 0, &probe) != 0)
+        return;
+    janas_cpu_probe_describe(&probe, "\n         ", words, sizeof(words));
+    out("\ncores:   %s", words);
+}
+
 static FILE *report_open(const char *path)
 {
 #ifdef O_NOFOLLOW
@@ -440,6 +453,7 @@ int main(int argc, char **argv)
     if (janas_cpu_layout(NULL, 0, &lay) == 0)
         out(" (%d performance cores, %d threads on them, %d usable in all)",
             lay.n_p_cores, lay.n_p_threads, lay.n);
+    out_cores();
     char feat[512];
     janas_cpu_features(feat, sizeof(feat));
     out("\nCPU has: %s", feat[0] ? feat : "(not known)");

@@ -105,11 +105,36 @@ static void report(const char *what, uint32_t n, uint32_t nv, int made,
     failures += diff != 0;
 }
 
+/* the GPU's quantized blocks (320 bytes each: 256 quants, 16 sums of 16,
+   the scale) against janas_q8k_quantize of the CPU's normalized vectors */
+static void quants(uint32_t d, uint32_t nv, const uint8_t *gpu,
+                   const float *ref)
+{
+    size_t nb = JANAS_QKN(d), diff = 0;
+    struct janas_block_q8k *q = malloc(nb * sizeof *q);
+    for (uint32_t v = 0; v < nv; v++) {
+        janas_q8k_quantize(ref + (size_t)v * d, q, d);
+        for (size_t b = 0; b < nb; b++) {
+            const uint8_t *gb = gpu + ((size_t)v * nb + b) * 320;
+            diff += memcmp(gb, q[b].qs, 256) != 0 ||
+                    memcmp(gb + 256, q[b].bsums, 32) != 0 ||
+                    memcmp(gb + 288, &q[b].d, 4) != 0;
+        }
+    }
+    printf("%s: norm_quant's blocks, %u numbers x %u: %zu of %zu differ\n",
+           diff ? "FAIL" : "ok", d, nv, diff, nb * nv);
+    failures += diff != 0;
+    free(q);
+}
+
 /* norm_quant.comp: nv vectors of d numbers, weights w, into xn */
 static void whole(struct janas_gpu *g, VkPipeline pl, uint32_t d, uint32_t nv,
                   int made, float eps)
 {
-    size_t n = (size_t)d * nv;
+    /* a width that is no multiple of 256 (896, 320): a last group padded
+       with zeros, nothing read or written past the vector */
+    enum { GUARD = 1024 };
+    size_t n = (size_t)d * nv, nb = JANAS_QKN(d);
     float *x = malloc(n * 4), *w = malloc(d * 4), *ref = malloc(n * 4);
     for (uint32_t v = 0; v < nv; v++)
         fill(x + (size_t)v * d, d, made && v == 0);
@@ -124,23 +149,36 @@ static void whole(struct janas_gpu *g, VkPipeline pl, uint32_t d, uint32_t nv,
     memset(&sn, 0, sizeof sn);
     if (janas_g_make_stage(g, &sx, n * 4, 0) != 0 ||
         janas_g_make_stage(g, &sw, d * 4, 0) != 0 ||
-        janas_g_make_stage(g, &sq, n / 256 * 320, 0) != 0 ||
-        janas_g_make_stage(g, &sn, n * 4, 0) != 0) {
+        janas_g_make_stage(g, &sq, (size_t)nv * nb * 320, 0) != 0 ||
+        janas_g_make_stage(g, &sn, n * 4 + GUARD, 0) != 0) {
         printf("FAIL: norm_quant: GPU buffers not made\n");
         failures++;
     } else {
         memcpy(sx.map, x, n * 4);
         memcpy(sw.map, w, d * 4);
+        memset((uint8_t *)sn.map + n * 4, 0x5a, GUARD);
         struct push_nq pc = {.d = d, .eps = eps};
         janas_g_push_addr(pc.x, sx.addr);
         janas_g_push_addr(pc.w, sw.addr);
         janas_g_push_addr(pc.q256, sq.addr);
         janas_g_push_addr(pc.xn, sn.addr);
-        if (submit(g, pl, &pc, sizeof pc, d / 256, nv) != 0) {
+        if (submit(g, pl, &pc, sizeof pc, (uint32_t)nb, nv) != 0) {
             printf("FAIL: norm_quant: the GPU's commands failed\n");
             failures++;
-        } else
+        } else {
             report("norm_quant", d, nv, made, (const float *)sn.map, ref, n);
+            quants(d, nv, (const uint8_t *)sq.map, ref);
+            const uint8_t *past = (const uint8_t *)sn.map + n * 4;
+            size_t touched = 0;
+            for (size_t i = 0; i < GUARD; i++)
+                touched += past[i] != 0x5a;
+            if (touched) {
+                printf("FAIL: norm_quant, %u numbers: %zu bytes written past "
+                       "the vectors\n",
+                       d, touched);
+                failures++;
+            }
+        }
     }
     janas_g_free_stage(g, &sx);
     janas_g_free_stage(g, &sw);
@@ -220,8 +258,8 @@ int main(void)
         printf("FAIL: shaders not made\n");
         failures++;
     } else {
-        static const uint32_t ds[] = {256, 2048, 4096};
-        for (size_t i = 0; i < 3; i++) {
+        static const uint32_t ds[] = {256, 2048, 4096, 896, 320};
+        for (size_t i = 0; i < 5; i++) {
             whole(g, p1, ds[i], 1, 1, 0.0f);
             whole(g, p1, ds[i], 16, 0, 1e-6f);
         }

@@ -133,6 +133,8 @@ struct janas_m_npu {
        hn (the norm, for the betas and alphas the CPU makes) */
     int hb;
     float *xs[2][2], *att[2], *q[2], *k[2], *v[2], *big[2], *hn[2];
+    /* Muse-Glimmer: the attention's output gates, a product of their own */
+    float *gt[2];
     float *ple[2]; /* Gemma 4: a layer's per-layer inputs, ple_dim a row */
     /* INT8 activations (JANAS_NPU_A8=1): a8 0 off, 1 calibrating - the
        blocks the NPU would take run on the CPU's path, which gives each
@@ -148,6 +150,8 @@ struct janas_m_npu {
     double t_layer_wait, t_layer_attn, layers_compile_s;
     /* qwen4exp's whole layers (model_npu_hc.c), NULL until made */
     struct npu_hc *hc;
+    /* ZAYA's (model_npu_zaya.c), the same */
+    struct npu_zy *zy;
 };
 
 /* ---- model_npu.c's helpers, for model_npu_hc.c ---- */
@@ -177,5 +181,7 @@ void janas_npu_drop_products(struct janas_m_npu *n);
 
 /* model_npu_hc.c: qwen4exp's whole layers freed (a model closed) */
 void janas_npu_hc_free(struct janas_m_npu *n);
+/* model_npu_zaya.c: ZAYA's */
+void janas_npu_zaya_free(struct janas_m_npu *n);
 
 #endif

@@ -142,6 +142,22 @@ void janas_sampler_mark(struct janas_sampler *s);
 int32_t janas_sampler_pick(struct janas_sampler *s, const float *logits,
                            struct janas_token_lp *lp);
 
+/*
+ * A proposal for the next pick alone: a drafter drew `draft` with the
+ * probabilities probs[] of the tokens ids[] (n of them, JANAS_SAMPLE_MAX_PROP
+ * at most; any other token it could not draw). The pick then returns the
+ * draft with probability min(1, p / q) - p the sampler's own probability of
+ * it, q the drafter's - and otherwise a token drawn from what the sampler
+ * gives each token above the drafter. Whatever the proposal, the token is
+ * distributed as the sampler's own draw; the nearer the drafter's
+ * probabilities are to the sampler's, the more often it is the draft. One
+ * step of the random sequence either way. A greedy draw and mirostat's
+ * take no proposal.
+ */
+#define JANAS_SAMPLE_MAX_PROP 64
+void janas_sampler_propose(struct janas_sampler *s, int32_t draft,
+                           const int32_t *ids, const float *probs, uint32_t n);
+
 /* Draws that had one candidate left, since the sampler was created. */
 uint32_t janas_sampler_forced(const struct janas_sampler *s);
 

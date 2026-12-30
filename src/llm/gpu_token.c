@@ -166,7 +166,7 @@ static const char *check_ffn(const struct janas_gpu *g,
         ly->gate.cols != md->dm || ly->up.cols != md->dm ||
         ly->down.rows != md->dm || ly->down.cols != md->eff)
         return "experts of a type or shape the GPU's shaders do not take";
-    if (!ly->router16)
+    if (!ly->router16 && !ly->zaya) /* ZAYA's router: a network of its own */
         return "a mixture's layer without its router";
     if (ly->pre_norm2) { /* Gemma 4's: its dense branch, norms, scales */
         const struct janas_matvec_task *d[3] = {&ly->dn_gate, &ly->dn_up,
@@ -281,6 +281,21 @@ static int check_hc(const struct janas_gpu *g,
     return 0;
 }
 
+/* The memory the attention's runs may take, bytes: TOK_PART_BUDGET, or
+   JANAS_GPU_PART_MB (16 to 1024). It sets how many tokens a piece of a
+   block holds at a long context - 32 heads of 128 at 8,192 positions: 126
+   tokens with 64 MB, a block of 256 whole with 256 MB. */
+static size_t part_budget(void)
+{
+    static size_t bytes;
+    if (!bytes) {
+        const char *e = getenv("JANAS_GPU_PART_MB");
+        long mb = e ? atol(e) : 0;
+        bytes = mb >= 16 && mb <= 1024 ? (size_t)mb << 20 : TOK_PART_BUDGET;
+    }
+    return bytes;
+}
+
 /* Whether the model's pieces are all where the GPU can read them. */
 static int check_model(const struct janas_gpu *g,
                        const struct janas_gpu_tok_model *md, char *err,
@@ -293,9 +308,21 @@ static int check_model(const struct janas_gpu *g,
     /* its shaders add in clusters of 8 lanes and use the row shaders */
     if (g->sg < 8)
         return fail(err, len, "subgroups of fewer than 8 lanes");
-    if (md->dm % JANAS_QK || qd % JANAS_QK || md->ff % 32 || md->dm > 8192 ||
-        qd > 8192 || md->hd > 512 || md->hd % 16 || md->n_rot > md->hd ||
-        md->n_kv == 0 || md->n_head % md->n_kv)
+    /* the queries up to 16384 numbers a token (Gemma-4-31B's full layers:
+       32 heads of 512), their products' rows and wo's columns as any
+       other's; the shaders' own bounds are a head's and a workgroup's,
+       below */
+    /* a width that is no multiple of 256 (Qwen2.5-0.5B's 896): the plain
+       layers alone, whose shaders pad the last group as the CPU does
+       (norm_quant.comp, attn_merge.comp) */
+    int narrow = md->dm % JANAS_QK || qd % JANAS_QK;
+    if (narrow &&
+        (md->dm % 32 || qd % 32 || md->n_rec || md->hc || md->n_expert ||
+         md->gated_q || md->ix_heads || md->vt == JANAS_KVT_Q4R))
+        return fail(err, len, "a shape the token's shaders do not take");
+    if (md->ff % 32 || md->dm > 8192 || qd > 16384 || md->hd > 512 ||
+        md->hd % 16 || md->n_rot > md->hd || md->n_kv == 0 ||
+        md->n_head % md->n_kv)
         return fail(err, len, "a shape the token's shaders do not take");
     /* a layer's cache indexed in 32 bits, (kh * cap + row) * hd
        (qk_rope.comp; review, M14) */
@@ -378,10 +405,11 @@ static int check_model(const struct janas_gpu *g,
                 return fail(err, len, "a norm out of the GPU's reach");
             continue;
         }
-        const struct janas_matvec_task *t[4] = {&ly->wq, &ly->wk, &ly->wv,
-                                                &ly->wo};
-        for (int i = 0; i < 4; i++)
-            /* none: V is K, or the keys and values another layer's */
+        const struct janas_matvec_task *t[5] = {&ly->wq, &ly->wk, &ly->wv,
+                                                &ly->wo, &ly->agate};
+        for (int i = 0; i < 5; i++)
+            /* none: V is K, or the keys and values another layer's; no
+               gate of its own */
             if ((i == 0 || i == 3 || t[i]->type) && !janas_gpu_can(g, t[i])) {
                 snprintf(err, len,
                          "layer %u: a weight the GPU cannot compute (product "
@@ -391,12 +419,21 @@ static int check_model(const struct janas_gpu *g,
             }
         if (md->gated_q && (ly->wq.type == JANAS_Q6_K_P || ly->wq.plane[0]))
             return fail(err, len, "a gated query in planes");
+        /* one gate a query's number, and one way of gating a model */
+        if (ly->agate.type &&
+            (md->gated_q || ly->agate.rows != md->n_head * ly->hd))
+            return fail(err, len, "an output gate of another shape");
         size_t cache = (size_t)ly->n_kv * ly->cap *
                        janas_kv_row_bytes(md->kt, ly->hd),
                vcache = (size_t)ly->n_kv * ly->cap *
                         janas_kv_row_bytes(md->vt, ly->hd);
         if ((!md->hc && (!janas_gt_addr_of(g, ly->attn_norm, md->dm * 4) ||
                          !janas_gt_addr_of(g, ly->ffn_norm, md->dm * 4))) ||
+            (ly->q_bias &&
+             (ly->q_norm || ly->k_norm || !ly->k_bias || !ly->v_bias ||
+              !janas_gt_addr_of(g, ly->q_bias, md->n_head * ly->hd * 4) ||
+              !janas_gt_addr_of(g, ly->k_bias, ly->n_kv * ly->hd * 4) ||
+              !janas_gt_addr_of(g, ly->v_bias, ly->n_kv * ly->hd * 4))) ||
             (ly->q_norm && !janas_gt_addr_of(g, ly->q_norm, ly->hd * 4)) ||
             (ly->k_norm && !janas_gt_addr_of(g, ly->k_norm, ly->hd * 4)) ||
             (ly->post_attn &&
@@ -422,6 +459,11 @@ static int check_model(const struct janas_gpu *g,
         return fail(err, len, "the output head out of the GPU's reach");
     if (md->hc && check_hc(g, md, err, len) != 0)
         return -1;
+    if (md->zaya_rw) {
+        const char *why = janas_gt_zaya_check(g, md);
+        if (why)
+            return fail(err, len, why);
+    }
     (void)kvd;
     return 0;
 }
@@ -505,7 +547,7 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         t->ix_ls = md->ix_top + r;
     }
     size_t full = (size_t)md->n_head * t->nch * (md->hd + 2);
-    t->part_floats = TOK_PART_BUDGET / 4 > full ? TOK_PART_BUDGET / 4 : full;
+    t->part_floats = part_budget() / 4 > full ? part_budget() / 4 : full;
     t->nb = TOK_MAX_BLOCK;
     t->n_seg = md->n_layer + 1;
     size_t nb = t->nb;
@@ -515,8 +557,8 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
     t->effp = (md->eff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     t->o_x = take(&at, nb * md->dm * 4);
     t->o_x1 = take(&at, nb * md->dm * 4); /* the residual's other buffer */
-    t->o_q256 = take(&at, nb * big / JANAS_QK * 320);
-    t->o_q32 = take(&at, nb * big / JANAS_QK * 320);
+    t->o_q256 = take(&at, nb * JANAS_QKN(big) * 320);
+    t->o_q32 = take(&at, nb * JANAS_QKN(big) * 320);
     t->o_qkv = take(&at, nb * (qd + 2 * kvd) * 4);
     t->o_ywo = take(&at, nb * md->dm * 4);
     t->o_gu = take(&at, nb * t->ffp * 2 * 4);
@@ -590,7 +632,10 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
             t->o_ngw = take(&at, hd * md->ng_kernel * 4);
         }
     }
-    if (md->gated_q)
+    int own_gate = 0; /* Muse-Glimmer's gates, a product of their own */
+    for (uint32_t l = 0; l < md->n_layer; l++)
+        own_gate |= !md->layers[l].rec && md->layers[l].agate.type != 0;
+    if (md->gated_q || own_gate)
         t->o_gate = take(&at, nb * qd * 4);
     if (md->n_rec) {
         t->o_mix = take(&at, nb * md->conv_ch * 4);
@@ -613,7 +658,7 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
     if (ne) {
         /* the pairs of a block of nb tokens, k each; at most a tile of 16
            of them per expert more than if they were all whole tiles */
-        size_t np = nb * md->k, nbd = md->dm / JANAS_QK,
+        size_t np = nb * md->k, nbd = JANAS_QKN(md->dm),
                nbf = t->effp / JANAS_QK;
         t->o_r = take(&at, nb * (ne + 1) * 4);
         t->o_pe = take(&at, np * 4);
@@ -652,6 +697,15 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         t->fill = calloc(ne, sizeof(uint32_t));
         t->ids = calloc(ne, sizeof(uint32_t));
         t->slots = calloc(ne, sizeof(*t->slots));
+    }
+    /* ZAYA's router: its buffers, rw floats a token (gpu_token_zaya.c) */
+    if (md->zaya_rw) {
+        size_t rb = nb * md->zaya_rw * 4;
+        t->o_zr = take(&at, rb);
+        t->o_zst = take(&at, rb);
+        t->o_za = take(&at, rb);
+        t->o_zb = take(&at, rb);
+        t->o_zq = take(&at, nb * JANAS_QKN(md->zaya_rw) * 320);
     }
     /* a down matrix in blocks of 32 - a shared expert's Q8_0, a dense
        layer's IQ4_NL (unsloth's UD files mix it in) - takes the activation
@@ -701,8 +755,12 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         }
         for (uint32_t l = 0; l < md->n_layer; l++) {
             size_t *pr = t->par + (size_t)l * PAR_N;
-            if (ne)
+            if (ne && !md->zaya_rw)
                 pr[PAR_R] = take(&at, (size_t)(ne + 1) * md->dm * 4);
+            if (md->zaya_rw) { /* its residuals' vectors */
+                pr[PAR_ZA] = take(&at, (size_t)3 * md->dm * 4);
+                pr[PAR_ZF] = take(&at, (size_t)3 * md->dm * 4);
+            }
             if (!md->layers[l].rec)
                 continue;
             pr[PAR_BA] = take(&at, 2 * (size_t)md->nv * md->dm * 4);
@@ -825,6 +883,11 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         janas_gpu_tok_destroy(g, t);
         return NULL;
     }
+    if (md->zaya_rw && janas_gt_zaya_create(g, t, md) != 0) {
+        fail(err, err_len, "cannot create ZAYA's shaders");
+        janas_gpu_tok_destroy(g, t);
+        return NULL;
+    }
     /* the recurrent layers' parameters, copied once */
     for (uint32_t l = 0; md->n_rec && l < md->n_layer; l++) {
         const struct janas_gpu_tok_layer *ly = &md->layers[l];
@@ -844,7 +907,7 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
     }
     /* a mixture's routers, as f32 (the CPU's f16 weights exactly), the
        shared expert's gate after them */
-    for (uint32_t l = 0; ne && l < md->n_layer; l++) {
+    for (uint32_t l = 0; ne && !md->zaya_rw && l < md->n_layer; l++) {
         const struct janas_gpu_tok_layer *ly = &md->layers[l];
         size_t o = t->par[(size_t)l * PAR_N + PAR_R], n = (size_t)ne * md->dm;
         float *r = (float *)(t->buf.map + o);
@@ -985,6 +1048,7 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
                             t->sm_pl, t->sm_at2, t->sm_pa, t->sm_hd, t->sm_att};
     janas_gt_hc_destroy(g, t);
     janas_gt_qsa_destroy(g, t);
+    janas_gt_zaya_destroy(g, t);
     janas_gt_tier_destroy(g, t);
     free(t->par);
     free(t->cnt);
@@ -1151,13 +1215,21 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
             if (janas_gt_rec_hc_mix(g, t, md, NULL, 2, bound, XNF, n) != 0)
                 return -1;
             if (janas_gt_rec_product(g, t, bound, output,
-                                     (size_t)first * (md->dm / JANAS_QK) * 320,
+                                     (size_t)first * JANAS_QKN(md->dm) * 320,
                                      B + t->o_logits, n - first, 0) != 0)
                 return -1;
         }
         janas_gt_stamp(g, t, PH_OUT);
     }
     return 0;
+}
+
+/* ZAYA's residual of layer l (which: PAR_ZA the attention's, PAR_ZF the
+   mixture's): its three vectors in the token's buffer */
+static VkDeviceAddress zaya_rs(const struct janas_gpu_tok *t, uint32_t l,
+                               int which)
+{
+    return t->buf.addr + t->par[(size_t)l * PAR_N + which];
 }
 
 /* The commands of a block of n tokens into g->cb (the caller points it at
@@ -1289,14 +1361,20 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
            the sum times the layer's output scale), then this one's norm */
         if (on) {
             const struct janas_gpu_tok_layer *pl = l ? &layers[l - 1] : NULL;
-            janas_gt_rec_norm_quant_s(
-                g, t, &bound, X,
-                !pl            ? 0
-                : pl->post_ffn ? POST
-                               : YD,
-                janas_gt_addr_of(g, ly->attn_norm, md->dm * 4), l ? XN : 0,
-                ly->rec ? XNF : HDX, md->dm, md->eps, n,
-                pl && pl->post_ffn ? pl->out_scale : 0.0f);
+            if (md->zaya_rw) /* its residual scaled by vectors */
+                janas_gt_rec_norm_quant_r(
+                    g, t, &bound, X, pl ? YD : 0,
+                    janas_gt_addr_of(g, ly->attn_norm, md->dm * 4), l ? XN : 0,
+                    0, md->dm, md->eps, n, pl ? zaya_rs(t, l - 1, PAR_ZF) : 0);
+            else
+                janas_gt_rec_norm_quant_s(
+                    g, t, &bound, X,
+                    !pl            ? 0
+                    : pl->post_ffn ? POST
+                                   : YD,
+                    janas_gt_addr_of(g, ly->attn_norm, md->dm * 4), l ? XN : 0,
+                    ly->rec ? XNF : HDX, md->dm, md->eps, n,
+                    pl && pl->post_ffn ? pl->out_scale : 0.0f);
             if (md->hd_block) /* the layer's input turned */
                 janas_gt_rec_hd(g, t, &bound, ly->rec ? XNF : HDX, md->dm, n, 0,
                                 B + t->o_q256, B + t->o_q32, 0);
@@ -1308,10 +1386,16 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
             if ((ly->rec ? janas_gt_rec_gdn(g, t, md, ly, l, &bound, YWO, n)
                          : janas_gt_rec_attn(g, t, md, ly, &bound, n)) != 0)
                 return -1;
-            janas_gt_rec_norm_quant(
-                g, t, &bound, X, ly->post_attn ? POST : YWO,
-                janas_gt_addr_of(g, ly->ffn_norm, md->dm * 4), XN,
-                md->n_expert ? XNF : HDX, md->dm, md->eps, n);
+            if (md->zaya_rw)
+                janas_gt_rec_norm_quant_r(
+                    g, t, &bound, X, YWO,
+                    janas_gt_addr_of(g, ly->ffn_norm, md->dm * 4), XN, XNF,
+                    md->dm, md->eps, n, zaya_rs(t, l, PAR_ZA));
+            else
+                janas_gt_rec_norm_quant(
+                    g, t, &bound, X, ly->post_attn ? POST : YWO,
+                    janas_gt_addr_of(g, ly->ffn_norm, md->dm * 4), XN,
+                    md->n_expert ? XNF : HDX, md->dm, md->eps, n);
             if (md->hd_block) /* the feed-forward's input turned */
                 janas_gt_rec_hd(g, t, &bound, HDX, md->dm, n, 0, B + t->o_q256,
                                 B + t->o_q32, 0);
@@ -1359,18 +1443,25 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
         }
         if (first < n || hid) {
             const struct janas_gpu_tok_layer *pl = &layers[nl - 1];
-            janas_gt_rec_norm_quant_s(
-                g, t, &bound, X, pl->post_ffn ? POST : YD,
-                janas_gt_addr_of(g, md->out_norm, md->dm * 4), 0,
-                hid ? B + t->o_hid : HDX, md->dm, md->eps, n,
-                pl->post_ffn ? pl->out_scale : 0.0f);
+            if (md->zaya_rw)
+                janas_gt_rec_norm_quant_r(
+                    g, t, &bound, X, YD,
+                    janas_gt_addr_of(g, md->out_norm, md->dm * 4), 0,
+                    hid ? B + t->o_hid : 0, md->dm, md->eps, n,
+                    zaya_rs(t, nl - 1, PAR_ZF));
+            else
+                janas_gt_rec_norm_quant_s(
+                    g, t, &bound, X, pl->post_ffn ? POST : YD,
+                    janas_gt_addr_of(g, md->out_norm, md->dm * 4), 0,
+                    hid ? B + t->o_hid : HDX, md->dm, md->eps, n,
+                    pl->post_ffn ? pl->out_scale : 0.0f);
             if (md->hd_block) /* the output head's input turned */
                 janas_gt_rec_hd(g, t, &bound, hid ? B + t->o_hid : HDX, md->dm,
                                 n, 0, B + t->o_q256, B + t->o_q32, 0);
         }
         if (first < n) {
             if (janas_gt_rec_product(g, t, &bound, output,
-                                     (size_t)first * (md->dm / JANAS_QK) * 320,
+                                     (size_t)first * JANAS_QKN(md->dm) * 320,
                                      B + t->o_logits, n - first, 0) != 0)
                 return -1;
         }
@@ -1739,6 +1830,7 @@ int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
        between two blocks), Gemma 4's tables, the rotated basis or the
        profile's timestamps */
     if (!t || g->busy || g->broken || !md->n_expert || md->hc || md->ix_heads ||
+        md->zaya_rw || /* its router's state is one block's at a time */
         md->ple_dim || md->n_rot_swa || md->hd_block || t->qp || nbk < 2 ||
         nbk > JANAS_GT_GROUP_MAX ||
         (md->n_rec && (replay > JANAS_GPU_TOK_MAX_REPLAY ||

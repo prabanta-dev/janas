@@ -190,15 +190,20 @@ void main()
     uint lo = !lst && p.window != 0u && npos > p.window ? npos - p.window : 0u;
     uint c0 = lo / C; /* the first run attn_decode.comp computed */
     uint e = 256u * b + t;
-    float v = p.turn != 0u ? unturned(j0, e, t, c0, runs) : merged(j0, e / hd, e % hd, c0, runs);
-    if (set(p.gate)) {
+    /* past the heads' outputs (their width no multiple of 256): a zero in
+       the quantized block, as the CPU pads its last group; gs is the
+       outputs' count (the turned sums are of whole groups: the recorder
+       asks that) */
+    bool live = p.turn != 0u || e < p.gs;
+    float v = p.turn != 0u ? unturned(j0, e, t, c0, runs) : live ? merged(j0, e / hd, e % hd, c0, runs) : 0.0;
+    if (live && set(p.gate)) {
         float gv = R(p.gate).v[j0 * p.gs + e];
         precise float y = v * sigmoid_det(gv);
         /* below the normal numbers a zero of its sign, as janas_gate_det:
            the same whether this GPU flushes or not */
         v = abs(y) < 1.17549435e-38 ? uintBitsToFloat(floatBitsToUint(y) & 0x80000000u) : y;
     }
-    if (set(p.xf))
+    if (live && set(p.xf))
         WF(p.xf).v[j0 * gl_NumWorkGroups.x * 256u + e] = v;
     /* the maxima of the groups of 32 and of the block */
     float mc = subgroupClusteredMax(abs(v), 8u);

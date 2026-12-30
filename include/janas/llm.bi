@@ -408,6 +408,19 @@ declare function janas_llm_chat_prepare(byval c as janas_llm_chat ptr, _
 declare function janas_llm_chat_image(byval c as janas_llm_chat ptr, _
                                       byval data_ as const any ptr, _
                                       byval n as longint) as long
+'' A video for the next user message, as its frames: count pictures (PNG or
+'' JPEG, all of one size) and the time in seconds each was taken at, for
+'' the models whose encoder reads frames two by two (Muse-Glimmer 1.5).
+'' A video file (MP4, MOV, Matroska or WebM; H.264, HEVC or VP9) for the next user message, decoded by
+'' Janas itself, its frames picked as the model's processor picks them.
+declare function janas_llm_chat_video(byval c as janas_llm_chat ptr, _
+                                      byval data_ as const any ptr, _
+                                      byval n as longint) as long
+declare function janas_llm_chat_video_frames(byval c as janas_llm_chat ptr, _
+                                             byval frames as const any ptr const ptr, _
+                                             byval sizes as const longint ptr, _
+                                             byval times as const double ptr, _
+                                             byval count as long) as long
 declare function janas_llm_chat_send(byval c as janas_llm_chat ptr, _
                                      byval text as const zstring ptr, _
                                      byval length as long) as long
@@ -637,6 +650,7 @@ declare function janas_llm_chat_token_top(byval c as const janas_llm_chat ptr, _
                                           byval n as long ptr) as long
 
 declare function janas_llm_reasons(byval llm as const janas_llm ptr) as long
+declare function janas_llm_reasoning_advised(byval llm as const janas_llm ptr) as long
 declare function janas_llm_uses_tools(byval llm as const janas_llm ptr) as long
 declare function janas_llm_sees(byval llm as const janas_llm ptr) as long
 declare function janas_llm_chat_reset(byval c as janas_llm_chat ptr) as long
