@@ -12,6 +12,15 @@ static const struct janas_arch archs[] = {
     /* Llama 3: Qwen3's dense layers without the heads' norms; its RoPE
        factors (rope_freqs, rope_scaling of type llama3) as Gemma 4's */
     {.name = "llama", .rec = JANAS_REC_NONE, .no_qk_norm = 1},
+    /* Liquid AI's LFM3 */
+    {.name = "lfm3",
+     .rec = JANAS_REC_SCONV,
+     .swa = 1,
+     .swa_same = 1,
+     .swa_rot = 1,
+     .gate_own = 1,
+     .head_gate = 1,
+     .post_norms = 1},
     /* Tencent's Hunyuan dense models (Hy-MT2, Hy-MT3) */
     {.name = "hunyuan-dense", .rec = JANAS_REC_NONE, .qk_post_rope = 1},
     /* IFM's K2-Horizon, the dense ones */

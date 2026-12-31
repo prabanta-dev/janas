@@ -16,7 +16,8 @@ enum janas_rec {
     JANAS_REC_NEXT,   /* qwen3next: q|k|v|z and b|a from two fused matrices */
     JANAS_REC_Q35,    /* qwen35: q|k|v, z, alpha, beta from four */
     JANAS_REC_MAMBA2, /* nemotron_h_moe: Mamba-2 (model_mamba.c) */
-    JANAS_REC_GDP     /* nemochonk: gated delta product (model_gdp.c) */
+    JANAS_REC_GDP,    /* nemochonk: gated delta product (model_gdp.c) */
+    JANAS_REC_SCONV   /* lfm3: a short causal convolution (model_sconv.c) */
 };
 
 struct janas_arch {
@@ -131,6 +132,14 @@ struct janas_arch {
        attention's values routed too (mova; model_mova.c) */
     const char *mixture;
     int gate_soft, mova;
+    /* Liquid AI's LFM3 (lfm3): layers of two kinds, as the file's
+       head_count_kv says one by one - 0, a short convolution with a state
+       (rec JANAS_REC_SCONV, model_sconv.c), else an attention with Qwen3's
+       head norms, a gate a head (gate_own, head_gate) and, by the file's
+       pattern, a window with its own rotation (swa, swa_same, swa_rot) -
+       each followed by a norm of its output, as the feed-forward is
+       (post_norms: Gemma 4's sandwich without the rest of Gemma) */
+    int post_norms;
     /* Tencent's Hunyuan dense models (hunyuan-dense: Hy-MT2, Hy-MT3):
        Qwen3's layers, but the norms of the queries' and the keys' heads
        come after the rotation, not before */

@@ -32,12 +32,12 @@ static void found(const char *name, int want)
 int main(void)
 {
     static const char *const known[] = {
-        "qwen3",        "llama",         "qwen3moe", "qwen3next",
-        "qwen35moe",    "qwen35",        "qwen4exp", "nemotron_h_moe",
-        "deepseek4",    "inkling2_loop", "gemma4",   "muse-glimmer",
-        "nanbeige",     "zaya1",         "qwen2",    "minicpm5_moe",
-        "aion",         "mellum",        "spark2_5", "k2-horizon",
-        "hunyuan-dense"};
+        "qwen3",         "llama",         "qwen3moe", "qwen3next",
+        "qwen35moe",     "qwen35",        "qwen4exp", "nemotron_h_moe",
+        "deepseek4",     "inkling2_loop", "gemma4",   "muse-glimmer",
+        "nanbeige",      "zaya1",         "qwen2",    "minicpm5_moe",
+        "aion",          "mellum",        "spark2_5", "k2-horizon",
+        "hunyuan-dense", "lfm3"};
     for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
         found(known[i], 1);
     /* llama.cpp's names of models Janas does not run, each the beginning

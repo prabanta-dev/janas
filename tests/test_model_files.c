@@ -174,7 +174,14 @@ static int write_gguf(const char *path, const struct shape *s)
        experts (no value matrix), a shared expert and the bias of the
        experts' choice */
     int mova = !strcmp(s->arch, "k2-horizon") && s->experts;
-    if (sp && !spark_split) /* Spark-X: q, k and v in one matrix */
+    /* LFM3: the toy's one layer a short convolution of three taps, no
+       attention at all */
+    int lfm = !strcmp(s->arch, "lfm3");
+    if (lfm) {
+        T("blk.0.shortconv.in_proj.weight", dm, 3 * dm, Q8_0);
+        T("blk.0.shortconv.conv.weight", 3, dm, F32);
+        T("blk.0.shortconv.out_proj.weight", dm, dm, Q8_0);
+    } else if (sp && !spark_split) /* Spark-X: q, k and v in one matrix */
         T("blk.0.attn_qkv.weight", dm, qd + 2 * kd, Q8_0);
     else {
         T("blk.0.attn_q.weight", dm, qd, s->attn_type);
@@ -191,7 +198,8 @@ static int write_gguf(const char *path, const struct shape *s)
             t[nt - 1].place0 = sp ? (uint64_t)(qd + kd) * (dm / 32) : 0;
         }
     }
-    T("blk.0.attn_output.weight", qd, dm, Q8_0);
+    if (!lfm)
+        T("blk.0.attn_output.weight", qd, dm, Q8_0);
     if (sp) /* ... and a gate a head on the attention's output */
         T("blk.0.attn_gate.weight", dm, heads, BF16);
     if (q3) {
@@ -242,7 +250,8 @@ static int write_gguf(const char *path, const struct shape *s)
     size_t n_extra = 0;
     while (s->extra && s->extra[n_extra])
         n_extra++;
-    u64(&b, (s->experts ? 14 : 11) + n_extra - (q2 ? 1 : 0));
+    /* (LFM3 says its KV heads layer by layer: among the case's keys) */
+    u64(&b, (s->experts ? 14 : 11) + n_extra - (q2 ? 1 : 0) - (lfm ? 1 : 0));
     char k[96];
     kv_str(&b, "general.architecture", s->arch);
 #define KU(name, v) snprintf(k, sizeof k, "%s." name, s->arch), kv_u32(&b, k, v)
@@ -251,7 +260,8 @@ static int write_gguf(const char *path, const struct shape *s)
     KU("embedding_length", dm);
     KU("feed_forward_length", FF);
     KU("attention.head_count", heads);
-    KU("attention.head_count_kv", kv);
+    if (!lfm)
+        KU("attention.head_count_kv", kv);
     if (!q2)
         KU("attention.key_length", s->hd ? s->hd : HD);
     KU("attention.value_length", s->hd ? s->hd : HD);
@@ -809,6 +819,56 @@ static void hunyuan_case(const char *path)
           "a Hunyuan: a block's logits differ from its tokens' one by one");
     if (m)
         janas_llm_model_free(m);
+}
+
+/* LFM3 (lfm3): a layer that is a short convolution with a state
+   (model_sconv.c). The toy has that layer alone, so a token's logits
+   depend on the tokens before only through the state: the last of four
+   tokens must give other logits than the same token alone, and a block
+   its tokens' logits one by one - the state carried from call to call. */
+static void lfm_case(const char *path)
+{
+    static float four[NV], alone[NV], one[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const keys[] = {
+        "attention.head_count_kv=a:0", "attention.sliding_window_pattern=b:0",
+        "attention.sliding_window=u:2", "shortconv.l_cache=u:3", NULL};
+    struct shape s = {"lfm3", 4, 2, Q8_0, Q8_0, 0, 0, 0, keys};
+    char err[512] = "";
+    q8_mix = 1;
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, four, err, sizeof err);
+    q8_mix = 0;
+    CHECK(ok, "an LFM3 of one layer: no logits (%s)", err);
+    if (!ok)
+        return;
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, sizeof err);
+    ok = m != NULL && janas_llm_model_forward(m, tok + 3, 1, 0, alone, 0) == 0;
+    for (uint32_t j = 0; ok && j < 4; j++)
+        ok = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+    CHECK(ok, "an LFM3 of one layer: its tokens one by one failed (%s)", err);
+    if (m)
+        janas_llm_model_free(m);
+    if (!ok)
+        return;
+    double mag = 0, apart = 0;
+    for (uint32_t v = 0; v < NV; v++) {
+        CHECK(isfinite(four[v]), "an LFM3's logit %u is %g", v, four[v]);
+        mag = fmax(mag, fabs((double)four[v]));
+        apart = fmax(apart, fabs((double)four[v] - alone[v]));
+    }
+    CHECK(mag > 0 && apart > 1e-3 * mag,
+          "the convolution's state changes nothing (%g apart, largest %g)",
+          apart, mag);
+    CHECK(!memcmp(one, four, sizeof one),
+          "an LFM3: a block's logits differ from its tokens' one by one");
 }
 
 /* ---- JNS files: a mixture of experts written here as a GGUF, made a JNS
@@ -1410,6 +1470,7 @@ int main(void)
     k2_case(path);
     mova_case(path);
     hunyuan_case(path);
+    lfm_case(path);
     if (!getenv("KEEP"))
         remove(path);
     jns_cases(dir);

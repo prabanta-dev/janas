@@ -119,6 +119,13 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**LFM3-1.7B**, from [`LiquidAI/LFM3-1.7B-GGUF`](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) (revision `cd0c74c5`), the first of the `lfm3` architecture here. Converted in one step. It is under Liquid AI's **LFM Open License v1.0**, not Apache 2.0: the licence lets the file be reproduced and passed on, changed or not, with a copy of the licence and a notice of the changes, and it grants commercial use only to those whose yearly revenue is under 10 million US dollars (its section 5). The JNS is published under the same licence, with its text beside it.
+
+```
+3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4  LFM3-1.7B-Q4_K_M.gguf
+04098085d9ca8c19a0eb7e23e5a43425863f8d1b3cb3ce2cd0db0d39c09d7802  lfm3-1.7b-q4km.jns   (gguf2jns)
+```
+
 **Hy-MT3-7B** and **Hy-MT2-7B**, from [`tencent/Hy-MT3-7B-GGUF`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) (revision `4447cb3f`) and [`tencent/Hy-MT2-7B-GGUF`](https://huggingface.co/tencent/Hy-MT2-7B-GGUF) (revision `0924f827`), dense models for translation, the first of the `hunyuan-dense` architecture here. Converted in one step each.
 
 ```

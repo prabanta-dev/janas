@@ -885,13 +885,13 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         (strcmp(kind, "gpt2") == 0 &&
          (strcmp(pre, "qwen2") == 0 || strcmp(pre, "qwen35") == 0 ||
           /* Hunyuan's is Qwen2's expression (llama.cpp: the same) */
-          strcmp(pre, "hunyuan") == 0 || strcmp(pre, "qwen4") == 0 ||
-          strcmp(pre, "llama-bpe") == 0 || strcmp(pre, "pixtral") == 0 ||
-          strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0 ||
-          strcmp(pre, "inkling2") == 0 || strcmp(pre, "tekken-num3") == 0 ||
-          strcmp(pre, "minicpm5") == 0 || strcmp(pre, "gpt-4o") == 0 ||
-          strcmp(pre, "mellum2") == 0 || strcmp(pre, "spark2_5") == 0 ||
-          strcmp(pre, "k2-horizon") == 0)) ||
+          strcmp(pre, "hunyuan") == 0 || strcmp(pre, "lfm2") == 0 ||
+          strcmp(pre, "qwen4") == 0 || strcmp(pre, "llama-bpe") == 0 ||
+          strcmp(pre, "pixtral") == 0 || strcmp(pre, "deepseek-v3") == 0 ||
+          strcmp(pre, "joyai-llm") == 0 || strcmp(pre, "inkling2") == 0 ||
+          strcmp(pre, "tekken-num3") == 0 || strcmp(pre, "minicpm5") == 0 ||
+          strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "mellum2") == 0 ||
+          strcmp(pre, "spark2_5") == 0 || strcmp(pre, "k2-horizon") == 0)) ||
         strcmp(kind, "gemma4") == 0 ||
         /* SentencePiece's own, by scores (tokenizer_spm.h): Nanbeige */
         (strcmp(kind, "llama") == 0 && strcmp(arch, "nanbeige") == 0);

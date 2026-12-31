@@ -1393,21 +1393,32 @@ static void in_part(struct npu_ir *ir, struct janas_llm_model *m,
         qkv_part(ir, m, n, lq, x, mode, ok);
         return;
     }
-    size_t d = m->d_model, r1, c1, r2, c2;
-    float *f1 = deq_tensor(m, ly->ssm_qkv, &r1, &c1),
-          *f2 = deq_tensor(m, ly->ssm_z, &r2, &c2);
-    unfold(m, f1, r1, c1, 0);
-    unfold(m, f2, r2, c2, 0);
-    float *f = f1 && f2 && c1 == d && c2 == d && r1 + r2 == (size_t)m->qkvz_dim
-                   ? realloc(f1, sizeof(float) * (r1 + r2) * d)
-                   : NULL;
-    if (!f) {
-        free(f1), free(f2);
-        *ok = 0;
-        return;
+    size_t d = m->d_model, r1, c1, r2 = 0, c2 = 0;
+    float *f;
+    if (m->a->rec == JANAS_REC_SCONV) {
+        /* LFM3's short convolution: one product, b, c and x */
+        f = deq_tensor(m, ly->sc_in, &r1, &c1);
+        if (!f || c1 != d || r1 != (size_t)m->qkvz_dim) {
+            free(f);
+            *ok = 0;
+            return;
+        }
+    } else {
+        float *f1 = deq_tensor(m, ly->ssm_qkv, &r1, &c1),
+              *f2 = deq_tensor(m, ly->ssm_z, &r2, &c2);
+        unfold(m, f1, r1, c1, 0);
+        unfold(m, f2, r2, c2, 0);
+        f = f1 && f2 && c1 == d && c2 == d && r1 + r2 == (size_t)m->qkvz_dim
+                ? realloc(f1, sizeof(float) * (r1 + r2) * d)
+                : NULL;
+        if (!f) {
+            free(f1), free(f2);
+            *ok = 0;
+            return;
+        }
+        memcpy(f + r1 * d, f2, sizeof(float) * r2 * d);
+        free(f2);
     }
-    memcpy(f + r1 * d, f2, sizeof(float) * r2 * d);
-    free(f2);
     int hn = npu_ir_rms_norm_g(ir, "hn", x, f32(m, ly->attn_norm), (int)d,
                                m->eps, (int)m->norm_groups);
     npu_ir_result(ir, hn);
@@ -1473,8 +1484,11 @@ static int layer_graph(struct janas_llm_model *m, struct janas_m_npu *n,
     int lp = P ? npu_ir_param(&ir, "ple", "f32", 2, pd) : -1;
     /* wo */
     size_t orow, ocol;
-    float *fo = deq_tensor(m, ly->rec ? ly->ssm_out : ly->wo, &orow, &ocol),
-          *so = NULL, ro = 0;
+    /* (a recurrent layer's output product: LFM3's short convolution's) */
+    const struct janas_jns_tensor *wo = !ly->rec     ? ly->wo
+                                        : ly->sc_out ? ly->sc_out
+                                                     : ly->ssm_out;
+    float *fo = deq_tensor(m, wo, &orow, &ocol), *so = NULL, ro = 0;
     unfold(m, fo, orow, ocol, ly->rec);
     int q_att = mode == 2 && (n->a8_sites & 1 << SITE_ATT),
         q_ffn = mode == 2 && (n->a8_sites & 1 << SITE_FFN),
@@ -1733,7 +1747,10 @@ static int layers_fit(const struct janas_llm_model *m)
     int gemma = a->sandwich && a->swa && a->rec == JANAS_REC_NONE;
     /* Aion's: Qwen3's layers, the windows being the attention's affair */
     int plain_swa = a->swa_rot && !a->sandwich;
-    if ((a->rec != JANAS_REC_NONE && a->rec != JANAS_REC_Q35) ||
+    /* LFM3's: its short convolutions the recurrent layers, the norms after
+       each part Gemma's without the rest of Gemma */
+    int sconv = a->rec == JANAS_REC_SCONV;
+    if ((a->rec != JANAS_REC_NONE && a->rec != JANAS_REC_Q35 && !sconv) ||
         (a->attn_gate && a->rec != JANAS_REC_Q35) || a->shared_expert ||
         a->hc || a->zaya ||
         ((a->sandwich || (a->swa && !plain_swa) || m->ple_dim) && !gemma) ||
@@ -1743,11 +1760,16 @@ static int layers_fit(const struct janas_llm_model *m)
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
         if (!ly->attn_norm || !ly->ffn_norm || ly->pre_norm2 || ly->sh_w[0] ||
-            (!gemma &&
-             (ly->post_attn || ly->post_ffn || (ly->swa && !plain_swa))) ||
+            (!gemma && ((!a->post_norms && (ly->post_attn || ly->post_ffn)) ||
+                        (ly->swa && !plain_swa))) ||
             (gemma && (!ly->post_attn || !ly->post_ffn)) ||
             (m->ple_dim && (!ly->ple_gate || !ly->ple_proj || !ly->ple_post)))
             return 0;
+        if (ly->rec && sconv) {
+            if (!ly->sc_in || !ly->sc_out)
+                return 0;
+            continue;
+        }
         if (ly->rec) {
             if (!ly->ssm_qkv || !ly->ssm_z || !ly->ssm_beta || !ly->ssm_alpha ||
                 !ly->ssm_out)
@@ -2124,11 +2146,16 @@ int janas_m_npu_layers(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
                 /* the second half goes on from the state the first left,
                    the tokens to replay (if any) already in it */
                 m->big = n->big[h];
-                janas_m_rec_ba(m, ly, n->hn[h], c[h]);
+                int sconv = m->a->rec == JANAS_REC_SCONV;
+                if (!sconv)
+                    janas_m_rec_ba(m, ly, n->hn[h], c[h]);
                 uint32_t rp = m->cur->replay;
                 if (h)
                     m->cur->replay = 0, m->rec_cont = 1;
-                janas_m_rec_core(m, ly, c[h], ta);
+                if (sconv) /* LFM3's short convolution */
+                    janas_m_sconv_core(m, ly, c[h]);
+                else
+                    janas_m_rec_core(m, ly, c[h], ta);
                 m->cur->replay = rp, m->rec_cont = 0;
             } else {
                 /* with output gates, q and the gates as m->big holds them:

@@ -88,6 +88,11 @@ struct push_am {
 struct push_gconv {
     uint32_t mixed[2], out[2], w[2], state[2], pos[2], log[2];
     uint32_t cc, d, hs, so, n;
+    uint32_t plain; /* LFM3's short convolution: no SiLU */
+};
+struct push_scm { /* sconv_mul.comp */
+    uint32_t a[2], b[2], out[2], pos[2];
+    uint32_t cc, n, as, ao, bs, bo, rp;
 };
 struct push_gcst {
     uint32_t mixed[2], state[2], pos[2], log[2];
@@ -332,6 +337,11 @@ struct janas_gpu_tok {
        experts' products */
     VkShaderModule sm_vt, sm_vs, sm_vq;
     VkPipeline p_vt, p_vs, p_vq;
+    /* LFM3's short convolution (gpu_token_sconv.c): the products' shader
+       and a block's b, c and x (3 conv_ch floats a token) */
+    VkShaderModule sm_scm;
+    VkPipeline p_scm;
+    size_t o_sc3;
     size_t o_vr, o_vpe, o_vpw, o_vshw, o_vtab, o_vy;
     /* its own command buffers, one per number of tokens n (1 .. nb) and
        logits of the last token, of all or of none ([n][all]: 0, 1, 2),
@@ -626,6 +636,19 @@ void janas_gt_rec_post_norm(struct janas_gpu *g, struct janas_gpu_tok *t,
                             VkPipeline *bound, VkDeviceAddress x,
                             const float *w,
                             const struct janas_gpu_tok_model *md, uint32_t n);
+/* LFM3's short convolution (gpu_token_sconv.c). janas_gt_sconv_fits: NULL
+   if the model's convolutions are the shaders' to compute, else why not.
+   janas_gt_sconv_create / _destroy: the pipeline. janas_gt_rec_sconv:
+   layer l on the block normalized in q256, its output in YWO (and through
+   the layer's post norm in o_post); 0, or -1. */
+const char *janas_gt_sconv_fits(const struct janas_gpu *g,
+                                const struct janas_gpu_tok_model *md);
+int janas_gt_sconv_create(struct janas_gpu *g, struct janas_gpu_tok *t);
+void janas_gt_sconv_destroy(struct janas_gpu *g, struct janas_gpu_tok *t);
+int janas_gt_rec_sconv(struct janas_gpu *g, struct janas_gpu_tok *t,
+                       const struct janas_gpu_tok_model *md,
+                       const struct janas_gpu_tok_layer *ly, uint32_t l,
+                       VkPipeline *bound, VkDeviceAddress YWO, uint32_t n);
 /* K2-Horizon's routed values (gpu_token_mova.c). janas_gt_mova_fits: NULL
    if layer ly's value experts are the shaders' to compute (or it has
    none), else why not. janas_gt_mova_create / _destroy: the pipelines.

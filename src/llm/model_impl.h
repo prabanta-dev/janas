@@ -73,6 +73,9 @@ struct layer {
     /* Gated DeltaNet */
     const struct janas_jns_tensor *ssm_in, *ssm_ba, *conv, *dt_bias, *ssm_a,
         *ssm_norm, *ssm_out;
+    /* LFM3's short convolution (model_sconv.c): the input's product (b, c
+       and x, d_model rows each) and the output's; its taps in conv_t */
+    const struct janas_jns_tensor *sc_in, *sc_out;
     /* qwen35: q|k|v (conv_ch rows), z (d_inner rows), alpha and beta
        (n_vh rows each, as f32: the file's, or made from its Q8_0) */
     const struct janas_jns_tensor *ssm_qkv, *ssm_z;
@@ -304,6 +307,9 @@ struct janas_llm_model {
     /* 1 while a draft head's block runs: its weights are its own, not
        rotated (the model's embedding and output head still are) */
     int hd_off;
+    /* LFM3: each layer's KV heads, as the file has them (0: a short
+       convolution); NULL elsewhere */
+    const int32_t *kv_layer;
     /* the slices of a layer's norm (K2-Horizon's groups); 1: the whole */
     uint32_t norm_groups;
     /* K2-Horizon's routed values (model_mova.c): the value experts a
@@ -1057,6 +1063,20 @@ int janas_m_npu_zaya(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
 /* MiniCPM5's the same way (model_npu_cpm.c): 0 done, m->x the block's
    output; -1 the CPU's path */
 int janas_m_npu_cpm(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+
+/* LFM3's short convolution (model_sconv.c). janas_m_sconv_load: layer l's
+   tensors into ly, 0 or -1 with err. janas_m_sconv_layer: the layer on the
+   block normalized in m->xq, its output (through the layer's post norm)
+   added to m->x. */
+int janas_m_sconv_load(struct janas_llm_model *m, const struct janas_jns *j,
+                       uint32_t l, struct layer *ly, char *err, size_t err_len);
+void janas_m_sconv_layer(struct janas_llm_model *m, const struct layer *ly,
+                         uint32_t n);
+/* its middle alone, for a caller that made the input's product itself (the
+   NPU's layers): b, c and x of n rows in m->big, the output before
+   out_proj into m->att, on m->cur's state */
+void janas_m_sconv_core(struct janas_llm_model *m, const struct layer *ly,
+                        uint32_t n);
 
 /* K2-Horizon's routed values (model_mova.c). janas_m_mova_load: layer l's
    value experts, their router and bias into ly: 1 found, 0 the layer has

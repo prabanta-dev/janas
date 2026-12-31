@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// LFM3's short convolution in the whole token (gpu_token_sconv.c, as
+// model_sconv.c): two vectors multiplied number by number, for the block's
+// n rows of cc numbers - b times x into the convolution's input, then c
+// times the convolution's output. Row j of a is at a[(j + skip) as + ao +
+// c], of b at b[j bs + bo + c], the product at out[j cc + c]; skip is the
+// position buffer's word 3 (the rows replayed before the block's, which the
+// convolution's output holds first) where rp is set, else 0. One product a
+// number: the CPU's bits.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+
+layout(push_constant) uniform P { uvec2 a, b, out_, pos; uint cc, n, as, ao, bs, bo, rp; } p;
+
+void main()
+{
+    uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x, j = gl_WorkGroupID.y;
+    if (c >= p.cc || j >= p.n)
+        return;
+    uint skip = p.rp != 0u ? RP(p.pos).v[3] : 0u;
+    precise float y = R(p.a).v[(j + skip) * p.as + p.ao + c] * R(p.b).v[j * p.bs + p.bo + c];
+    W(p.out_).v[j * p.cc + c] = y;
+}

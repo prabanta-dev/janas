@@ -207,6 +207,48 @@ static void swa_same_geometry(struct janas_llm_model *m)
     }
 }
 
+/* LFM3's: the layers' kinds from the KV heads each has (0: a short
+   convolution), the attention layers' windows as Aion's, the
+   convolution's taps. The recurrent frame's sizes (model_rec.c) are set
+   for a state that is the convolution's alone. */
+static int load_sconv(struct janas_llm_model *m, const uint8_t **pat)
+{
+    char key[128];
+    uint64_t np = 0, nk = 0;
+    snprintf(key, sizeof(key), "%.32s.attention.sliding_window_pattern",
+             m->j.h.arch);
+    if (janas_jns_meta_bytes(&m->j, key, &np, pat) || np < m->n_layer ||
+        (m->swa_pat_n = (uint32_t)np) == 0 ||
+        meta_u32(m, "attention.sliding_window", &m->window) || m->window == 0 ||
+        meta_u32(m, "shortconv.l_cache", &m->d_conv) || m->d_conv < 2 ||
+        m->d_conv > MAX_CONV)
+        return -1;
+    snprintf(key, sizeof(key), "%.32s.attention.head_count_kv", m->j.h.arch);
+    if (janas_jns_meta_ints(&m->j, key, &nk, &m->kv_layer) || nk < m->n_layer)
+        return -1;
+    m->n_head_kv = 0;
+    for (uint32_t l = 0; l < m->n_layer; l++) {
+        int32_t h;
+        memcpy(&h, m->kv_layer + l, 4);
+        if (h < 0 || (h && m->n_head_kv && (uint32_t)h != m->n_head_kv))
+            return -1; /* one count for the attention layers */
+        if (h)
+            m->n_head_kv = (uint32_t)h;
+    }
+    if (!m->n_head_kv) /* no attention layer at all: a count that divides */
+        m->n_head_kv = 1;
+    m->softcap = 0.0f;
+    /* the frame's: the convolution's channels, the three parts its input
+       product gives, and a state of the other kinds that is not there */
+    m->conv_ch = m->d_model;
+    m->d_inner = m->d_model;
+    m->qkvz_dim = 3 * m->d_model;
+    m->n_vh = m->n_kh = 1;
+    m->ds = 0;
+    m->ssm_per = 8;
+    return 0;
+}
+
 /* Aion's: which layers see a window, and how long it is */
 static int load_swa_rot(struct janas_llm_model *m, const uint8_t **pat)
 {
@@ -632,7 +674,10 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
     if (!m->a->hc) {
         NEED(attn_norm, "attn_norm.weight", T_F32, dm, 0)
     }
-    if (ly->rec) {
+    if (ly->rec && m->a->rec == JANAS_REC_SCONV) {
+        if (janas_m_sconv_load(m, j, l, ly, err, err_len) != 0)
+            return -1;
+    } else if (ly->rec) {
         uint32_t s = m->ds;
         if (m->a->rec == JANAS_REC_Q35) {
             NEED(ssm_qkv, "attn_qkv.weight", T_QUANT, dm, m->conv_ch)
@@ -729,6 +774,13 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
         NEED(ple_post, "post_norm.weight", T_F32, dm, 0)
     }
     ly->out_scale = 1.0f;
+    if (m->a->post_norms) { /* LFM3: both, or neither */
+        snprintf(name, sizeof(name), "blk.%u.post_attention_norm.weight", l);
+        if (janas_jns_tensor(j, name)) {
+            NEED(post_attn, "post_attention_norm.weight", T_F32, dm, 0)
+            NEED(post_ffn, "post_ffw_norm.weight", T_F32, dm, 0)
+        }
+    }
     if (m->a->sandwich) {
         NEED(post_attn, "post_attention_norm.weight", T_F32, dm, 0)
         NEED(post_ffn, "post_ffw_norm.weight", T_F32, dm, 0)
@@ -1300,11 +1352,12 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         : m->a->ink
             ? janas_m_ink_params(m) != 0
             : meta_u32(m, "attention.head_count", &m->n_head) ||
-                  (m->a->swa_rot    ? load_swa_rot(m, &swa_pat)
-                   : m->a->swa_same ? load_swa_same(m, &swa_pat)
-                   : m->a->swa      ? load_swa_params(m, &swa_pat)
-                                    : meta_u32(m, "attention.head_count_kv",
-                                               &m->n_head_kv)) ||
+                  (m->a->rec == JANAS_REC_SCONV ? load_sconv(m, &swa_pat)
+                   : m->a->swa_rot              ? load_swa_rot(m, &swa_pat)
+                   : m->a->swa_same             ? load_swa_same(m, &swa_pat)
+                   : m->a->swa                  ? load_swa_params(m, &swa_pat)
+                               : meta_u32(m, "attention.head_count_kv",
+                                          &m->n_head_kv)) ||
                   key_length(m) ||
                   meta_f32(m, "attention.layer_norm_rms_epsilon", &m->eps) ||
                   meta_f32(m, "rope.freq_base", &m->rope_base) ||
@@ -1312,7 +1365,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                   m->n_head % m->n_head_kv || m->head_dim % 8 ||
                   narrow_refused(m) ||
                   (m->d_ff % JANAS_QK && !m->a->hc && !m->a->ff_narrow) ||
-                  (m->a->rec && load_ssm_params(m) != 0)) {
+                  (m->a->rec && m->a->rec != JANAS_REC_SCONV &&
+                   load_ssm_params(m) != 0)) {
         if (narrow_refused(m))
             snprintf(err, err_len,
                      "a model %u wide: the engine's blocks are of %d, and of "
@@ -1577,6 +1631,11 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     for (uint32_t l = 0; l < m->n_layer; l++) {
         struct layer *ly = &m->layers[l];
         ly->rec = m->a->rec && (l + 1) % interval != 0;
+        if (m->kv_layer) { /* LFM3: a layer without KV heads */
+            int32_t h;
+            memcpy(&h, m->kv_layer + l, 4);
+            ly->rec = h == 0;
+        }
         if (m->a->ds4) { /* its state is model_ds4.c's, not the KV cache */
             if (janas_m_ds4_layer_load(m, &m->j, l, ly, err, err_len) != 0)
                 goto fail;
@@ -1963,7 +2022,10 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
 #if defined(__x86_64__)
     m->f16c = __builtin_cpu_supports("f16c");
 #endif
-    if (m->a->gate_own) { /* the gates, a product's output of their own */
+    /* (LFM3 has both gates and recurrent layers: one buffer, the wider,
+       made below with the recurrent layers') */
+    if (m->a->gate_own && !m->a->rec) { /* the gates, a product's output of
+                                           their own */
         m->big = out_alloc(m, B * qd * sizeof(float));
         if (!m->big) {
             snprintf(err, err_len, "out of memory");

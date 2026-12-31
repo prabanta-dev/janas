@@ -303,6 +303,10 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
     uint32_t dm = m->d_model, nv = m->n_vh, cc = m->conv_ch;
     size_t nbi = m->d_inner / JANAS_QK;
     double ta = now();
+    if (m->a->rec == JANAS_REC_SCONV) { /* LFM3's layers */
+        janas_m_sconv_layer(m, ly, n);
+        return;
+    }
     if (m->a->rec == JANAS_REC_Q35) {
         /* q|k|v and z side by side in big (row stride qkvz_dim) */
         struct janas_matvec_task t[2] = {{.type = (int)ly->ssm_qkv->type,

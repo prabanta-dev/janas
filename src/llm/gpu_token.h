@@ -67,6 +67,9 @@ struct janas_gpu_tok_layer {
     /* Muse-Glimmer: the attention's output gates from a matrix of their
        own (n_head hd x dm, on the layer's normalized input; type 0: none) */
     struct janas_matvec_task agate;
+    /* LFM3's short convolution (a recurrent layer of a model with sconv):
+       the input's product, 3 dm rows (b, c, x), and the output's */
+    struct janas_matvec_task sc_in, sc_out;
     /* K2-Horizon's routed values (model_mova.c; vexps NULL: a value matrix
        as everywhere): the router's product on the layer's normalized
        input, the experts - the model's n_vexp matrices of n_kv hd rows one
@@ -168,6 +171,9 @@ struct janas_gpu_tok_model {
     int gate_soft;
     /* Hunyuan: the heads' norms after the rotation */
     int qk_post_rope;
+    /* LFM3: the recurrent layers are short convolutions (model_sconv.c;
+       gpu_token_sconv.c), their products in the layers' sc_in and sc_out */
+    int sconv;
     float eps, attn_scale;
     /* Gemma 4: GELU in place of SiLU, V normalized without weights; kt
        and vt the formats of the cache's key and value rows (kv_format.h:

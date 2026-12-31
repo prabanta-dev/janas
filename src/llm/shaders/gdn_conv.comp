@@ -23,7 +23,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP 
 // mixed: n rows of cc; log: the layer's logged rows, cc floats each; out:
 // a + n rows of cc; w: d rows of cc; state: two halves of hs floats, this
 // layer's (d - 1) rows of cc at so in each
-layout(push_constant) uniform P { uvec2 mixed, out_, w, state, pos, log_; uint cc, d, hs, so, n; } p;
+// plain (LFM3's short convolution, model_sconv.c): the sum as it is, no SiLU
+layout(push_constant) uniform P { uvec2 mixed, out_, w, state, pos, log_; uint cc, d, hs, so, n, plain; } p;
 
 void main()
 {
@@ -41,5 +42,5 @@ void main()
                               : S.v[base + uint(int(p.d) - 1 + r) * p.cc + c];
         s = i == 0u ? x * Wt.v[c] : fma(x, Wt.v[i * p.cc + c], s);
     }
-    W(p.out_).v[t * p.cc + c] = s / (1.0 + exp(-s));
+    W(p.out_).v[t * p.cc + c] = p.plain != 0u ? s : s / (1.0 + exp(-s));
 }

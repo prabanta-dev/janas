@@ -172,6 +172,26 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836",
      .ram_gb = 4},
+    /* Liquid AI's LFM3 (lfm3): short convolutions with a state in 13 of
+       its 24 layers, attention in the others. Under Liquid's LFM Open
+       License v1.0, which lets it be passed on with the licence and a
+       notice of the changes; commercial use only under 10 million dollars
+       of yearly revenue (MODELS.md). Against llama.cpp 289 of 300 (31 Dec
+       2026) */
+    {.name = "lfm3-1.7b",
+     .what = "LFM3-1.7B, dense with short convolutions - small and quick, "
+             "reasoning and tools; Liquid's own licence",
+     .repo = "LiquidAI/LFM3-1.7B-GGUF",
+     .parts = {"LFM3-1.7B-Q4_K_M.gguf"},
+     .part_sha =
+         {"3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4"},
+     .gguf_gb = 1.10,
+     .out = "lfm3-1.7b-q4km.jns",
+     .jns_repo = "prabanta-dev/LFM3-1.7B-JNS",
+     .jns_gb = 1.10,
+     .flat_sha =
+         "04098085d9ca8c19a0eb7e23e5a43425863f8d1b3cb3ce2cd0db0d39c09d7802",
+     .ram_gb = 4},
     /* Tencent's Hunyuan dense models for translation (hunyuan-dense):
        Qwen3's layers, the heads' norms after the rotation. Against
        llama.cpp 298 and 288 of 300, every difference in the text to

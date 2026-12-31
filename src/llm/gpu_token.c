@@ -388,7 +388,12 @@ static int check_model(const struct janas_gpu *g,
          md->k > md->n_expert || md->eff % 32 || !md->fetch || !g->pipe_id4 ||
          !g->pipe_id6 || !g->pipe_id6s || !g->pipea || !g->pipe_dm[0]))
         return fail(err, len, "a mixture the token's shaders do not take");
-    if (md->n_rec &&
+    if (md->n_rec && md->sconv) { /* LFM3's short convolutions */
+        const char *why = janas_gt_sconv_fits(g, md);
+        if (why)
+            return fail(err, len, why);
+    }
+    if (md->n_rec && !md->sconv &&
         (md->ds != 128 || md->conv_ch % 256 || md->d_inner % 256 ||
          md->d_inner != md->nv * md->ds || md->nv > 64 || !md->nkh ||
          md->nv % md->nkh || md->d_conv < 2 || md->d_conv > 8 ||
@@ -410,8 +415,10 @@ static int check_model(const struct janas_gpu *g,
             return -1;
         }
         if (ly->rec) {
-            const struct janas_matvec_task *r[3] = {&ly->ssm_qkv, &ly->ssm_z,
-                                                    &ly->ssm_out};
+            const struct janas_matvec_task *r[3] = {
+                md->sconv ? &ly->sc_in : &ly->ssm_qkv,
+                md->sconv ? &ly->sc_out : &ly->ssm_z,
+                md->sconv ? &ly->sc_out : &ly->ssm_out};
             for (int i = 0; i < 3; i++)
                 if (!janas_gpu_can(g, r[i])) {
                     snprintf(err, len,
@@ -671,6 +678,8 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         own_gate |= !md->layers[l].rec && md->layers[l].agate.type != 0;
     if (md->gated_q || own_gate)
         t->o_gate = take(&at, nb * qd * 4);
+    if (md->n_rec && md->sconv)
+        t->o_sc3 = take(&at, nb * 3 * md->conv_ch * 4);
     if (md->n_rec) {
         t->o_mix = take(&at, nb * md->conv_ch * 4);
         t->o_z = take(&at, nb * md->d_inner * 4);
@@ -926,6 +935,11 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         janas_gpu_tok_destroy(g, t);
         return NULL;
     }
+    if (md->n_rec && md->sconv && janas_gt_sconv_create(g, t) != 0) {
+        fail(err, err_len, "cannot create the short convolutions' shader");
+        janas_gpu_tok_destroy(g, t);
+        return NULL;
+    }
     if (md->n_vexp && janas_gt_mova_create(g, t) != 0) {
         fail(err, err_len, "cannot create the value experts' shaders");
         janas_gpu_tok_destroy(g, t);
@@ -943,6 +957,13 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
             continue;
         const size_t *pr = t->par + (size_t)l * PAR_N;
         size_t nvd = (size_t)md->nv * md->dm * 4;
+        if (md->sconv) { /* LFM3: the convolution's taps alone */
+            memcpy(t->buf.map + pr[PAR_CONV], ly->conv_w,
+                   (size_t)md->d_conv * md->conv_ch * 4);
+            janas_gt_sync_range(g, t, pr[PAR_CONV],
+                                (size_t)md->d_conv * md->conv_ch * 4, 1);
+            continue;
+        }
         memcpy(t->buf.map + pr[PAR_BA], ly->ssm_beta, nvd);
         memcpy(t->buf.map + pr[PAR_BA] + nvd, ly->ssm_alpha, nvd);
         memcpy(t->buf.map + pr[PAR_CONV], ly->conv_w,
@@ -1100,6 +1121,7 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
     janas_gt_qsa_destroy(g, t);
     janas_gt_zaya_destroy(g, t);
     janas_gt_mova_destroy(g, t);
+    janas_gt_sconv_destroy(g, t);
     janas_gt_tier_destroy(g, t);
     free(t->par);
     free(t->cnt);
@@ -1220,7 +1242,9 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
             return -1;
         janas_gt_stamp(g, t, PH_NORM);
         if (ly->rec) {
-            if (janas_gt_rec_gdn(g, t, md, ly, l, bound, YWO, n) != 0)
+            if ((md->sconv
+                     ? janas_gt_rec_sconv(g, t, md, ly, l, bound, YWO, n)
+                     : janas_gt_rec_gdn(g, t, md, ly, l, bound, YWO, n)) != 0)
                 return -1;
         } else {
             if (md->att_in) {
@@ -1451,8 +1475,10 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
         if (l)
             SW = X, X = XN, XN = SW;
         if (on) {
-            if ((ly->rec ? janas_gt_rec_gdn(g, t, md, ly, l, &bound, YWO, n)
-                         : janas_gt_rec_attn(g, t, md, ly, &bound, n)) != 0)
+            if ((ly->rec && md->sconv
+                     ? janas_gt_rec_sconv(g, t, md, ly, l, &bound, YWO, n)
+                 : ly->rec ? janas_gt_rec_gdn(g, t, md, ly, l, &bound, YWO, n)
+                           : janas_gt_rec_attn(g, t, md, ly, &bound, n)) != 0)
                 return -1;
             if (md->zaya_rw)
                 janas_gt_rec_norm_quant_r(

@@ -98,7 +98,9 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
        its per-layer embeddings (E2B, E4B) */
     /* Muse-Glimmer's: Gemma 4's with one geometry, its output gates a
        product of their own (attn_merge.comp gates as it does qwen3.5's) */
-    if ((m->a->rec && !q35) || (m->a->attn_gate && !q35))
+    /* LFM3's short convolutions (gpu_token_sconv.c) beside its attention */
+    int sconv = m->a->rec == JANAS_REC_SCONV;
+    if ((m->a->rec && !q35 && !sconv) || (m->a->attn_gate && !q35))
         return "an architecture the token's shaders do not take yet";
     /* per-layer embeddings: the branch's matrices f32, as E2B's and E4B's */
     for (uint32_t l = 0; m->ple_dim && l < m->n_layer; l++)
@@ -176,6 +178,11 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
         return "the feed-forward weights are not on the GPU";
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
+        if (ly->rec && m->a->rec == JANAS_REC_SCONV) { /* LFM3's */
+            if (!ly->sc_in || !ly->sc_out || !ly->conv_t)
+                return "a layer the token's shaders do not take yet";
+            continue;
+        }
         if (ly->rec) {
             /* qwen3next's fused q|k|v|z is moved apart in build */
             if ((!ly->ssm_qkv && !ly->ssm_in) || (!ly->ssm_z && !ly->ssm_in) ||
@@ -926,7 +933,17 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
                 g->ng_conv = ly->ng_conv;
             }
         }
-        if (ly->rec) {
+        if (ly->rec && m->a->rec == JANAS_REC_SCONV) {
+            /* LFM3's short convolution */
+            g->rec = 1;
+            g->slot = ly->slot;
+            g->sc_in = task_of(m, ly->sc_in, 3 * dm, dm);
+            g->sc_out = task_of(m, ly->sc_out, dm, dm);
+            g->conv_w = ly->conv_t;
+            g->post_attn = ly->post_attn ? f32(m, ly->post_attn) : NULL;
+            g->post_ffn = ly->post_ffn ? f32(m, ly->post_ffn) : NULL;
+            g->out_scale = ly->out_scale;
+        } else if (ly->rec) {
             g->rec = 1;
             g->slot = ly->slot;
             if (ly->ssm_in) { /* qwen3next's, moved apart (split_qkvz) */
@@ -1134,6 +1151,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .k_vexp = m->k_vexp,
         .gate_soft = m->a->gate_soft,
         .qk_post_rope = m->a->qk_post_rope,
+        .sconv = m->a->rec == JANAS_REC_SCONV,
         /* Gemma 4: the q and k norms scale the scores */
         .attn_scale =
             m->a->swa && !m->a->swa_same ? 1.0f : 1.0f / sqrtf((float)hd),
