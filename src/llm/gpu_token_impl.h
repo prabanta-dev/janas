@@ -82,6 +82,7 @@ struct push_am {
     uint32_t xf[2];      /* the outputs as floats too, if set */
     uint32_t turn;       /* 1: values of four bits, the sums left turned */
     uint32_t gh;         /* Spark-X: a gate a head, for its gh outputs */
+    uint32_t soft;       /* K2-Horizon's mixture: the gate log2(1 + 2^g) */
 };
 /* the Gated DeltaNet shaders (gdn_*.comp) */
 struct push_gconv {
@@ -136,6 +137,14 @@ struct push_tk {
     uint32_t r[2], pe[2], pw[2], shw[2], es[2], eb[2];
     uint32_t ne, rs, k, n, sh;
     float scale;
+};
+struct push_vt { /* mova_table.comp */
+    uint32_t w[2], x[2], y[2], pe[2], tab[2];
+    uint32_t np, k, eb, xb, yb, ys;
+};
+struct push_vs { /* mova_sum.comp */
+    uint32_t y[2], pw[2], v[2];
+    uint32_t kvd, k, vs;
 };
 struct push_ga {
     uint32_t src[2], dst[2], tok[2];
@@ -317,6 +326,13 @@ struct janas_gpu_tok {
     /* norms by groups (K2-Horizon): the width they are over and a slice's
        values, 0 where the norms are over the whole width */
     uint32_t norm_d, norm_gs;
+    /* its routed values (gpu_token_mova.c): the table's, the sum's and the
+       products' pipelines; a block's router logits, its tokens' experts
+       and weights, a weight a token nobody reads, the table, the
+       experts' products */
+    VkShaderModule sm_vt, sm_vs, sm_vq;
+    VkPipeline p_vt, p_vs, p_vq;
+    size_t o_vr, o_vpe, o_vpw, o_vshw, o_vtab, o_vy;
     /* its own command buffers, one per number of tokens n (1 .. nb) and
        logits of the last token, of all or of none ([n][all]: 0, 1, 2),
        each recorded once:
@@ -610,6 +626,20 @@ void janas_gt_rec_post_norm(struct janas_gpu *g, struct janas_gpu_tok *t,
                             VkPipeline *bound, VkDeviceAddress x,
                             const float *w,
                             const struct janas_gpu_tok_model *md, uint32_t n);
+/* K2-Horizon's routed values (gpu_token_mova.c). janas_gt_mova_fits: NULL
+   if layer ly's value experts are the shaders' to compute (or it has
+   none), else why not. janas_gt_mova_create / _destroy: the pipelines.
+   janas_gt_rec_mova: the values of the block's n tokens, from the block
+   normalized in q256, to v, vs floats a token apart; 0, or -1. */
+const char *janas_gt_mova_fits(const struct janas_gpu *g,
+                               const struct janas_gpu_tok_model *md,
+                               const struct janas_gpu_tok_layer *ly);
+int janas_gt_mova_create(struct janas_gpu *g, struct janas_gpu_tok *t);
+void janas_gt_mova_destroy(struct janas_gpu *g, struct janas_gpu_tok *t);
+int janas_gt_rec_mova(struct janas_gpu *g, struct janas_gpu_tok *t,
+                      const struct janas_gpu_tok_model *md,
+                      const struct janas_gpu_tok_layer *ly, VkPipeline *bound,
+                      VkDeviceAddress v, uint32_t vs, uint32_t n);
 int janas_gt_rec_product(struct janas_gpu *g, struct janas_gpu_tok *t,
                          VkPipeline *bound, const struct janas_matvec_task *w,
                          size_t xoff, VkDeviceAddress y, uint32_t n, size_t ys);

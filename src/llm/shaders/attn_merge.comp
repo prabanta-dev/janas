@@ -43,6 +43,9 @@ layout(push_constant) uniform P {
     uint turn; /* 1: values of four bits, the sums turned (kv_format.h Q4R) */
     uint gh;   /* not 0 (Spark-X): a gate a head, gs / gh of them a token,
                   each for the gh outputs of its head */
+    uint soft; /* not 0 (K2-Horizon's mixture): the gate is log2(1 + 2^g),
+                  not the sigmoid - near the CPU's janas_gate_soft, not
+                  its bits (the driver's exp and log) */
 } p;
 
 shared float m8[32];        /* the block's maxima, eight values each */
@@ -201,10 +204,16 @@ void main()
     if (live && set(p.gate)) {
         float gv = p.gh != 0u ? R(p.gate).v[j0 * (p.gs / p.gh) + e / p.gh]
                               : R(p.gate).v[j0 * p.gs + e];
-        precise float y = v * sigmoid_det(gv);
-        /* below the normal numbers a zero of its sign, as janas_gate_det:
-           the same whether this GPU flushes or not */
-        v = abs(y) < 1.17549435e-38 ? uintBitsToFloat(floatBitsToUint(y) & 0x80000000u) : y;
+        if (p.soft != 0u) {
+            float sg = gv * 0.6931471805599453;
+            float sp = sg > 20.0 ? sg : log(1.0 + exp(sg));
+            v = v * (sp * 1.4426950408889634);
+        } else {
+            precise float y = v * sigmoid_det(gv);
+            /* below the normal numbers a zero of its sign, as
+               janas_gate_det: the same whether this GPU flushes or not */
+            v = abs(y) < 1.17549435e-38 ? uintBitsToFloat(floatBitsToUint(y) & 0x80000000u) : y;
+        }
     }
     if (live && set(p.xf))
         WF(p.xf).v[j0 * gl_NumWorkGroups.x * 256u + e] = v;

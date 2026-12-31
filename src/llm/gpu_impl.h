@@ -455,6 +455,10 @@ VkResult janas_g_make_pipeline(struct janas_gpu *g, const uint32_t *code,
                                size_t bytes, VkShaderModule *sm,
                                VkPipeline *pipe, uint32_t kind);
 /* ... with nv vectors per workgroup instead of eight */
+/* q4k_matvec.comp with its table (constant ID), nv vectors a workgroup:
+   K2-Horizon's value experts take one (gpu_token_mova.c) */
+VkResult janas_g_make_q4k_id(struct janas_gpu *g, VkShaderModule *sm,
+                             VkPipeline *pipe, uint32_t nv);
 VkResult janas_g_make_pipeline_nv(struct janas_gpu *g, const uint32_t *code,
                                   size_t bytes, VkShaderModule *sm,
                                   VkPipeline *pipe, uint32_t kind, uint32_t nv);

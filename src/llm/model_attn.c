@@ -304,6 +304,10 @@ static void att_out_tok(struct janas_llm_model *m, const struct layer *ly,
         const float *g = gates_of(m) + (size_t)j * m->n_head;
         for (uint32_t i = 0; i < qd; i++)
             a[i] = janas_gate_det(a[i], g[i / ly->hd]);
+    } else if (m->a->gate_soft) { /* K2-Horizon: log2(1 + 2^g) */
+        const float *g = gates_of(m) + (size_t)j * qd;
+        for (uint32_t i = 0; i < qd; i++)
+            a[i] = janas_gate_soft(a[i], g[i]);
     } else if (m->a->attn_gate || m->a->gate_own) {
         const float *g = gates_of(m) + (size_t)j * qd;
         uint32_t i = 0;
@@ -444,10 +448,16 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                                        .rows = m->a->head_gate ? m->n_head : qd,
                                        .cols = cin,
                                        .n_vec = n};
+    /* K2-Horizon's mixtures: the values' router here, the values after */
+    if (ly->v_exps)
+        t[nt++] = janas_m_mova_router(m, ly, in, cin, n);
     janas_m_products(m, janas_m_gpu(m, 0), t, (size_t)nt);
     if (gates_f)
         head_gates(m, ly, n);
-    if (ly->wk && !ly->wv) /* Gemma 4's full layers: V is K, before K's norm */
+    if (ly->v_exps)
+        janas_m_mova_values(m, ly, in, cin, n);
+    else if (ly->wk && !ly->wv) /* Gemma 4's full layers: V is K, before K's
+                                   norm */
         memcpy(m->vv, m->kk, (size_t)n * kvd * sizeof(float));
     /* qwen4exp: past its budget, the sparse attention - not in its MTP
        block, whose indexer is left unused: dense, as llama.cpp's. The

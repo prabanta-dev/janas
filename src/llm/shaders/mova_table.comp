@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// K2-Horizon's routed values in the whole token (gpu_token_rec.c, as
+// model_mova.c): the table q4k_matvec.comp reads with its constant ID, made
+// here from the experts moe_topk.comp chose, without a turn of the CPU.
+// Pair q = j k + i (token j, its i-th expert) is an entry of three uvec4,
+// (w, x), (y, 1, ys), (0, 0): the weights of expert pe[q], eb bytes an
+// expert from w on; the token's activations in Q8_K, xb bytes a token from
+// x on; the pair's products, yb bytes a pair from y on. After the np
+// entries, one uvec4 a workgroup's z: (the entry, its first vector).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer U4 { uvec4 v[]; };
+
+layout(push_constant) uniform P { uvec2 w, x, y, pe, tab; uint np, k, eb, xb, yb, ys; } p;
+
+/* a + off, an address in two words */
+uvec2 at(uvec2 a, uint off)
+{
+    uint c;
+    uint lo = uaddCarry(a.x, off, c);
+    return uvec2(lo, a.y + c);
+}
+
+void main()
+{
+    uint q = gl_GlobalInvocationID.x;
+    if (q >= p.np)
+        return;
+    U4 T = U4(p.tab);
+    uint e = U1(p.pe).v[q];
+    T.v[3u * q] = uvec4(at(p.w, e * p.eb), at(p.x, (q / p.k) * p.xb));
+    T.v[3u * q + 1u] = uvec4(at(p.y, q * p.yb), 1u, p.ys);
+    T.v[3u * q + 2u] = uvec4(0u);
+    T.v[3u * p.np + q] = uvec4(q, 0u, 0u, 0u);
+}

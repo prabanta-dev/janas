@@ -427,6 +427,10 @@ static int check_model(const struct janas_gpu *g,
         }
         const struct janas_matvec_task *t[5] = {&ly->wq, &ly->wk, &ly->wv,
                                                 &ly->wo, &ly->agate};
+        /* K2-Horizon's routed values, where the layer has them */
+        const char *vwhy = janas_gt_mova_fits(g, md, ly);
+        if (vwhy)
+            return fail(err, len, vwhy);
         for (int i = 0; i < 5; i++)
             /* none: V is K, or the keys and values another layer's; no
                gate of its own */
@@ -690,6 +694,15 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
            of them per expert more than if they were all whole tiles */
         size_t np = nb * md->k, nbd = JANAS_QKN(md->dm),
                nbf = t->effp / JANAS_QK;
+        if (md->n_vexp) { /* K2-Horizon's routed values */
+            size_t vp = nb * md->k_vexp;
+            t->o_vr = take(&at, nb * md->n_vexp * 4);
+            t->o_vpe = take(&at, vp * 4);
+            t->o_vpw = take(&at, vp * 4);
+            t->o_vshw = take(&at, nb * 4);
+            t->o_vtab = take(&at, vp * 64);
+            t->o_vy = take(&at, vp * kvd * 4);
+        }
         t->o_r = take(&at, nb * (ne + 1) * 4);
         t->o_pe = take(&at, np * 4);
         t->o_pw = take(&at, np * 4);
@@ -913,6 +926,11 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         janas_gpu_tok_destroy(g, t);
         return NULL;
     }
+    if (md->n_vexp && janas_gt_mova_create(g, t) != 0) {
+        fail(err, err_len, "cannot create the value experts' shaders");
+        janas_gpu_tok_destroy(g, t);
+        return NULL;
+    }
     if (md->zaya_rw && janas_gt_zaya_create(g, t, md) != 0) {
         fail(err, err_len, "cannot create ZAYA's shaders");
         janas_gpu_tok_destroy(g, t);
@@ -1081,6 +1099,7 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
     janas_gt_hc_destroy(g, t);
     janas_gt_qsa_destroy(g, t);
     janas_gt_zaya_destroy(g, t);
+    janas_gt_mova_destroy(g, t);
     janas_gt_tier_destroy(g, t);
     free(t->par);
     free(t->cnt);

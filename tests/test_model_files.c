@@ -144,7 +144,8 @@ static uint32_t live_dm;
 /* a GGUF of one layer at path: 0, or -1 */
 static int write_gguf(const char *path, const struct shape *s)
 {
-    struct tensor t[24];
+    enum { VE = 4 }; /* a toy K2-Horizon mixture's value experts */
+    struct tensor t[28];
     int nt = 0;
     int q3 = !strncmp(s->arch, "qwen3", 5), q2 = !strcmp(s->arch, "qwen2");
     uint32_t heads = s->heads, kv = s->kv;
@@ -165,14 +166,26 @@ static int write_gguf(const char *path, const struct shape *s)
     T("output.weight", dm, NV, Q8_0);
     T("blk.0.attn_norm.weight", dm, 0, F32);
     int sp = !strcmp(s->arch, "spark2_5");
+    /* K2-Horizon's mixture: an output gate, the values routed among VE
+       experts (no value matrix), a shared expert and the bias of the
+       experts' choice */
+    int mova = !strcmp(s->arch, "k2-horizon") && s->experts;
     if (sp && !spark_split) /* Spark-X: q, k and v in one matrix */
         T("blk.0.attn_qkv.weight", dm, qd + 2 * kd, Q8_0);
     else {
         T("blk.0.attn_q.weight", dm, qd, s->attn_type);
         T("blk.0.attn_k.weight", dm, kd, s->attn_type);
         t[nt - 1].place0 = sp ? (uint64_t)qd * (dm / 32) : 0;
-        T("blk.0.attn_v.weight", dm, kd, Q8_0);
-        t[nt - 1].place0 = sp ? (uint64_t)(qd + kd) * (dm / 32) : 0;
+        if (mova) {
+            T("blk.0.attn_v_exps.weight", dm, kd, Q8_0);
+            t[nt - 1].d2 = VE;
+            T("blk.0.attn_v_gate.weight", dm, VE, Q8_0);
+            T("blk.0.attn_v_gate.bias", VE, 0, F32);
+            T("blk.0.attn_gate.weight", dm, qd, Q8_0);
+        } else {
+            T("blk.0.attn_v.weight", dm, kd, Q8_0);
+            t[nt - 1].place0 = sp ? (uint64_t)(qd + kd) * (dm / 32) : 0;
+        }
     }
     T("blk.0.attn_output.weight", qd, dm, Q8_0);
     if (sp) /* ... and a gate a head on the attention's output */
@@ -195,6 +208,12 @@ static int write_gguf(const char *path, const struct shape *s)
         t[nt - 1].d2 = s->experts;
         T("blk.0.ffn_down_exps.weight", FF, dm, s->ffn_type);
         t[nt - 1].d2 = s->experts;
+        if (mova) {
+            T("blk.0.ffn_gate_shexp.weight", dm, FF, Q8_0);
+            T("blk.0.ffn_up_shexp.weight", dm, FF, Q8_0);
+            T("blk.0.ffn_down_shexp.weight", FF, dm, Q8_0);
+            T("blk.0.exp_probs_b.bias", s->experts, 0, F32);
+        }
     } else {
         T("blk.0.ffn_gate.weight", dm, FF, s->ffn_type);
         T("blk.0.ffn_up.weight", dm, FF, s->ffn_type);
@@ -671,6 +690,68 @@ static void k2_case(const char *path)
           "a K2-Horizon: a block's logits differ from its tokens' one by one");
     if (m)
         janas_llm_model_free(m);
+}
+
+/* K2-Horizon's mixture (MoVA): a file with experts is read by the
+   mixture's row - an output gate, a shared expert, the values routed
+   (model_mova.c). The toy takes both its feed-forward experts, so the bias
+   of the choice moves only which two of the four value experts a token
+   takes: the logits must move with it, and a block must give its tokens'
+   logits one by one. */
+static void mova_case(const char *path)
+{
+    static float low[NV], high[NV], one[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const keys[] = {"expert_weights_norm=u:1",
+                                       "expert_weights_scale=f:2.5",
+                                       "expert_gating_func=u:2",
+                                       "attention.value_expert_count=u:4",
+                                       "attention.value_expert_used_count=u:2",
+                                       "attention.group_norm_groups=u:2",
+                                       NULL};
+    struct shape s = {"k2-horizon", 4, 2, Q8_0, Q8_0, 2, 0, 0, keys};
+    char err[512] = "";
+    q8_mix = 1;
+    bias_value = 20.f; /* the experts with the largest bias: the last two */
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, high, err, sizeof err);
+    bias_value = -20.f; /* ... and the first two */
+    ok = ok && write_gguf(path, &s) == 0 &&
+         last_logits(path, low, err, sizeof err);
+    CHECK(ok, "a K2-Horizon mixture of one layer: no logits (%s)", err);
+    if (!ok) {
+        q8_mix = 0, bias_value = 1.f;
+        return;
+    }
+    double mag = 0, apart = 0;
+    for (uint32_t v = 0; v < NV; v++) {
+        CHECK(isfinite(low[v]) && isfinite(high[v]),
+              "a K2-Horizon mixture's logit %u is %g, %g", v, low[v], high[v]);
+        mag = fmax(mag, fabs((double)low[v]));
+        apart = fmax(apart, fabs((double)low[v] - high[v]));
+    }
+    CHECK(mag > 0 && apart > 1e-3 * mag,
+          "other value experts chosen, the same logits (%g apart, largest "
+          "%g)",
+          apart, mag);
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, sizeof err);
+    ok = m != NULL;
+    for (uint32_t j = 0; ok && j < 4; j++)
+        ok = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+    CHECK(ok && !memcmp(one, low, sizeof one),
+          "a K2-Horizon mixture: a block's logits differ from its tokens' "
+          "one by one (%s)",
+          err);
+    if (m)
+        janas_llm_model_free(m);
+    q8_mix = 0, bias_value = 1.f;
 }
 
 /* ---- JNS files: a mixture of experts written here as a GGUF, made a JNS
@@ -1270,6 +1351,7 @@ int main(void)
     loop_case(path);
     spark_case(path);
     k2_case(path);
+    mova_case(path);
     if (!getenv("KEEP"))
         remove(path);
     jns_cases(dir);

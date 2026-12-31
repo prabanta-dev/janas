@@ -371,7 +371,9 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     VkDeviceAddress B = t->buf.addr, QKV = B + t->o_qkv, YWO = B + t->o_ywo,
                     ROPE = B + (ly->swa ? t->o_rope2 : t->o_rope),
                     POS = B + t->o_pos;
-    int v_is_k = ly->wv.type == 0;
+    /* (K2-Horizon's mixtures have no value matrix either: their values
+       routed, gpu_token_mova.c) */
+    int v_is_k = ly->wv.type == 0 && !ly->vexps;
     /* a layer reading another's keys and values (Gemma 4's E2B, E4B):
        its queries alone */
     int own_kv = ly->wk.type != 0;
@@ -396,11 +398,16 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         }
     } else if (janas_gt_rec_product(g, t, bound, &ly->wq, 0, QKV, n, qs) != 0)
         return -1;
-    if (own_kv && (janas_gt_rec_product(g, t, bound, &ly->wk, 0,
-                                        QKV + (size_t)qd * 4, n, qs) != 0 ||
-                   (!v_is_k && janas_gt_rec_product(
-                                   g, t, bound, &ly->wv, 0,
-                                   QKV + (size_t)(qd + kvd) * 4, n, qs) != 0)))
+    if (own_kv &&
+        (janas_gt_rec_product(g, t, bound, &ly->wk, 0, QKV + (size_t)qd * 4, n,
+                              qs) != 0 ||
+         (!v_is_k && !ly->vexps &&
+          janas_gt_rec_product(g, t, bound, &ly->wv, 0,
+                               QKV + (size_t)(qd + kvd) * 4, n, qs) != 0)))
+        return -1;
+    if (ly->vexps &&
+        janas_gt_rec_mova(g, t, md, ly, bound, QKV + (size_t)(qd + kvd) * 4,
+                          (uint32_t)qs, n) != 0)
         return -1;
     /* Muse-Glimmer: the output gates from the same input, qd a token
        (Spark-X: a gate a head, as many as the matrix has rows) */
@@ -509,7 +516,8 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                          .ls = t->ix_ls,
                          .window = ly->window,
                          .turn = (uint32_t)v4,
-                         .gh = ly->agate.type && ly->agate.rows != qd ? hd : 0};
+                         .gh = ly->agate.type && ly->agate.rows != qd ? hd : 0,
+                         .soft = (uint32_t)md->gate_soft};
     janas_g_push_addr(pm.gate,
                       md->gated_q || ly->agate.type ? B + t->o_gate : 0);
     if (md->ix_heads)

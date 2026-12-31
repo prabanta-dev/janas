@@ -680,6 +680,13 @@ static VkResult make_dense(struct janas_gpu *g, uint32_t kind)
     return r;
 }
 
+VkResult janas_g_make_q4k_id(struct janas_gpu *g, VkShaderModule *sm,
+                             VkPipeline *pipe, uint32_t nv)
+{
+    return make_pipeline(g, janas_spv_q4k_matvec, sizeof(janas_spv_q4k_matvec),
+                         sm, pipe, 1, nv, g->sg);
+}
+
 VkResult janas_g_make_pipeline_nv(struct janas_gpu *g, const uint32_t *code,
                                   size_t bytes, VkShaderModule *sm,
                                   VkPipeline *pipe, uint32_t kind, uint32_t nv)

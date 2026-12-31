@@ -188,7 +188,7 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
            E2B, E4B), Gemma 4's mixture */
         int shared = m->n_kv_layers && l >= m->n_kv_layers;
         if ((!ly->wk && !shared) || (ly->pre_norm2 && !m->a->swa) ||
-            (!ly->wv && !m->a->swa))
+            (!ly->wv && !ly->v_exps && !m->a->swa))
             return "a layer the token's shaders do not take yet";
     }
     return NULL;
@@ -976,6 +976,13 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
                 g->wk = task_of(m, ly->wk, kvd, dm);
             if (ly->wv)
                 g->wv = task_of(m, ly->wv, kvd, dm);
+            if (ly->v_exps) { /* K2-Horizon's routed values */
+                g->vgate = task_of(m, ly->v_gate, m->n_vexp, dm);
+                g->vexps = data(m, ly->v_exps);
+                g->vexp_bytes = (size_t)(ly->v_exps->bytes / m->n_vexp);
+                g->vexp_type = (int)ly->v_exps->type;
+                g->vbias = ly->ve_bias;
+            }
             if (m->ple_dim) {
                 g->ple_gate = f32(m, ly->ple_gate);
                 g->ple_proj = f32(m, ly->ple_proj);
@@ -1123,6 +1130,9 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .cap = m->a->swa ? m->n_ctx : m->kv_cap[m->layers[a0].slot],
         .eps = m->eps,
         .norm_groups = m->norm_groups,
+        .n_vexp = m->n_vexp,
+        .k_vexp = m->k_vexp,
+        .gate_soft = m->a->gate_soft,
         /* Gemma 4: the q and k norms scale the scores */
         .attn_scale =
             m->a->swa && !m->a->swa_same ? 1.0f : 1.0f / sqrtf((float)hd),

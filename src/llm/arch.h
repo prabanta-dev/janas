@@ -123,6 +123,14 @@ struct janas_arch {
        width, each slice by its own root mean square
        (attention.group_norm_groups of them), then the weights */
     int group_norm;
+    /* ... and its mixture (K2-Horizon-MoVA), the row a file of this
+       architecture is read by when it has experts (mixture: that row's
+       name, never a file's): MiniCPM5's feed-forwards (cpm) behind the
+       norms by groups, an output gate that is log2(1 + 2^x) of its product
+       (gate_own with gate_soft), and in the layers with experts the
+       attention's values routed too (mova; model_mova.c) */
+    const char *mixture;
+    int gate_soft, mova;
     /* experts whose width is no multiple of 256 (Mellum 2's 896; qwen4exp's
        640 goes by hc): their down matrix in a type of blocks of 32 or 64 */
     int ff_narrow;

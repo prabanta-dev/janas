@@ -51,6 +51,11 @@ struct layer {
     const struct janas_jns_tensor *q_bias, *k_bias, *v_bias;
     /* Muse-Glimmer: the attention's output gate, d_model -> heads * head */
     const struct janas_jns_tensor *wgate;
+    /* K2-Horizon's routed values (model_mova.c; NULL: a value matrix as
+       everywhere): the experts, n_vexp matrices of kvd rows one after the
+       other, their router and its bias for the choice */
+    const struct janas_jns_tensor *v_exps, *v_gate;
+    const float *ve_bias;
     /* sandwich norms of attention's and the FFN's outputs, and the layer's
        output scale (1 if none) */
     const struct janas_jns_tensor *post_attn, *post_ffn;
@@ -301,6 +306,14 @@ struct janas_llm_model {
     int hd_off;
     /* the slices of a layer's norm (K2-Horizon's groups); 1: the whole */
     uint32_t norm_groups;
+    /* K2-Horizon's routed values (model_mova.c): the value experts a
+       layer and those a token takes; a block's router logits, its tokens'
+       experts and weights, the experts' products before they are summed,
+       their tasks, a bias of zeros for a layer without one */
+    uint32_t n_vexp, k_vexp;
+    float *mova_r, *mova_w, *mova_y, *mova_zero;
+    uint32_t *mova_e;
+    struct janas_matvec_task *mova_t;
     uint32_t n_layer, d_model, n_head, n_head_kv, head_dim, n_rot, n_expert, k,
         n_vocab, n_ctx, d_ff, n_attn, n_rec;
     uint32_t ff_buf; /* rows of a pair's buffers: d_ff, or a wider shared
@@ -809,6 +822,15 @@ static inline void rms_norm(float *out, const float *x, const float *w,
                      (w) + (size_t)s_ * n_, n_, (m)->eps);                     \
     } while (0)
 
+/* x times log2(1 + 2^g), K2-Horizon's output gate: the softplus of
+   g ln 2 (jmath.h) over ln 2, as llama.cpp writes it. */
+static inline float janas_gate_soft(float x, float g)
+{
+    float s = g * 0.6931471805599453f;
+    float sp = s > 20.0f ? s : janas_softplusf(s);
+    return x * (sp * 1.4426950408889634f);
+}
+
 static inline float sigmoid(float x)
 {
     return 1.0f / (1.0f + janas_expf(-x));
@@ -1035,6 +1057,26 @@ int janas_m_npu_zaya(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
 /* MiniCPM5's the same way (model_npu_cpm.c): 0 done, m->x the block's
    output; -1 the CPU's path */
 int janas_m_npu_cpm(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+
+/* K2-Horizon's routed values (model_mova.c). janas_m_mova_load: layer l's
+   value experts, their router and bias into ly: 1 found, 0 the layer has
+   none (a value matrix, as everywhere), -1 with err. janas_m_mova_alloc:
+   the buffers for blocks of B tokens, 0 or -1. janas_m_mova_router: the
+   task of the router's product for n tokens whose input in Q8_K is at in
+   (cin wide). janas_m_mova_values: after that product, each token's
+   experts chosen and its values, sum of w_k SiLU(W_k x), into m->vv;
+   0, or -1. janas_m_mova_free frees the buffers. */
+int janas_m_mova_load(struct janas_llm_model *m, const struct janas_jns *j,
+                      uint32_t l, struct layer *ly, uint32_t kvd, char *err,
+                      size_t err_len);
+int janas_m_mova_alloc(struct janas_llm_model *m, size_t B, uint32_t kvd);
+struct janas_matvec_task janas_m_mova_router(struct janas_llm_model *m,
+                                             const struct layer *ly,
+                                             const void *in, uint32_t cin,
+                                             uint32_t n);
+void janas_m_mova_values(struct janas_llm_model *m, const struct layer *ly,
+                         const void *in, uint32_t cin, uint32_t n);
+void janas_m_mova_free(struct janas_llm_model *m);
 /* What it needs of model_zaya.c: the layer a pass is in, said; the
    router's state and the experts' sum of a block exchanged with the
    caller's buffers (and back, by the same call); layer l's residual

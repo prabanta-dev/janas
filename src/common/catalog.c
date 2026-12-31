@@ -202,6 +202,25 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53",
      .ram_gb = 12},
+    /* ... and the family's mixture, MoVA: 3 dense layers, then 45 of 100
+       experts, 8 a token, beside a shared one, the attention's values
+       routed among 64 experts, 4 a token. Against llama.cpp 288 of 300
+       (31 Dec 2026) */
+    {.name = "k2-horizon-mova-36b-a4b",
+     .what = "K2-Horizon-MoVA-36B-A4B, 100 experts a layer, 8 a token, the "
+             "attention's values routed too - reasoning at three levels, "
+             "tools",
+     .repo = "IFM/K2-Horizon-MoVA-36B-A4B-GGUF",
+     .parts = {"K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf"},
+     .part_sha =
+         {"513dd78590ac29135a7cea5a99865d57d65291b1f857a8904fb9b1878d4f4cbd"},
+     .gguf_gb = 22.37,
+     .out = "k2-horizon-mova-36b-a4b-q4km.jns",
+     .jns_repo = "prabanta-dev/K2-Horizon-MoVA-36B-A4B-JNS",
+     .jns_gb = 22.37,
+     .flat_sha =
+         "782a3df8454dd4d2cc51a6fde0a7a85d2c41a6ef1c1eb51f324304344c2a0c72",
+     .ram_gb = 16},
     /* XHToken's Spark-X 2.6 (spark2_5): dense, a window of 512 positions
        in three layers of four, a gate a head on the attention's output,
        GELU. Against llama.cpp 299 of 300 (31 Dec 2026) */

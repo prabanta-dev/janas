@@ -9,7 +9,10 @@
  *   graph 1 of layer l   the residual with the feed-forward of the layer
  *                        before added (the block's embeddings for the
  *                        first), its norm, q, k, v and the output gates
- *                        where the model has them (MiniCPM5)
+ *                        where the model has them (MiniCPM5); in a layer
+ *                        of K2-Horizon's with routed values, the norm
+ *                        itself in v's place, and the CPU makes the
+ *                        values from it (model_mova.c)
  *   the CPU              the attention (a window layer's too, with its
  *                        own rotation), its output gated
  *   graph 2              the output product, the residual, the
@@ -43,7 +46,8 @@ struct npu_cpm {
        the output gates */
     float *x[2], *x1[2], *hf[2], *acc[2], *att[2], *q[2], *k[2], *v[2];
     float *gt[2];
-    int failed; /* could not be made: the CPU's path from then on */
+    float *hn[2]; /* K2-Horizon: the attention's normalized input */
+    int failed;   /* could not be made: the CPU's path from then on */
     uint64_t passes;
     double t_wait, t_cpu, make_s;
 };
@@ -101,16 +105,18 @@ static struct janas_npu_mm *graph1(struct janas_llm_model *m,
         x = npu_ir_add(&ir, "x", x1, ac);
         npu_ir_result(&ir, x);
     }
-    int h16 = npu_ir_convert(
-        &ir, "hn16",
-        npu_ir_rms_norm(&ir, "hn", x, f32(m, ly->attn_norm), d, m->eps), "f16");
+    int hn = npu_ir_rms_norm_g(&ir, "hn", x, f32(m, ly->attn_norm), d, m->eps,
+                               (int)m->norm_groups);
+    int h16 = npu_ir_convert(&ir, "hn16", hn, "f16");
     static const char *const pn[4][3] = {{"wq", "q", "q32"},
                                          {"wk", "k", "k32"},
                                          {"wv", "v", "v32"},
                                          {"wg", "g", "g32"}};
     const struct janas_jns_tensor *t[4] = {ly->wq, ly->wk, ly->wv, ly->wgate};
     for (int i = 0; i < (ly->wgate ? 4 : 3) && ok; i++) {
-        int r = product(&ir, m, t[i], pn[i], h16, &ok);
+        /* routed values: the norm in their place, for the CPU */
+        int r =
+            i == 2 && ly->v_exps ? hn : product(&ir, m, t[i], pn[i], h16, &ok);
         if (ok)
             npu_ir_result(&ir, r);
     }
@@ -132,7 +138,10 @@ static struct janas_npu_mm *graph1(struct janas_llm_model *m,
         args[s][na] = z->x[s], rows[na] = B, cols[na++] = d;
         args[s][na] = z->q[s], rows[na] = B, cols[na++] = qd;
         args[s][na] = z->k[s], rows[na] = B, cols[na++] = kv;
-        args[s][na] = z->v[s], rows[na] = B, cols[na++] = kv;
+        if (ly->v_exps)
+            args[s][na] = z->hn[s], rows[na] = B, cols[na++] = d;
+        else
+            args[s][na] = z->v[s], rows[na] = B, cols[na++] = kv;
         if (ly->wgate)
             args[s][na] = z->gt[s], rows[na] = B, cols[na++] = qd;
     }
@@ -164,8 +173,8 @@ static struct janas_npu_mm *graph2(struct janas_llm_model *m,
     }
     int x1 = npu_ir_add(&ir, "x1", lx, o);
     npu_ir_result(&ir, x1);
-    npu_ir_result(
-        &ir, npu_ir_rms_norm(&ir, "hf", x1, f32(m, ly->ffn_norm), d, m->eps));
+    npu_ir_result(&ir, npu_ir_rms_norm_g(&ir, "hf", x1, f32(m, ly->ffn_norm), d,
+                                         m->eps, (int)m->norm_groups));
     float *args[2][8];
     int rows[8], cols[8], na = 0;
     for (int s = 0; s < 2; s++) {
@@ -197,7 +206,7 @@ void janas_npu_cpm_free(struct janas_m_npu *n)
     free(z->g1), free(z->g2);
     for (int s = 0; s < 2; s++) {
         float *b[] = {z->x[s], z->x1[s], z->hf[s], z->acc[s], z->att[s],
-                      z->q[s], z->k[s],  z->v[s],  z->gt[s]};
+                      z->q[s], z->k[s],  z->v[s],  z->gt[s],  z->hn[s]};
         for (size_t i = 0; i < sizeof b / sizeof *b; i++)
             if (b[i])
                 janas_npu_free(n->u, b[i]);
@@ -223,7 +232,7 @@ static int fits(const struct janas_llm_model *m)
         return 0;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
-        if (!ly->wq || !ly->wk || !ly->wv || !ly->wo ||
+        if (!ly->wq || !ly->wk || (!ly->wv && !ly->v_exps) || !ly->wo ||
             (m->a->gate_own && !ly->wgate) || !ly->attn_norm || !ly->ffn_norm ||
             ly->hd != m->head_dim || ly->rec)
             return 0;
@@ -264,6 +273,8 @@ static int make(struct janas_llm_model *m, struct janas_m_npu *n)
         z->k[s] = nalloc(n, B * kv, &ok);
         z->v[s] = nalloc(n, B * kv, &ok);
         z->gt[s] = nalloc(n, B * qd, &ok);
+        if (m->n_vexp)
+            z->hn[s] = nalloc(n, B * d, &ok);
     }
     char err[256] = "no memory";
     janas_npu_prep_begin(n, 2 * (int)L);
@@ -309,6 +320,7 @@ struct gate_job {
     float *att;
     const float *gates;
     uint32_t qd, n;
+    int soft; /* K2-Horizon's gate, log2(1 + 2^g) */
 };
 
 static void gate_worker(void *arg, int tid, int n_threads)
@@ -318,8 +330,23 @@ static void gate_worker(void *arg, int tid, int n_threads)
         float *a = g->att + (size_t)j * g->qd;
         const float *q = g->gates + (size_t)j * g->qd;
         for (uint32_t i = 0; i < g->qd; i++)
-            a[i] = janas_gate_det(a[i], q[i]);
+            a[i] = g->soft ? janas_gate_soft(a[i], q[i])
+                           : janas_gate_det(a[i], q[i]);
     }
+}
+
+/* K2-Horizon's routed values of half s, rows tokens, from the norm the
+   graph gave (z->hn), into m->vv: the router and the experts on the CPU */
+static void routed_values(struct janas_llm_model *m, struct npu_cpm *z,
+                          const struct layer *ly, int s, uint32_t rows)
+{
+    uint32_t d = m->d_model;
+    for (uint32_t j = 0; j < rows; j++)
+        janas_q8k_quantize(z->hn[s] + (size_t)j * d, m->xq + j * JANAS_QKN(d),
+                           d);
+    struct janas_matvec_task r = janas_m_mova_router(m, ly, m->xq, d, rows);
+    janas_m_products(m, janas_m_gpu(m, 0), &r, 1);
+    janas_m_mova_values(m, ly, m->xq, d, rows);
 }
 
 /* the feed-forward of half s from its norm (z->hf), into z->acc: the
@@ -388,10 +415,13 @@ int janas_m_npu_cpm(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
             float **rc_ = ly->swa ? &m->rope_cos_swa : &m->rope_cos,
                   **rs_ = ly->swa ? &m->rope_sin_swa : &m->rope_sin;
             *rc_ += ro, *rs_ += ro;
+            if (ly->v_exps)
+                routed_values(m, z, ly, s, c[s]);
             janas_m_attn_core(m, ly, c[s], p0, ta);
             *rc_ -= ro, *rs_ -= ro;
             if (ly->wgate) {
-                struct gate_job gj = {z->att[s], z->gt[s], qd, c[s]};
+                struct gate_job gj = {z->att[s], z->gt[s], qd, c[s],
+                                      m->a->gate_soft};
                 janas_pool_run(m->compute, gate_worker, &gj);
             }
             z->t_cpu += now() - ta;

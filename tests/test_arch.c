@@ -67,6 +67,18 @@ int main(void)
             failures++;
         }
     }
+    /* a family whose files with experts go by another row (K2-Horizon):
+       the row is there, and it is the mixture's */
+    a = janas_arch_find("k2-horizon", 10);
+    const struct janas_arch *mx =
+        a && a->mixture
+            ? janas_arch_find(a->mixture, (unsigned)strlen(a->mixture))
+            : NULL;
+    if (!a || a->cpm || a->mova || !mx || !mx->cpm || !mx->mova ||
+        !mx->gate_soft || !mx->group_norm || mx->mixture) {
+        printf("k2-horizon: its mixture's row missing or not a mixture's\n");
+        failures++;
+    }
     printf("test_arch: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

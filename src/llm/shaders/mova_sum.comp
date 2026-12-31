@@ -1,0 +1,70 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// K2-Horizon's routed values in the whole token (gpu_token_rec.c): token
+// j's values from its k experts' products, as model_mova.c's sum_worker -
+// each product through SiLU and times its weight (vmath.h
+// janas_silu_mul_det: the same operations), added in the order the experts
+// were taken. y: pair j k + i's products, kvd floats a pair; pw: its
+// weight; v: the token's values, vs floats a token apart. A workgroup 64
+// values of a token.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO { float v[]; };
+
+layout(push_constant) uniform P { uvec2 y, pw, v; uint kvd, k, vs; } p;
+
+/* e^x as vmath.h janas_exp_det */
+float exp_det(float x)
+{
+    precise float xc = clamp(x, -88.0, 88.0);
+    precise float n = roundEven(xc * 1.44269504088896341);
+    precise float r = fma(-n, 0.693359375, xc);
+    r = fma(-n, -2.12194440e-4, r);
+    precise float y = 1.9875691500e-4;
+    y = fma(y, r, 1.3981999507e-3);
+    y = fma(y, r, 8.3334519073e-3);
+    y = fma(y, r, 4.1665795894e-2);
+    y = fma(y, r, 1.6666665459e-1);
+    y = fma(y, r, 5.0000001201e-1);
+    precise float rr = r * r;
+    y = fma(y, rr, r);
+    y = y + 1.0;
+    /* precise does not cross a return */
+    precise float e = y * uintBitsToFloat(uint(int(n) + 127) << 23);
+    return e;
+}
+
+/* 1 / d as vmath.h janas_recip_det */
+float recip_det(float d)
+{
+    precise float y = uintBitsToFloat(0x7EF311C3u - floatBitsToUint(d));
+    for (int i = 0; i < 3; i++) {
+        precise float e = fma(-d, y, 1.0);
+        y = fma(y, e, y);
+    }
+    return y;
+}
+
+void main()
+{
+    uint r = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x, j = gl_WorkGroupID.y;
+    if (r >= p.kvd)
+        return;
+    F Y = F(p.y), PW = F(p.pw);
+    precise float s = 0.0;
+    for (uint i = 0u; i < p.k; i++) {
+        uint q = j * p.k + i;
+        float g = Y.v[q * p.kvd + r];
+        precise float e = exp_det(clamp(-g, -88.0, 30.0));
+        precise float sg = recip_det(1.0 + e);
+        precise float gs = g * sg;
+        precise float t = gs * PW.v[q];
+        s = i == 0u ? t : s + t;
+    }
+    FO(p.v).v[j * p.vs + r] = s;
+}

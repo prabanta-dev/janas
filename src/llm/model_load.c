@@ -694,7 +694,15 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
         if (!m->n_kv_layers || l < m->n_kv_layers) {
             NEED(wk, "attn_k.weight", T_QUANT, dm, kvd)
             snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
-            if (!m->a->swa || m->a->swa_same || janas_jns_tensor(j, name)) {
+            /* K2-Horizon's mixtures: the values routed, no matrix of
+               their own (model_mova.c) */
+            int routed = m->a->mova
+                             ? janas_m_mova_load(m, j, l, ly, kvd, err, err_len)
+                             : 0;
+            if (routed < 0)
+                return -1;
+            if (!routed &&
+                (!m->a->swa || m->a->swa_same || janas_jns_tensor(j, name))) {
                 NEED(wv, "attn_v.weight", T_QUANT, dm, kvd)
             }
             if (!m->a->no_qk_norm) {
@@ -1226,6 +1234,13 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         snprintf(err, err_len, "architecture %.32s not supported", m->j.h.arch);
         goto fail;
     }
+    /* a family whose mixtures are another row's (K2-Horizon) */
+    if (m->a->mixture && m->j.h.n_expert > 1)
+        m->a = janas_arch_find(m->a->mixture, (unsigned)strlen(m->a->mixture));
+    if (!m->a) {
+        snprintf(err, err_len, "architecture %.32s not supported", m->j.h.arch);
+        goto fail;
+    }
     /* a looped model's layers as it runs them (jns.h) */
     if (m->a->loops) {
         if (janas_jns_loop(&m->j) != 0) {
@@ -1253,7 +1268,13 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         meta_u32(m, "expert_weights_norm", &norm);
         char key[96];
         snprintf(key, sizeof key, "%.32s.expert_weights_scale", m->j.h.arch);
-        if (func != 2 || !norm ||
+        /* K2-Horizon's values, routed the same way */
+        if (m->a->mova) {
+            meta_u32(m, "attention.value_expert_count", &m->n_vexp);
+            meta_u32(m, "attention.value_expert_used_count", &m->k_vexp);
+        }
+        if (func != 2 || !norm || m->n_vexp > 4096 || m->k_vexp > m->n_vexp ||
+            m->k_vexp > 64 || (m->n_vexp && !m->k_vexp) ||
             janas_jns_meta_f32(&m->j, key, &m->route_scale) != 0) {
             snprintf(err, err_len,
                      "a MiniCPM5 mixture routed otherwise than by sigmoids "
@@ -1960,6 +1981,10 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     }
     /* the experts' input and output: the model's width, the block, x
        (Nemotron-H's mixtures switch to their latent ones for a call) */
+    if (m->a->mova && janas_m_mova_alloc(m, B, kvd) != 0) {
+        snprintf(err, err_len, "out of memory");
+        goto fail;
+    }
     m->moe_w = dm;
     m->moe_xq = m->xq;
     m->moe_out = m->x;
@@ -2417,6 +2442,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     janas_m_ds4_free(m);
     janas_m_ink_free(m);
     janas_m_zaya_free(m);
+    janas_m_mova_free(m);
     janas_m_qsa_free(m);
     if (m->layers)
         for (uint32_t l = 0; l < m->n_layer; l++) {
