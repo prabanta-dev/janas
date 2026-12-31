@@ -792,6 +792,15 @@ det8(const float *g, const float *u, float *h, int n)
         _mm256_storeu_ps(h + i, janas_silu_mul_det8(_mm256_loadu_ps(g + i),
                                                     _mm256_loadu_ps(u + i)));
 }
+
+__attribute__((target("avx2,fma"))) static void
+det8_erf(const float *g, const float *u, float *h, int n)
+{
+    for (int i = 0; i < n; i += 8)
+        _mm256_storeu_ps(h + i,
+                         janas_gelu_erf_mul_det8(_mm256_loadu_ps(g + i),
+                                                 _mm256_loadu_ps(u + i)));
+}
 #endif
 
 /* The deterministic functions: scalar and AVX2 give the same bits; the
@@ -799,8 +808,10 @@ det8(const float *g, const float *u, float *h, int n)
    step of the plain one. */
 static void test_det(void)
 {
-    float g[1024], u[1024], a[1024], b[1024];
-    int bad = 0, compared = 0;
+    float g[1024], u[1024], a[1024], b[1024], ae[1024], be[1024];
+    int bad = 0, compared = 0, bad_erf = 0;
+    double worst_erf = 0;
+    (void)be;
     (void)a, (void)b; /* compared with the vector one on x86 alone */
     for (int round = 0; round < 1000; round++) {
         for (int i = 0; i < 1024; i++) {
@@ -810,17 +821,31 @@ static void test_det(void)
         }
         g[0] = -30.0f, g[1] = -30.5f, g[2] = 88.0f, g[3] = -88.0f;
         g[4] = 0.0f, g[5] = -0.0f, g[6] = 1e-30f, g[7] = 100.0f;
-        for (int i = 0; i < 1024; i++)
+        for (int i = 0; i < 1024; i++) {
             a[i] = janas_silu_mul_det(g[i], u[i]);
+            /* GELU's exact form (Spark-X): against the C library's erfc */
+            ae[i] = janas_gelu_erf_mul_det(g[i], u[i]);
+            double ref = 0.5 * g[i] * erfc(-(double)g[i] * M_SQRT1_2) * u[i];
+            double err = fabs(ae[i] - ref) / (fabs(ref) + 1e-6);
+            if (err > worst_erf)
+                worst_erf = err;
+        }
 #if defined(__x86_64__)
         if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
             det8(g, u, b, 1024);
-            for (int i = 0; i < 1024; i++)
+            det8_erf(g, u, be, 1024);
+            for (int i = 0; i < 1024; i++) {
                 bad += memcmp(&a[i], &b[i], 4) != 0;
+                bad_erf += memcmp(&ae[i], &be[i], 4) != 0;
+            }
             compared += 1024;
         }
 #endif
     }
+    CHECK(bad_erf == 0, "gelu_erf_mul_det: %d scalar/AVX2 differences of %d",
+          bad_erf, compared);
+    CHECK(worst_erf < 2e-5,
+          "gelu_erf_mul_det: %g from the C library's erfc at worst", worst_erf);
     /* without AVX2 and FMA there is nothing to compare it with: say so,
        rather than pass as if 1000 rounds had agreed (issue #26) */
     if (compared)

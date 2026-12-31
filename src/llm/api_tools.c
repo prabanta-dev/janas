@@ -287,11 +287,11 @@ int janas_api_reply_setup(janas_llm_chat *c)
     /* DeepSeek's DSML calls are read as the reply goes, without a grammar
        (their marker is no token of its own): a choice of "required" is not
        held to. Muse-Glimmer's the same */
-    int tools = c->tools && llm->tools != JANAS_TOOLS_NONE &&
-                llm->tools != JANAS_TOOLS_DSML &&
-                llm->tools != JANAS_TOOLS_ATEM &&
-                llm->tools != JANAS_TOOLS_CPM &&
-                llm->tools != JANAS_TOOLS_MISTRAL && c->reply_at != UINT32_MAX;
+    int tools =
+        c->tools && llm->tools != JANAS_TOOLS_NONE &&
+        llm->tools != JANAS_TOOLS_DSML && llm->tools != JANAS_TOOLS_ATEM &&
+        llm->tools != JANAS_TOOLS_CPM && llm->tools != JANAS_TOOLS_ARGKV &&
+        llm->tools != JANAS_TOOLS_MISTRAL && c->reply_at != UINT32_MAX;
     int choice = tools ? c->tool_choice : JANAS_LLM_TOOLS_NONE;
     /* Inkling's calls follow a message mark and the function's name, which
        the grammar of a whole reply does not write: a call required is not

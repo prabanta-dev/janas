@@ -385,6 +385,16 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
         llm->call_open = llm->call_close = -1;
         llm->resp_open = llm->resp_close = -1;
         llm->tools = JANAS_TOOLS_NONE;
+        /* Spark-X's calls: a name, then keys and values between marks, all
+           tokens; the template writes the tools and the answers */
+        if (janas_tools_dialect(tmpl) == JANAS_TOOLS_ARGKV) {
+            llm->call_open = janas_tokenizer_find(llm->tok, "<tool_call>");
+            llm->call_close = janas_tokenizer_find(llm->tok, "</tool_call>");
+            if (llm->call_open >= 0 && llm->call_close >= 0)
+                llm->tools = JANAS_TOOLS_ARGKV;
+            else
+                llm->call_open = llm->call_close = -1;
+        }
         /* Aion's calls: Qwen3's JSON between marks of its own, tokens;
            the template writes the tools and the answers */
         if (strstr(tmpl, "<|tool_call|>") && strstr(tmpl, "<|/tool_call|>")) {
@@ -847,7 +857,8 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
           strcmp(pre, "pixtral") == 0 || strcmp(pre, "deepseek-v3") == 0 ||
           strcmp(pre, "joyai-llm") == 0 || strcmp(pre, "inkling2") == 0 ||
           strcmp(pre, "tekken-num3") == 0 || strcmp(pre, "minicpm5") == 0 ||
-          strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "mellum2") == 0)) ||
+          strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "mellum2") == 0 ||
+          strcmp(pre, "spark2_5") == 0)) ||
         strcmp(kind, "gemma4") == 0 ||
         /* SentencePiece's own, by scores (tokenizer_spm.h): Nanbeige */
         (strcmp(kind, "llama") == 0 && strcmp(arch, "nanbeige") == 0);

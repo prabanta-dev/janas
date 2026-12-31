@@ -110,6 +110,13 @@ a72cb12ec740c6a64864159af66518206884c9b3038d1f2e323220d651644448  mellum2.1-12b-
 a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836  aion-1.0-instruct-2.3b-q4km.jns   (gguf2jns)
 ```
 
+**Spark-X2.6-4B**, from [`XHToken/Spark-X2.6-4B-GGUF`](https://huggingface.co/XHToken/Spark-X2.6-4B-GGUF) (revision `0a9d1b45`), dense, the first of the `spark2_5` architecture here. Converted in one step; the file's fused `attn_qkv` matrices are read as three, where they are.
+
+```
+91cb2811aebb47ac916aa619d27d4cdd7f4143106b7917accb8ead4cd7f5cbd9  Spark-X2.6-4B-Q4_K_M.gguf
+97c3c23502b7360326d8f58684770e179d3bcf4a40de1d5bac3aace23468d454  spark-x2.6-4b-q4km.jns   (gguf2jns)
+```
+
 **MiniCPM5-2B**, from [`openbmb/MiniCPM5-2B-GGUF`](https://huggingface.co/openbmb/MiniCPM5-2B-GGUF) (revision `8ad02b78`), dense, of the `llama` architecture with MiniCPM5's tokenizer and template. Converted in one step.
 
 ```

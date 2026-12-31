@@ -80,6 +80,39 @@ float recip_det(float d)
     return y;
 }
 
+/* erfc(x) as vmath.h janas_erfc_det */
+float erfc_det(float x)
+{
+    precise float z = min(abs(x), 12.0);
+    precise float t = recip_det(fma(0.5, z, 1.0));
+    precise float y = 0.17087277;
+    y = fma(y, t, -0.82215223);
+    y = fma(y, t, 1.48851587);
+    y = fma(y, t, -1.13520398);
+    y = fma(y, t, 0.27886807);
+    y = fma(y, t, -0.18628806);
+    y = fma(y, t, 0.09678418);
+    y = fma(y, t, 0.37409196);
+    y = fma(y, t, 1.00002368);
+    y = fma(y, t, -1.26551223);
+    precise float ex = exp_det(fma(-z, z, y));
+    precise float r = t * ex;
+    precise float o = x >= 0.0 ? r : 2.0 - r;
+    return o;
+}
+
+/* GELU(g) * u in GELU's exact form, as vmath.h janas_gelu_erf_mul_det:
+   0.5 g erfc(-g / sqrt(2)) u, the products in that order */
+float gelu_erf_mul_det(float gv, float uv)
+{
+    precise float a = gv * -0.70710678118654752440;
+    precise float er = erfc_det(a);
+    precise float hg = 0.5 * gv;
+    precise float ge = hg * er;
+    precise float o = ge * uv;
+    return o;
+}
+
 void main()
 {
     /* the invocation's index from its subgroup and lane, not the local
@@ -94,12 +127,14 @@ void main()
     float gv = G.v[blk * 256u + t], uv = Uu.v[blk * 256u + t];
     /* GELU(g) = g / (1 + e^-2z), z = sqrt(2/pi) (g + 0.044715 g^3) */
     precise float z2 = gv;
-    if (p.gelu != 0u)
+    if (p.gelu == 1u)
         z2 = 1.5957691216057308 * fma(0.044715 * gv, gv * gv, gv);
     precise float e = exp_det(clamp(-z2, -88.0, 30.0));
     precise float s = recip_det(1.0 + e);
     precise float gs = gv * s;
     precise float h = gs * uv;
+    if (p.gelu == 2u) /* Spark-X: GELU's exact form */
+        h = gelu_erf_mul_det(gv, uv);
     if (KIND == 2u) {
         X.v[blk * 256u + t] = floatBitsToUint(h);
         return;

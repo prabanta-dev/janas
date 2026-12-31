@@ -87,7 +87,8 @@ struct janas_npu_mm *janas_npu_graph_create(struct janas_npu *u,
                                             const int *cols, char *err,
                                             size_t err_len);
 
-enum { JANAS_NPU_SILU = 0, JANAS_NPU_GELU_TANH = 1 };
+/* (GELU_ERF: GELU's exact form, 0.5 g (1 + erf(g / sqrt(2))): Spark-X) */
+enum { JANAS_NPU_SILU = 0, JANAS_NPU_GELU_TANH = 1, JANAS_NPU_GELU_ERF = 2 };
 
 /*
  * A feed-forward in one run of the NPU: y = down (act(gate x) * up x), x

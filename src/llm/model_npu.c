@@ -1072,10 +1072,12 @@ static struct npu_entry *ffn_entry(struct janas_llm_model *m,
         }
         if (ok) {
             char err[256];
-            e->mm = janas_npu_ffn_create(
-                n->u, n->block, (int)d, (int)ff,
-                m->a->gelu ? JANAS_NPU_GELU_TANH : JANAS_NPU_SILU, q[0], s[0],
-                q[1], s[1], q[2], s[2], x, y, err, sizeof err);
+            e->mm = janas_npu_ffn_create(n->u, n->block, (int)d, (int)ff,
+                                         m->a->gelu == 2 ? JANAS_NPU_GELU_ERF
+                                         : m->a->gelu    ? JANAS_NPU_GELU_TANH
+                                                         : JANAS_NPU_SILU,
+                                         q[0], s[0], q[1], s[1], q[2], s[2], x,
+                                         y, err, sizeof err);
             if (!e->mm)
                 fprintf(stderr,
                         "janas: NPU: feed-forward %zu x %zu on the "
@@ -1445,8 +1447,9 @@ static int in_args(const struct janas_llm_model *m, struct janas_m_npu *n,
         args[na] = n->k[h], rows[na] = B, cols[na++] = kvn;
     if (ly->wv)
         args[na] = n->v[h], rows[na] = B, cols[na++] = kvn;
-    if (ly->wgate)
-        args[na] = n->gt[h], rows[na] = B, cols[na++] = qd;
+    if (ly->wgate) /* a gate a number, or a head (Spark-X) */
+        args[na] = n->gt[h], rows[na] = B,
+        cols[na++] = m->a->head_gate ? (int)m->n_head : qd;
     return na;
 }
 
@@ -1560,6 +1563,8 @@ static int layer_graph(struct janas_llm_model *m, struct janas_m_npu *n,
     if (!m->a->gelu)
         act = npu_ir_multiply(&ir, "silu", lg,
                               npu_ir_unary(&ir, "sig", "Sigmoid", lg));
+    else if (m->a->gelu == 2) /* Spark-X: GELU's exact form */
+        act = npu_ir_gelu_erf(&ir, "ge", lg);
     else {
         int g3 =
             npu_ir_multiply(&ir, "g3", npu_ir_multiply(&ir, "g2", lg, lg), lg);
@@ -1945,7 +1950,9 @@ struct gate_job {
     struct janas_llm_model *m;
     float *att;
     uint32_t qd, n;
-    const float *gates; /* qd a token */
+    const float *gates; /* qd a token, or with per one for each per
+                           outputs (Spark-X: a gate a head) */
+    uint32_t per;
 };
 
 static void npu_gate_worker(void *arg, int tid, int n_threads)
@@ -1953,16 +1960,18 @@ static void npu_gate_worker(void *arg, int tid, int n_threads)
     struct gate_job *g = arg;
     for (uint32_t j = (uint32_t)tid; j < g->n; j += (uint32_t)n_threads) {
         float *a = g->att + (size_t)j * g->qd;
-        const float *q = g->gates + (size_t)j * g->qd;
+        uint32_t per = g->per ? g->per : 1;
+        const float *q = g->gates + (size_t)j * (g->qd / per);
         for (uint32_t i = 0; i < g->qd; i++)
-            a[i] = janas_gate_det(a[i], q[i]);
+            a[i] = janas_gate_det(a[i], q[i / per]);
     }
 }
 
 static void npu_gate(struct janas_llm_model *m, const struct layer *ly,
                      float *att, uint32_t n, const float *gates)
 {
-    struct gate_job g = {m, att, m->n_head * ly->hd, n, gates};
+    struct gate_job g = {m, att,   m->n_head * ly->hd,
+                         n, gates, m->a->head_gate ? ly->hd : 0};
     janas_pool_run(m->compute, npu_gate_worker, &g);
 }
 

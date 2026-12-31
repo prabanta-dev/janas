@@ -79,6 +79,7 @@ struct push_am {
     uint32_t ls, window; /* window: as push_at's, the runs before it left */
     uint32_t xf[2];      /* the outputs as floats too, if set */
     uint32_t turn;       /* 1: values of four bits, the sums left turned */
+    uint32_t gh;         /* Spark-X: a gate a head, for its gh outputs */
 };
 /* the Gated DeltaNet shaders (gdn_*.comp) */
 struct push_gconv {
@@ -517,6 +518,17 @@ enum {
 };
 
 /* The GPU's address of host memory in one of its regions, 0 if none. */
+/* A layer whose output gates are a head's each from a BF16 matrix on the
+   normalized floats (Spark-X; model_attn.c head_gates): made by the dense
+   shader from o_xnf, not among the attention's products. */
+static inline int janas_gt_gate_f(const struct janas_gpu_tok_model *md,
+                                  const struct janas_gpu_tok_layer *ly)
+{
+    return !md->hd_block && ly->agate.type == 30 &&
+           ly->agate.rows == md->n_head &&
+           ly->agate.rows != md->n_head * ly->hd;
+}
+
 VkDeviceAddress janas_gt_addr_of(const struct janas_gpu *g, const void *p,
                                  size_t bytes);
 /* Bytes [off, off + bytes) of the token's buffer out of the CPU's caches

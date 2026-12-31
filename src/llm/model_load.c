@@ -198,8 +198,13 @@ static void swa_same_geometry(struct janas_llm_model *m)
     m->head_swa = m->head_dim;
     m->n_rot_swa = m->n_rot;
     m->rope_base_swa = m->rope_base;
-    if (m->a->swa_rot) /* Aion: the window layers' own base, if said */
+    if (m->a->swa_rot) { /* Aion: the window layers' own base, if said;
+                            Spark-X: how much of a head they turn too */
         meta_f32(m, "rope.freq_base_swa", &m->rope_base_swa);
+        meta_u32(m, "rope.dimension_count_swa", &m->n_rot_swa);
+        if (m->n_rot_swa == 0 || m->n_rot_swa % 2 || m->n_rot_swa > m->head_dim)
+            m->n_rot_swa = m->n_rot;
+    }
 }
 
 /* Aion's: which layers see a window, and how long it is */
@@ -672,8 +677,9 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
     } else {
         NEED(wq, "attn_q.weight", T_QUANT, dm, qd * (m->a->attn_gate ? 2 : 1))
         NEED(wo, "attn_output.weight", T_QUANT, qd, dm)
-        if (m->a->gate_own) {
-            NEED(wgate, "attn_gate.weight", T_QUANT, dm, qd)
+        if (m->a->gate_own) { /* a gate a number, or a head (Spark-X) */
+            NEED(wgate, "attn_gate.weight", T_QUANT, dm,
+                 m->a->head_gate ? m->n_head : qd)
         }
         if (!m->a->no_qk_norm) {
             NEED(q_norm, "attn_q_norm.weight", T_F32, ly->hd, 0)

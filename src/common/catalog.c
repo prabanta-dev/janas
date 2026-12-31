@@ -172,6 +172,22 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836",
      .ram_gb = 4},
+    /* XHToken's Spark-X 2.6 (spark2_5): dense, a window of 512 positions
+       in three layers of four, a gate a head on the attention's output,
+       GELU. Against llama.cpp 299 of 300 (31 Dec 2026) */
+    {.name = "spark-x2.6-4b",
+     .what = "Spark-X2.6-4B, dense - for extraction, reasoning and tools",
+     .repo = "XHToken/Spark-X2.6-4B-GGUF",
+     .parts = {"Spark-X2.6-4B-Q4_K_M.gguf"},
+     .part_sha =
+         {"91cb2811aebb47ac916aa619d27d4cdd7f4143106b7917accb8ead4cd7f5cbd9"},
+     .gguf_gb = 3.54,
+     .out = "spark-x2.6-4b-q4km.jns",
+     .jns_repo = "prabanta-dev/Spark-X2.6-4B-JNS",
+     .jns_gb = 3.54,
+     .flat_sha =
+         "97c3c23502b7360326d8f58684770e179d3bcf4a40de1d5bac3aace23468d454",
+     .ram_gb = 8},
     /* OpenBMB's MiniCPM5-2B: dense, the llama architecture with MiniCPM5's
        tokenizer and template. Against llama.cpp 294 of 300 (31 Dec 2026) */
     {.name = "minicpm5-2b",

@@ -46,6 +46,8 @@ struct janas_tokenizer {
     float *score;
     int merge_all; /* with tekken's expression: no pre-token taken whole */
     int num1;      /* with gpt2: each digit a pre-token (pre "mellum2") */
+    int spark;     /* with ds3: Spark-X's third expression (pre "spark2_5") */
+    int32_t unk;   /* tokenizer.ggml.unknown_token_id, or -1 */
     int whole;     /* a pre-token in the vocabulary is that token, unmerged
                       (pre "minicpm5"), as Tekken's */
     int sp_first;  /* a text's first character gets a space before it, if it
@@ -293,7 +295,16 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
     t->gpt2 =
         strcmp(pre, "whisper") == 0 || strcmp(pre, "gpt-2") == 0 || t->num1;
     /* DeepSeek-V3's, and V4's, which llama.cpp calls joyai-llm */
-    t->ds3 = strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0;
+    uint32_t unk = 0;
+    t->unk =
+        janas_jns_meta_u32(j, "tokenizer.ggml.unknown_token_id", &unk) == 0 &&
+                unk < n
+            ? (int32_t)unk
+            : -1;
+    /* Spark-X's: the same first splits, a third expression of its own */
+    t->spark = strcmp(pre, "spark2_5") == 0;
+    t->ds3 = strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0 ||
+             t->spark;
     uint64_t total = 0;
     const uint8_t *p = toks;
     for (uint64_t i = 0; i < n; i++) {
@@ -395,7 +406,11 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
         int l = put_utf8(cp, u);
         t->byte_id[b] = lookup(t, u, (size_t)l);
         t->cp_byte[cp] = (uint8_t)b;
-        if (t->byte_id[b] < 0) {
+        /* the bytes no UTF-8 text holds (C0, C1, F5 to FF) may have no
+           token (Spark-X's vocabulary): in a text that is not UTF-8 they
+           become the unknown token, or nothing where the model has none */
+        int never = b == 0xC0 || b == 0xC1 || b >= 0xF5;
+        if (t->byte_id[b] < 0 && !never) {
             snprintf(err, err_len, "byte %d has no token", b);
             goto fail;
         }
@@ -685,7 +700,10 @@ static int is_cjk(uint32_t c)
            (c >= 0x30A0 && c <= 0x30FF);
 }
 
-static size_t ds3_end(const uint32_t *cp, size_t n, size_t i)
+/* spark: Spark-X's third expression, DeepSeek-V3's but for its ends - no
+   newlines taken after punctuation, a newline a piece of its own, and
+   spaces (newlines among them) by \s+(?!\S)|\s+ alone */
+static size_t ds3_end(const uint32_t *cp, size_t n, size_t i, int spark)
 {
 #define LM(c) (is_letter(c) || is_mark(c))
 #define PS(c) (is_punct(c) || is_symbol(c))
@@ -710,14 +728,16 @@ static size_t ds3_end(const uint32_t *cp, size_t n, size_t i)
     if (PS(cp[k])) {
         while (k < n && PS(cp[k]))
             k++;
-        while (k < n && is_newline(cp[k]))
+        while (!spark && k < n && is_newline(cp[k]))
             k++;
         return k;
     }
+    if (spark && is_newline(c))
+        return i + 1;
     if (is_space(c)) {
         size_t e = i, last_nl = 0;
         while (e < n && is_space(cp[e])) {
-            if (is_newline(cp[e]))
+            if (!spark && is_newline(cp[e]))
                 last_nl = e + 1;
             e++;
         }
@@ -738,7 +758,8 @@ static size_t ds3_end(const uint32_t *cp, size_t n, size_t i)
 /* The end of DeepSeek-V3's piece at i: the first two splits' runs, else
    the third expression's match, else the characters up to the next place
    any of them matches. */
-static size_t ds3_piece(const uint32_t *cp, size_t n, size_t i, size_t *split)
+static size_t ds3_piece(const uint32_t *cp, size_t n, size_t i, size_t *split,
+                        int spark)
 {
     if (is_number(cp[i])) {
         size_t e = i + 1;
@@ -761,10 +782,10 @@ static size_t ds3_piece(const uint32_t *cp, size_t n, size_t i, size_t *split)
         while (lim < n && !is_number(cp[lim]) && !is_cjk(cp[lim]))
             lim++;
     *split = lim;
-    size_t e = ds3_end(cp, lim, i);
+    size_t e = ds3_end(cp, lim, i, spark);
     if (e > i)
         return e;
-    while (e < lim && ds3_end(cp, lim, e) == e)
+    while (e < lim && ds3_end(cp, lim, e, spark) == e)
         e++;
     return e;
 }
@@ -877,6 +898,14 @@ static void bpe(const struct janas_tokenizer *t, const unsigned char *s,
         push_pair(t, sym, l, next[l], h, &nh);
     }
     for (int32_t i = ns ? 0 : -1; i >= 0; i = next[i]) {
+        if (sym[i] == -2 && !t->spm) { /* a byte without a token */
+            if (t->unk >= 0) {
+                if ((size_t)*count < max)
+                    out[*count] = t->unk;
+                (*count)++;
+            }
+            continue;
+        }
         if (sym[i] == -2) {
             size_t b = (size_t)at[i], l = lead_len(s[b], len - b);
             for (size_t k = 0; k < l; k++, (*count)++)
@@ -1028,7 +1057,7 @@ static int encode_plain(const struct janas_tokenizer *t, const char *text,
                                           : t->num3 ? 2
                                                     : 0)
                    : t->gpt2 ? gpt2_end(cp, n, i, t->num1)
-                   : t->ds3  ? ds3_piece(cp, n, i, &split)
+                   : t->ds3  ? ds3_piece(cp, n, i, &split, t->spark)
                              : pretoken_end(cp, n, i, t->marks, t->digits);
         if (((t->tekken && !t->merge_all) || t->whole) &&
             whole(t, (const unsigned char *)text + at[i], at[e] - at[i], out,

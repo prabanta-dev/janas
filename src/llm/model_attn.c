@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "bf16.h"
 #include "attention.h"
 #include "common/pool.h"
 #include "common/sysinfo.h"
@@ -299,7 +300,11 @@ static void att_out_tok(struct janas_llm_model *m, const struct layer *ly,
 {
     uint32_t qd = m->n_head * ly->hd;
     float *a = m->att + (size_t)j * qd;
-    if (m->a->attn_gate || m->a->gate_own) {
+    if (m->a->head_gate) { /* Spark-X: a gate a head, n_head a token */
+        const float *g = gates_of(m) + (size_t)j * m->n_head;
+        for (uint32_t i = 0; i < qd; i++)
+            a[i] = janas_gate_det(a[i], g[i / ly->hd]);
+    } else if (m->a->attn_gate || m->a->gate_own) {
         const float *g = gates_of(m) + (size_t)j * qd;
         uint32_t i = 0;
 #if defined(__x86_64__)
@@ -370,6 +375,24 @@ void janas_m_residual(struct janas_llm_model *m, uint32_t n)
 static void attn_core(struct janas_llm_model *m, const struct layer *ly,
                       uint32_t n, uint32_t pos0, double ta, uint32_t dense);
 
+/*
+ * Spark-X's output gates of n tokens into m->big, n_head a token: row h of
+ * the gate's matrix (BF16, n_head x d_model) times the token's normalized
+ * input as floats (m->xn) - bf16.h's product, which the GPU's whole pass
+ * makes with the same bits (dense_lanes.comp's kind 1). Sixteen rows a
+ * token: not worth the pool.
+ */
+static void head_gates(struct janas_llm_model *m, const struct layer *ly,
+                       uint32_t n)
+{
+    uint32_t dm = m->d_model, nh = m->n_head;
+    const uint16_t *w = data(m, ly->wgate);
+    for (uint32_t j = 0; j < n; j++)
+        for (uint32_t h = 0; h < nh; h++)
+            m->big[(size_t)j * nh + h] =
+                janas_bf16_dot(w + (size_t)h * dm, m->xn + (size_t)j * dm, dm);
+}
+
 /* Attention layer on the normalized block in xn / xq; output added to x. */
 void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                         uint32_t n, uint32_t pos0)
@@ -408,15 +431,22 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                                       .rows = kvd,
                                       .cols = cin,
                                       .n_vec = na}};
-    if (ly->wgate) /* Muse-Glimmer: the output gates from the same input */
-        t[nt++] = (struct janas_matvec_task){.type = (int)ly->wgate->type,
-                                             .w = data(m, ly->wgate),
-                                             .x = in,
-                                             .y = m->big,
-                                             .rows = qd,
-                                             .cols = cin,
-                                             .n_vec = n};
+    /* Spark-X's gates, a head's each, from a matrix kept in BF16: computed
+       apart from the floats (head_gates), not among these products */
+    int gates_f = m->a->head_gate && ly->wgate && ly->wgate->type == 30;
+    if (ly->wgate && !gates_f) /* Muse-Glimmer: the output gates from the
+                                  same input */
+        t[nt++] =
+            (struct janas_matvec_task){.type = (int)ly->wgate->type,
+                                       .w = data(m, ly->wgate),
+                                       .x = in,
+                                       .y = m->big,
+                                       .rows = m->a->head_gate ? m->n_head : qd,
+                                       .cols = cin,
+                                       .n_vec = n};
     janas_m_products(m, janas_m_gpu(m, 0), t, (size_t)nt);
+    if (gates_f)
+        head_gates(m, ly, n);
     if (ly->wk && !ly->wv) /* Gemma 4's full layers: V is K, before K's norm */
         memcpy(m->vv, m->kk, (size_t)n * kvd * sizeof(float));
     /* qwen4exp: past its budget, the sparse attention - not in its MTP

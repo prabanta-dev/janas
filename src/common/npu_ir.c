@@ -338,6 +338,24 @@ int npu_ir_rms_norm(struct npu_ir *g, const char *name, int x, const float *w,
     return npu_ir_binary(g, name, "Multiply", xn, lw);
 }
 
+int npu_ir_gelu_erf(struct npu_ir *g, const char *name, int x)
+{
+    char n[8][48];
+    static const char *part[8] = {"es",  "ea",    "erf",    "eone",
+                                  "e1p", "ehalf", "ehalfx", "egelu"};
+    for (int i = 0; i < 8; i++)
+        snprintf(n[i], sizeof n[i], "%s_%s", name, part[i]);
+    /* 0.5 x (1 + erf(x / sqrt(2))) */
+    int e = npu_ir_unary(
+        g, n[2], "Erf",
+        npu_ir_multiply(g, n[1], x,
+                        npu_ir_scalar(g, n[0], 0.70710678118654752440f)));
+    int one = npu_ir_add(g, n[4], e, npu_ir_scalar(g, n[3], 1.0f));
+    return npu_ir_multiply(
+        g, n[7], npu_ir_multiply(g, n[6], x, npu_ir_scalar(g, n[5], 0.5f)),
+        one);
+}
+
 int npu_ir_ffn(struct npu_ir *g, const char *name, int x, int gate, int up,
                int down, int act)
 {
@@ -352,6 +370,8 @@ int npu_ir_ffn(struct npu_ir *g, const char *name, int x, int gate, int up,
     int la;
     if (act == 0) /* g sigmoid(g) */
         la = npu_ir_multiply(g, n[3], lg, npu_ir_unary(g, n[2], "Sigmoid", lg));
+    else if (act == 2)
+        la = npu_ir_gelu_erf(g, name, lg);
     else { /* 0.5 g (1 + tanh(sqrt(2/pi) (g + 0.044715 g^3))) */
         int g3 = npu_ir_multiply(g, n[5], npu_ir_multiply(g, n[4], lg, lg), lg);
         int in = npu_ir_add(

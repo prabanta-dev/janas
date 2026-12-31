@@ -73,9 +73,12 @@ int npu_ir_weights_i8(struct npu_ir *g, const char *name, const int8_t *q,
    thousands stays finite (tested to 30000, 20 Oct 2026) */
 int npu_ir_rms_norm(struct npu_ir *g, const char *name, int x, const float *w,
                     int d, float eps);
+/* GELU in its exact form on x, 0.5 x (1 + erf(x / sqrt(2))); name: the
+   prefix of its layers' names. */
+int npu_ir_gelu_erf(struct npu_ir *g, const char *name, int x);
 /* down (act(x gate^T) * (x up^T)), x FP16 m x d, the three matrices from
    npu_ir_weights_i8 (gate and up ff x d, down d x ff); act 0 SiLU, 1 the
-   tanh form of GELU; FP16 out (m x d) */
+   tanh form of GELU, 2 its exact form; FP16 out (m x d) */
 int npu_ir_ffn(struct npu_ir *g, const char *name, int x, int gate, int up,
                int down, int act);
 

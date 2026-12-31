@@ -41,6 +41,8 @@ layout(push_constant) uniform P {
     uint ls, window;
     uvec2 xf;
     uint turn; /* 1: values of four bits, the sums turned (kv_format.h Q4R) */
+    uint gh;   /* not 0 (Spark-X): a gate a head, gs / gh of them a token,
+                  each for the gh outputs of its head */
 } p;
 
 shared float m8[32];        /* the block's maxima, eight values each */
@@ -197,7 +199,8 @@ void main()
     bool live = p.turn != 0u || e < p.gs;
     float v = p.turn != 0u ? unturned(j0, e, t, c0, runs) : live ? merged(j0, e / hd, e % hd, c0, runs) : 0.0;
     if (live && set(p.gate)) {
-        float gv = R(p.gate).v[j0 * p.gs + e];
+        float gv = p.gh != 0u ? R(p.gate).v[j0 * (p.gs / p.gh) + e / p.gh]
+                              : R(p.gate).v[j0 * p.gs + e];
         precise float y = v * sigmoid_det(gv);
         /* below the normal numbers a zero of its sign, as janas_gate_det:
            the same whether this GPU flushes or not */

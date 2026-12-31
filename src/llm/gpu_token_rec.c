@@ -396,9 +396,18 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                                    g, t, bound, &ly->wv, 0,
                                    QKV + (size_t)(qd + kvd) * 4, n, qs) != 0)))
         return -1;
-    /* Muse-Glimmer: the output gates from the same input, qd a token */
-    if (ly->agate.type && janas_gt_rec_product(g, t, bound, &ly->agate, 0,
-                                               B + t->o_gate, n, qd) != 0)
+    /* Muse-Glimmer: the output gates from the same input, qd a token
+       (Spark-X: a gate a head, as many as the matrix has rows) */
+    if (janas_gt_gate_f(md, ly))
+        janas_gt_rec_bf16(
+            g, bound,
+            janas_gt_addr_of(g, ly->agate.w,
+                             (size_t)ly->agate.rows * ly->agate.cols * 2),
+            B + t->o_xnf, B + t->o_gate, ly->agate.rows, md->dm, ly->agate.rows,
+            n, 1.0f);
+    else if (ly->agate.type &&
+             janas_gt_rec_product(g, t, bound, &ly->agate, 0, B + t->o_gate, n,
+                                  ly->agate.rows) != 0)
         return -1;
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_QKV);
@@ -493,7 +502,8 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                          .gs = qd,
                          .ls = t->ix_ls,
                          .window = ly->window,
-                         .turn = (uint32_t)v4};
+                         .turn = (uint32_t)v4,
+                         .gh = ly->agate.type && ly->agate.rows != qd ? hd : 0};
     janas_g_push_addr(pm.gate,
                       md->gated_q || ly->agate.type ? B + t->o_gate : 0);
     if (md->ix_heads)

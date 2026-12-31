@@ -79,6 +79,8 @@ enum janas_tool_dialect janas_tools_dialect(const char *tmpl)
     if (tmpl && strstr(tmpl, "<function name=\"") &&
         strstr(tmpl, "<param name=\""))
         return JANAS_TOOLS_CPM;
+    if (tmpl && strstr(tmpl, "<arg_key>") && strstr(tmpl, "<arg_value>"))
+        return JANAS_TOOLS_ARGKV;
     /* ZAYA's: Qwen3-Coder's calls between marks of its own name */
     if (!tmpl ||
         (!strstr(tmpl, "<tool_call>") && !strstr(tmpl, "<zyphra_tool_call>")))
@@ -894,6 +896,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
         }
         janas_buf_puts(out, DSML_TOOLS_TAIL);
         break;
+    case JANAS_TOOLS_ARGKV:   /* Spark-X's the same */
     case JANAS_TOOLS_CPM:     /* MiniCPM5's template too */
     case JANAS_TOOLS_ATEM:    /* its template writes the tools */
     case JANAS_TOOLS_MISTRAL: /* and Mistral's */
@@ -1333,6 +1336,43 @@ static int parse_cpm(const struct janas_toolset *t, const char *s, size_t n,
     return 0;
 }
 
+/* One of Spark-X's calls, what stands between <tool_call> and
+   </tool_call>: the function's name, then each <arg_key>k</arg_key>
+   <arg_value>value</arg_value> (tools.h). */
+static int parse_argkv(const struct janas_toolset *t, const char *s, size_t n,
+                       struct janas_buf *name, struct janas_buf *args)
+{
+    static const char ko[] = "<arg_key>", kc[] = "</arg_key>",
+                      vo[] = "<arg_value>", vc[] = "</arg_value>";
+    const char *end = s + n;
+    const char *k = find(s, n, ko);
+    size_t fn = k ? (size_t)(k - s) : n;
+    const char *f = trim(s, &fn);
+    int fi = fn ? janas_toolset_find(t, f, fn) : -1;
+    if (fi < 0)
+        return -1;
+    janas_buf_put(name, f, fn);
+    janas_buf_puts(args, "{");
+    for (int first = 1; k; first = 0) {
+        k += sizeof(ko) - 1;
+        const char *ke = find(k, (size_t)(end - k), kc);
+        const char *v = ke ? find(ke, (size_t)(end - ke), vo) : NULL;
+        const char *ve = v ? find(v, (size_t)(end - v), vc) : NULL;
+        if (!ve)
+            return -1;
+        v += sizeof(vo) - 1;
+        if (!first)
+            janas_buf_puts(args, ", ");
+        janas_json_write_str(args, k, (size_t)(ke - k));
+        janas_buf_puts(args, ": ");
+        write_value(args, t->fn[fi], k, (size_t)(ke - k), v, (size_t)(ve - v));
+        const char *next = ve + sizeof(vc) - 1;
+        k = find(next, (size_t)(end - next), ko);
+    }
+    janas_buf_puts(args, "}");
+    return 0;
+}
+
 /* One of Mistral's calls, after its [TOOL_CALLS]: f[ARGS]{...} - a
    function of the set, then a JSON object, written again as JSON. */
 static int parse_mistral(const struct janas_toolset *t, const char *s, size_t n,
@@ -1373,6 +1413,8 @@ int janas_tools_parse(enum janas_tool_dialect d, const struct janas_toolset *t,
         return parse_atem(t, body, n, name, args);
     if (d == JANAS_TOOLS_CPM)
         return parse_cpm(t, body, n, name, args);
+    if (d == JANAS_TOOLS_ARGKV)
+        return parse_argkv(t, body, n, name, args);
     if (d == JANAS_TOOLS_GEMMA) { /* call:name{...} */
         const char *s = body, *end = body + n;
         while (s < end && (*s == ' ' || *s == '\n'))

@@ -28,7 +28,8 @@ struct janas_arch {
     int vmap_mod;       /* value head h shares key head h % n_kh, else h / rf */
     int nextn_in_file;  /* the file's last layers are the MTP block */
     /* Gemma 4 */
-    int gelu;     /* the feed-forward's activation is GELU (tanh), not SiLU */
+    int gelu;     /* the feed-forward's activation is GELU, not SiLU: 1 its
+                     tanh form (Gemma 4), 2 its exact one (Spark-X) */
     int sandwich; /* attention and FFN outputs normalized before the
                      residual (post_attention_norm, post_ffw_norm), the
                      embedding scaled by sqrt(d_model), each layer's output
@@ -110,6 +111,13 @@ struct janas_arch {
        layer is rotated (swa_rot): the window layers plainly, the full ones
        with YaRN's frequencies and magnitude (rope.scaling, yarn) */
     int swa_rot, yarn;
+    /* XHToken's Spark-X 2.5 and 2.6 (spark2_5): Llama's dense layers with
+       windows, each kind its own rotation (the full layers turn a part of
+       the head), a feed-forward with GELU in its exact form (gelu 2), and
+       an output gate of the attention that is one number a head
+       (gate_own with head_gate: attn_gate has as many rows as heads). Its
+       queries, keys and values come fused, read apart (jns_gguf.c) */
+    int head_gate;
     /* experts whose width is no multiple of 256 (Mellum 2's 896; qwen4exp's
        640 goes by hc): their down matrix in a type of blocks of 32 or 64 */
     int ff_narrow;

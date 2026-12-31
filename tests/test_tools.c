@@ -477,6 +477,51 @@ static void test_cpm(void)
     janas_toolset_free(t);
 }
 
+/* Spark-X's calls, what stands between its <tool_call> and </tool_call>
+   tokens: the name, then keys and values between marks; a string as it
+   is, a number as JSON; a function not offered and a value left open
+   refused */
+static void test_argkv(void)
+{
+    struct janas_toolset *t = tools();
+    if (!t)
+        return;
+    CHECK(janas_tools_dialect("<tool_call>f<arg_key>k</arg_key><arg_value>v"
+                              "</arg_value></tool_call>") == JANAS_TOOLS_ARGKV,
+          "Spark-X's dialect");
+    struct janas_buf name = {0}, args = {0};
+    const char *a = "get_weather<arg_key>city</arg_key><arg_value>New\nYork"
+                    "</arg_value><arg_key>days</arg_key><arg_value>3"
+                    "</arg_value>";
+    CHECK(janas_tools_parse(JANAS_TOOLS_ARGKV, t, a, strlen(a), &name, &args) ==
+                  0 &&
+              strcmp(name.p, "get_weather") == 0 &&
+              strcmp(args.p, "{\"city\": \"New\\nYork\", \"days\": 3}") == 0,
+          "parse Spark-X's: %s %s", name.p, args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *num = "\nget_weather\n<arg_key>city</arg_key><arg_value>10"
+                      "</arg_value>";
+    CHECK(janas_tools_parse(JANAS_TOOLS_ARGKV, t, num, strlen(num), &name,
+                            &args) == 0 &&
+              strcmp(name.p, "get_weather") == 0 &&
+              strcmp(args.p, "{\"city\": \"10\"}") == 0,
+          "Spark-X's, a string that looks a number: %s %s", name.p, args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *bad[] = {"nope<arg_key>city</arg_key><arg_value>x</arg_value>",
+                         "get_weather<arg_key>city</arg_key><arg_value>Rome",
+                         "<arg_key>city</arg_key><arg_value>Rome</arg_value>"};
+    for (int i = 0; i < 3; i++) {
+        CHECK(janas_tools_parse(JANAS_TOOLS_ARGKV, t, bad[i], strlen(bad[i]),
+                                &name, &args) != 0,
+              "Spark-X's, not a call (%d)", i);
+        janas_buf_free(&name);
+        janas_buf_free(&args);
+    }
+    janas_toolset_free(t);
+}
+
 /* Mistral's calls (NemoChonk): the function before [ARGS], a JSON object
    after it; a function not offered, arguments that are no object or no
    JSON, a call without [ARGS] refused */
@@ -516,6 +561,7 @@ int main(void)
     test_dsml();
     test_atem();
     test_cpm();
+    test_argkv();
     test_mistral();
     test_dialects();
     test_system();

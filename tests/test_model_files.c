@@ -94,6 +94,7 @@ struct tensor {
     char name[64];
     uint64_t d0, d1, d2;
     uint32_t type;
+    uint64_t place0; /* its first Q8_0 block's place among the scattered */
 };
 
 static uint64_t bytes_of(const struct tensor *t)
@@ -110,7 +111,7 @@ struct shape {
     int mtp;          /* an MTP block's tensors too */
     uint32_t hd;      /* the key's width (key_length); 0: 64 */
     /* more keys, after the architecture's name: "name=u:123" or
-       "name=f:1.5", up to 24 */
+       "name=f:1.5" ("a:" an array of one u32, "b:" of one bool), up to 24 */
     const char *const *extra;
 };
 
@@ -124,6 +125,9 @@ static int q8_vary;
 /* 1: the Q8_0 quants signed and scattered, -40 to 40 by their place */
 static int q8_mix;
 
+/* a Spark-X's queries, keys and values: 0 fused in one matrix, as its files
+   have them; 1 three matrices of the same weights */
+static int spark_split;
 /* not 0: the model's width, and its queries as wide as its heads say */
 static uint32_t narrow_dm;
 /* not 0: of a model narrow_dm wide only this many dimensions are in use -
@@ -153,16 +157,26 @@ static int write_gguf(const char *path, const struct shape *s)
     do {                                                                       \
         snprintf(t[nt].name, sizeof t[nt].name, "%s", nm);                     \
         t[nt].d0 = a, t[nt].d1 = b, t[nt].d2 = 0, t[nt].type = ty;             \
+        t[nt].place0 = 0;                                                      \
         nt++;                                                                  \
     } while (0)
     T("token_embd.weight", dm, NV, Q8_0);
     T("output_norm.weight", dm, 0, F32);
     T("output.weight", dm, NV, Q8_0);
     T("blk.0.attn_norm.weight", dm, 0, F32);
-    T("blk.0.attn_q.weight", dm, qd, s->attn_type);
-    T("blk.0.attn_k.weight", dm, kd, s->attn_type);
-    T("blk.0.attn_v.weight", dm, kd, Q8_0);
+    int sp = !strcmp(s->arch, "spark2_5");
+    if (sp && !spark_split) /* Spark-X: q, k and v in one matrix */
+        T("blk.0.attn_qkv.weight", dm, qd + 2 * kd, Q8_0);
+    else {
+        T("blk.0.attn_q.weight", dm, qd, s->attn_type);
+        T("blk.0.attn_k.weight", dm, kd, s->attn_type);
+        t[nt - 1].place0 = sp ? (uint64_t)qd * (dm / 32) : 0;
+        T("blk.0.attn_v.weight", dm, kd, Q8_0);
+        t[nt - 1].place0 = sp ? (uint64_t)(qd + kd) * (dm / 32) : 0;
+    }
     T("blk.0.attn_output.weight", qd, dm, Q8_0);
+    if (sp) /* ... and a gate a head on the attention's output */
+        T("blk.0.attn_gate.weight", dm, heads, BF16);
     if (q3) {
         T("blk.0.attn_q_norm.weight", HD, 0, F32);
         T("blk.0.attn_k_norm.weight", HD, 0, F32);
@@ -233,6 +247,10 @@ static int write_gguf(const char *path, const struct shape *s)
         else if (e[1] == 'a') { /* an array of one u32 */
             str(&b, k), u32(&b, 9), u32(&b, 4), u64(&b, 1);
             u32(&b, (uint32_t)strtoul(e + 3, NULL, 10));
+        } else if (e[1] == 'b') { /* an array of one bool */
+            uint8_t v = (uint8_t)strtoul(e + 3, NULL, 10);
+            str(&b, k), u32(&b, 9), u32(&b, 7), u64(&b, 1);
+            put(&b, &v, 1);
         } else
             kv_f32(&b, k, strtof(e + 3, NULL));
     }
@@ -270,8 +288,8 @@ static int write_gguf(const char *path, const struct shape *s)
                     continue; /* a dimension not in use: zeros */
                 /* by row and column where widths are compared: the same
                    weight in a narrow model and in its wide twin */
-                uint64_t place =
-                    narrow_dm ? blk / per_row * 5 + blk % per_row : blk;
+                uint64_t place = narrow_dm ? blk / per_row * 5 + blk % per_row
+                                           : blk + t[i].place0;
                 w[j] = 0x00, w[j + 1] = 0x24; /* fp16 1/64 */
                 memset(w + j + 2, q8_value, 32);
                 for (int e = 0; q8_vary && e < 32; e++)
@@ -545,6 +563,59 @@ static void loop_case(const char *path)
     CHECK(ok && !memcmp(one, twice, sizeof one),
           "a looped model: a block's logits differ from its tokens' one by "
           "one");
+    if (m)
+        janas_llm_model_free(m);
+}
+
+/* Spark-X (spark2_5): the queries, keys and values fused in one matrix give
+   the logits of the same weights in three (jns_gguf.c split_qkv), a gate a
+   head on the attention's output is read (16 numbers a token where
+   Muse-Glimmer's has one for each output), and a block gives its tokens'
+   logits one by one past the window of two positions. */
+static void spark_case(const char *path)
+{
+    static float fused[NV], three[NV], one[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const keys[] = {
+        "attention.sliding_window=u:2", "attention.sliding_window_pattern=b:1",
+        "rope.dimension_count=u:16",    "rope.dimension_count_swa=u:64",
+        "rope.freq_base_swa=f:10000",   NULL};
+    struct shape s = {"spark2_5", 4, 2, Q8_0, Q8_0, 0, 0, 0, keys};
+    char err[512] = "";
+    q8_mix = 1;
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, fused, err, sizeof err);
+    spark_split = 1;
+    ok = ok && write_gguf(path, &s) == 0 &&
+         last_logits(path, three, err, sizeof err);
+    spark_split = 0;
+    ok = ok && write_gguf(path, &s) == 0;
+    q8_mix = 0;
+    CHECK(ok, "a Spark-X of one layer: no logits (%s)", err);
+    if (!ok)
+        return;
+    double mag = 0;
+    for (uint32_t v = 0; v < NV; v++) {
+        CHECK(isfinite(fused[v]), "a Spark-X's logit %u is %g", v, fused[v]);
+        mag = fmax(mag, fabs((double)fused[v]));
+    }
+    CHECK(mag > 0 && !memcmp(fused, three, sizeof fused),
+          "q, k and v fused in one matrix: not the logits of the three "
+          "(largest %g)",
+          mag);
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, sizeof err);
+    ok = m != NULL;
+    for (uint32_t j = 0; ok && j < 4; j++)
+        ok = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+    CHECK(ok && !memcmp(one, fused, sizeof one),
+          "a Spark-X: a block's logits differ from its tokens' one by one");
     if (m)
         janas_llm_model_free(m);
 }
@@ -1144,6 +1215,7 @@ int main(void)
     qwen2_case(path);
     narrow_case(path);
     loop_case(path);
+    spark_case(path);
     if (!getenv("KEEP"))
         remove(path);
     jns_cases(dir);

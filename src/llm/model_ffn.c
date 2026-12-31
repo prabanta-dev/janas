@@ -107,6 +107,17 @@ silu_mul_avx2(const float *g, const float *u, float *h, uint32_t n)
 }
 
 __attribute__((target("avx2,fma"))) static uint32_t
+gelu_erf_mul_avx2(const float *g, const float *u, float *h, uint32_t n)
+{
+    uint32_t r = 0;
+    for (; r + 8 <= n; r += 8)
+        _mm256_storeu_ps(h + r,
+                         janas_gelu_erf_mul_det8(_mm256_loadu_ps(g + r),
+                                                 _mm256_loadu_ps(u + r)));
+    return r;
+}
+
+__attribute__((target("avx2,fma"))) static uint32_t
 gelu_mul_avx2(const float *g, const float *u, float *h, uint32_t n)
 {
     uint32_t r = 0;
@@ -142,7 +153,14 @@ static void act_parts_worker(void *arg, int tid, int n_threads)
         const float *gt = m->gate + g * stride + o, *u = m->up + g * stride + o;
         float *h = m->h + g * stride;
         uint32_t r = 0;
-        if (m->a->gelu) {
+        if (m->a->gelu == 2) { /* Spark-X: GELU's exact form */
+#if defined(__x86_64__)
+            if (m->avx2)
+                r = gelu_erf_mul_avx2(gt, u, h + o, b);
+#endif
+            for (; r < b; r++)
+                h[o + r] = janas_gelu_erf_mul_det(gt[r], u[r]);
+        } else if (m->a->gelu) {
 #if defined(__x86_64__)
             if (m->avx2)
                 r = gelu_mul_avx2(gt, u, h + o, b);
@@ -224,6 +242,13 @@ static void act_worker(void *arg, int tid, int n_threads)
                 h[r] = 4.0f * tanhf(gt[r] * 0.25f) *
                        (1.0f / (1.0f + expf(-gt[r]))) * 25.0f *
                        tanhf(u[r] * 0.04f);
+        } else if (m->a->gelu == 2) { /* Spark-X: GELU's exact form */
+#if defined(__x86_64__)
+            if (m->avx2)
+                r = gelu_erf_mul_avx2(gt, u, h, ff);
+#endif
+            for (; r < ff; r++)
+                h[r] = janas_gelu_erf_mul_det(gt[r], u[r]);
         } else if (m->a->gelu) {
 #if defined(__x86_64__)
             if (m->avx2)

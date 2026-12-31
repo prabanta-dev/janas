@@ -570,7 +570,9 @@ struct janas_npu_mm *janas_npu_ffn_create(struct janas_npu *u, int m, int d,
                                           float *y, char *err, size_t err_len)
 {
     if (m <= 0 || d <= 0 || ff <= 0 || !gq || !gs || !uq || !us || !dq || !ds ||
-        !x || !y || (act != JANAS_NPU_SILU && act != JANAS_NPU_GELU_TANH)) {
+        !x || !y ||
+        (act != JANAS_NPU_SILU && act != JANAS_NPU_GELU_TANH &&
+         act != JANAS_NPU_GELU_ERF)) {
         snprintf(err, err_len, "bad feed-forward");
         return NULL;
     }
@@ -582,8 +584,7 @@ struct janas_npu_mm *janas_npu_ffn_create(struct janas_npu *u, int m, int d,
     int lf =
         npu_ir_ffn(&ir, "ffn", lx, npu_ir_weights_i8(&ir, "wg", gq, gs, ff, d),
                    npu_ir_weights_i8(&ir, "wu", uq, us, ff, d),
-                   npu_ir_weights_i8(&ir, "wd", dq, ds, d, ff),
-                   act == JANAS_NPU_GELU_TANH);
+                   npu_ir_weights_i8(&ir, "wd", dq, ds, d, ff), act);
     int ly = npu_ir_convert(&ir, "y", lf, "f32");
     npu_ir_result(&ir, ly);
     float *args[2] = {x, y};

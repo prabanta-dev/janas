@@ -424,7 +424,14 @@ static int check_model(const struct janas_gpu *g,
         for (int i = 0; i < 5; i++)
             /* none: V is K, or the keys and values another layer's; no
                gate of its own */
-            if ((i == 0 || i == 3 || t[i]->type) && !janas_gpu_can(g, t[i])) {
+            /* (Spark-X's gates, a BF16 matrix on the floats: by the dense
+               shader, its weights where they are) */
+            if (i == 4 && janas_gt_gate_f(md, ly)) {
+                if (!janas_gt_addr_of(g, t[i]->w,
+                                      (size_t)t[i]->rows * t[i]->cols * 2))
+                    return fail(err, len, "a gate out of the GPU's reach");
+            } else if ((i == 0 || i == 3 || t[i]->type) &&
+                       !janas_gpu_can(g, t[i])) {
                 snprintf(err, len,
                          "layer %u: a weight the GPU cannot compute (product "
                          "%d, type %d)",
@@ -435,7 +442,8 @@ static int check_model(const struct janas_gpu *g,
             return fail(err, len, "a gated query in planes");
         /* one gate a query's number, and one way of gating a model */
         if (ly->agate.type &&
-            (md->gated_q || ly->agate.rows != md->n_head * ly->hd))
+            (md->gated_q || (ly->agate.rows != md->n_head * ly->hd &&
+                             ly->agate.rows != md->n_head)))
             return fail(err, len, "an output gate of another shape");
         size_t cache = (size_t)ly->n_kv * ly->cap *
                        janas_kv_row_bytes(md->kt, ly->hd),
@@ -1405,8 +1413,9 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
                     : pl->post_ffn ? POST
                                    : YD,
                     janas_gt_addr_of(g, ly->attn_norm, md->dm * 4), l ? XN : 0,
-                    ly->rec ? XNF : HDX, md->dm, md->eps, n,
-                    pl && pl->post_ffn ? pl->out_scale : 0.0f);
+                    /* (Spark-X's gates read the norm as floats) */
+                    ly->rec || janas_gt_gate_f(md, ly) ? XNF : HDX, md->dm,
+                    md->eps, n, pl && pl->post_ffn ? pl->out_scale : 0.0f);
             if (md->hd_block) /* the layer's input turned */
                 janas_gt_rec_hd(g, t, &bound, ly->rec ? XNF : HDX, md->dm, n, 0,
                                 B + t->o_q256, B + t->o_q32, 0);

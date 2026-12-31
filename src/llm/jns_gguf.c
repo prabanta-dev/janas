@@ -553,6 +553,81 @@ static int plan_experts(struct janas_gg *g, int dense, int sparse,
 
 /* The resident tensors, in the order of the files, and how each is
    written */
+/*
+ * Spark-X's attention (spark2_5): the queries', the keys' and the values'
+ * matrices are one, attn_qkv, row after row in that order - heads times
+ * the key's length rows of queries, key heads times it of keys and as many
+ * of values. Read apart here, three tensors of the JNS named as every
+ * other model's, the same bytes.
+ */
+static int split_qkv(struct janas_gg *g, char *err, size_t len)
+{
+    static const char fused[] = ".attn_qkv.weight";
+    static const char *const part[3] = {"attn_q.weight", "attn_k.weight",
+                                        "attn_v.weight"};
+    if (strcmp(g->arch, "spark2_5") != 0)
+        return 0;
+    const struct janas_gguf *g0 = &g->parts[0].g;
+    uint64_t heads = 0, kv = 0, kl = 0;
+    char key[160];
+    snprintf(key, sizeof key, "%s.attention.head_count", g->arch);
+    int bad = janas_gguf_uint(g0, key, &heads) != 0;
+    snprintf(key, sizeof key, "%s.attention.head_count_kv", g->arch);
+    bad |= janas_gguf_uint(g0, key, &kv) != 0;
+    snprintf(key, sizeof key, "%s.attention.key_length", g->arch);
+    bad |= janas_gguf_uint(g0, key, &kl) != 0;
+    if (bad || !heads || !kv || !kl || heads > 4096 || kv > heads || kl > 4096)
+        return failf(err, len, "the attention's geometry, for a fused q|k|v");
+    const uint64_t rows_of[3] = {heads * kl, kv * kl, kv * kl};
+    for (size_t i = 0; i < g->n_res; i++) {
+        struct gt *t = g->res[i];
+        if (t->alias[0])
+            continue;
+        char name[128];
+        str_copy(&t->t->name, name, sizeof(name));
+        size_t nl = strlen(name), fl = sizeof(fused) - 1;
+        if (nl <= fl || strcmp(name + nl - fl, fused) != 0)
+            continue;
+        uint64_t rows = t->t->dims[1];
+        if (t->t->n_dims != 2 || rows != rows_of[0] + 2 * rows_of[1] ||
+            t->t->bytes % rows)
+            return failf(err, len, "%s: rows that are not q, k and v", name);
+        uint64_t rb = t->t->bytes / rows;
+        struct gt *more[2] = {malloc(sizeof(struct gt)),
+                              malloc(sizeof(struct gt))};
+        struct gt **grown = realloc(g->res, (g->n_res + 2) * sizeof(*grown));
+        if (grown)
+            g->res = grown;
+        if (!more[0] || !more[1] || !grown) {
+            free(more[0]);
+            free(more[1]);
+            return failf(err, len, "out of memory");
+        }
+        size_t stem = nl - fl + 1; /* the name up to and with its dot */
+        struct gt *p[3] = {t, more[0], more[1]};
+        *more[0] = *more[1] = *t;
+        uint64_t at = 0;
+        for (int k = 0; k < 3; k++) {
+            snprintf(p[k]->alias, sizeof p[k]->alias, "%.*s%s", (int)stem, name,
+                     part[k]);
+            p[k]->kind = K_ALIAS;
+            p[k]->src_off = at * rb;
+            p[k]->new_dims[1] = rows_of[k];
+            p[k]->new_bytes = rows_of[k] * rb;
+            if (k)
+                p[k]->expert = 2; /* made here: freed with the plan */
+            at += rows_of[k];
+        }
+        memmove(g->res + i + 3, g->res + i + 1,
+                (g->n_res - i - 1) * sizeof *g->res);
+        g->res[i + 1] = more[0];
+        g->res[i + 2] = more[1];
+        g->n_res += 2;
+        i += 2;
+    }
+    return 0;
+}
+
 static int plan_resident(struct janas_gg *g, int cut, uint64_t llama_heads,
                          uint64_t llama_kv, char *err, size_t len)
 {
@@ -655,7 +730,7 @@ static int plan_resident(struct janas_gg *g, int cut, uint64_t llama_heads,
     }
     /* fused matrices written apart (after the widening above, which none
        of them takes) */
-    if (split_fused(g, err, len) != 0)
+    if (split_fused(g, err, len) != 0 || split_qkv(g, err, len) != 0)
         return -1;
     if (!(g->options & JANAS_GG_MTP))
         return 0;

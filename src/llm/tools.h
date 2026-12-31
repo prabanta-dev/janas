@@ -74,6 +74,12 @@ enum janas_tool_dialect {
        tokens of their own: the first two open and close a call; read as
        the reply goes, without a grammar */
     JANAS_TOOLS_CPM,
+    /* Spark-X: the tools, the earlier calls and their answers written by
+       its chat template alone; a call is <tool_call>f<arg_key>k</arg_key>
+       <arg_value>value</arg_value>...</tool_call>, a string as it is,
+       anything else as JSON. The six marks are tokens of their own; read
+       as the reply goes, without a grammar */
+    JANAS_TOOLS_ARGKV,
 };
 
 /* The dialect of a chat template (NONE when it has no tools). */

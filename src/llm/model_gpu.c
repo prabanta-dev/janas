@@ -983,7 +983,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
             }
             g->wo = task_of(m, ly->wo, dm, qd);
             if (ly->wgate)
-                g->agate = task_of(m, ly->wgate, qd, dm);
+                g->agate =
+                    task_of(m, ly->wgate, m->a->head_gate ? m->n_head : qd, dm);
             if (m->ix_heads && ly->ix_q) {
                 size_t nbk = (m->n_ctx + m->ix_ratio - 1) / m->ix_ratio;
                 g->ix_q = data(m, ly->ix_q);

@@ -133,6 +133,32 @@ static inline float janas_gelu_mul_det(float g, float u)
     return g * janas_recip_det(1.0f + e) * u;
 }
 
+/*
+ * GELU(g) * u in GELU's exact form (Spark-X's feed-forward): 0.5 g erfc(-g
+ * / sqrt(2)) u, erfc as janas_erfc_det computes it, written out so that
+ * the eight-lane twin below and the GPU's shaders make the same
+ * operations in the same order.
+ */
+static inline float janas_gelu_erf_mul_det(float g, float u)
+{
+    float x = g * -0.70710678118654752440f;
+    float z = fminf(fabsf(x), 12.0f);
+    float t = janas_recip_det(fmaf(0.5f, z, 1.0f));
+    float y = 0.17087277f;
+    y = fmaf(y, t, -0.82215223f);
+    y = fmaf(y, t, 1.48851587f);
+    y = fmaf(y, t, -1.13520398f);
+    y = fmaf(y, t, 0.27886807f);
+    y = fmaf(y, t, -0.18628806f);
+    y = fmaf(y, t, 0.09678418f);
+    y = fmaf(y, t, 0.37409196f);
+    y = fmaf(y, t, 1.00002368f);
+    y = fmaf(y, t, -1.26551223f);
+    float r = t * janas_exp_det(fmaf(-z, z, y));
+    float e = x >= 0.0f ? r : 2.0f - r;
+    return 0.5f * g * e * u;
+}
+
 #if defined(__x86_64__)
 #include <immintrin.h>
 
@@ -176,6 +202,32 @@ janas_silu_mul_det8(__m256 g, __m256 u)
     for (int i = 0; i < 3; i++)
         y = _mm256_fmadd_ps(y, _mm256_fnmadd_ps(d, y, _mm256_set1_ps(1.0f)), y);
     return _mm256_mul_ps(_mm256_mul_ps(g, y), u);
+}
+
+/* janas_gelu_erf_mul_det on 8 lanes: the same operations, the same order. */
+__attribute__((target("avx2,fma"))) static inline __m256
+janas_gelu_erf_mul_det8(__m256 g, __m256 u)
+{
+    static const float c[10] = {
+        0.17087277f,  -0.82215223f, 1.48851587f, -1.13520398f, 0.27886807f,
+        -0.18628806f, 0.09678418f,  0.37409196f, 1.00002368f,  -1.26551223f};
+    __m256 x = _mm256_mul_ps(g, _mm256_set1_ps(-0.70710678118654752440f));
+    __m256 z = _mm256_min_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.0f), x),
+                             _mm256_set1_ps(12.0f));
+    __m256 d = _mm256_fmadd_ps(_mm256_set1_ps(0.5f), z, _mm256_set1_ps(1.0f));
+    __m256 t = _mm256_castsi256_ps(_mm256_sub_epi32(
+        _mm256_set1_epi32(0x7EF311C3), _mm256_castps_si256(d)));
+    for (int i = 0; i < 3; i++)
+        t = _mm256_fmadd_ps(t, _mm256_fnmadd_ps(d, t, _mm256_set1_ps(1.0f)), t);
+    __m256 y = _mm256_set1_ps(c[0]);
+    for (int i = 1; i < 10; i++)
+        y = _mm256_fmadd_ps(y, t, _mm256_set1_ps(c[i]));
+    __m256 r = _mm256_mul_ps(t, janas_exp8(_mm256_fnmadd_ps(z, z, y)));
+    __m256 e =
+        _mm256_blendv_ps(_mm256_sub_ps(_mm256_set1_ps(2.0f), r), r,
+                         _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_GE_OQ));
+    return _mm256_mul_ps(
+        _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), g), e), u);
 }
 
 /* janas_gelu_mul_det on 8 lanes: the same operations, the same order. */
