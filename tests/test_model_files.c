@@ -125,6 +125,8 @@ static int q8_vary;
 /* 1: the Q8_0 quants signed and scattered, -40 to 40 by their place */
 static int q8_mix;
 
+/* 1: the weights of the heads' norms differ by their place (0.5 to 2) */
+static int head_norm_vary;
 /* a Spark-X's queries, keys and values: 0 fused in one matrix, as its files
    have them; 1 three matrices of the same weights */
 static int spark_split;
@@ -147,7 +149,9 @@ static int write_gguf(const char *path, const struct shape *s)
     enum { VE = 4 }; /* a toy K2-Horizon mixture's value experts */
     struct tensor t[28];
     int nt = 0;
-    int q3 = !strncmp(s->arch, "qwen3", 5), q2 = !strcmp(s->arch, "qwen2");
+    /* (Hunyuan's dense models have Qwen3's tensors) */
+    int q3 = !strncmp(s->arch, "qwen3", 5) || !strcmp(s->arch, "hunyuan-dense"),
+        q2 = !strcmp(s->arch, "qwen2");
     uint32_t heads = s->heads, kv = s->kv;
     /* the shapes of a model of 4 heads of 64 and 2 KV heads, whatever the
        metadata says (the cases say wrong counts) */
@@ -331,6 +335,11 @@ static int write_gguf(const char *path, const struct shape *s)
                 if (live_dm && t[i].d0 == dm && !t[i].d1)
                     one = j / 4 < live_dm ? sqrtf((float)live_dm / (float)dm)
                                           : 0.f;
+                /* the heads' norms with weights that differ: a rotation
+                   does not commute with them */
+                if (head_norm_vary && strstr(t[i].name, "_norm.weight") &&
+                    t[i].d0 == HD)
+                    one = 0.5f + 0.25f * (float)(j / 4 % 7);
                 memcpy(w + j, &one, 4);
             }
         else
@@ -752,6 +761,54 @@ static void mova_case(const char *path)
     if (m)
         janas_llm_model_free(m);
     q8_mix = 0, bias_value = 1.f;
+}
+
+/* Hunyuan's dense models (hunyuan-dense): Qwen3's tensors, the heads'
+   norms after the rotation. With norm weights that differ the order shows:
+   the same file under Qwen3's name gives other logits; and a block gives
+   its tokens' logits one by one. */
+static void hunyuan_case(const char *path)
+{
+    static float after[NV], before[NV], one[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    struct shape s = {"hunyuan-dense", 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL};
+    struct shape q = s;
+    q.arch = "qwen3";
+    char err[512] = "";
+    q8_mix = 1, head_norm_vary = 1;
+    int ok = write_gguf(path, &q) == 0 &&
+             last_logits(path, before, err, sizeof err) &&
+             write_gguf(path, &s) == 0 &&
+             last_logits(path, after, err, sizeof err);
+    q8_mix = 0, head_norm_vary = 0;
+    CHECK(ok, "a Hunyuan dense model of one layer: no logits (%s)", err);
+    if (!ok)
+        return;
+    double mag = 0, apart = 0;
+    for (uint32_t v = 0; v < NV; v++) {
+        CHECK(isfinite(after[v]), "a Hunyuan's logit %u is %g", v, after[v]);
+        mag = fmax(mag, fabs((double)after[v]));
+        apart = fmax(apart, fabs((double)after[v] - before[v]));
+    }
+    CHECK(mag > 0 && apart > 1e-3 * mag,
+          "the heads' norms after the rotation give the logits of the norms "
+          "before it (%g apart, largest %g)",
+          apart, mag);
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, sizeof err);
+    ok = m != NULL;
+    for (uint32_t j = 0; ok && j < 4; j++)
+        ok = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+    CHECK(ok && !memcmp(one, after, sizeof one),
+          "a Hunyuan: a block's logits differ from its tokens' one by one");
+    if (m)
+        janas_llm_model_free(m);
 }
 
 /* ---- JNS files: a mixture of experts written here as a GGUF, made a JNS
@@ -1352,6 +1409,7 @@ int main(void)
     spark_case(path);
     k2_case(path);
     mova_case(path);
+    hunyuan_case(path);
     if (!getenv("KEEP"))
         remove(path);
     jns_cases(dir);

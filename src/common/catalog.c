@@ -172,6 +172,36 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836",
      .ram_gb = 4},
+    /* Tencent's Hunyuan dense models for translation (hunyuan-dense):
+       Qwen3's layers, the heads' norms after the rotation. Against
+       llama.cpp 298 and 288 of 300, every difference in the text to
+       translate, none in the translations (31 Dec 2026) */
+    {.name = "hy-mt3-7b",
+     .what = "Hy-MT3-7B, dense - translation between languages",
+     .repo = "tencent/Hy-MT3-7B-GGUF",
+     .parts = {"Hy-MT3-7B-Q4_K_M.gguf"},
+     .part_sha =
+         {"e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9"},
+     .gguf_gb = 5.15,
+     .out = "hy-mt3-7b-q4km.jns",
+     .jns_repo = "prabanta-dev/Hy-MT3-7B-JNS",
+     .jns_gb = 5.15,
+     .flat_sha =
+         "b74906284e2b1cfe011c4848a3cf271c8ef48c858f774b6e95735128f5f65a8b",
+     .ram_gb = 8},
+    {.name = "hy-mt2-7b",
+     .what = "Hy-MT2-7B, dense - translation between languages",
+     .repo = "tencent/Hy-MT2-7B-GGUF",
+     .parts = {"Hy-MT2-7B-Q4_K_M.gguf"},
+     .part_sha =
+         {"9f96256500f3fc1ab4d64336b58f52a949a95ad7516b0c229476eef782f9f77b"},
+     .gguf_gb = 4.62,
+     .out = "hy-mt2-7b-q4km.jns",
+     .jns_repo = "prabanta-dev/Hy-MT2-7B-JNS",
+     .jns_gb = 4.62,
+     .flat_sha =
+         "a3a036b2c93ce09ae99490d5c590286e41c6b56ab4c0ad4170fdcf0458cafc32",
+     .ram_gb = 8},
     /* IFM's K2-Horizon (k2-horizon), the dense ones: norms by groups, 32
        heads of 128 on a width of 2560 or 4096, three kinds of reasoning.
        Against llama.cpp 281 and 285 of 300 on a model that leaves many

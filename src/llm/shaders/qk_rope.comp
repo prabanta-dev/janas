@@ -43,7 +43,8 @@ layout(push_constant) uniform P {
                    bit 5: V is K; bit 6: V normalized; bit 9: values at
                    four bits (kv_format.h Q4R); bit 10: RoPE on the
                    pairs (2i, 2i + 1), pair i's cos and sin (Muse-Glimmer,
-                   model_attn.c rope_adj) */
+                   model_attn.c rope_adj); bit 12: the heads' norms after
+                   the rotation, not before (Hunyuan) */
     uvec2 pos; /* the token's position, read at run time: row pos */
     uvec2 vb;  /* bit 11 (Qwen2): a bias added to q (at qn: all its heads),
                   to k (at kn) and to v (here) before anything else; such a
@@ -300,7 +301,8 @@ void main()
             sv[i] = v;
         }
     /* the same for the whole workgroup (one head): its barriers too */
-    if ((p.flags & (isq ? 1u : 2u)) == 0u) {
+    bool normed = (p.flags & (isq ? 1u : 2u)) == 0u, after = (p.flags & 4096u) != 0u;
+    if (normed && !after) {
         barrier(); /* sv whole */
         precise float scale = rms_scale(hd);
         for (uint i = t; i < hd; i += 128u) {
@@ -334,6 +336,18 @@ void main()
         sw[i] = r;
     }
     barrier();
+    if (normed && after) {
+        /* Hunyuan: the norm on the head as rotated, the same operations */
+        for (uint i = t; i < hd; i += 128u)
+            sv[i] = sw[i];
+        barrier(); /* sv whole */
+        precise float scale = rms_scale(hd);
+        for (uint i = t; i < hd; i += 128u) {
+            precise float v = sv[i] * scale;
+            sw[i] = v * (isq ? QN.v[i] : KN.v[i]);
+        }
+        barrier();
+    }
     if (isq && (p.flags & 8u) != 0u) {
         /* keys at sixteen bits: the scores over q as it is */
         for (uint i = t; i < hd; i += 128u)

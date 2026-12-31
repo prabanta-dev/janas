@@ -439,7 +439,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                  (q16 ? 4u : 0u) | (wide ? 8u : 0u) | (ly->ring ? 16u : 0u) |
                  (v_is_k ? 32u : 0u) | (md->vnorm ? 64u : 0u) | wk << 7 |
                  (v4 ? 512u : 0u) | (md->rope_adj ? 1024u : 0u) |
-                 (ly->q_bias ? 2048u : 0u)};
+                 (ly->q_bias ? 2048u : 0u) | (md->qk_post_rope ? 4096u : 0u)};
     janas_g_push_addr(pq.pos, POS);
     janas_g_push_addr(pq.qkv, QKV);
     janas_g_push_addr(pq.qn,

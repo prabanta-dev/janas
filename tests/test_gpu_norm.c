@@ -201,37 +201,56 @@ static void whole(struct janas_gpu *g, VkPipeline pl, uint32_t d, uint32_t nv,
 /* qk_rope.comp: nh query heads of hd numbers on one token, normalized with
    the weights qn, no rotation, left in float (flags: k's heads not
    normalized, keys and values at sixteen bits) */
+/* (post: the heads turned first - pairs (i, i + hd / 2), an angle a pair -
+   and normalized after, Hunyuan's order; the CPU's model_attn.c qkv_item) */
 static void heads(struct janas_gpu *g, VkPipeline pl, uint32_t hd, uint32_t nh,
-                  int made, float eps)
+                  int made, float eps, int post)
 {
     size_t n = (size_t)hd * nh;
-    float *q = malloc(n * 4), *w = malloc(hd * 4), *ref = malloc(n * 4);
+    uint32_t half = hd / 2;
+    float *q = malloc(n * 4), *w = malloc(hd * 4), *ref = malloc(n * 4),
+          *cs = malloc(hd * 4), *tr = malloc(hd * 4);
     for (uint32_t h = 0; h < nh; h++)
         fill(q + (size_t)h * hd, hd, made && h == 0);
     for (uint32_t i = 0; i < hd; i++)
         w[i] = made ? 1.0f : 1.0f + 0.5f * unit();
-    for (uint32_t h = 0; h < nh; h++)
-        cpu_norm(ref + (size_t)h * hd, q + (size_t)h * hd, w, hd, eps);
+    for (uint32_t i = 0; i < half; i++) {
+        float a = 3.0f * unit();
+        cs[i] = cosf(a), cs[half + i] = sinf(a);
+    }
+    for (uint32_t h = 0; h < nh; h++) {
+        const float *x = q + (size_t)h * hd;
+        if (post) {
+            for (uint32_t i = 0; i < half; i++) {
+                float a = x[i], b = x[i + half];
+                tr[i] = a * cs[i] - b * cs[half + i];
+                tr[i + half] = a * cs[half + i] + b * cs[i];
+            }
+            x = tr;
+        }
+        cpu_norm(ref + (size_t)h * hd, x, w, hd, eps);
+    }
     struct stage sq, sw, sr;
     memset(&sq, 0, sizeof sq);
     memset(&sw, 0, sizeof sw);
     memset(&sr, 0, sizeof sr);
     if (janas_g_make_stage(g, &sq, n * 4, 0) != 0 ||
         janas_g_make_stage(g, &sw, hd * 4, 0) != 0 ||
-        janas_g_make_stage(g, &sr, 64, 0) != 0) {
+        janas_g_make_stage(g, &sr, hd * 4 + 64, 0) != 0) {
         printf("FAIL: qk_rope: GPU buffers not made\n");
         failures++;
     } else {
         memcpy(sq.map, q, n * 4);
         memcpy(sw.map, w, hd * 4);
+        memcpy(sr.map, cs, hd * 4);
         struct push_qk pq = {.n_head = nh,
                              .n_kv = 1,
                              .hd = hd,
-                             .n_rot = 0,
+                             .n_rot = post ? hd : 0,
                              .cap = 256,
                              .qs = (uint32_t)n,
                              .eps = eps,
-                             .flags = 2u | 8u};
+                             .flags = 2u | 8u | (post ? 4096u : 0u)};
         janas_g_push_addr(pq.qkv, sq.addr);
         janas_g_push_addr(pq.qn, sw.addr);
         janas_g_push_addr(pq.rope, sr.addr);
@@ -239,8 +258,9 @@ static void heads(struct janas_gpu *g, VkPipeline pl, uint32_t hd, uint32_t nh,
             printf("FAIL: qk_rope: the GPU's commands failed\n");
             failures++;
         } else
-            report("qk_rope heads", hd, nh, made, (const float *)sq.map, ref,
-                   n);
+            report(post ? "qk_rope heads, turned then normalized"
+                        : "qk_rope heads",
+                   hd, nh, made, (const float *)sq.map, ref, n);
     }
     janas_g_free_stage(g, &sq);
     janas_g_free_stage(g, &sw);
@@ -248,6 +268,8 @@ static void heads(struct janas_gpu *g, VkPipeline pl, uint32_t hd, uint32_t nh,
     free(q);
     free(w);
     free(ref);
+    free(cs);
+    free(tr);
 }
 
 int main(void)
@@ -282,8 +304,10 @@ int main(void)
         }
         static const uint32_t hds[] = {128, 256, 512};
         for (size_t i = 0; i < 3; i++) {
-            heads(g, p2, hds[i], 1, 1, 0.0f);
-            heads(g, p2, hds[i], 16, 0, 1e-6f);
+            heads(g, p2, hds[i], 1, 1, 0.0f, 0);
+            heads(g, p2, hds[i], 16, 0, 1e-6f, 0);
+            /* Hunyuan's order: the rotation, then the norm */
+            heads(g, p2, hds[i], 16, 0, 1e-5f, 1);
         }
     }
     if (p1)

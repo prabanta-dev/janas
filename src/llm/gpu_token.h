@@ -166,6 +166,8 @@ struct janas_gpu_tok_model {
        attention's output gate is log2(1 + 2^x) of its product */
     uint32_t n_vexp, k_vexp;
     int gate_soft;
+    /* Hunyuan: the heads' norms after the rotation */
+    int qk_post_rope;
     float eps, attn_scale;
     /* Gemma 4: GELU in place of SiLU, V normalized without weights; kt
        and vt the formats of the cache's key and value rows (kv_format.h:

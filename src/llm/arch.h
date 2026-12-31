@@ -131,6 +131,10 @@ struct janas_arch {
        attention's values routed too (mova; model_mova.c) */
     const char *mixture;
     int gate_soft, mova;
+    /* Tencent's Hunyuan dense models (hunyuan-dense: Hy-MT2, Hy-MT3):
+       Qwen3's layers, but the norms of the queries' and the keys' heads
+       come after the rotation, not before */
+    int qk_post_rope;
     /* experts whose width is no multiple of 256 (Mellum 2's 896; qwen4exp's
        640 goes by hc): their down matrix in a type of blocks of 32 or 64 */
     int ff_narrow;

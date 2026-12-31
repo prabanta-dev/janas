@@ -223,9 +223,12 @@ static void qkv_item(const struct tok_job *t, uint32_t j, uint32_t h)
         }
         if (ly->q_bias)
             add_bias(v, f32(m, ly->q_bias) + (size_t)h * hd, hd);
-        if (ly->q_norm)
+        /* (Hunyuan: the rotation first, then the norm) */
+        if (ly->q_norm && !m->a->qk_post_rope)
             rms_norm(v, v, f32(m, ly->q_norm), hd, m->eps);
         rope_turn(m, v, ly->n_rot, cs, sn);
+        if (ly->q_norm && m->a->qk_post_rope)
+            rms_norm(v, v, f32(m, ly->q_norm), hd, m->eps);
         return;
     }
     h -= m->n_head;
@@ -235,9 +238,11 @@ static void qkv_item(const struct tok_job *t, uint32_t j, uint32_t h)
         add_bias(m->vv + (size_t)j * kvd + (size_t)h * hd,
                  f32(m, ly->v_bias) + (size_t)h * hd, hd);
     }
-    if (ly->k_norm)
+    if (ly->k_norm && !m->a->qk_post_rope)
         rms_norm(kv, kv, f32(m, ly->k_norm), hd, m->eps);
     rope_turn(m, kv, ly->n_rot, cs, sn);
+    if (ly->k_norm && m->a->qk_post_rope)
+        rms_norm(kv, kv, f32(m, ly->k_norm), hd, m->eps);
     uint32_t p = t->pos0 + (j - t->first), row = t->ring ? p % t->cap : p;
     size_t as = (size_t)h * t->cap + row;
     float *vr = m->vv + (size_t)j * kvd + (size_t)h * hd;

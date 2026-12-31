@@ -119,6 +119,15 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**Hy-MT3-7B** and **Hy-MT2-7B**, from [`tencent/Hy-MT3-7B-GGUF`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) (revision `4447cb3f`) and [`tencent/Hy-MT2-7B-GGUF`](https://huggingface.co/tencent/Hy-MT2-7B-GGUF) (revision `0924f827`), dense models for translation, the first of the `hunyuan-dense` architecture here. Converted in one step each.
+
+```
+e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9  Hy-MT3-7B-Q4_K_M.gguf
+b74906284e2b1cfe011c4848a3cf271c8ef48c858f774b6e95735128f5f65a8b  hy-mt3-7b-q4km.jns   (gguf2jns)
+9f96256500f3fc1ab4d64336b58f52a949a95ad7516b0c229476eef782f9f77b  Hy-MT2-7B-Q4_K_M.gguf
+a3a036b2c93ce09ae99490d5c590286e41c6b56ab4c0ad4170fdcf0458cafc32  hy-mt2-7b-q4km.jns   (gguf2jns)
+```
+
 **K2-Horizon-MoVA-36B-A4B**, from [`IFM/K2-Horizon-MoVA-36B-A4B-GGUF`](https://huggingface.co/IFM/K2-Horizon-MoVA-36B-A4B-GGUF) (revision `0dcdc277`), the family's mixture: three dense layers, then 45 mixtures of 100 experts with a shared one, the attention's values routed among 64 experts a layer. Converted in one step; the dense layers' feed-forwards, the shared experts and the value experts stay whole beside the experts' slots.
 
 ```

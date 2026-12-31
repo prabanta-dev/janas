@@ -1133,6 +1133,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .n_vexp = m->n_vexp,
         .k_vexp = m->k_vexp,
         .gate_soft = m->a->gate_soft,
+        .qk_post_rope = m->a->qk_post_rope,
         /* Gemma 4: the q and k norms scale the scores */
         .attn_scale =
             m->a->swa && !m->a->swa_same ? 1.0f : 1.0f / sqrtf((float)hd),
