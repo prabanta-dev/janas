@@ -44,6 +44,8 @@ struct janas_tokenizer {
     /* SentencePiece's own BPE (model "llama": Nanbeige): with spm, and no
        merges - the tokens' scores decide (tokenizer_spm.h); NULL elsewhere */
     float *score;
+    int whole;    /* a pre-token in the vocabulary is that token, unmerged
+                     (pre "minicpm5"), as Tekken's */
     int sp_first; /* a text's first character gets a space before it, if it
                      has none (add_space_prefix, the scheme "first") */
 };
@@ -245,7 +247,12 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
     t->n = (uint32_t)n;
     /* Qwen4's is Qwen3.5's (llama.cpp's llama-vocab.cpp: the same type) */
     t->marks = strcmp(pre, "qwen35") == 0 || strcmp(pre, "qwen4") == 0;
-    t->digits = strcmp(pre, "llama-bpe") == 0 ? 3 : 1;
+    /* MiniCPM5's: its numbers cut three digits at a time before anything
+       else, then Qwen2's expression - which, digits being in no other
+       alternative, is Llama 3's - and a pre-token that is in the
+       vocabulary taken whole (llama.cpp's ignore_merges) */
+    t->whole = strcmp(pre, "minicpm5") == 0;
+    t->digits = strcmp(pre, "llama-bpe") == 0 || t->whole ? 3 : 1;
     t->spm = strcmp(model, "gemma4") == 0 || by_score;
     if (by_score) {
         char scheme[16] = "";
@@ -1003,8 +1010,9 @@ static int encode_plain(const struct janas_tokenizer *t, const char *text,
                    : t->gpt2 ? gpt2_end(cp, n, i)
                    : t->ds3  ? ds3_piece(cp, n, i, &split)
                              : pretoken_end(cp, n, i, t->marks, t->digits);
-        if (t->tekken && whole(t, (const unsigned char *)text + at[i],
-                               at[e] - at[i], out, max, count)) {
+        if ((t->tekken || t->whole) &&
+            whole(t, (const unsigned char *)text + at[i], at[e] - at[i], out,
+                  max, count)) {
             i = e;
             continue;
         }

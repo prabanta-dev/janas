@@ -847,7 +847,7 @@ static int std_layer(struct janas_llm_model *m, uint32_t l, uint32_t n,
         run_tok(m, ly, n, branch2_worker);
         trace_row(m, "ffn_moe_comb", m->x + (size_t)(n - 1) * dm, dm);
     } else if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n,
-                                 MOE_ALL) != 0) {
+                                 ly->dense ? MOE_SHARED : MOE_ALL) != 0) {
         return -1;
     }
     if (ly->post_ffn) {
@@ -1017,6 +1017,10 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
     int npu_layers = janas_m_on_cur(m) && !m->eg && !m->dfl
                          ? janas_m_npu_layers(m, n, pos0)
                          : 0;
+    /* MiniCPM5's mixtures: every layer, the experts between its graphs */
+    if (npu_layers <= 0 && npu_layers != -2 && m->a->cpm && !m->trace &&
+        !m->n_obs && !m->eg && !m->dfl && janas_m_npu_cpm(m, n, pos0) == 0)
+        npu_layers = (int)m->n_layer;
     if (npu_layers == -2)
         return -1; /* the NPU failed halfway: no state to go on from */
     for (uint32_t l = npu_layers > 0 ? (uint32_t)npu_layers : 0; l < m->n_layer;

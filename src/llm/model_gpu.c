@@ -167,7 +167,8 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
         if (janas_expert_cache_slots(m->cache) < m->n_expert)
             return "an expert cache smaller than a layer's experts";
         for (uint32_t l = 0; l < m->n_layer; l++)
-            if ((!m->layers[l].router16 && !m->a->zaya) ||
+            if ((!m->layers[l].router16 && !m->a->zaya &&
+                 !m->layers[l].dense) ||
                 (m->layers[l].exp_scale && !m->layers[l].pre_norm2))
                 return "a mixture the token's shaders do not take yet";
     }
@@ -889,7 +890,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
             m->gtok_layers[l].zaya = &m->gtok_zaya[l];
         }
     }
-    uint32_t ff = 0, eff = 0;
+    uint32_t ff = 0, eff = 0, ffd = 0, seen = 0;
     int moe = m->n_expert > 1;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
@@ -1017,6 +1018,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         if (moe) {
             g->router16 = ly->router16;
             g->sh_gate = ly->sh_gate;
+            g->exp_bias = ly->exp_bias;
+            g->dense = ly->dense;
             if (ly->sh_w[0]) {
                 struct janas_matvec_task *s[3] = {&g->sh_gate_w, &g->sh_up,
                                                   &g->sh_down};
@@ -1029,6 +1032,14 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
             }
             /* Gemma 4's: the shared expert a dense branch of its own,
                normalized, not in the experts' sum */
+            /* MiniCPM5's leading layers: the feed-forward itself */
+            if (ly->dense) {
+                g->dn_gate = g->sh_gate_w;
+                g->dn_up = g->sh_up;
+                g->dn_down = g->sh_down;
+                g->sh_gate_w = g->sh_up = g->sh_down =
+                    (struct janas_matvec_task){0};
+            }
             if (ly->pre_norm2) {
                 g->dn_gate = g->sh_gate_w;
                 g->dn_up = g->sh_up;
@@ -1047,14 +1058,20 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         uint32_t lff = moe && g->sh_gate_w.type ? g->sh_gate_w.rows
                        : moe && g->dn_gate.type ? g->dn_gate.rows
                                                 : g->gate.rows;
-        if (l == 0) {
+        if (g->dense) {
+            /* no experts, and a width of its own: the token's buffers
+               hold the widest feed-forward (below) */
+            if (lff > ffd)
+                ffd = lff;
+        } else if (!seen++) {
             ff = lff;
             eff = g->gate.rows;
         }
         /* a dense model's widths may differ layer by layer (Gemma 4's
            E2B): the token's buffers for the widest */
-        if (!moe && g->up.rows == g->gate.rows &&
-            g->down.cols == g->gate.rows) {
+        if (g->dense) {
+        } else if (!moe && g->up.rows == g->gate.rows &&
+                   g->down.cols == g->gate.rows) {
             if (lff > ff)
                 ff = eff = lff;
         } else if (lff != ff || g->gate.rows != eff || g->up.rows != eff ||
@@ -1100,7 +1117,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .n_kv = nkv,
         .hd = hd,
         .n_rot = m->n_rot,
-        .ff = ff,
+        .ff = ff > ffd ? ff : ffd,
         .n_vocab = m->n_vocab,
         .cap = m->a->swa ? m->n_ctx : m->kv_cap[m->layers[a0].slot],
         .eps = m->eps,
@@ -1114,6 +1131,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .rope_adj = m->a->rope_adj,
         .loop_layers = m->loop_layers,
         .loop_norm = m->loop_norm,
+        .route_scale = m->route_scale,
         .post_eps = m->post_eps,
         .n_rot_swa = m->a->swa ? m->n_rot_swa : 0,
         .ring_room = room,

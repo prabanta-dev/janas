@@ -148,6 +148,14 @@ static const char *check_ffn(const struct janas_gpu *g,
                 return "a feed-forward weight the GPU cannot compute";
         return NULL;
     }
+    if (ly->dense) { /* MiniCPM5's leading layers: a feed-forward alone */
+        const struct janas_matvec_task *f[3] = {&ly->dn_gate, &ly->dn_up,
+                                                &ly->dn_down};
+        for (int i = 0; i < 3; i++)
+            if (!janas_gpu_can(g, f[i]))
+                return "a feed-forward weight the GPU cannot compute";
+        return NULL;
+    }
     int gt = ly->gate.type, dt = ly->down.type;
     /* Q2_0 (qwen4exp's): b32_mmid.comp, rows of 640 too */
     int q20 = g->pipe_idb[2] != VK_NULL_HANDLE;
@@ -190,8 +198,11 @@ static const char *check_ffn(const struct janas_gpu *g,
         for (int i = 0; i < 3; i++)
             if (!janas_gpu_can(g, s[i]))
                 return "a shared expert's weight the GPU cannot compute";
-        if (ly->sh_gate_w.rows != md->ff || ly->sh_up.rows != md->ff ||
-            ly->sh_down.cols != md->ff || ly->sh_down.rows != md->dm)
+        /* as wide as the token's buffers, or narrower where a dense
+           layer among the mixtures is the widest (MiniCPM5) */
+        uint32_t sw = ly->sh_gate_w.rows;
+        if (sw > md->ff || ly->sh_up.rows != sw || ly->sh_down.cols != sw ||
+            ly->sh_down.rows != md->dm)
             return "a shared expert of another shape";
     }
     return NULL;
@@ -909,6 +920,8 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
        shared expert's gate after them */
     for (uint32_t l = 0; ne && !md->zaya_rw && l < md->n_layer; l++) {
         const struct janas_gpu_tok_layer *ly = &md->layers[l];
+        if (ly->dense) /* no router */
+            continue;
         size_t o = t->par[(size_t)l * PAR_N + PAR_R], n = (size_t)ne * md->dm;
         float *r = (float *)(t->buf.map + o);
         for (size_t i = 0; i < n; i++)
@@ -1348,8 +1361,12 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
     for (uint32_t l = 0; l < nl; l++) {
         const struct janas_gpu_tok_layer *ly = &layers[l];
         int on = seg < 0 || seg == (int)l;
-        /* a mixture: the previous layer's experts first, into YD */
-        if (on && l && md->n_expert) {
+        /* a mixture: the previous layer's experts first, into YD (a dense
+           layer among them left its feed-forward there itself) */
+        if (on && l && md->n_expert && layers[l - 1].dense) {
+            if (part == 1)
+                goto end;
+        } else if (on && l && md->n_expert) {
             janas_gt_rec_experts(g, t, md, &layers[l - 1], &bound, YD, n, part);
             if (part == 1)
                 goto end;
@@ -1420,9 +1437,11 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
             janas_gt_rec_gemma_moe(g, t, md, ly, &bound, X, n) != 0)
             return -1;
         if (on &&
-            (md->n_expert ? janas_gt_rec_router(g, t, md, ly, l, &bound, n)
-                          : janas_gt_rec_ffn(g, t, &bound, &ly->gate, &ly->up,
-                                             &ly->down, n, YD)) != 0)
+            (ly->dense      ? janas_gt_rec_ffn(g, t, &bound, &ly->dn_gate,
+                                               &ly->dn_up, &ly->dn_down, n, YD)
+             : md->n_expert ? janas_gt_rec_router(g, t, md, ly, l, &bound, n)
+                            : janas_gt_rec_ffn(g, t, &bound, &ly->gate, &ly->up,
+                                               &ly->down, n, YD)) != 0)
             return -1;
         /* Gemma 4: the feed-forward's output normalized, into o_post */
         if (on && ly->post_ffn && !md->n_expert)
@@ -1437,7 +1456,7 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
             janas_gt_rec_post_norm(g, t, &bound, YD, ly->ple_post, md, n);
         }
         /* a mixture's pass in one submission: the plan on the GPU */
-        if (seg < 0 && md->n_expert)
+        if (seg < 0 && md->n_expert && !ly->dense)
             janas_gt_rec_plan(g, t, md, l, &bound, n);
     }
     /* the last feed-forward added, the final norm, the output head for

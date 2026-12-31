@@ -5,8 +5,9 @@
  * against the CPU's (route.c janas_route_topk, then Gemma 4's expert
  * scales, and the shared expert's gate by janas_sigmoid_det), bit for bit:
  * the experts chosen, their weights and the gate, on random logits, on
- * logits with exact ties and on logits one ulp apart. Skipped without a
- * GPU.
+ * logits with exact ties and on logits one ulp apart; and MiniCPM5's
+ * routing by sigmoids with a bias for the choice (janas_route_sigmoid),
+ * the same way. Skipped without a GPU.
  */
 #include <math.h>
 #include <stdio.h>
@@ -38,10 +39,15 @@ static float unit(void)
 }
 
 /* n tokens of ne experts, k a token; kind 0 random, 1 a few values
-   repeated (ties), 2 neighbours one ulp apart; es: Gemma 4's scales */
+   repeated (ties), 2 neighbours one ulp apart; es: Gemma 4's scales, or
+   2: MiniCPM5's routing by sigmoids, the scales its bias of the choice */
 static void one(struct janas_gpu *g, VkPipeline pl, uint32_t ne, uint32_t k,
                 uint32_t n, int kind, int es)
 {
+    const float scale = 3.66f;
+    int sg = es == 2;
+    if (sg)
+        es = 0;
     uint32_t rs = ne + 1;
     float *r = malloc((size_t)n * rs * 4), *sc = malloc(ne * 4);
     for (uint32_t j = 0; j < n; j++)
@@ -56,7 +62,7 @@ static void one(struct janas_gpu *g, VkPipeline pl, uint32_t ne, uint32_t k,
             r[(size_t)j * rs + e] = v;
         }
     for (uint32_t e = 0; e < ne; e++)
-        sc[e] = 0.5f + (unit() + 1.0f);
+        sc[e] = sg ? 0.25f * unit() : 0.5f + (unit() + 1.0f);
     struct stage sr, se, spe, spw, ssh;
     struct stage *all[] = {&sr, &se, &spe, &spw, &ssh};
     for (int i = 0; i < 5; i++)
@@ -69,7 +75,9 @@ static void one(struct janas_gpu *g, VkPipeline pl, uint32_t ne, uint32_t k,
     if (ok) {
         memcpy(sr.map, r, (size_t)n * rs * 4);
         memcpy(se.map, sc, ne * 4);
-        struct push_tk pk = {.ne = ne, .rs = rs, .k = k, .n = n, .sh = 1};
+        struct push_tk pk = {
+            .ne = ne, .rs = rs, .k = k, .n = n, .sh = !sg, .scale = scale};
+        janas_g_push_addr(pk.eb, sg ? se.addr : 0);
         janas_g_push_addr(pk.r, sr.addr);
         janas_g_push_addr(pk.es, es ? se.addr : 0);
         janas_g_push_addr(pk.pe, spe.addr);
@@ -105,20 +113,27 @@ static void one(struct janas_gpu *g, VkPipeline pl, uint32_t ne, uint32_t k,
         uint32_t ids[16];
         float w[16];
         for (uint32_t j = 0; j < n; j++) {
-            janas_route_topk(r + (size_t)j * rs, ne, k, ids, w);
+            if (sg)
+                janas_route_sigmoid(r + (size_t)j * rs, sc, ne, k, scale, ids,
+                                    w);
+            else
+                janas_route_topk(r + (size_t)j * rs, ne, k, ids, w);
             for (uint32_t i = 0; i < k; i++) {
                 float wi = es ? w[i] * sc[ids[i]] : w[i];
                 if (ge[j * k + i] != ids[i] || memcmp(&gw[j * k + i], &wi, 4))
                     bad++;
             }
-            float sh = janas_sigmoid_det(r[(size_t)j * rs + ne]);
+            float sh = sg ? 1.0f : janas_sigmoid_det(r[(size_t)j * rs + ne]);
             if (memcmp(&gs[j], &sh, 4))
                 bad++;
         }
         static const char *const kn[] = {"random", "ties", "one ulp apart"};
         printf("%s: %u experts, k %u, %u tokens, %s%s: %zu of %u differ\n",
                bad ? "FAIL" : "ok", ne, k, n, kn[kind],
-               es ? ", expert scales" : "", bad, n * (k + 1));
+               sg   ? ", by sigmoids with a bias"
+               : es ? ", expert scales"
+                    : "",
+               bad, n * (k + 1));
         failures += bad != 0;
     }
     for (int i = 0; i < 5; i++)
@@ -146,6 +161,7 @@ int main(void)
             one(g, pl, 128, 8, 64, kind, 0);
             one(g, pl, 512, 10, 32, kind, 0);
             one(g, pl, 128, 8, 16, kind, 1);
+            one(g, pl, 160, 16, 64, kind, 2);
         }
     }
     if (pl)

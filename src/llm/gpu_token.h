@@ -109,6 +109,12 @@ struct janas_gpu_tok_layer {
        the shared expert (type 0: none) */
     const uint16_t *router16;
     const float *sh_gate;
+    /* MiniCPM5: the bias of a mixture's choice (n_expert floats; its
+       routing by sigmoids, the model's route_scale on the weights), and a
+       leading layer that is dense in a model of mixtures (dense: no
+       router, no experts; its feed-forward in dn_gate, dn_up, dn_down) */
+    const float *exp_bias;
+    int dense;
     size_t off[3], poff[2];
     struct janas_matvec_task sh_gate_w, sh_up, sh_down;
     /* qwen4exp (the model's hc): its mixes of the streams in place of the
@@ -159,6 +165,7 @@ struct janas_gpu_tok_model {
        output norm goes on the residual between two loops; 0: no loops */
     uint32_t loop_layers;
     int loop_norm;
+    float route_scale; /* MiniCPM5's weights' scale (layers' exp_bias) */
     float post_eps;
     uint32_t n_rot_swa, ring_room;
     const float *cs_swa, *sn_swa;

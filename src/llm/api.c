@@ -349,6 +349,11 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
             llm->resp_close =
                 janas_tokenizer_find(llm->tok, "</zyphra_tool_response>");
         }
+        /* MiniCPM5: a call between <function and </function>, tokens */
+        if (janas_tools_dialect(tmpl) == JANAS_TOOLS_CPM) {
+            llm->call_open = janas_tokenizer_find(llm->tok, "<function");
+            llm->call_close = janas_tokenizer_find(llm->tok, "</function>");
+        }
         find_sys_default(llm, tmpl);
         llm->tools_braces2 =
             strstr(tmpl, "{{\\\"name\\\": <function-name>") != NULL;
@@ -831,7 +836,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
           strcmp(pre, "qwen4") == 0 || strcmp(pre, "llama-bpe") == 0 ||
           strcmp(pre, "pixtral") == 0 || strcmp(pre, "deepseek-v3") == 0 ||
           strcmp(pre, "joyai-llm") == 0 || strcmp(pre, "inkling2") == 0 ||
-          strcmp(pre, "tekken-num3") == 0)) ||
+          strcmp(pre, "tekken-num3") == 0 || strcmp(pre, "minicpm5") == 0)) ||
         strcmp(kind, "gemma4") == 0 ||
         /* SentencePiece's own, by scores (tokenizer_spm.h): Nanbeige */
         (strcmp(kind, "llama") == 0 && strcmp(arch, "nanbeige") == 0);

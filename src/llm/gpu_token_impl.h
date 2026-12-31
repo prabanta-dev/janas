@@ -128,8 +128,11 @@ struct push_dm { /* dense_lanes.comp */
 };
 /* a mixture's (moe_*.comp, and gpu.c's *_mmid.comp) */
 struct push_tk {
-    uint32_t r[2], pe[2], pw[2], shw[2], es[2]; /* es: Gemma 4's scales */
+    /* es: Gemma 4's scales; eb: MiniCPM5's bias of the choice (its
+       routing by sigmoids), scale its weights' */
+    uint32_t r[2], pe[2], pw[2], shw[2], es[2], eb[2];
     uint32_t ne, rs, k, n, sh;
+    float scale;
 };
 struct push_ga {
     uint32_t src[2], dst[2], tok[2];

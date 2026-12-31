@@ -85,6 +85,13 @@ struct janas_arch {
        own each time, the output norm on the residual between two loops
        (unless skip_loop_final_norm); RoPE on adjacent pairs */
     int loops;
+    /* OpenBMB's MiniCPM5 mixtures (minicpm5_moe): Llama's attention with an
+       output gate from a matrix of its own (gate_own), its first layers
+       dense (leading_dense_block_count), the others a mixture routed by
+       sigmoids with a bias for the choice (the weights the chosen scores
+       normalized to one, times expert_weights_scale) beside a shared
+       expert that has no gate */
+    int cpm;
     int nc; /* Mistral's NemoChonk (model_nc.c), on Nemotron-H's frame (nh
                set too): three streams of the residual, a mixer and a
                feed-forward a layer, the recurrent layers model_gdp.c's */

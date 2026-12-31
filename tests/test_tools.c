@@ -429,6 +429,54 @@ static void test_atem(void)
     janas_toolset_free(t);
 }
 
+/* MiniCPM5's calls, what stands between its <function and </function>
+   tokens: a string as it is, a number as JSON, a value in a CDATA block
+   taken out of it; a function not offered and a parameter left open
+   refused */
+static void test_cpm(void)
+{
+    struct janas_toolset *t = tools();
+    if (!t)
+        return;
+    CHECK(janas_tools_dialect("<function name=\"f\"><param name=\"k\">v"
+                              "</param></function>") == JANAS_TOOLS_CPM,
+          "MiniCPM5's dialect");
+    /* Qwen3-Coder's <function=f> is not it */
+    CHECK(janas_tools_dialect("<tool_call><function=f><parameter=k>") ==
+              JANAS_TOOLS_XML,
+          "Qwen's XML taken for MiniCPM5's");
+    struct janas_buf name = {0}, args = {0};
+    const char *a = " name=\"get_weather\"><param name=\"city\">"
+                    "<![CDATA[New\nYork & <Rome>]]></param>"
+                    "<param name=\"days\">3</param>";
+    CHECK(janas_tools_parse(JANAS_TOOLS_CPM, t, a, strlen(a), &name, &args) ==
+                  0 &&
+              strcmp(name.p, "get_weather") == 0 &&
+              strcmp(args.p, "{\"city\": \"New\\nYork & <Rome>\", "
+                             "\"days\": 3}") == 0,
+          "parse MiniCPM5's: %s %s", name.p, args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *num = " name=\"get_weather\"><param name=\"city\">10</param>";
+    CHECK(janas_tools_parse(JANAS_TOOLS_CPM, t, num, strlen(num), &name,
+                            &args) == 0 &&
+              strcmp(args.p, "{\"city\": \"10\"}") == 0,
+          "MiniCPM5's, a string that looks a number: %s", args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *bad[] = {" name=\"nope\">",
+                         " name=\"get_weather\"><param name=\"city\">Rome",
+                         " name=\"get_weather"};
+    for (int i = 0; i < 3; i++) {
+        CHECK(janas_tools_parse(JANAS_TOOLS_CPM, t, bad[i], strlen(bad[i]),
+                                &name, &args) != 0,
+              "MiniCPM5's, not a call (%d)", i);
+        janas_buf_free(&name);
+        janas_buf_free(&args);
+    }
+    janas_toolset_free(t);
+}
+
 /* Mistral's calls (NemoChonk): the function before [ARGS], a JSON object
    after it; a function not offered, arguments that are no object or no
    JSON, a call without [ARGS] refused */
@@ -467,6 +515,7 @@ int main(void)
 {
     test_dsml();
     test_atem();
+    test_cpm();
     test_mistral();
     test_dialects();
     test_system();

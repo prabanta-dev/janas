@@ -694,6 +694,16 @@ static void route_sigmoid(struct janas_llm_model *m, const struct layer *ly,
 static void route_tok(struct janas_llm_model *m, const struct layer *ly,
                       uint32_t j)
 {
+    if (ly && ly->exp_bias && m->a->cpm) {
+        /* MiniCPM5's, deterministic: the GPU's moe_topk.comp the same */
+        uint32_t kk = m->k_use;
+        janas_route_sigmoid(m->router + (size_t)j * m->n_expert, ly->exp_bias,
+                            ly->n_exp, kk, m->route_scale, m->pair_exp + j * kk,
+                            m->pair_w + j * kk);
+        for (uint32_t i = 0; i < kk; i++)
+            m->pair_tok[j * kk + i] = j;
+        return;
+    }
     if (ly && ly->exp_bias) {
         route_sigmoid(m, ly, j);
         return;

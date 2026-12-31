@@ -138,6 +138,22 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51",
      .ram_gb = 8},
+    /* OpenBMB's MiniCPM5 mixture (minicpm5_moe): a dense layer, then 27
+       of 160 experts, 16 a token, beside a shared one (31 Dec 2026) */
+    {.name = "minicpm5-15b-a2.5b",
+     .what = "MiniCPM5-15B-A2.5B, 160 experts a layer, 16 a token - for "
+             "reasoning, tools and long contexts",
+     .repo = "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+     .parts = {"MiniCPM5-15B-A2.5B-Q4_K_M.gguf"},
+     .part_sha =
+         {"658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523"},
+     .gguf_gb = 9.12,
+     .out = "minicpm5-15b-a2.5b-q4km.jns",
+     .jns_repo = "prabanta-dev/MiniCPM5-15B-A2.5B-JNS",
+     .jns_gb = 9.12,
+     .flat_sha =
+         "6d77edd5cbf251c6ae6ef35bef888c6e86155af6155abf646d28efc8d303b532",
+     .ram_gb = 16},
     /* Nanbeige 4 (nanbeige): 22 layers run twice. Against llama.cpp over a
        conversation of 300 tokens the most likely token at 293 (31 Dec
        2026) */

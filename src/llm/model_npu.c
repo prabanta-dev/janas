@@ -212,6 +212,7 @@ void janas_m_npu_close(struct janas_llm_model *m)
     layers_free(n, m->n_layer);
     janas_npu_hc_free(n);
     janas_npu_zaya_free(n);
+    janas_npu_cpm_free(n);
     for (size_t i = 0; n->amax && i < (size_t)m->n_layer * N_SITES; i++)
         free(n->amax[i]);
     free(n->amax);

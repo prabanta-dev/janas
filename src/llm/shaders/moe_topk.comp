@@ -25,12 +25,16 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer UO
 
 // r: the logits, rs floats a token; pe, pw: expert and weight of pair
 // j k + i; shw: the shared expert's weight of each token
-layout(push_constant) uniform P { uvec2 r, pe, pw, shw, es; uint ne, rs, k, n, sh; } p;
+// eb (if set): MiniCPM5's routing, as route.c janas_route_sigmoid - a
+// score the sigmoid of the logit, the choice by score plus eb's bias, the
+// weights the chosen scores over their sum (at least 2^-14), times scale
+layout(push_constant) uniform P { uvec2 r, pe, pw, shw, es, eb; uint ne, rs, k, n, sh; float scale; } p;
 
 const uint MAXK = 16u, MAXE = 512u; // k <= 16, ne <= 512
 const uint NONE = 0xffffffffu;
 
 shared float sv[MAXE];
+shared float sp[MAXE]; /* with eb: the scores, sv the scores plus bias */
 shared float rv[64];
 shared uint ri[64];
 shared uint taken[MAXE / 32u];
@@ -100,8 +104,15 @@ void main()
     F R = F(p.r);
     uint base = j * p.rs;
     float mx = R.v[base];
+    bool sg = p.eb.x != 0u || p.eb.y != 0u;
     for (uint e = id; e < p.ne; e += 64u) {
         float v = R.v[base + e];
+        if (sg) {
+            float s = sigmoid_det(v);
+            precise float b = s + F(p.eb).v[e];
+            sp[e] = s;
+            v = b;
+        }
         sv[e] = v;
         mx = max(mx, v);
     }
@@ -149,7 +160,7 @@ void main()
             taken[best / 32u] |= 1u << (best % 32u);
             ids[i] = best;
             precise float d = rv[0] - mx;
-            w[i] = exp_det(d);
+            w[i] = sg ? sp[best] : exp_det(d);
         }
         barrier();
     }
@@ -158,12 +169,18 @@ void main()
     precise float wsum = 0.0;
     for (uint i = 0u; i < p.k; i++)
         wsum = wsum + w[i];
-    float inv = recip_det(wsum);
+    if (sg && wsum < 6.103515625e-5)
+        wsum = 6.103515625e-5;
+    float inv = sg ? 0.0 : recip_det(wsum);
     UO PE = UO(p.pe);
     FO PW = FO(p.pw);
     for (uint i = 0u; i < p.k; i++) {
         PE.v[j * p.k + i] = ids[i];
         precise float wi = w[i] * inv;
+        if (sg) {
+            precise float q = div_cr(w[i], wsum);
+            wi = q * p.scale;
+        }
         if (p.es.x != 0u || p.es.y != 0u)
             wi = wi * F(p.es).v[ids[i]];
         PW.v[j * p.k + i] = wi;

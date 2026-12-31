@@ -12,6 +12,16 @@ static const struct janas_arch archs[] = {
     /* Llama 3: Qwen3's dense layers without the heads' norms; its RoPE
        factors (rope_freqs, rope_scaling of type llama3) as Gemma 4's */
     {.name = "llama", .rec = JANAS_REC_NONE, .no_qk_norm = 1},
+    /* OpenBMB's MiniCPM5-15B-A2.5B. Its keys and values at sixteen bits:
+       two key heads for 32 of queries, and at eight bits it agrees with
+       llama.cpp at 289 of 300 most likely tokens (mean difference 0.31,
+       largest 11.2), at sixteen at 296 (0.24, 6.6) */
+    {.name = "minicpm5_moe",
+     .rec = JANAS_REC_NONE,
+     .no_qk_norm = 1,
+     .gate_own = 1,
+     .kv16 = 1,
+     .cpm = 1},
     /* Nanbeige 4: Llama's layers, looped */
     {.name = "nanbeige",
      .rec = JANAS_REC_NONE,

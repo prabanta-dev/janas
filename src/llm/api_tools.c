@@ -290,6 +290,7 @@ int janas_api_reply_setup(janas_llm_chat *c)
     int tools = c->tools && llm->tools != JANAS_TOOLS_NONE &&
                 llm->tools != JANAS_TOOLS_DSML &&
                 llm->tools != JANAS_TOOLS_ATEM &&
+                llm->tools != JANAS_TOOLS_CPM &&
                 llm->tools != JANAS_TOOLS_MISTRAL && c->reply_at != UINT32_MAX;
     int choice = tools ? c->tool_choice : JANAS_LLM_TOOLS_NONE;
     /* Inkling's calls follow a message mark and the function's name, which
@@ -411,12 +412,15 @@ void janas_api_close_call(janas_llm_chat *c, struct janas_buf *text)
     } else {
         /* not a call after all: it stays in the text as it was written */
         int ink = c->llm->tools == JANAS_TOOLS_INK,
-            mis = c->llm->tools == JANAS_TOOLS_MISTRAL;
+            mis = c->llm->tools == JANAS_TOOLS_MISTRAL,
+            cpm = c->llm->tools == JANAS_TOOLS_CPM;
         if (!ink)
-            janas_buf_puts(text, mis ? "[TOOL_CALLS]" : "<tool_call>");
+            janas_buf_puts(text, mis   ? "[TOOL_CALLS]"
+                                 : cpm ? "<function"
+                                       : "<tool_call>");
         janas_buf_put(text, c->body.p ? c->body.p : "", c->body.n);
         if (!ink && !mis)
-            janas_buf_puts(text, "</tool_call>");
+            janas_buf_puts(text, cpm ? "</function>" : "</tool_call>");
         janas_buf_free(&name);
         janas_buf_free(&args);
     }

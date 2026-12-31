@@ -818,6 +818,8 @@ int janas_gg_open(const char *path, int layout, int options,
        (the table as wide as the layer with the most), no gate */
     /* nemochonk: the same (its dense feed-forwards are plain tensors) */
     int sparse = strcmp(g->arch, "nemotron_h_moe") == 0 ||
+                 /* MiniCPM5's first layers are dense */
+                 strcmp(g->arch, "minicpm5_moe") == 0 ||
                  strcmp(g->arch, "nemochonk") == 0;
     g->layer_ne = calloc(g->n_layer, sizeof(*g->layer_ne));
     g->layers = calloc(g->n_layer, sizeof(*g->layers));

@@ -55,8 +55,15 @@ int janas_gt_rec_router(struct janas_gpu *g, struct janas_gpu_tok *t,
                        B + (ly->pre_norm2 ? t->o_rin : t->o_xnf), B + t->o_r,
                        ne + (ly->sh_gate ? 1 : 0), md->dm, ne + 1, n, 1.0f);
     janas_g_compute_barrier(g);
-    struct push_tk pk = {
-        .ne = ne, .rs = ne + 1, .k = md->k, .n = n, .sh = ly->sh_gate != NULL};
+    struct push_tk pk = {.ne = ne,
+                         .rs = ne + 1,
+                         .k = md->k,
+                         .n = n,
+                         .sh = ly->sh_gate != NULL,
+                         .scale = md->route_scale};
+    /* MiniCPM5's routing: by sigmoids, with this bias for the choice */
+    janas_g_push_addr(
+        pk.eb, ly->exp_bias ? janas_gt_addr_of(g, ly->exp_bias, ne * 4) : 0);
     /* Gemma 4: each expert's own output scale, on its weight */
     janas_g_push_addr(
         pk.es, ly->exp_scale ? janas_gt_addr_of(g, ly->exp_scale, ne * 4) : 0);
@@ -853,7 +860,8 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
     struct timespec p0, p1;
     if (t->qp)
         clock_gettime(CLOCK_MONOTONIC, &p0);
-    if (s && plan(g, t, md, s - 1, n) != 0)
+    /* (a dense layer among the mixtures chose nothing) */
+    if (s && !md->layers[s - 1].dense && plan(g, t, md, s - 1, n) != 0)
         return -1;
     if (t->qp) {
         clock_gettime(CLOCK_MONOTONIC, &p1);
@@ -866,7 +874,7 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
        reads, and on Qwen3.6-35B, whose experts do not all fit, the cache
        found 79% of them instead of 87% and the prompt was no faster (10
        Oct 2026) */
-    if (ahead && s + 1 < t->n_seg) {
+    if (ahead && s + 1 < t->n_seg && !md->layers[s].dense) {
         /* those the card's tier does not hold: the ones it holds were
            read again from the disk into slots of the cache in memory,
            giving up others that the next block read again in turn - on an

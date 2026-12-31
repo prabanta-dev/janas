@@ -494,6 +494,66 @@ static int router_names_absent(const struct janas_jns *j, uint32_t l,
     return 0;
 }
 
+/* Three resident matrices of a feed-forward as a layer's shared expert,
+   as wide as the file has them: gate and up dm to ff, down ff to dm. */
+static int resident_ffn(struct janas_llm_model *m, const struct janas_jns *j,
+                        uint32_t l, const char *const names[3],
+                        struct layer *ly, char *err, size_t err_len)
+{
+    const struct janas_jns_tensor *sw[3];
+    char name[64];
+    uint32_t dm = m->d_model;
+    for (int p = 0; p < 3; p++) {
+        snprintf(name, sizeof(name), "blk.%u.%s", l, names[p]);
+        if (!(sw[p] = need(j, name, T_QUANT, p == 2 ? sw[0]->dims[1] : dm,
+                           p == 2 ? dm : 0, err, err_len)))
+            return -1;
+    }
+    if (sw[0]->dims[1] != sw[1]->dims[1] || sw[0]->dims[1] % JANAS_QK) {
+        snprintf(err, err_len, "layer %u: feed-forward shapes", l);
+        return -1;
+    }
+    for (int p = 0; p < 3; p++) {
+        ly->sh_w[p] = data(m, sw[p]);
+        ly->sh_mx[p] =
+            (struct janas_jns_matrix){.type = sw[p]->type,
+                                      .rows = (uint32_t)sw[p]->dims[1],
+                                      .cols = (uint32_t)sw[p]->dims[0],
+                                      .bytes = sw[p]->bytes};
+    }
+    return 0;
+}
+
+/* MiniCPM5's leading layers: a dense feed-forward in a file of mixtures,
+   resident; run as a shared expert with no routed ones (ly->dense). */
+static int cpm_dense_layer(struct janas_llm_model *m, const struct janas_jns *j,
+                           uint32_t l, struct layer *ly, char *err,
+                           size_t err_len)
+{
+    static const char *const names[3] = {"ffn_gate.weight", "ffn_up.weight",
+                                         "ffn_down.weight"};
+    ly->dense = 1;
+    return resident_ffn(m, j, l, names, ly, err, err_len);
+}
+
+/* ... and its mixtures': the choice's bias, the shared expert (no gate) */
+static int cpm_mixture_layer(struct janas_llm_model *m,
+                             const struct janas_jns *j, uint32_t l,
+                             struct layer *ly, char *err, size_t err_len)
+{
+    static const char *const names[3] = {"ffn_gate_shexp.weight",
+                                         "ffn_up_shexp.weight",
+                                         "ffn_down_shexp.weight"};
+    char name[64];
+    const struct janas_jns_tensor *eb;
+    snprintf(name, sizeof(name), "blk.%u.exp_probs_b.bias", l);
+    if (!(eb = need(j, name, T_F32, m->n_expert, 0, err, err_len)))
+        return -1;
+    ly->exp_bias = f32(m, eb);
+    ly->n_exp = m->n_expert;
+    return resident_ffn(m, j, l, names, ly, err, err_len);
+}
+
 static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
                       uint32_t l, struct layer *ly, char *err, size_t err_len)
 {
@@ -623,6 +683,8 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
     }
     snprintf(name, sizeof(name), "blk.%u.ffn_gate_inp.weight", l);
     ly->gate_inp = janas_jns_tensor(j, name);
+    if (m->a->cpm && !ly->gate_inp)
+        return cpm_dense_layer(m, j, l, ly, err, err_len);
     if (!ly->gate_inp && m->n_expert == 1) {
         /* a dense feed-forward is the only expert of its layer and has no
            router: a zero logit comes out of the softmax as weight 1 exactly,
@@ -695,6 +757,8 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
         ly->router_scale = f32(m, rs);
         ly->exp_scale = f32(m, es);
     }
+    if (m->a->cpm && cpm_mixture_layer(m, j, l, ly, err, err_len) != 0)
+        return -1;
     if (m->a->shared_expert) {
         const struct janas_jns_tensor *sg, *sw[3];
         static const char *const sh_names[3] = {"ffn_gate_shexp.weight",
@@ -1107,7 +1171,29 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->d_model = m->j.h.d_model;
     m->n_expert = m->j.h.n_expert;
     m->k = m->j.h.n_expert_used;
+    if (m->a->cpm) {
+        /* its routing: sigmoids, the weights normalized, times a scale */
+        uint32_t func = 2, norm = 0;
+        meta_u32(m, "expert_gating_func", &func);
+        meta_u32(m, "expert_weights_norm", &norm);
+        char key[96];
+        snprintf(key, sizeof key, "%.32s.expert_weights_scale", m->j.h.arch);
+        if (func != 2 || !norm ||
+            janas_jns_meta_f32(&m->j, key, &m->route_scale) != 0) {
+            snprintf(err, err_len,
+                     "a MiniCPM5 mixture routed otherwise than by sigmoids "
+                     "with normalized weights and a scale: not supported");
+            goto fail;
+        }
+    }
     m->d_ff = m->j.layers[0].m[JANAS_JNS_GATE].rows;
+    /* MiniCPM5: the experts' width is the first mixture's, past the
+       leading dense layers */
+    for (uint32_t l = 0; m->a->cpm && l < m->j.h.n_layer; l++)
+        if (m->j.layers[l].slot_bytes) {
+            m->d_ff = m->j.layers[l].m[JANAS_JNS_GATE].rows;
+            break;
+        }
     /* LookAtMyQuant's gate and up in one matrix (lamq.h) */
     m->lamq = m->j.layers[0].m[JANAS_JNS_GATE].type == JANAS_LAMQ;
     if (m->lamq)
@@ -1187,6 +1273,9 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
        may widen from one layer to the next (Gemma 4's E2B: 6144, then
        12288): the buffers take the widest */
     for (uint32_t l = 0; l < m->n_layer && !m->a->nh; l++) {
+        /* MiniCPM5's leading layers have no experts: nothing in the slot */
+        if (m->a->cpm && !m->j.layers[l].slot_bytes)
+            continue;
         uint32_t r = m->j.layers[l].m[JANAS_JNS_GATE].rows;
         const struct janas_jns_matrix *gt = &m->j.layers[l].m[JANAS_JNS_GATE];
         /* LookAtMyQuant's: gate and up one matrix of twice the rows, down

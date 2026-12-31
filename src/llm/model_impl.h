@@ -112,6 +112,8 @@ struct layer {
     float in_scale, out_scale2;
     uint32_t n_exp;
     const float *exp_bias;
+    int dense; /* MiniCPM5's leading layers: a dense feed-forward in a
+                  model of mixtures, held as the shared expert, no router */
     const struct janas_jns_tensor *lat_down, *lat_up, *sh_up, *sh_down;
     /* NemoChonk (model_nc.c): the layer's feed-forward (JANAS_NC_*); how
        the mixer, the feed-forward and the experts' shortcut read the three
@@ -1008,6 +1010,9 @@ int janas_m_npu_hc(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
  * last layer), -1 not done: the CPU's path, from the block's embeddings.
  */
 int janas_m_npu_zaya(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+/* MiniCPM5's the same way (model_npu_cpm.c): 0 done, m->x the block's
+   output; -1 the CPU's path */
+int janas_m_npu_cpm(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
 /* What it needs of model_zaya.c: the layer a pass is in, said; the
    router's state and the experts' sum of a block exchanged with the
    caller's buffers (and back, by the same call); layer l's residual

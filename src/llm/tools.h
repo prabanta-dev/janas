@@ -66,6 +66,14 @@ enum janas_tool_dialect {
        [ARGS] are tokens of their own; read as the reply goes, without a
        grammar */
     JANAS_TOOLS_MISTRAL,
+    /* MiniCPM5: the tools, the earlier calls and their answers written by
+       its chat template alone; a call is <function name="f"><param
+       name="k">value</param>...</function>, a value with <, & or a new
+       line inside <![CDATA[...]]>, strings and scalars as they are, lists
+       and objects as JSON. <function, </function>, <param and </param> are
+       tokens of their own: the first two open and close a call; read as
+       the reply goes, without a grammar */
+    JANAS_TOOLS_CPM,
 };
 
 /* The dialect of a chat template (NONE when it has no tools). */

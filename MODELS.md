@@ -96,6 +96,13 @@ bc3200b06c84314d1cf08e03df7cd632cadee3c78572664b96a755ec3c87e0e1  Zaya1.5-8B-Dif
 6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51  zaya1.5-8b-diffusion-q4km.jns   (gguf2jns)
 ```
 
+**MiniCPM5-15B-A2.5B**, from [`openbmb/MiniCPM5-15B-A2.5B-GGUF`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) (revision `b88a7997`), the first of the `minicpm5_moe` architecture here: a dense layer, then 27 mixtures of 160 experts with a shared one. Converted in one step; the dense layer's feed-forward and the shared experts stay whole beside the experts' slots.
+
+```
+658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523  MiniCPM5-15B-A2.5B-Q4_K_M.gguf
+6d77edd5cbf251c6ae6ef35bef888c6e86155af6155abf646d28efc8d303b532  minicpm5-15b-a2.5b-q4km.jns   (gguf2jns)
+```
+
 **Nanbeige4.3-3B**, from [`Nanbeige/Nanbeige4.3-3B-GGUF`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF) (revision `fe50591c`), dense, the first of the `nanbeige` architecture here: 22 layers that the model runs twice, with a SentencePiece tokenizer. Converted in one step; the file keeps the 22 layers once.
 
 ```
