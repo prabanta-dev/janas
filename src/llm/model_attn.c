@@ -67,7 +67,7 @@ static void norm_quant_tok(struct janas_llm_model *m, const float *w,
                            uint32_t j)
 {
     uint32_t dm = m->d_model;
-    rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm, w, dm, m->eps);
+    JANAS_LAYER_NORM(m, m->xn + (size_t)j * dm, m->x + (size_t)j * dm, w);
     if (m->hd.block && !m->hd_off) /* rotated: xn stays (beta, alpha) */
         janas_hadamard_quantize(&m->hd, m->xn + (size_t)j * dm,
                                 m->xq + j * (JANAS_QKN(dm)), dm, 0, 0);
@@ -148,8 +148,8 @@ void janas_m_norm_quant(struct janas_llm_model *m, const float *w,
     if (n - first < 2 && m->hd.block && !m->hd_off) {
         /* rotated: the norm alone, then the blocks on the threads */
         for (uint32_t j = first; j < n; j++)
-            rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm, w, dm,
-                     m->eps);
+            JANAS_LAYER_NORM(m, m->xn + (size_t)j * dm, m->x + (size_t)j * dm,
+                             w);
         if (n > first)
             janas_m_hd_quantize(m, m->xn + (size_t)first * dm, dm, NULL, 0,
                                 m->xq + first * (JANAS_QKN(dm)), JANAS_QKN(dm),

@@ -620,6 +620,59 @@ static void spark_case(const char *path)
         janas_llm_model_free(m);
 }
 
+/* K2-Horizon (k2-horizon): a dense file that says its count of experts, 0,
+   is read; its norms by groups (two slices of the width, each by its own
+   root mean square) give other logits than one norm over the whole width,
+   and a block its tokens' logits one by one. */
+static void k2_case(const char *path)
+{
+    static float two[NV], whole[NV], one[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const g2[] = {"expert_count=u:0",
+                                     "expert_used_count=u:0",
+                                     "attention.group_norm_groups=u:2", NULL};
+    static const char *const g1[] = {"expert_count=u:0",
+                                     "expert_used_count=u:0",
+                                     "attention.group_norm_groups=u:1", NULL};
+    struct shape s = {"k2-horizon", 4, 2, Q8_0, Q8_0, 0, 0, 0, g1};
+    char err[512] = "";
+    q8_mix = 1;
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, whole, err, sizeof err);
+    s.extra = g2;
+    ok = ok && write_gguf(path, &s) == 0 &&
+         last_logits(path, two, err, sizeof err);
+    q8_mix = 0;
+    CHECK(ok, "a K2-Horizon of one layer: no logits (%s)", err);
+    if (!ok)
+        return;
+    double mag = 0, apart = 0;
+    for (uint32_t v = 0; v < NV; v++) {
+        CHECK(isfinite(two[v]), "a K2-Horizon's logit %u is %g", v, two[v]);
+        mag = fmax(mag, fabs((double)two[v]));
+        apart = fmax(apart, fabs((double)two[v] - whole[v]));
+    }
+    CHECK(mag > 0 && apart > 1e-3 * mag,
+          "norms by two groups give the logits of one norm (%g apart, "
+          "largest %g)",
+          apart, mag);
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, sizeof err);
+    ok = m != NULL;
+    for (uint32_t j = 0; ok && j < 4; j++)
+        ok = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+    CHECK(ok && !memcmp(one, two, sizeof one),
+          "a K2-Horizon: a block's logits differ from its tokens' one by one");
+    if (m)
+        janas_llm_model_free(m);
+}
+
 /* ---- JNS files: a mixture of experts written here as a GGUF, made a JNS
    by gguf2jns (beside this program), then its tables changed and their
    checksums made again ---- */
@@ -1216,6 +1269,7 @@ int main(void)
     narrow_case(path);
     loop_case(path);
     spark_case(path);
+    k2_case(path);
     if (!getenv("KEEP"))
         remove(path);
     jns_cases(dir);

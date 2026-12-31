@@ -172,6 +172,36 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836",
      .ram_gb = 4},
+    /* IFM's K2-Horizon (k2-horizon), the dense ones: norms by groups, 32
+       heads of 128 on a width of 2560 or 4096, three kinds of reasoning.
+       Against llama.cpp 281 and 285 of 300 on a model that leaves many
+       ties (31 Dec 2026) */
+    {.name = "k2-horizon-3.7b",
+     .what = "K2-Horizon-3.7B, dense - reasoning at three levels, tools",
+     .repo = "IFM/K2-Horizon-3.7B-GGUF",
+     .parts = {"K2-Horizon-4B-Q4_K_M.gguf"},
+     .part_sha =
+         {"07773aed93890d4f5d08b421430000d5c8d73cefc74fbdc32e67d820f23207b2"},
+     .gguf_gb = 3.16,
+     .out = "k2-horizon-3.7b-q4km.jns",
+     .jns_repo = "prabanta-dev/K2-Horizon-3.7B-JNS",
+     .jns_gb = 3.16,
+     .flat_sha =
+         "263bec021f2cc363a654760ceddef740c8b01910aefc3ae98bd492c370773ce1",
+     .ram_gb = 8},
+    {.name = "k2-horizon-7b",
+     .what = "K2-Horizon-7B, dense - reasoning at three levels, tools",
+     .repo = "IFM/K2-Horizon-7B-GGUF",
+     .parts = {"K2-Horizon-7B-Q4_K_M.gguf"},
+     .part_sha =
+         {"eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e"},
+     .gguf_gb = 5.59,
+     .out = "k2-horizon-7b-q4km.jns",
+     .jns_repo = "prabanta-dev/K2-Horizon-7B-JNS",
+     .jns_gb = 5.59,
+     .flat_sha =
+         "bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53",
+     .ram_gb = 12},
     /* XHToken's Spark-X 2.6 (spark2_5): dense, a window of 512 positions
        in three layers of four, a gate a head on the attention's output,
        GELU. Against llama.cpp 299 of 300 (31 Dec 2026) */

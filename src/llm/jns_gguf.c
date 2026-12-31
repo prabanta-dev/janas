@@ -854,7 +854,8 @@ int janas_gg_open(const char *path, int layout, int options,
        feed-forward of a layer becomes its only slot */
     snprintf(key, sizeof(key), "%s.expert_count", g->arch);
     g->n_expert = 1, g->n_used = 1;
-    int dense = janas_gguf_uint(g0, key, &g->n_expert) != 0;
+    /* (K2-Horizon's dense files say a count of experts, and it is 0) */
+    int dense = janas_gguf_uint(g0, key, &g->n_expert) != 0 || g->n_expert == 0;
     if (dense)
         g->n_expert = 1;
     else {

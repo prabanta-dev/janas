@@ -251,12 +251,15 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
     t->n = (uint32_t)n;
     /* Qwen4's is Qwen3.5's (llama.cpp's llama-vocab.cpp: the same type) */
     t->marks = strcmp(pre, "qwen35") == 0 || strcmp(pre, "qwen4") == 0;
+    if (strcmp(pre, "k2-horizon") == 0) /* K2-Horizon's (pretoken_end) */
+        t->marks = 2;
     /* MiniCPM5's: its numbers cut three digits at a time before anything
        else, then Qwen2's expression - which, digits being in no other
        alternative, is Llama 3's - and a pre-token that is in the
        vocabulary taken whole (llama.cpp's ignore_merges) */
     t->whole = strcmp(pre, "minicpm5") == 0;
-    t->digits = strcmp(pre, "llama-bpe") == 0 || t->whole ? 3 : 1;
+    t->digits =
+        strcmp(pre, "llama-bpe") == 0 || t->whole || t->marks == 2 ? 3 : 1;
     t->spm = strcmp(model, "gemma4") == 0 || by_score;
     if (by_score) {
         char scheme[16] = "";
@@ -461,15 +464,23 @@ int32_t janas_tokenizer_find(const struct janas_tokenizer *t, const char *s)
  *   | ' '?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
  * With marks (Qwen3.5 and later), \p{L} in the word runs and in the
  * punctuation alternative's exclusion becomes [\p{L}\p{M}]. With digits 3
- * (Llama 3), \p{N} becomes \p{N}{1,3}.
+ * (Llama 3), \p{N} becomes \p{N}{1,3}. With marks 2 (K2-Horizon) the word
+ * runs are of [\p{L}\p{M}\u200C\u200D], the punctuation's exclusion stays
+ * [\s\p{L}\p{N}], and a long s (U+017F) ends a contraction as an s does.
  */
 static size_t pretoken_end(const uint32_t *cp, size_t n, size_t i, int marks,
                            int digits)
 {
-#define WORD(c) (is_letter(c) || (marks && is_mark(c)))
+#define WORD(c)                                                                \
+    (is_letter(c) || (marks && is_mark(c)) ||                                  \
+     (marks == 2 && ((c) == 0x200C || (c) == 0x200D)))
+/* what the punctuation alternative stops at besides spaces and numbers */
+#define STOP(c) (marks == 2 ? is_letter(c) : WORD(c))
     uint32_t c = cp[i];
     if (c == '\'' && i + 1 < n) {
         uint32_t a = cp[i + 1] | 0x20, b = i + 2 < n ? cp[i + 2] | 0x20 : 0;
+        if (marks == 2 && cp[i + 1] == 0x17F)
+            return i + 2;
         if (cp[i + 1] < 0x80) {
             if (a == 's' || a == 't')
                 return i + 2;
@@ -499,8 +510,8 @@ static size_t pretoken_end(const uint32_t *cp, size_t n, size_t i, int marks,
         return e;
     }
     k = i + (c == ' ');
-    if (k < n && !is_space(cp[k]) && !WORD(cp[k]) && !is_number(cp[k])) {
-        while (k < n && !is_space(cp[k]) && !WORD(cp[k]) && !is_number(cp[k]))
+    if (k < n && !is_space(cp[k]) && !STOP(cp[k]) && !is_number(cp[k])) {
+        while (k < n && !is_space(cp[k]) && !STOP(cp[k]) && !is_number(cp[k]))
             k++;
         while (k < n && is_newline(cp[k]))
             k++;

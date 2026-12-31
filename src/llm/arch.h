@@ -118,6 +118,11 @@ struct janas_arch {
        (gate_own with head_gate: attn_gate has as many rows as heads). Its
        queries, keys and values come fused, read apart (jns_gguf.c) */
     int head_gate;
+    /* IFM's K2-Horizon (k2-horizon): Llama's dense layers whose norms - a
+       layer's two and the output's - are taken over equal slices of the
+       width, each slice by its own root mean square
+       (attention.group_norm_groups of them), then the weights */
+    int group_norm;
     /* experts whose width is no multiple of 256 (Mellum 2's 896; qwen4exp's
        640 goes by hc): their down matrix in a type of blocks of 32 or 64 */
     int ff_narrow;

@@ -27,7 +27,9 @@ struct push_nq {
     /* 0: the CPU's rms_norm and janas_q8k_quantize, bit for bit; 1: the
        deterministic quantization (an activation, janas_q8k_quantize_det) */
     uint32_t det;
-    uint32_t pad;   /* rs on 8 bytes, as the GLSL block puts it */
+    /* not 0 (K2-Horizon): the norm over slices of gs values, a multiple of
+       256; where it stands rs is on 8 bytes, as the GLSL block puts it */
+    uint32_t gs;
     uint32_t rs[2]; /* ZAYA's residual: three vectors of d (or 0) */
 };
 struct push_zl { /* zaya_log.comp */
@@ -312,6 +314,9 @@ enum {
 #define MAX_TS 1024
 
 struct janas_gpu_tok {
+    /* norms by groups (K2-Horizon): the width they are over and a slice's
+       values, 0 where the norms are over the whole width */
+    uint32_t norm_d, norm_gs;
     /* its own command buffers, one per number of tokens n (1 .. nb) and
        logits of the last token, of all or of none ([n][all]: 0, 1, 2),
        each recorded once:

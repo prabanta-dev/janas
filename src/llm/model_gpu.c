@@ -1122,6 +1122,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .n_vocab = m->n_vocab,
         .cap = m->a->swa ? m->n_ctx : m->kv_cap[m->layers[a0].slot],
         .eps = m->eps,
+        .norm_groups = m->norm_groups,
         /* Gemma 4: the q and k norms scale the scores */
         .attn_scale =
             m->a->swa && !m->a->swa_same ? 1.0f : 1.0f / sqrtf((float)hd),

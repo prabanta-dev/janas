@@ -35,7 +35,10 @@ layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
 
-layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uint d; float eps, os, ps; uint det; uvec2 rs; } p;
+// gs not 0 (K2-Horizon's norms): the root mean square is of the slice of gs
+// values the workgroup's block lies in (gs a multiple of 256), not of the
+// whole vector - the same sums over fewer values.
+layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uint d; float eps, os, ps; uint det, gs; uvec2 rs; } p;
 
 /* The workgroup's sum: each subgroup's in one operation, then the
    subgroups' in a fixed order. */
@@ -207,11 +210,14 @@ void main()
     F Wt = F(p.w), XO = F(p.xo);
     U Q = U(p.q256), Q32 = U(p.q32);
     float scale = 1.0;
+    /* the values the norm is over: the vector, or the block's slice */
+    uint n0 = p.gs != 0u ? (256u * b / p.gs) * p.gs : 0u;
+    uint n1 = p.gs != 0u ? n0 + p.gs : d;
     if (set(p.w) && p.det == 0u) {
         /* the squares exactly (product and fma), summed in two floats,
            each thread's then the threads' in order */
         float hi = 0.0, lo = 0.0;
-        for (uint i = t; i < d; i += 256u) {
+        for (uint i = n0 + t; i < n1; i += 256u) {
             precise float xv = res_at(xo0, i);
             precise float sq = xv * xv;
             precise float se = fma(xv, xv, -sq);
@@ -234,15 +240,15 @@ void main()
         hi = ss_hi[0];
         lo = ss_lo[0];
         barrier();
-        scale = rms_of(hi, lo, float(d));
+        scale = rms_of(hi, lo, float(n1 - n0));
     } else if (set(p.w)) {
         float ss = 0.0;
-        for (uint i = t; i < d; i += 256u) {
+        for (uint i = n0 + t; i < n1; i += 256u) {
             precise float xv = res_at(xo0, i);
             ss += xv * xv;
         }
         ss = wg_sum(ss);
-        precise float sc = 1.0 / sqrt(ss / float(d) + p.eps);
+        precise float sc = 1.0 / sqrt(ss / float(n1 - n0) + p.eps);
         scale = sc;
     }
     /* this thread's value: element 256 b + t; past the vector's end (a

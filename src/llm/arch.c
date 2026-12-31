@@ -12,6 +12,11 @@ static const struct janas_arch archs[] = {
     /* Llama 3: Qwen3's dense layers without the heads' norms; its RoPE
        factors (rope_freqs, rope_scaling of type llama3) as Gemma 4's */
     {.name = "llama", .rec = JANAS_REC_NONE, .no_qk_norm = 1},
+    /* IFM's K2-Horizon, the dense ones */
+    {.name = "k2-horizon",
+     .rec = JANAS_REC_NONE,
+     .no_qk_norm = 1,
+     .group_norm = 1},
     /* XHToken's Spark-X 2.5 and 2.6 */
     {.name = "spark2_5",
      .rec = JANAS_REC_NONE,

@@ -314,7 +314,8 @@ static void take(janas_llm_chat *c, int32_t t)
         return;
     if (llm->rcp_start >= 0 && !c->in_call && take_recipient(c, t))
         return;
-    if (!c->in_think && t != llm->think_open && t != llm->think_close)
+    int opens = janas_think_opens(llm, t), closes = janas_think_closes(llm, t);
+    if (!c->in_think && !opens && !closes)
         c->answer_tokens++; /* text or a call: what max_answer counts */
     /* Inkling: its message marks, never text (a call's end is the call's);
        with tools, what comes between <|message_model|> and its content's
@@ -328,15 +329,16 @@ static void take(janas_llm_chat *c, int32_t t)
             janas_api_record(c, t, JANAS_LLM_PART_MARK, "", 0);
             return;
         }
-        if (c->ink_head && t != llm->think_open && t != llm->think_close &&
-            t != llm->call_open) {
+        if (c->ink_head && !opens && !closes && t != llm->call_open) {
             janas_api_record(c, t, JANAS_LLM_PART_MARK, "", 0);
             return;
         }
         c->ink_head = 0;
     }
-    if (t == llm->think_open || t == llm->think_close) {
-        c->in_think = t == llm->think_open;
+    if (opens || closes) {
+        c->in_think = opens != 0;
+        if (opens)
+            c->think_kind = opens;
         /* Gemma names its channel before the reasoning: "thought\n" */
         c->chan_label = c->in_think && llm->format == FORMAT_GEMMA;
         janas_api_record(c, t, JANAS_LLM_PART_MARK, "", 0);
@@ -399,6 +401,12 @@ static void take(janas_llm_chat *c, int32_t t)
        the one before (the last: the reply's end, janas_api_end_calls) */
     if (c->in_call && t == llm->call_open && llm->tools == JANAS_TOOLS_MISTRAL)
         janas_api_end_calls(c);
+    /* the marks around the block of calls (K2-Horizon): never text */
+    if (c->tools && !c->in_think && !c->in_call &&
+        (t == llm->wrap_open || t == llm->wrap_close) && t >= 0) {
+        janas_api_record(c, t, JANAS_LLM_PART_MARK, "", 0);
+        return;
+    }
     if (c->tools && t == llm->call_open && !c->in_think && !c->in_call) {
         c->in_call = 1;
         c->body.n = 0;
@@ -496,7 +504,9 @@ static void close_reasoning(janas_llm_chat *c)
         ids[n++] = llm->ink_endmsg;
         ids[n++] = llm->ink_role[1];
     }
-    ids[n++] = llm->think_close;
+    /* the mark of the kind of reasoning it is in (K2-Horizon has three) */
+    int32_t close = janas_think_close_of(llm, c->think_kind);
+    ids[n++] = close;
     if (llm->format != FORMAT_GEMMA && llm->format != FORMAT_INKLING) {
         long m = janas_tokenizer_encode(llm->tok, "\n\n", 2, 0, ids + n, 8);
         if (m > 0 && m <= 8)
@@ -510,7 +520,7 @@ static void close_reasoning(janas_llm_chat *c)
        line after it is not the answer's grammar's */
     for (long i = 0; i < n; i++) {
         janas_constraint_accept(c->cons, ids[i]);
-        if (ids[i] == llm->think_close)
+        if (ids[i] == close)
             break;
     }
     c->stats.reasoning_cut = 1;

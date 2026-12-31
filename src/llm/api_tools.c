@@ -346,7 +346,7 @@ int janas_api_reply_setup(janas_llm_chat *c)
         .call_open = llm->call_open,
         .ban_calls = tools && choice == JANAS_LLM_TOOLS_NONE,
         .thinking = c->in_think,
-        .think_close = llm->think_close,
+        .think_close = janas_think_close_of(llm, c->think_kind),
         .think_open = llm->thinker && c->p.thinking != 0 ? llm->think_open : -1,
         .stop = llm->stop,
         .n_stop = llm->n_stop,

@@ -509,6 +509,27 @@ static void test_argkv(void)
           "Spark-X's, a string that looks a number: %s %s", name.p, args.p);
     janas_buf_free(&name);
     janas_buf_free(&args);
+    /* K2-Horizon's: the marks with their owner's name, lines between, a
+       type said and not read */
+    CHECK(janas_tools_dialect("<ifm|arg_key>k</ifm|arg_key><ifm|arg_value>v"
+                              "</ifm|arg_value>") == JANAS_TOOLS_ARGKV,
+          "K2-Horizon's dialect");
+    /* its template shows the tools in MiniCPM5's shapes too: still its */
+    CHECK(janas_tools_dialect("<function name=\"f\"><param name=\"p\">"
+                              "<ifm|arg_key>k</ifm|arg_key><ifm|arg_value>v"
+                              "</ifm|arg_value>") == JANAS_TOOLS_ARGKV,
+          "K2-Horizon's dialect beside a declaration like MiniCPM5's");
+    const char *k2 = "get_weather\n<ifm|arg_key>city</ifm|arg_key>\n"
+                     "<ifm|arg_value>Rome</ifm|arg_value>\n<ifm|arg_key>days"
+                     "</ifm|arg_key>\n<ifm|arg_type>int</ifm|arg_type>\n"
+                     "<ifm|arg_value>2</ifm|arg_value>\n";
+    CHECK(janas_tools_parse(JANAS_TOOLS_ARGKV, t, k2, strlen(k2), &name,
+                            &args) == 0 &&
+              strcmp(name.p, "get_weather") == 0 &&
+              strcmp(args.p, "{\"city\": \"Rome\", \"days\": 2}") == 0,
+          "parse K2-Horizon's: %s %s", name.p, args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
     const char *bad[] = {"nope<arg_key>city</arg_key><arg_value>x</arg_value>",
                          "get_weather<arg_key>city</arg_key><arg_value>Rome",
                          "<arg_key>city</arg_key><arg_value>Rome</arg_value>"};

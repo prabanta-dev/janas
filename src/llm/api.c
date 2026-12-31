@@ -202,6 +202,9 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
     llm->im_end = janas_tokenizer_find(llm->tok, "<|im_end|>");
     llm->asst_role = "assistant";
     llm->bos = llm->think_on = llm->hdr_end = -1;
+    llm->think_alt[0][0] = llm->think_alt[0][1] = -1;
+    llm->think_alt[1][0] = llm->think_alt[1][1] = -1;
+    llm->wrap_open = llm->wrap_close = -1;
     llm->quote = llm->decl_open = llm->decl_close = -1;
     int32_t turn_open = janas_tokenizer_find(llm->tok, "<|turn>");
     int32_t turn_close = janas_tokenizer_find(llm->tok, "<turn|>");
@@ -379,6 +382,23 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
             llm->think_open = janas_tokenizer_find(llm->tok, "[THINK]");
             llm->think_close = janas_tokenizer_find(llm->tok, "[/THINK]");
         }
+        /* K2-Horizon's: three kinds of reasoning, each its own marks, and
+           a turn's end of its own name */
+        if (llm->think_open < 0 && strstr(tmpl, "<ifm|think>")) {
+            static const char *const alt[2][2] = {
+                {"<ifm|think_fast>", "</ifm|think_fast>"},
+                {"<ifm|think_faster>", "</ifm|think_faster>"}};
+            llm->think_open = janas_tokenizer_find(llm->tok, "<ifm|think>");
+            llm->think_close = janas_tokenizer_find(llm->tok, "</ifm|think>");
+            for (int k = 0; k < 2; k++) {
+                int32_t o = janas_tokenizer_find(llm->tok, alt[k][0]),
+                        c = janas_tokenizer_find(llm->tok, alt[k][1]);
+                if (o >= 0 && c >= 0)
+                    llm->think_alt[k][0] = o, llm->think_alt[k][1] = c;
+            }
+        }
+        if (strstr(tmpl, "<|ifm|im_end|>"))
+            add_stop(llm, janas_tokenizer_find(llm->tok, "<|ifm|im_end|>"));
         llm->thinker = llm->think_open >= 0 && llm->think_close >= 0 &&
                        (strstr(tmpl, "enable_thinking") ||
                         strstr(tmpl, "reasoning_effort"));
@@ -388,12 +408,23 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
         /* Spark-X's calls: a name, then keys and values between marks, all
            tokens; the template writes the tools and the answers */
         if (janas_tools_dialect(tmpl) == JANAS_TOOLS_ARGKV) {
-            llm->call_open = janas_tokenizer_find(llm->tok, "<tool_call>");
-            llm->call_close = janas_tokenizer_find(llm->tok, "</tool_call>");
+            /* (K2-Horizon's marks say whose they are, and its calls stand
+               in a block between two more) */
+            int ifm = strstr(tmpl, "<ifm|arg_key>") != NULL;
+            llm->call_open = janas_tokenizer_find(
+                llm->tok, ifm ? "<ifm|tool_call>" : "<tool_call>");
+            llm->call_close = janas_tokenizer_find(
+                llm->tok, ifm ? "</ifm|tool_call>" : "</tool_call>");
             if (llm->call_open >= 0 && llm->call_close >= 0)
                 llm->tools = JANAS_TOOLS_ARGKV;
             else
                 llm->call_open = llm->call_close = -1;
+            if (ifm && llm->tools == JANAS_TOOLS_ARGKV) {
+                llm->wrap_open =
+                    janas_tokenizer_find(llm->tok, "<ifm|tool_calls>");
+                llm->wrap_close =
+                    janas_tokenizer_find(llm->tok, "</ifm|tool_calls>");
+            }
         }
         /* Aion's calls: Qwen3's JSON between marks of its own, tokens;
            the template writes the tools and the answers */
@@ -858,7 +889,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
           strcmp(pre, "joyai-llm") == 0 || strcmp(pre, "inkling2") == 0 ||
           strcmp(pre, "tekken-num3") == 0 || strcmp(pre, "minicpm5") == 0 ||
           strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "mellum2") == 0 ||
-          strcmp(pre, "spark2_5") == 0)) ||
+          strcmp(pre, "spark2_5") == 0 || strcmp(pre, "k2-horizon") == 0)) ||
         strcmp(kind, "gemma4") == 0 ||
         /* SentencePiece's own, by scores (tokenizer_spm.h): Nanbeige */
         (strcmp(kind, "llama") == 0 && strcmp(arch, "nanbeige") == 0);

@@ -68,7 +68,13 @@ void janas_gt_rec_norm_quant_p(struct janas_gpu *g, struct janas_gpu_tok *t,
                                uint32_t d, float eps, uint32_t n, float os,
                                float ps)
 {
-    struct push_nq pc = {.d = d, .eps = eps, .os = os, .ps = ps};
+    /* a layer's norm of a model whose norms go by groups (the only norms
+       with weights such a model has) */
+    struct push_nq pc = {.d = d,
+                         .eps = eps,
+                         .os = os,
+                         .ps = ps,
+                         .gs = w && d == t->norm_d ? t->norm_gs : 0};
     janas_g_push_addr(pc.xn, xn);
     janas_g_push_addr(pc.x, x);
     janas_g_push_addr(pc.add, add);

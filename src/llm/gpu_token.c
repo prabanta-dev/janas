@@ -338,6 +338,12 @@ static int check_model(const struct janas_gpu *g,
         md->hd % 16 || md->n_rot > md->hd || md->n_kv == 0 ||
         md->n_head % md->n_kv)
         return fail(err, len, "a shape the token's shaders do not take");
+    /* norms by groups (K2-Horizon): slices of whole blocks of 256, in the
+       plain layers alone (norm_quant.comp's gs) */
+    if (md->norm_groups > 1 &&
+        (md->dm % md->norm_groups || (md->dm / md->norm_groups) % JANAS_QK ||
+         md->n_rec || md->hc || md->hd_block))
+        return fail(err, len, "norms by groups the shaders do not take");
     /* a layer's cache indexed in 32 bits, (kh * cap + row) * hd
        (qk_rope.comp; review, M14) */
     if ((uint64_t)md->n_kv * md->cap * md->hd >= ((uint64_t)1 << 32))
@@ -575,6 +581,8 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
     size_t nb = t->nb;
     /* feed-forward widths ending inside a group of 256 (qwen4exp's 640):
        their buffers in whole groups, the rest zero */
+    t->norm_d = md->dm;
+    t->norm_gs = md->norm_groups > 1 ? md->dm / md->norm_groups : 0;
     t->ffp = (md->ff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     t->effp = (md->eff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     t->o_x = take(&at, nb * md->dm * 4);

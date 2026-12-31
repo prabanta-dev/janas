@@ -338,6 +338,33 @@ int npu_ir_rms_norm(struct npu_ir *g, const char *name, int x, const float *w,
     return npu_ir_binary(g, name, "Multiply", xn, lw);
 }
 
+int npu_ir_rms_norm_g(struct npu_ir *g, const char *name, int x, const float *w,
+                      int d, float eps, int groups)
+{
+    if (groups <= 1)
+        return npu_ir_rms_norm(g, name, x, w, d, eps);
+    if (x < 0 || x >= g->nl || g->nd[x] != 2 || d % groups)
+        return g->failed = 1, -1;
+    char n[8][48];
+    static const char *part[8] = {"gr", "sq", "ms", "eps",
+                                  "rt", "xn", "fl", "w"};
+    for (int i = 0; i < 8; i++)
+        snprintf(n[i], sizeof n[i], "%s_%s", name, part[i]);
+    /* the rows cut in groups: m x groups x d / groups, a mean a group */
+    int one = 1, rows = g->dims[x][0];
+    int d3[3] = {rows, groups, d / groups}, d2[2] = {rows, d};
+    int xr = npu_ir_reshape(g, n[0], x, 3, d3);
+    int ms = npu_ir_reduce_mean(g, n[2],
+                                npu_ir_binary(g, n[1], "Multiply", xr, xr), 2);
+    int le = npu_ir_const(g, n[3], "f32", 1, &one, &eps, sizeof eps);
+    int rt =
+        npu_ir_unary(g, n[4], "Sqrt", npu_ir_binary(g, n[3], "Add", ms, le));
+    int xn = npu_ir_reshape(g, n[6], npu_ir_binary(g, n[5], "Divide", xr, rt),
+                            2, d2);
+    int lw = npu_ir_const(g, n[7], "f32", 1, &d, w, sizeof(float) * (size_t)d);
+    return npu_ir_binary(g, name, "Multiply", xn, lw);
+}
+
 int npu_ir_gelu_erf(struct npu_ir *g, const char *name, int x)
 {
     char n[8][48];

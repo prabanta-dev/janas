@@ -1314,6 +1314,15 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         m->n_rot = m->head_dim; /* Inkling: no RoPE, the tables unused */
     if (m->a->swa_same)
         swa_same_geometry(m);
+    m->norm_groups = 1;
+    if (m->a->group_norm) { /* K2-Horizon: said, or one */
+        meta_u32(m, "attention.group_norm_groups", &m->norm_groups);
+        if (m->norm_groups == 0 || m->norm_groups > 64 ||
+            m->d_model % m->norm_groups) {
+            snprintf(err, err_len, "missing or inconsistent hyperparameters");
+            goto fail;
+        }
+    }
     m->post_eps = m->a->embd_norm ? 1e-8f : m->eps;
     if (m->a->ds4 && janas_m_ds4_params(m) != 0) {
         snprintf(err, err_len, "missing or inconsistent hyperparameters");

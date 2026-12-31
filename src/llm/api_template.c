@@ -115,6 +115,34 @@ static void tmpl_free(struct janas_tmpl *t)
     *t = (struct janas_tmpl){0};
 }
 
+/* ... or the names that copy is compared with, one by one: "effort ==
+   'high'", "elif effort == 'medium'" (K2-Horizon's) */
+static void levels_compared(struct janas_tmpl *t, const char *src)
+{
+    static const char eq[] = " effort == '";
+    if (!strstr(src, "set effort = reasoning_effort"))
+        return;
+    for (const char *p = src; (p = strstr(p, eq)) && t->n_levels < 8;) {
+        p += sizeof(eq) - 1;
+        const char *e = strchr(p, '\'');
+        if (!e || e - p >= (long)sizeof t->levels[0]) {
+            t->n_levels = 0;
+            return;
+        }
+        int seen = 0;
+        for (int i = 0; i < t->n_levels; i++)
+            seen |= strlen(t->levels[i]) == (size_t)(e - p) &&
+                    !memcmp(t->levels[i], p, (size_t)(e - p));
+        if (!seen) {
+            memcpy(t->levels[t->n_levels], p, (size_t)(e - p));
+            t->levels[t->n_levels++][e - p] = 0;
+        }
+        p = e + 1;
+    }
+    if (t->n_levels < 2)
+        t->n_levels = 0;
+}
+
 /* the efforts a template takes, from the list it checks
    reasoning_effort against: "reasoning_effort not in (...)",
    "reasoning_effort in [...]", or the keys of a map from each level to a
@@ -157,6 +185,8 @@ void janas_api_template_levels(struct janas_tmpl *t, const char *src)
         if (t->n_levels < 2)
             t->n_levels = 0;
     }
+    if (!t->n_levels)
+        levels_compared(t, src);
 }
 
 /* an effort's place among the usual names: -1 not one of them */
@@ -392,10 +422,10 @@ static void memo_reasoning(const janas_llm_chat *c, const struct cmsg *m,
     if (!mm || llm->think_open < 0 || llm->think_close < 0)
         return;
     uint32_t a = 0;
-    while (a < mm->n && mm->ids[a] != llm->think_open)
+    while (a < mm->n && !janas_think_opens(llm, mm->ids[a]))
         a++;
     uint32_t b = a + 1;
-    while (b < mm->n && mm->ids[b] != llm->think_close)
+    while (b < mm->n && !janas_think_closes(llm, mm->ids[b]))
         b++;
     if (a >= mm->n || b >= mm->n)
         return;
@@ -954,9 +984,9 @@ int32_t janas_api_template_build(janas_llm_chat *c, uint32_t *reply_off)
        header ("<|start|>assistant") */
     janas_rcp_begin(&c->rcp);
     for (size_t i = *reply_off; i < c->n_ids; i++)
-        if (llm->think_open >= 0 && c->ids[i] == llm->think_open)
-            c->in_think = 1;
-        else if (llm->think_close >= 0 && c->ids[i] == llm->think_close)
+        if (janas_think_opens(llm, c->ids[i]))
+            c->in_think = 1, c->think_kind = janas_think_opens(llm, c->ids[i]);
+        else if (janas_think_closes(llm, c->ids[i]))
             c->in_think = 0;
     return JANAS_LLM_OK;
 }

@@ -1357,7 +1357,8 @@ static void qkv_part(struct npu_ir *ir, struct janas_llm_model *m,
             wn[c] /= s[c];
         free(wm);
     }
-    int hn = npu_ir_rms_norm(ir, "hn", x, wn, (int)d, m->eps);
+    int hn =
+        npu_ir_rms_norm_g(ir, "hn", x, wn, (int)d, m->eps, (int)m->norm_groups);
     free(wn);
     int h = npu_ir_convert(ir, "hn16", hn, "f16");
     if (mode == 2)
@@ -1407,8 +1408,8 @@ static void in_part(struct npu_ir *ir, struct janas_llm_model *m,
     }
     memcpy(f + r1 * d, f2, sizeof(float) * r2 * d);
     free(f2);
-    int hn =
-        npu_ir_rms_norm(ir, "hn", x, f32(m, ly->attn_norm), (int)d, m->eps);
+    int hn = npu_ir_rms_norm_g(ir, "hn", x, f32(m, ly->attn_norm), (int)d,
+                               m->eps, (int)m->norm_groups);
     npu_ir_result(ir, hn);
     int h = npu_ir_convert(ir, "hn16", hn, "f16");
     npu_ir_result(
@@ -1548,7 +1549,9 @@ static int layer_graph(struct janas_llm_model *m, struct janas_m_npu *n,
             ok = 0;
         free(wd);
     }
-    int hf = wn ? npu_ir_rms_norm(&ir, "hf", x1, wn, d, m->eps) : -1;
+    int hf = wn ? npu_ir_rms_norm_g(&ir, "hf", x1, wn, d, m->eps,
+                                    (int)m->norm_groups)
+                : -1;
     free(wn);
     int h16 = npu_ir_convert(&ir, "h16", hf, "f16");
     if (q_ffn)

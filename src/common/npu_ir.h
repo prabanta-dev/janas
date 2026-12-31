@@ -73,6 +73,10 @@ int npu_ir_weights_i8(struct npu_ir *g, const char *name, const int8_t *q,
    thousands stays finite (tested to 30000, 20 Oct 2026) */
 int npu_ir_rms_norm(struct npu_ir *g, const char *name, int x, const float *w,
                     int d, float eps);
+/* ... each of groups equal slices of the width by its own root mean
+   square (K2-Horizon's norms); groups 1: npu_ir_rms_norm */
+int npu_ir_rms_norm_g(struct npu_ir *g, const char *name, int x, const float *w,
+                      int d, float eps, int groups);
 /* GELU in its exact form on x, 0.5 x (1 + erf(x / sqrt(2))); name: the
    prefix of its layers' names. */
 int npu_ir_gelu_erf(struct npu_ir *g, const char *name, int x);

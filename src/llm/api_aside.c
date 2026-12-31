@@ -15,8 +15,9 @@
 /* A token the reply is not made of: the markers of the format. */
 static int marker(const janas_llm *llm, int32_t t)
 {
-    return t == llm->im_start || t == llm->im_end || t == llm->think_open ||
-           t == llm->think_close || t == llm->bos;
+    return t == llm->im_start || t == llm->im_end ||
+           janas_think_opens(llm, t) || janas_think_closes(llm, t) ||
+           t == llm->bos;
 }
 
 static int is_stop(const janas_llm *llm, int32_t t)

@@ -76,6 +76,11 @@ enum janas_tool_dialect janas_tools_dialect(const char *tmpl)
     if (tmpl && strstr(tmpl, "[AVAILABLE_TOOLS]") &&
         strstr(tmpl, "[TOOL_CALLS]") && strstr(tmpl, "[ARGS]"))
         return JANAS_TOOLS_MISTRAL;
+    /* K2-Horizon's, before MiniCPM5's: its template can also show the
+       tools as <function name="..."> with <param name="..."> */
+    if (tmpl && strstr(tmpl, "<ifm|arg_key>") &&
+        strstr(tmpl, "<ifm|arg_value>"))
+        return JANAS_TOOLS_ARGKV;
     if (tmpl && strstr(tmpl, "<function name=\"") &&
         strstr(tmpl, "<param name=\""))
         return JANAS_TOOLS_CPM;
@@ -1342,8 +1347,18 @@ static int parse_cpm(const struct janas_toolset *t, const char *s, size_t n,
 static int parse_argkv(const struct janas_toolset *t, const char *s, size_t n,
                        struct janas_buf *name, struct janas_buf *args)
 {
-    static const char ko[] = "<arg_key>", kc[] = "</arg_key>",
-                      vo[] = "<arg_value>", vc[] = "</arg_value>";
+    /* the marks, plain (Spark-X) or with their owner's name (K2-Horizon,
+       which writes a line's end after the name and after each mark's
+       close, and may say a value's type between <ifm|arg_type> marks:
+       not read, the function's declaration says it) */
+    static const char *const marks[2][4] = {
+        {"<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"},
+        {"<ifm|arg_key>", "</ifm|arg_key>", "<ifm|arg_value>",
+         "</ifm|arg_value>"}};
+    int own = find(s, n, marks[1][0]) != NULL;
+    const char *ko = marks[own][0], *kc = marks[own][1], *vo = marks[own][2],
+               *vc = marks[own][3];
+    size_t kol = strlen(ko), vol = strlen(vo), vcl = strlen(vc);
     const char *end = s + n;
     const char *k = find(s, n, ko);
     size_t fn = k ? (size_t)(k - s) : n;
@@ -1354,19 +1369,19 @@ static int parse_argkv(const struct janas_toolset *t, const char *s, size_t n,
     janas_buf_put(name, f, fn);
     janas_buf_puts(args, "{");
     for (int first = 1; k; first = 0) {
-        k += sizeof(ko) - 1;
+        k += kol;
         const char *ke = find(k, (size_t)(end - k), kc);
         const char *v = ke ? find(ke, (size_t)(end - ke), vo) : NULL;
         const char *ve = v ? find(v, (size_t)(end - v), vc) : NULL;
         if (!ve)
             return -1;
-        v += sizeof(vo) - 1;
+        v += vol;
         if (!first)
             janas_buf_puts(args, ", ");
         janas_json_write_str(args, k, (size_t)(ke - k));
         janas_buf_puts(args, ": ");
         write_value(args, t->fn[fi], k, (size_t)(ke - k), v, (size_t)(ve - v));
-        const char *next = ve + sizeof(vc) - 1;
+        const char *next = ve + vcl;
         k = find(next, (size_t)(end - next), ko);
     }
     janas_buf_puts(args, "}");

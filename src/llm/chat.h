@@ -109,6 +109,13 @@ struct janas_llm {
     int32_t think_on;      /* Gemma's <|think|>: reasoning asked for, or -1 */
     int32_t quote, decl_open, decl_close; /* Gemma's <|"|>, <|tool>, <tool|> */
     int32_t think_open, think_close;      /* reasoning markers, or -1 */
+    /* K2-Horizon's two faster kinds of reasoning, each between marks of
+       its own (<ifm|think_fast>, <ifm|think_faster>): open and close, or
+       -1. janas_think_opens and janas_think_closes know all three */
+    int32_t think_alt[2][2];
+    /* the marks around a reply's block of calls (K2-Horizon's
+       <ifm|tool_calls>), never text; or -1 */
+    int32_t wrap_open, wrap_close;
     /* Inkling's roles (user, model, system, tool), <|content_text|>,
        <|end_message|> and <|content_xml|> (its tools' declaration) */
     int32_t ink_role[4], ink_text, ink_endmsg, ink_xml;
@@ -203,6 +210,10 @@ struct janas_llm_chat {
     int closed;   /* the last reply ended with a stop token */
     int ended;    /* the reply is over: the next call says DONE */
     int in_think; /* the reply is in its reasoning part */
+    /* which kind of reasoning it is in, or was in last (janas_think_opens:
+       1 the model's usual marks, 2 and 3 K2-Horizon's faster ones; 0 as 1):
+       the mark that closes it is that kind's */
+    int think_kind;
     /* JANAS_REASONING_TEMP (api_reply.c phase_temperature): the phase the
        sampler's temperature was last set for (0 none yet, 1 the answer, 2
        the reasoning), and the answer's temperature */
@@ -669,5 +680,36 @@ int32_t janas_api_template_system(janas_llm_chat *c);
 const struct memo *janas_api_memo_find(const janas_llm_chat *c,
                                        const struct cmsg *m);
 int32_t janas_api_format_ids(janas_llm_chat *c, int32_t **out, size_t *n);
+
+/* The kind of reasoning token t opens: 0 none, 1 the model's usual mark,
+   2 and 3 K2-Horizon's faster kinds. */
+static inline int janas_think_opens(const janas_llm *llm, int32_t t)
+{
+    if (t < 0)
+        return 0;
+    return t == llm->think_open        ? 1
+           : t == llm->think_alt[0][0] ? 2
+           : t == llm->think_alt[1][0] ? 3
+                                       : 0;
+}
+
+/* ... and the kind it closes. */
+static inline int janas_think_closes(const janas_llm *llm, int32_t t)
+{
+    if (t < 0)
+        return 0;
+    return t == llm->think_close       ? 1
+           : t == llm->think_alt[0][1] ? 2
+           : t == llm->think_alt[1][1] ? 3
+                                       : 0;
+}
+
+/* The mark that closes reasoning of a kind (0 as 1), or -1. */
+static inline int32_t janas_think_close_of(const janas_llm *llm, int kind)
+{
+    return kind >= 2 && kind <= 3 && llm->think_alt[kind - 2][1] >= 0
+               ? llm->think_alt[kind - 2][1]
+               : llm->think_close;
+}
 
 #endif

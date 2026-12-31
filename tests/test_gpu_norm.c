@@ -3,7 +3,8 @@
 /*
  * test_gpu_norm.c - the GPU's RMS norms against the CPU's rms_norm
  * (janas_rms_scale, then x times the scale times the weight), bit for bit:
- * norm_quant.comp on whole vectors of 256 to 4096 numbers, and
+ * norm_quant.comp on whole vectors of 256 to 4096 numbers and on their
+ * slices (K2-Horizon's norms by groups), and
  * qk_rope.comp on heads of 128, 256 and 512 (q normalized, left in float).
  * Random vectors, and a vector made so that the exact mean of its squares
  * sits just past the midpoint between two floats: the earlier CPU's sum in
@@ -127,21 +128,27 @@ static void quants(uint32_t d, uint32_t nv, const uint8_t *gpu,
     free(q);
 }
 
-/* norm_quant.comp: nv vectors of d numbers, weights w, into xn */
+/* norm_quant.comp: nv vectors of d numbers, weights w, into xn; gs not 0:
+   each slice of gs numbers by its own root mean square (K2-Horizon's
+   norms by groups), the made vector's excess in every slice */
 static void whole(struct janas_gpu *g, VkPipeline pl, uint32_t d, uint32_t nv,
-                  int made, float eps)
+                  int made, float eps, uint32_t gs)
 {
     /* a width that is no multiple of 256 (896, 320): a last group padded
        with zeros, nothing read or written past the vector */
     enum { GUARD = 1024 };
     size_t n = (size_t)d * nv, nb = JANAS_QKN(d);
     float *x = malloc(n * 4), *w = malloc(d * 4), *ref = malloc(n * 4);
+    uint32_t sl = gs ? gs : d; /* a slice: the whole vector without groups */
     for (uint32_t v = 0; v < nv; v++)
-        fill(x + (size_t)v * d, d, made && v == 0);
+        for (uint32_t o = 0; o < d; o += sl)
+            fill(x + (size_t)v * d + o, sl, made && v == 0);
     for (uint32_t i = 0; i < d; i++)
         w[i] = made ? 1.0f : 1.0f + 0.5f * unit();
     for (uint32_t v = 0; v < nv; v++)
-        cpu_norm(ref + (size_t)v * d, x + (size_t)v * d, w, d, eps);
+        for (uint32_t o = 0; o < d; o += sl)
+            cpu_norm(ref + (size_t)v * d + o, x + (size_t)v * d + o, w + o, sl,
+                     eps);
     struct stage sx, sw, sq, sn;
     memset(&sx, 0, sizeof sx);
     memset(&sw, 0, sizeof sw);
@@ -157,11 +164,13 @@ static void whole(struct janas_gpu *g, VkPipeline pl, uint32_t d, uint32_t nv,
         memcpy(sx.map, x, n * 4);
         memcpy(sw.map, w, d * 4);
         memset((uint8_t *)sn.map + n * 4, 0x5a, GUARD);
-        struct push_nq pc = {.d = d, .eps = eps};
+        struct push_nq pc = {.d = d, .eps = eps, .gs = gs};
         janas_g_push_addr(pc.x, sx.addr);
         janas_g_push_addr(pc.w, sw.addr);
         janas_g_push_addr(pc.q256, sq.addr);
         janas_g_push_addr(pc.xn, sn.addr);
+        if (gs)
+            printf("groups of %u: ", gs);
         if (submit(g, pl, &pc, sizeof pc, (uint32_t)nb, nv) != 0) {
             printf("FAIL: norm_quant: the GPU's commands failed\n");
             failures++;
@@ -260,8 +269,16 @@ int main(void)
     } else {
         static const uint32_t ds[] = {256, 2048, 4096, 896, 320};
         for (size_t i = 0; i < 5; i++) {
-            whole(g, p1, ds[i], 1, 1, 0.0f);
-            whole(g, p1, ds[i], 16, 0, 1e-6f);
+            whole(g, p1, ds[i], 1, 1, 0.0f, 0);
+            whole(g, p1, ds[i], 16, 0, 1e-6f, 0);
+        }
+        /* norms by groups: K2-Horizon's two of 1280 and of 2048, and
+           slices of one block */
+        static const uint32_t gd[][2] = {
+            {2560, 1280}, {4096, 2048}, {1024, 256}};
+        for (size_t i = 0; i < 3; i++) {
+            whole(g, p1, gd[i][0], 1, 1, 0.0f, gd[i][1]);
+            whole(g, p1, gd[i][0], 16, 0, 1e-6f, gd[i][1]);
         }
         static const uint32_t hds[] = {128, 256, 512};
         for (size_t i = 0; i < 3; i++) {

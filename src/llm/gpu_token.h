@@ -149,6 +149,9 @@ struct janas_gpu_tok_model {
     /* n_kv, hd and n_rot the largest of any layer's, cap the full
        layers' */
     uint32_t n_layer, dm, n_head, n_kv, hd, n_rot, ff, n_vocab, cap;
+    /* the slices a layer's norm and the output's are taken over
+       (K2-Horizon's groups); 0 or 1: the whole width */
+    uint32_t norm_groups;
     float eps, attn_scale;
     /* Gemma 4: GELU in place of SiLU, V normalized without weights; kt
        and vt the formats of the cache's key and value rows (kv_format.h:

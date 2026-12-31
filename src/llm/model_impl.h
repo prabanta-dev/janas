@@ -299,6 +299,8 @@ struct janas_llm_model {
     /* 1 while a draft head's block runs: its weights are its own, not
        rotated (the model's embedding and output head still are) */
     int hd_off;
+    /* the slices of a layer's norm (K2-Horizon's groups); 1: the whole */
+    uint32_t norm_groups;
     uint32_t n_layer, d_model, n_head, n_head_kv, head_dim, n_rot, n_expert, k,
         n_vocab, n_ctx, d_ff, n_attn, n_rec;
     uint32_t ff_buf; /* rows of a pair's buffers: d_ff, or a wider shared
@@ -795,6 +797,17 @@ static inline void rms_norm(float *out, const float *x, const float *w,
     for (uint32_t i = 0; i < n; i++)
         out[i] = x[i] * scale * w[i];
 }
+
+/* A layer's norm of d_model numbers: rms_norm, or with groups (K2-Horizon)
+   each of m->norm_groups equal slices by its own root mean square. */
+#define JANAS_LAYER_NORM(m, out, x, w)                                         \
+    do {                                                                       \
+        uint32_t g_ = (m)->norm_groups ? (m)->norm_groups : 1,                 \
+                 n_ = (m)->d_model / g_;                                       \
+        for (uint32_t s_ = 0; s_ < g_; s_++)                                   \
+            rms_norm((out) + (size_t)s_ * n_, (x) + (size_t)s_ * n_,           \
+                     (w) + (size_t)s_ * n_, n_, (m)->eps);                     \
+    } while (0)
 
 static inline float sigmoid(float x)
 {
