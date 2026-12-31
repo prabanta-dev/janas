@@ -166,7 +166,10 @@ static int write_gguf(const char *path, const struct shape *s)
         nt++;                                                                  \
     } while (0)
     T("token_embd.weight", dm, NV, Q8_0);
-    T("output_norm.weight", dm, 0, F32);
+    /* (LFM2 names the output's norm after the embeddings) */
+    T(!strcmp(s->arch, "lfm2") ? "token_embd_norm.weight"
+                               : "output_norm.weight",
+      dm, 0, F32);
     T("output.weight", dm, NV, Q8_0);
     T("blk.0.attn_norm.weight", dm, 0, F32);
     int sp = !strcmp(s->arch, "spark2_5");
@@ -176,7 +179,7 @@ static int write_gguf(const char *path, const struct shape *s)
     int mova = !strcmp(s->arch, "k2-horizon") && s->experts;
     /* LFM3: the toy's one layer a short convolution of three taps, no
        attention at all */
-    int lfm = !strcmp(s->arch, "lfm3");
+    int lfm = !strcmp(s->arch, "lfm3") || !strcmp(s->arch, "lfm2");
     if (lfm) {
         T("blk.0.shortconv.in_proj.weight", dm, 3 * dm, Q8_0);
         T("blk.0.shortconv.conv.weight", 3, dm, F32);
@@ -826,15 +829,20 @@ static void hunyuan_case(const char *path)
    depend on the tokens before only through the state: the last of four
    tokens must give other logits than the same token alone, and a block
    its tokens' logits one by one - the state carried from call to call. */
-static void lfm_case(const char *path)
+static void lfm_case(const char *path, const char *arch)
 {
     static float four[NV], alone[NV], one[NV];
     static const int cpus[2] = {0, 1};
     static const int32_t tok[4] = {1, 7, 3, 300};
-    static const char *const keys[] = {
+    static const char *const keys3[] = {
         "attention.head_count_kv=a:0", "attention.sliding_window_pattern=b:0",
         "attention.sliding_window=u:2", "shortconv.l_cache=u:3", NULL};
-    struct shape s = {"lfm3", 4, 2, Q8_0, Q8_0, 0, 0, 0, keys};
+    /* LFM2: no windows, the output's norm under its other name */
+    static const char *const keys2[] = {"attention.head_count_kv=a:0",
+                                        "shortconv.l_cache=u:3", NULL};
+    struct shape s = {arch, 4, 2, Q8_0, Q8_0, 0, 0, 0, keys3};
+    if (!strcmp(arch, "lfm2"))
+        s.extra = keys2;
     char err[512] = "";
     q8_mix = 1;
     int ok =
@@ -1470,7 +1478,8 @@ int main(void)
     k2_case(path);
     mova_case(path);
     hunyuan_case(path);
-    lfm_case(path);
+    lfm_case(path, "lfm3");
+    lfm_case(path, "lfm2");
     if (!getenv("KEEP"))
         remove(path);
     jns_cases(dir);

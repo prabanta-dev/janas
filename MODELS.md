@@ -119,6 +119,15 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**LFM2.5-2.6B** and **LFM2.5-24B-A2B**, from [`LiquidAI/LFM2.5-2.6B-GGUF`](https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF) (revision `e7caca5d`) and [`LiquidAI/LFM2.5-24B-A2B-GGUF`](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-GGUF) (revision `d790f111`), the first of the `lfm2` and `lfm2moe` architectures here. Converted in one step each; the mixture's two dense layers' feed-forwards stay whole beside the experts' slots. Both are under Liquid AI's **LFM Open License v1.0**, as LFM3 below (commercial use only under 10 million US dollars of yearly revenue), and their JNS are published under that same licence, with its text beside them.
+
+```
+02a8b7e17487d326e46d68ce0ba24211e1b80a14c4cd0597fa73c1cd697f52ed  LFM2.5-2.6B-Q4_K_M.gguf
+d77a623d1da25ead03321476511f75794ce27d039f7201ff50d9634928917f46  lfm2.5-2.6b-q4km.jns   (gguf2jns)
+d3334405b96228eb9908cdebb5c6194908f2da64282bda852afc3a3910c64e7d  LFM2.5-24B-A2B-Q4_K_M.gguf
+a2206380024886ee2ebab58e8eb4ba048e17c723d15e4ae665f427e8d1ba4935  lfm2.5-24b-a2b-q4km.jns   (gguf2jns)
+```
+
 **LFM3-1.7B**, from [`LiquidAI/LFM3-1.7B-GGUF`](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) (revision `cd0c74c5`), the first of the `lfm3` architecture here. Converted in one step. It is under Liquid AI's **LFM Open License v1.0**, not Apache 2.0: the licence lets the file be reproduced and passed on, changed or not, with a copy of the licence and a notice of the changes, and it grants commercial use only to those whose yearly revenue is under 10 million US dollars (its section 5). The JNS is published under the same licence, with its text beside it.
 
 ```

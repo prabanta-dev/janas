@@ -76,6 +76,9 @@ enum janas_tool_dialect janas_tools_dialect(const char *tmpl)
     if (tmpl && strstr(tmpl, "[AVAILABLE_TOOLS]") &&
         strstr(tmpl, "[TOOL_CALLS]") && strstr(tmpl, "[ARGS]"))
         return JANAS_TOOLS_MISTRAL;
+    /* LFM2's: a Python list of calls between two tokens */
+    if (tmpl && strstr(tmpl, "<|tool_call_start|>["))
+        return JANAS_TOOLS_PYLIST;
     /* K2-Horizon's, before MiniCPM5's: its template can also show the
        tools as <function name="..."> with <param name="..."> */
     if (tmpl && strstr(tmpl, "<ifm|arg_key>") &&
@@ -901,6 +904,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
         }
         janas_buf_puts(out, DSML_TOOLS_TAIL);
         break;
+    case JANAS_TOOLS_PYLIST:  /* LFM2's too */
     case JANAS_TOOLS_ARGKV:   /* Spark-X's the same */
     case JANAS_TOOLS_CPM:     /* MiniCPM5's template too */
     case JANAS_TOOLS_ATEM:    /* its template writes the tools */
@@ -1388,6 +1392,174 @@ static int parse_argkv(const struct janas_toolset *t, const char *s, size_t n,
     return 0;
 }
 
+/* ---- LFM2's Python list of calls (tools.h JANAS_TOOLS_PYLIST) ---- */
+
+static size_t py_spaces(const char *s, size_t n, size_t i)
+{
+    while (i < n && (unsigned char)s[i] <= ' ')
+        i++;
+    return i;
+}
+
+static int py_name_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+}
+
+/* a string in single quotes from s[*i] (the quote), its escapes as the
+   template writes them (\\ \' \n \r; \t and \" taken too), to out as a
+   JSON string: 0, or -1 unterminated */
+static int py_string(const char *s, size_t n, size_t *i, struct janas_buf *out)
+{
+    struct janas_buf raw = {0};
+    size_t k = *i + 1;
+    for (; k < n && s[k] != '\''; k++) {
+        char c = s[k];
+        if (c == '\\' && k + 1 < n) {
+            char e = s[++k];
+            c = e == 'n' ? '\n' : e == 'r' ? '\r' : e == 't' ? '\t' : e;
+        }
+        janas_buf_put(&raw, &c, 1);
+    }
+    if (k >= n) {
+        janas_buf_free(&raw);
+        return -1;
+    }
+    janas_json_write_str(out, raw.p ? raw.p : "", raw.n);
+    janas_buf_free(&raw);
+    *i = k + 1;
+    return 0;
+}
+
+/* a JSON list or mapping from s[*i], copied as it is up to its matching
+   close (strings skipped whole): 0, or -1 unbalanced */
+static int py_json(const char *s, size_t n, size_t *i, struct janas_buf *out)
+{
+    size_t k = *i;
+    int depth = 0;
+    for (; k < n; k++) {
+        char c = s[k];
+        if (c == '"') {
+            for (k++; k < n && s[k] != '"'; k++)
+                if (s[k] == '\\')
+                    k++;
+            if (k >= n)
+                return -1;
+        } else if (c == '{' || c == '[') {
+            depth++;
+        } else if (c == '}' || c == ']') {
+            if (--depth == 0) {
+                k++;
+                break;
+            }
+        }
+    }
+    if (depth != 0)
+        return -1;
+    janas_buf_put(out, s + *i, k - *i);
+    *i = k;
+    return 0;
+}
+
+/* anything else, up to the next comma or closing parenthesis: Python's
+   True, False and None as JSON's, a number as it is, the rest a string */
+static void py_plain(const char *s, size_t n, size_t *i, struct janas_buf *out)
+{
+    size_t a = *i, k = a;
+    while (k < n && s[k] != ',' && s[k] != ')')
+        k++;
+    size_t b = k;
+    while (b > a && (unsigned char)s[b - 1] <= ' ')
+        b--;
+    size_t len = b - a;
+    const char *v = s + a;
+    int number = len > 0;
+    for (size_t q = 0; q < len; q++)
+        number &= (v[q] >= '0' && v[q] <= '9') || v[q] == '-' || v[q] == '+' ||
+                  v[q] == '.' || v[q] == 'e' || v[q] == 'E';
+    number = number && ((v[len - 1] >= '0' && v[len - 1] <= '9'));
+    if (len == 4 && !memcmp(v, "True", 4))
+        janas_buf_puts(out, "true");
+    else if (len == 5 && !memcmp(v, "False", 5))
+        janas_buf_puts(out, "false");
+    else if (len == 4 && !memcmp(v, "None", 4))
+        janas_buf_puts(out, "null");
+    else if (number)
+        janas_buf_put(out, v, len);
+    else
+        janas_json_write_str(out, v, len);
+    *i = k;
+}
+
+int janas_tools_pylist_next(const struct janas_toolset *t, const char *s,
+                            size_t n, size_t *at, struct janas_buf *name,
+                            struct janas_buf *args)
+{
+    size_t i = py_spaces(s, n, *at);
+    if (*at == 0) { /* the list's opening */
+        if (i >= n || s[i] != '[')
+            return -1;
+        i = py_spaces(s, n, i + 1);
+    } else if (i < n && s[i] == ',') {
+        i = py_spaces(s, n, i + 1);
+    }
+    if (i < n && s[i] == ']') { /* the end: nothing after it */
+        *at = n;
+        return py_spaces(s, n, i + 1) == n ? 0 : -1;
+    }
+    size_t f = i;
+    while (i < n && py_name_char(s[i]))
+        i++;
+    if (i == f || i >= n || s[i] != '(' ||
+        janas_toolset_find(t, s + f, i - f) < 0)
+        return -1;
+    janas_buf_put(name, s + f, i - f);
+    janas_buf_puts(args, "{");
+    i = py_spaces(s, n, i + 1);
+    for (int first = 1; i < n && s[i] != ')'; first = 0) {
+        size_t k = i;
+        while (i < n && py_name_char(s[i]))
+            i++;
+        if (i == k || i >= n || s[i] != '=')
+            return -1;
+        if (!first)
+            janas_buf_puts(args, ", ");
+        janas_json_write_str(args, s + k, i - k);
+        janas_buf_puts(args, ": ");
+        i = py_spaces(s, n, i + 1);
+        if (i >= n)
+            return -1;
+        if (s[i] == '\'') {
+            if (py_string(s, n, &i, args) != 0)
+                return -1;
+        } else if (s[i] == '{' || s[i] == '[') {
+            if (py_json(s, n, &i, args) != 0)
+                return -1;
+        } else {
+            py_plain(s, n, &i, args);
+        }
+        i = py_spaces(s, n, i);
+        if (i < n && s[i] == ',')
+            i = py_spaces(s, n, i + 1);
+        else if (i >= n || s[i] != ')')
+            return -1;
+    }
+    if (i >= n)
+        return -1;
+    janas_buf_puts(args, "}");
+    *at = i + 1;
+    return 1;
+}
+
+/* the first call of such a list (janas_tools_parse) */
+static int parse_pylist(const struct janas_toolset *t, const char *s, size_t n,
+                        struct janas_buf *name, struct janas_buf *args)
+{
+    size_t at = 0;
+    return janas_tools_pylist_next(t, s, n, &at, name, args) == 1 ? 0 : -1;
+}
+
 /* One of Mistral's calls, after its [TOOL_CALLS]: f[ARGS]{...} - a
    function of the set, then a JSON object, written again as JSON. */
 static int parse_mistral(const struct janas_toolset *t, const char *s, size_t n,
@@ -1430,6 +1602,8 @@ int janas_tools_parse(enum janas_tool_dialect d, const struct janas_toolset *t,
         return parse_cpm(t, body, n, name, args);
     if (d == JANAS_TOOLS_ARGKV)
         return parse_argkv(t, body, n, name, args);
+    if (d == JANAS_TOOLS_PYLIST)
+        return parse_pylist(t, body, n, name, args);
     if (d == JANAS_TOOLS_GEMMA) { /* call:name{...} */
         const char *s = body, *end = body + n;
         while (s < end && (*s == ' ' || *s == '\n'))

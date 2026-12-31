@@ -543,6 +543,71 @@ static void test_argkv(void)
     janas_toolset_free(t);
 }
 
+/* LFM2's calls: a Python list between two tokens, several calls in it;
+   strings in single quotes with their escapes, lists and mappings as JSON,
+   True, False and None as Python writes them; a function not offered, a
+   list left open and text after the list refused */
+static void test_pylist(void)
+{
+    struct janas_toolset *t = tools();
+    if (!t)
+        return;
+    CHECK(janas_tools_dialect("{{- \"<|tool_call_start|>[\" + x + "
+                              "\"]<|tool_call_end|>\" -}}") ==
+              JANAS_TOOLS_PYLIST,
+          "LFM2's dialect");
+    const char *two = "[get_weather(city='New\\nYork, it\\'s', days=3), "
+                      "get_weather(city='Rome', opts={\"a\": [1, \"]\"]}, "
+                      "ok=True, none=None, f=-1.5e3)]";
+    static const char *const want[2][2] = {
+        {"get_weather", "{\"city\": \"New\\nYork, it's\", \"days\": 3}"},
+        {"get_weather",
+         "{\"city\": \"Rome\", \"opts\": {\"a\": [1, \"]\"]}, \"ok\": "
+         "true, \"none\": null, \"f\": -1.5e3}"}};
+    size_t at = 0;
+    for (int i = 0; i < 2; i++) {
+        struct janas_buf name = {0}, args = {0};
+        int r = janas_tools_pylist_next(t, two, strlen(two), &at, &name, &args);
+        janas_buf_put(&name, "", 0);
+        janas_buf_put(&args, "", 0);
+        CHECK(r == 1 && !strcmp(name.p, want[i][0]) &&
+                  !strcmp(args.p, want[i][1]),
+              "LFM2's call %d: %d %s %s", i, r, name.p, args.p);
+        janas_buf_free(&name);
+        janas_buf_free(&args);
+    }
+    struct janas_buf name = {0}, args = {0};
+    CHECK(janas_tools_pylist_next(t, two, strlen(two), &at, &name, &args) == 0,
+          "LFM2's list does not end after its two calls");
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *none = "[get_weather()]";
+    CHECK(janas_tools_parse(JANAS_TOOLS_PYLIST, t, none, strlen(none), &name,
+                            &args) == 0 &&
+              !strcmp(args.p, "{}"),
+          "LFM2's call without arguments: %s", args.p ? args.p : "(none)");
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *bad[] = {"[nope(city='x')]",
+                         "[get_weather(city='Rome)]",
+                         "get_weather(city='Rome')",
+                         "[get_weather(city='Rome'",
+                         "[get_weather(city='Rome')] and more",
+                         "[get_weather(city)]"};
+    for (int i = 0; i < 6; i++) {
+        size_t k = 0;
+        int r = 1;
+        while (r == 1) {
+            r = janas_tools_pylist_next(t, bad[i], strlen(bad[i]), &k, &name,
+                                        &args);
+            janas_buf_free(&name);
+            janas_buf_free(&args);
+        }
+        CHECK(r == -1, "LFM2's, not a list of calls (%d): %d", i, r);
+    }
+    janas_toolset_free(t);
+}
+
 /* Mistral's calls (NemoChonk): the function before [ARGS], a JSON object
    after it; a function not offered, arguments that are no object or no
    JSON, a call without [ARGS] refused */
@@ -583,6 +648,7 @@ int main(void)
     test_atem();
     test_cpm();
     test_argkv();
+    test_pylist();
     test_mistral();
     test_dialects();
     test_system();

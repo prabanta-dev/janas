@@ -12,7 +12,11 @@
  *                        where the model has them (MiniCPM5); in a layer
  *                        of K2-Horizon's with routed values, the norm
  *                        itself in v's place, and the CPU makes the
- *                        values from it (model_mova.c)
+ *                        values from it (model_mova.c); in a layer of
+ *                        LFM2's that is a short convolution, the input's
+ *                        product alone (b, c and x), the convolution on
+ *                        the CPU (model_sconv.c) and its output product
+ *                        in graph 2
  *   the CPU              the attention (a window layer's too, with its
  *                        own rotation), its output gated
  *   graph 2              the output product, the residual, the
@@ -46,8 +50,9 @@ struct npu_cpm {
        the output gates */
     float *x[2], *x1[2], *hf[2], *acc[2], *att[2], *q[2], *k[2], *v[2];
     float *gt[2];
-    float *hn[2]; /* K2-Horizon: the attention's normalized input */
-    int failed;   /* could not be made: the CPU's path from then on */
+    float *hn[2];  /* K2-Horizon: the attention's normalized input */
+    float *bcx[2]; /* LFM2: a short convolution's b, c and x */
+    int failed;    /* could not be made: the CPU's path from then on */
     uint64_t passes;
     double t_wait, t_cpu, make_s;
 };
@@ -108,6 +113,29 @@ static struct janas_npu_mm *graph1(struct janas_llm_model *m,
     int hn = npu_ir_rms_norm_g(&ir, "hn", x, f32(m, ly->attn_norm), d, m->eps,
                                (int)m->norm_groups);
     int h16 = npu_ir_convert(&ir, "hn16", hn, "f16");
+    if (ly->rec) { /* LFM2's short convolution: b, c and x */
+        static const char *const bn[3] = {"wbcx", "bcx", "bcx32"};
+        int r = product(&ir, m, ly->sc_in, bn, h16, &ok);
+        if (!ok) {
+            npu_ir_end(&ir);
+            npu_ir_free(&ir);
+            snprintf(err, len, "layer %u: a type the NPU does not take", l);
+            return NULL;
+        }
+        npu_ir_result(&ir, r);
+        float *ra[2][8];
+        int rr[8], rc[8], rn = 0;
+        for (int s = 0; s < 2; s++) {
+            rn = 0;
+            if (l) {
+                ra[s][rn] = z->x1[s], rr[rn] = B, rc[rn++] = d;
+                ra[s][rn] = z->acc[s], rr[rn] = B, rc[rn++] = d;
+            }
+            ra[s][rn] = z->x[s], rr[rn] = B, rc[rn++] = d;
+            ra[s][rn] = z->bcx[s], rr[rn] = B, rc[rn++] = 3 * d;
+        }
+        return made(n, &ir, rn, ra, rr, rc, l, err, len);
+    }
     static const char *const pn[4][3] = {{"wq", "q", "q32"},
                                          {"wk", "k", "k32"},
                                          {"wv", "v", "v32"},
@@ -156,15 +184,17 @@ static struct janas_npu_mm *graph2(struct janas_llm_model *m,
 {
     struct npu_cpm *z = n->cpm;
     const struct layer *ly = &m->layers[l];
-    int B = z->hb, d = (int)m->d_model, qd = (int)(m->n_head * ly->hd), ok = 1;
+    /* (a short convolution's output is as wide as the model) */
+    int B = z->hb, d = (int)m->d_model,
+        qd = ly->rec ? d : (int)(m->n_head * ly->hd), ok = 1;
     int ad[2] = {B, qd}, xd[2] = {B, d};
     struct npu_ir ir;
     npu_ir_begin(&ir, "janas_cpm2");
     int la = npu_ir_param(&ir, "att", "f32", 2, ad);
     int lx = npu_ir_param(&ir, "x", "f32", 2, xd);
     static const char *const on[3] = {"wo", "o", "o32"};
-    int o =
-        product(&ir, m, ly->wo, on, npu_ir_convert(&ir, "a16", la, "f16"), &ok);
+    int o = product(&ir, m, ly->rec ? ly->sc_out : ly->wo, on,
+                    npu_ir_convert(&ir, "a16", la, "f16"), &ok);
     if (!ok) {
         npu_ir_end(&ir);
         npu_ir_free(&ir);
@@ -205,8 +235,9 @@ void janas_npu_cpm_free(struct janas_m_npu *n)
         janas_npu_mm_destroy(z->g2[l]);
     free(z->g1), free(z->g2);
     for (int s = 0; s < 2; s++) {
-        float *b[] = {z->x[s], z->x1[s], z->hf[s], z->acc[s], z->att[s],
-                      z->q[s], z->k[s],  z->v[s],  z->gt[s],  z->hn[s]};
+        float *b[] = {z->x[s],   z->x1[s], z->hf[s], z->acc[s],
+                      z->att[s], z->q[s],  z->k[s],  z->v[s],
+                      z->gt[s],  z->hn[s], z->bcx[s]};
         for (size_t i = 0; i < sizeof b / sizeof *b; i++)
             if (b[i])
                 janas_npu_free(n->u, b[i]);
@@ -232,9 +263,15 @@ static int fits(const struct janas_llm_model *m)
         return 0;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
+        if (ly->rec) { /* only LFM2's short convolutions */
+            if (m->a->rec != JANAS_REC_SCONV || !ly->sc_in || !ly->sc_out ||
+                !ly->attn_norm || !ly->ffn_norm)
+                return 0;
+            continue;
+        }
         if (!ly->wq || !ly->wk || (!ly->wv && !ly->v_exps) || !ly->wo ||
             (m->a->gate_own && !ly->wgate) || !ly->attn_norm || !ly->ffn_norm ||
-            ly->hd != m->head_dim || ly->rec)
+            ly->hd != m->head_dim)
             return 0;
     }
     return 1;
@@ -275,6 +312,8 @@ static int make(struct janas_llm_model *m, struct janas_m_npu *n)
         z->gt[s] = nalloc(n, B * qd, &ok);
         if (m->n_vexp)
             z->hn[s] = nalloc(n, B * d, &ok);
+        if (m->a->rec == JANAS_REC_SCONV)
+            z->bcx[s] = nalloc(n, B * 3 * d, &ok);
     }
     char err[256] = "no memory";
     janas_npu_prep_begin(n, 2 * (int)L);
@@ -407,6 +446,22 @@ int janas_m_npu_cpm(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
             }
             double ta = now();
             uint32_t p0 = pos0 + (uint32_t)s * hb;
+            if (ly->rec) {
+                /* LFM2's short convolution on the CPU: the second half
+                   goes on from the state the first left, the tokens to
+                   replay (if any) already in it */
+                float *sbig = m->big;
+                uint32_t rp = m->cur->replay;
+                m->big = z->bcx[s], m->att = z->att[s];
+                if (s)
+                    m->cur->replay = 0, m->rec_cont = 1;
+                janas_m_sconv_core(m, ly, c[s]);
+                m->cur->replay = rp, m->rec_cont = 0;
+                m->big = sbig;
+                z->t_cpu += now() - ta;
+                rc = janas_npu_mm_begin_v(z->g2[l], s);
+                continue;
+            }
             m->q = z->q[s], m->kk = z->k[s], m->vv = z->v[s];
             m->att = z->att[s];
             /* the rotation's tables are the block's, row j its token j:

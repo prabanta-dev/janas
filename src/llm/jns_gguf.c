@@ -896,6 +896,7 @@ int janas_gg_open(const char *path, int layout, int options,
     int sparse = strcmp(g->arch, "nemotron_h_moe") == 0 ||
                  /* MiniCPM5's first layers are dense */
                  strcmp(g->arch, "minicpm5_moe") == 0 ||
+                 strcmp(g->arch, "lfm2moe") == 0 || /* LFM2's too */
                  /* K2-Horizon's mixture: the same */
                  (strcmp(g->arch, "k2-horizon") == 0 && !dense) ||
                  strcmp(g->arch, "nemochonk") == 0;

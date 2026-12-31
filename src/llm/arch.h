@@ -140,6 +140,11 @@ struct janas_arch {
        each followed by a norm of its output, as the feed-forward is
        (post_norms: Gemma 4's sandwich without the rest of Gemma) */
     int post_norms;
+    /* Liquid AI's LFM2 and LFM2.5 (lfm2): the short convolutions and
+       Qwen3's attention without the rest of LFM3 (no gate, no windows, no
+       norms after the parts); the output's norm is named after the
+       embeddings, token_embd_norm (out_norm_embd) */
+    int out_norm_embd;
     /* Tencent's Hunyuan dense models (hunyuan-dense: Hy-MT2, Hy-MT3):
        Qwen3's layers, but the norms of the queries' and the keys' heads
        come after the rotation, not before */

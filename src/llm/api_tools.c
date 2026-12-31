@@ -291,7 +291,8 @@ int janas_api_reply_setup(janas_llm_chat *c)
         c->tools && llm->tools != JANAS_TOOLS_NONE &&
         llm->tools != JANAS_TOOLS_DSML && llm->tools != JANAS_TOOLS_ATEM &&
         llm->tools != JANAS_TOOLS_CPM && llm->tools != JANAS_TOOLS_ARGKV &&
-        llm->tools != JANAS_TOOLS_MISTRAL && c->reply_at != UINT32_MAX;
+        llm->tools != JANAS_TOOLS_PYLIST && llm->tools != JANAS_TOOLS_MISTRAL &&
+        c->reply_at != UINT32_MAX;
     int choice = tools ? c->tool_choice : JANAS_LLM_TOOLS_NONE;
     /* Inkling's calls follow a message mark and the function's name, which
        the grammar of a whole reply does not write: a call required is not
@@ -387,8 +388,67 @@ void janas_api_tools_free(janas_llm_chat *c)
 
 /* ---- the reply's calls ---- */
 
+/* One more call of the reply, its name and arguments taken over (ended
+   with a NUL): 0, or -1 with both freed. */
+static int add_call(janas_llm_chat *c, struct janas_buf *name,
+                    struct janas_buf *args)
+{
+    int ok = !name->oom && !args->oom;
+    if (ok && c->n_calls == c->cap_calls) {
+        size_t cap = c->cap_calls ? 2 * c->cap_calls : 4;
+        struct rcall *t = realloc(c->calls, cap * sizeof(*t));
+        if (t)
+            c->calls = t, c->cap_calls = cap;
+        else
+            ok = 0;
+    }
+    if (!ok) {
+        janas_buf_free(name);
+        janas_buf_free(args);
+        return -1;
+    }
+    janas_buf_put(name, "", 0);
+    janas_buf_put(args, "", 0);
+    c->calls[c->n_calls++] = (struct rcall){.name = name->p, .args = args->p};
+    return 0;
+}
+
+/* LFM2's list of calls in c->body read, each a call of the reply; a list
+   that does not read to its end goes to *text as it was written, between
+   its two marks. */
+static void close_pylist(janas_llm_chat *c, struct janas_buf *text)
+{
+    const char *p = c->body.p ? c->body.p : "";
+    size_t at = 0, before = c->n_calls;
+    int r = c->tools ? 1 : -1;
+    while (r == 1) {
+        struct janas_buf name = {0}, args = {0};
+        r = janas_tools_pylist_next(c->tools, p, c->body.n, &at, &name, &args);
+        if (r == 1 && add_call(c, &name, &args) != 0)
+            r = -1;
+        else if (r != 1)
+            janas_buf_free(&name), janas_buf_free(&args);
+    }
+    if (r < 0 || c->n_calls == before) {
+        for (size_t i = before; i < c->n_calls; i++) {
+            free(c->calls[i].name);
+            free(c->calls[i].args);
+        }
+        c->n_calls = before;
+        janas_buf_puts(text, "<|tool_call_start|>");
+        janas_buf_put(text, p, c->body.n);
+        janas_buf_puts(text, "<|tool_call_end|>");
+    }
+    c->body.n = 0;
+    c->in_call = 0;
+}
+
 void janas_api_close_call(janas_llm_chat *c, struct janas_buf *text)
 {
+    if (c->llm->tools == JANAS_TOOLS_PYLIST) {
+        close_pylist(c, text);
+        return;
+    }
     struct janas_buf name = {0}, args = {0};
     int ok =
         c->tools &&

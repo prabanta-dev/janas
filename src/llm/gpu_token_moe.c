@@ -568,6 +568,19 @@ static void host_side(struct janas_gpu *g, struct janas_gpu_tok *t, size_t off,
         janas_gt_sync_range(g, t, off, bytes, flush);
 }
 
+/* A plan or the CPU's part of it failed at a line of this file: said where
+   the GPU's messages are asked for (JANAS_GPU_VERBOSE), -1 either way - the
+   pass goes to the CPU. */
+static int plan_fail(uint32_t l, int line)
+{
+    if (getenv("JANAS_GPU_VERBOSE"))
+        fprintf(
+            stderr,
+            "janas: the GPU's plan of layer %u failed (gpu_token_moe.c:%d)\n",
+            l, line);
+    return -1;
+}
+
 /*
  * Between two of a mixture's submissions, on the CPU: layer l's choice (n
  * tokens, k experts each) read back and sorted by expert, as model_ffn.c
@@ -588,7 +601,7 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
     memset(cnt, 0, (ne + 1) * sizeof(*cnt));
     for (uint32_t p = 0; p < np; p++) {
         if (pe[p] >= ne)
-            return -1;
+            return plan_fail(l, __LINE__);
         cnt[pe[p] + 1]++;
     }
     if (md->routed)
@@ -611,7 +624,7 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
     int ncp = 0; /* copies left for one submission */
     if (!t->n_slot) {
         if (md->fetch(md->ctx, l, t->ids, nd, t->slots) != 0)
-            return -1;
+            return plan_fail(l, __LINE__);
         for (uint32_t i = 0; i < nd; i++)
             t->ids[ng++] = t->ids[i];
     } else {
@@ -633,7 +646,7 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
         if (t->qp)
             clock_gettime(CLOCK_MONOTONIC, &f0);
         if (nm && md->fetch(md->ctx, l, t->miss, nm, t->cpu_slots) != 0)
-            return -1;
+            return plan_fail(l, __LINE__);
         if (t->qp) {
             clock_gettime(CLOCK_MONOTONIC, &f1);
             t->fetch_ns += (double)(f1.tv_sec - f0.tv_sec) * 1e9 +
@@ -660,7 +673,7 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
         }
         if (nl && (ncp = tier_load(g, t, src, dst, nl, md->slot_bytes)) < 0) {
             tier_forget(t, md);
-            return -1;
+            return plan_fail(l, __LINE__);
         }
         /* once on the card the cache's copies go first: JANAS_GPU_DEMOTE=0
            keeps them where they were */
@@ -707,10 +720,10 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
                   !(p0 = janas_gt_addr_of(g, s + ly->poff[0], pb))) ||
                  (ly->poff[1] &&
                   !(p1 = janas_gt_addr_of(g, s + ly->poff[1], pb)))))
-                return -1;
+                return plan_fail(l, __LINE__);
         }
         if (!wg || !wu || !wd)
-            return -1;
+            return plan_fail(l, __LINE__);
         VkDeviceAddress x = B + t->o_xg + (VkDeviceAddress)a * nbd * 320;
         /* gate and up at ep floats a pair: the rows past eff stay zero */
         table_entry(t1 + 12 * (2 * i), wg, x,
@@ -747,7 +760,7 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
        a layer; the CPU's experts left for cpu_part */
     if (ncp && janas_g_record_copies(g, t->cps, (uint32_t)ncp, 1) != 0) {
         tier_forget(t, md);
-        return -1;
+        return plan_fail(l, __LINE__);
     }
     t->cp_pending = ncp != 0;
     t->pend_nc = nc;
@@ -794,7 +807,7 @@ static int cpu_part(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (md->cpu_rows(md->ctx, l, n, (const float *)(t->buf.map + t->o_xnf), nc,
                      t->on_cpu, t->cpu_slots, t->ra, t->rb, gt,
                      (float *)(t->buf.map + t->o_dout)) != 0)
-        return -1;
+        return plan_fail(l, __LINE__);
     if (t->qp) {
         clock_gettime(CLOCK_MONOTONIC, &c1);
         t->cpu_ns += (double)(c1.tv_sec - c0.tv_sec) * 1e9 +
@@ -820,7 +833,7 @@ static int cpu_part(struct janas_gpu *g, struct janas_gpu_tok *t,
         if (g->vkAllocateCommandBuffers(g->dev, &ca, &t->cb_rows) !=
             VK_SUCCESS) {
             t->cb_rows = VK_NULL_HANDLE;
-            return -1;
+            return plan_fail(l, __LINE__);
         }
     }
     VkCommandBufferBeginInfo bb = {
@@ -828,7 +841,7 @@ static int cpu_part(struct janas_gpu *g, struct janas_gpu_tok *t,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (g->vkResetCommandBuffer(t->cb_rows, 0) != VK_SUCCESS ||
         g->vkBeginCommandBuffer(t->cb_rows, &bb) != VK_SUCCESS)
-        return -1;
+        return plan_fail(l, __LINE__);
     /* after the products submitted before, without a wait between */
     VkMemoryBarrier all = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,

@@ -21,6 +21,16 @@ static const struct janas_arch archs[] = {
      .gate_own = 1,
      .head_gate = 1,
      .post_norms = 1},
+    /* Liquid AI's LFM2 and LFM2.5, the dense ones */
+    {.name = "lfm2", .rec = JANAS_REC_SCONV, .out_norm_embd = 1},
+    /* ... and their mixture (LFM2.5-24B-A2B): MiniCPM5's routing by
+       sigmoids with a bias for the choice, no shared expert, leading dense
+       layers; on the NPU the two graphs a layer of the other mixtures */
+    {.name = "lfm2moe",
+     .rec = JANAS_REC_SCONV,
+     .out_norm_embd = 1,
+     .cpm = 1,
+     .npu_pair = 1},
     /* Tencent's Hunyuan dense models (Hy-MT2, Hy-MT3) */
     {.name = "hunyuan-dense", .rec = JANAS_REC_NONE, .qk_post_rope = 1},
     /* IFM's K2-Horizon, the dense ones */

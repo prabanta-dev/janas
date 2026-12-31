@@ -172,6 +172,38 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836",
      .ram_gb = 4},
+    /* Liquid AI's LFM2.5 (lfm2, lfm2moe): LFM3's short convolutions beside
+       plain attention; the mixture, 64 experts a layer and 4 a token past
+       two dense layers. Under Liquid's LFM Open License v1.0, as LFM3
+       below. Against llama.cpp 291 and 288 of 300 (31 Dec 2026) */
+    {.name = "lfm2.5-2.6b",
+     .what = "LFM2.5-2.6B, dense with short convolutions - small and "
+             "quick, always reasons, tools; Liquid's own licence",
+     .repo = "LiquidAI/LFM2.5-2.6B-GGUF",
+     .parts = {"LFM2.5-2.6B-Q4_K_M.gguf"},
+     .part_sha =
+         {"02a8b7e17487d326e46d68ce0ba24211e1b80a14c4cd0597fa73c1cd697f52ed"},
+     .gguf_gb = 1.67,
+     .out = "lfm2.5-2.6b-q4km.jns",
+     .jns_repo = "prabanta-dev/LFM2.5-2.6B-JNS",
+     .jns_gb = 1.67,
+     .flat_sha =
+         "d77a623d1da25ead03321476511f75794ce27d039f7201ff50d9634928917f46",
+     .ram_gb = 4},
+    {.name = "lfm2.5-24b-a2b",
+     .what = "LFM2.5-24B-A2B, 64 experts a layer, 4 a token, with short "
+             "convolutions - always reasons, tools; Liquid's own licence",
+     .repo = "LiquidAI/LFM2.5-24B-A2B-GGUF",
+     .parts = {"LFM2.5-24B-A2B-Q4_K_M.gguf"},
+     .part_sha =
+         {"d3334405b96228eb9908cdebb5c6194908f2da64282bda852afc3a3910c64e7d"},
+     .gguf_gb = 14.53,
+     .out = "lfm2.5-24b-a2b-q4km.jns",
+     .jns_repo = "prabanta-dev/LFM2.5-24B-A2B-JNS",
+     .jns_gb = 14.53,
+     .flat_sha =
+         "a2206380024886ee2ebab58e8eb4ba048e17c723d15e4ae665f427e8d1ba4935",
+     .ram_gb = 16},
     /* Liquid AI's LFM3 (lfm3): short convolutions with a state in 13 of
        its 24 layers, attention in the others. Under Liquid's LFM Open
        License v1.0, which lets it be passed on with the licence and a

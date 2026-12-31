@@ -352,6 +352,13 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
             llm->resp_close =
                 janas_tokenizer_find(llm->tok, "</zyphra_tool_response>");
         }
+        /* LFM2: a list of calls between two tokens of its own */
+        if (janas_tools_dialect(tmpl) == JANAS_TOOLS_PYLIST) {
+            llm->call_open =
+                janas_tokenizer_find(llm->tok, "<|tool_call_start|>");
+            llm->call_close =
+                janas_tokenizer_find(llm->tok, "<|tool_call_end|>");
+        }
         /* MiniCPM5: a call between <function and </function>, tokens */
         if (janas_tools_dialect(tmpl) == JANAS_TOOLS_CPM) {
             llm->call_open = janas_tokenizer_find(llm->tok, "<function");

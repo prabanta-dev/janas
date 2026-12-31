@@ -80,6 +80,14 @@ enum janas_tool_dialect {
        anything else as JSON. The six marks are tokens of their own; read
        as the reply goes, without a grammar */
     JANAS_TOOLS_ARGKV,
+    /* LFM2 and LFM2.5: the tools, the earlier calls and their answers
+       written by the chat template alone; the calls of a reply are one
+       Python list between two tokens, <|tool_call_start|>[f(a='x', n=3),
+       g()]<|tool_call_end|> - a string in single quotes with backslash
+       escapes, a list or a mapping as JSON, anything else as Python writes
+       it (True, False, None, numbers). Read as the reply goes, without a
+       grammar (janas_tools_pylist_next) */
+    JANAS_TOOLS_PYLIST,
 };
 
 /* The dialect of a chat template (NONE when it has no tools). */
@@ -131,6 +139,17 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
 int janas_tools_parse(enum janas_tool_dialect d, const struct janas_toolset *t,
                       const char *body, size_t n, struct janas_buf *name,
                       struct janas_buf *args);
+
+/*
+ * LFM2's list of calls, one call at a time: s (n bytes) is what stands
+ * between the two tokens, *at where to go on from (0 at first; moved past
+ * the call read). 1 with the call's name and its arguments as a JSON
+ * object, 0 at the list's end, -1 when what is there is no such list or
+ * names a function not offered.
+ */
+int janas_tools_pylist_next(const struct janas_toolset *t, const char *s,
+                            size_t n, size_t *at, struct janas_buf *name,
+                            struct janas_buf *args);
 
 /*
  * A rule for the body of a call and its closing token, `close`: any of the

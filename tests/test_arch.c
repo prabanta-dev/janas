@@ -37,7 +37,7 @@ int main(void)
         "deepseek4",     "inkling2_loop", "gemma4",   "muse-glimmer",
         "nanbeige",      "zaya1",         "qwen2",    "minicpm5_moe",
         "aion",          "mellum",        "spark2_5", "k2-horizon",
-        "hunyuan-dense", "lfm3"};
+        "hunyuan-dense", "lfm3",          "lfm2",     "lfm2moe"};
     for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
         found(known[i], 1);
     /* llama.cpp's names of models Janas does not run, each the beginning

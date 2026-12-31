@@ -217,10 +217,21 @@ static int load_sconv(struct janas_llm_model *m, const uint8_t **pat)
     uint64_t np = 0, nk = 0;
     snprintf(key, sizeof(key), "%.32s.attention.sliding_window_pattern",
              m->j.h.arch);
-    if (janas_jns_meta_bytes(&m->j, key, &np, pat) || np < m->n_layer ||
-        (m->swa_pat_n = (uint32_t)np) == 0 ||
-        meta_u32(m, "attention.sliding_window", &m->window) || m->window == 0 ||
-        meta_u32(m, "shortconv.l_cache", &m->d_conv) || m->d_conv < 2 ||
+    if (m->a->swa) { /* LFM3: some attention layers see a window */
+        if (janas_jns_meta_bytes(&m->j, key, &np, pat) || np < m->n_layer ||
+            (m->swa_pat_n = (uint32_t)np) == 0 ||
+            meta_u32(m, "attention.sliding_window", &m->window) ||
+            m->window == 0)
+            return -1;
+    } else {
+        /* LFM2: none does in the files there are; one that says a window
+           (every attention layer's, in llama.cpp) is not read as if it
+           had none */
+        uint32_t w = 0;
+        if (meta_u32(m, "attention.sliding_window", &w) == 0 && w)
+            return -1;
+    }
+    if (meta_u32(m, "shortconv.l_cache", &m->d_conv) || m->d_conv < 2 ||
         m->d_conv > MAX_CONV)
         return -1;
     snprintf(key, sizeof(key), "%.32s.attention.head_count_kv", m->j.h.arch);
@@ -648,6 +659,10 @@ static int cpm_mixture_layer(struct janas_llm_model *m,
         return -1;
     ly->exp_bias = f32(m, eb);
     ly->n_exp = m->n_expert;
+    /* (LFM2's mixture has no shared expert) */
+    snprintf(name, sizeof(name), "blk.%u.%s", l, names[0]);
+    if (!janas_jns_tensor(j, name))
+        return 0;
     return resident_ffn(m, j, l, names, ly, err, err_len);
 }
 
@@ -1325,9 +1340,16 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             meta_u32(m, "attention.value_expert_count", &m->n_vexp);
             meta_u32(m, "attention.value_expert_used_count", &m->k_vexp);
         }
+        /* LFM2's mixture says neither: its weights always normalized, no
+           scale on them */
+        int lfm = m->a->rec == JANAS_REC_SCONV;
+        if (lfm) {
+            norm = 1;
+            m->route_scale = 1.0f;
+        }
         if (func != 2 || !norm || m->n_vexp > 4096 || m->k_vexp > m->n_vexp ||
             m->k_vexp > 64 || (m->n_vexp && !m->k_vexp) ||
-            janas_jns_meta_f32(&m->j, key, &m->route_scale) != 0) {
+            (janas_jns_meta_f32(&m->j, key, &m->route_scale) != 0 && !lfm)) {
             snprintf(err, err_len,
                      "a MiniCPM5 mixture routed otherwise than by sigmoids "
                      "with normalized weights and a scale: not supported");
@@ -1595,8 +1617,12 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
              ff = m->d_ff;
     if (!(m->tok_embd =
               need(&m->j, "token_embd.weight", T_QUANT, dm, 0, err, err_len)) ||
-        (!m->a->hc && !(m->out_norm = need(&m->j, "output_norm.weight", T_F32,
-                                           dm, 0, err, err_len))))
+        /* (LFM2 names it after the embeddings) */
+        (!m->a->hc &&
+         !(m->out_norm = need(&m->j,
+                              m->a->out_norm_embd ? "token_embd_norm.weight"
+                                                  : "output_norm.weight",
+                              T_F32, dm, 0, err, err_len))))
         goto fail;
     /* tied embeddings (the dense Qwen3): the table is also the output head */
     m->output = janas_jns_tensor(&m->j, "output.weight")
@@ -2832,7 +2858,26 @@ uint64_t janas_m_import_next(uint64_t at, uint64_t bytes, uint64_t unit,
     uint64_t room = JANAS_M_REGION_MAX - (at - *from);
     if (bytes - at <= room)
         return bytes;
+    /* (room for the guard page of a piece of slots, janas_m_import_len) */
+    if (unit && room >= unit + JANAS_ARENA_GUARD)
+        room -= JANAS_ARENA_GUARD;
     return unit && room >= unit ? at + room / unit * unit : at + room;
+}
+
+uint64_t janas_m_import_len(uint64_t from, uint64_t end, uint64_t bytes,
+                            uint64_t unit)
+{
+    /* whole pages, the last one's length rounded up (the allocations are) */
+    uint64_t len = (end - from + 4095) & ~(uint64_t)4095;
+    /* a piece of the experts' arena that ends where another begins: a
+       page of the next with it, since the shaders read a few bytes past a
+       matrix (JANAS_ARENA_GUARD: the arena's own end has it). Without, the
+       last slot of a piece was out of the GPU's reach where a slot is a
+       whole number of pages - LFM2.5-24B-A2B's - and the whole pass of a
+       block went back to the CPU (31 Dec 2026) */
+    if (unit && end < bytes && len + JANAS_ARENA_GUARD < ((uint64_t)4 << 30))
+        len += JANAS_ARENA_GUARD;
+    return len;
 }
 
 int janas_m_gpu_import(struct janas_llm_model *m, const uint8_t *p,
@@ -2864,9 +2909,7 @@ int janas_m_gpu_import(struct janas_llm_model *m, const uint8_t *p,
         else if (classes && end < lim)
             end = janas_expert_cache_cut(
                 m->cache, at, at + (JANAS_M_REGION_MAX - (at - from)));
-        /* whole pages, the last one's length rounded up (the allocations
-           are) */
-        uint64_t len = (end - from + 4095) & ~(uint64_t)4095;
+        uint64_t len = janas_m_import_len(from, end, bytes, unit);
         if (janas_gpu_import(m->gpu, p + from, len) != 0)
             return -1;
         at = end;

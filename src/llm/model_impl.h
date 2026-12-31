@@ -941,6 +941,11 @@ void janas_m_huge_pages(void *p, uint64_t bytes);
    JANAS_M_REGION_MAX from *from. */
 uint64_t janas_m_import_next(uint64_t at, uint64_t bytes, uint64_t unit,
                              int huge, uint64_t *from);
+/* The bytes to import of the region [from, end) of bytes: whole pages, and
+   for a piece of slots (unit not 0) that is not the last a guard page of
+   the next piece, which the shaders' reads past a matrix fall in. */
+uint64_t janas_m_import_len(uint64_t from, uint64_t end, uint64_t bytes,
+                            uint64_t unit);
 int janas_m_gpu_import(struct janas_llm_model *m, const uint8_t *p,
                        uint64_t bytes, uint64_t unit);
 /* A buffer the products read or write, in whole pages, listed for the GPU
