@@ -138,6 +138,23 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51",
      .ram_gb = 8},
+    /* JetBrains' Mellum 2.1 (mellum): 64 experts a layer, 8 a token,
+       windows of 1,024 positions in three layers of four, its MTP block in
+       the file. Against llama.cpp 298 of 300 (31 Dec 2026) */
+    {.name = "mellum2.1-12b",
+     .what = "Mellum2.1-12B-A2.5B-Thinking, 64 experts a layer, 8 a token - "
+             "for code, with its own drafts",
+     .repo = "JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF",
+     .parts = {"mtp/Mellum2.1-12B-A2.5B-Thinking-MTP-Q4_K_M.gguf"},
+     .part_sha =
+         {"51fe54045179ee755bcca8c18a7acdc2bc861203a67e129f20dcd80ff6fbaa4c"},
+     .gguf_gb = 8.33,
+     .out = "mellum2.1-12b-a2.5b-thinking-q4km.jns",
+     .jns_repo = "prabanta-dev/Mellum2.1-12B-A2.5B-Thinking-JNS",
+     .jns_gb = 9.42,
+     .flat_sha =
+         "a72cb12ec740c6a64864159af66518206884c9b3038d1f2e323220d651644448",
+     .ram_gb = 16},
     /* Microsoft's Aion 1.0 (aion): Qwen3's layers, 20 of 28 behind a
        window of 2,048 positions, YaRN on the others. Against llama.cpp 293
        of 300 (31 Dec 2026). Xylolabs' quantization */

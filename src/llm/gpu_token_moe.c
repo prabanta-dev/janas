@@ -181,6 +181,7 @@ void janas_gt_rec_experts(struct janas_gpu *g, struct janas_gpu_tok *t,
                     : dt == JANAS_MXFP4 ? g->pipe_idmx
                     : dt == JANAS_Q3_K  ? g->pipe_id3
                     : dt == JANAS_Q2_0  ? g->pipe_idb[2]
+                    : dt == JANAS_Q5_0  ? g->pipe_idb[1]
                     : dt == JANAS_Q5_K  ? g->pipe_id5
                                         : g->pipe_id6,
                     B + t->o_tab2, md->dm, md->eff, nbf, t->tiles2,

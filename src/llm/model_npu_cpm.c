@@ -1,15 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
 /*
- * model_npu_cpm.c - MiniCPM5's mixtures on the NPU (model_npu_impl.h), in
- * the shape of ZAYA's (model_npu_zaya.c): what of a layer is the same
- * work for every token in two graphs a layer, and between them, on the
- * CPU, what is not.
+ * model_npu_cpm.c - a mixture's layers on the NPU (model_npu_impl.h; arch.h
+ * npu_pair: MiniCPM5's, Mellum 2's), in the shape of ZAYA's
+ * (model_npu_zaya.c): what of a layer is the same work for every token in
+ * two graphs a layer, and between them, on the CPU, what is not.
  *
  *   graph 1 of layer l   the residual with the feed-forward of the layer
  *                        before added (the block's embeddings for the
  *                        first), its norm, q, k, v and the output gates
- *   the CPU              the attention, its output gated
+ *                        where the model has them (MiniCPM5)
+ *   the CPU              the attention (a window layer's too, with its
+ *                        own rotation), its output gated
  *   graph 2              the output product, the residual, the
  *                        feed-forward's norm
  *   the CPU              the router and the experts with the shared one
@@ -107,7 +109,7 @@ static struct janas_npu_mm *graph1(struct janas_llm_model *m,
                                          {"wv", "v", "v32"},
                                          {"wg", "g", "g32"}};
     const struct janas_jns_tensor *t[4] = {ly->wq, ly->wk, ly->wv, ly->wgate};
-    for (int i = 0; i < 4 && ok; i++) {
+    for (int i = 0; i < (ly->wgate ? 4 : 3) && ok; i++) {
         int r = product(&ir, m, t[i], pn[i], h16, &ok);
         if (ok)
             npu_ir_result(&ir, r);
@@ -131,7 +133,8 @@ static struct janas_npu_mm *graph1(struct janas_llm_model *m,
         args[s][na] = z->q[s], rows[na] = B, cols[na++] = qd;
         args[s][na] = z->k[s], rows[na] = B, cols[na++] = kv;
         args[s][na] = z->v[s], rows[na] = B, cols[na++] = kv;
-        args[s][na] = z->gt[s], rows[na] = B, cols[na++] = qd;
+        if (ly->wgate)
+            args[s][na] = z->gt[s], rows[na] = B, cols[na++] = qd;
     }
     return made(n, &ir, na, args, rows, cols, l, err, len);
 }
@@ -182,7 +185,7 @@ void janas_npu_cpm_free(struct janas_m_npu *n)
         return;
     if (getenv("JANAS_NPU_STATS") && z->passes)
         fprintf(stderr,
-                "janas: NPU MiniCPM5 whole layers: %llu blocks, %.2f s "
+                "janas: NPU mixture whole layers: %llu blocks, %.2f s "
                 "waiting for the NPU, %.2f s of the CPU's parts, %.1f s to "
                 "make\n",
                 (unsigned long long)z->passes, z->t_wait, z->t_cpu, z->make_s);
@@ -216,12 +219,13 @@ static float *nalloc(struct janas_m_npu *n, size_t floats, int *ok)
 /* the model's layers as the graphs take them: one geometry, every part */
 static int fits(const struct janas_llm_model *m)
 {
-    if (!m->a->cpm || !m->cache || m->pred_fn)
+    if (!m->a->npu_pair || !m->cache || m->pred_fn)
         return 0;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
-        if (!ly->wq || !ly->wk || !ly->wv || !ly->wo || !ly->wgate ||
-            !ly->attn_norm || !ly->ffn_norm || ly->hd != m->head_dim || ly->rec)
+        if (!ly->wq || !ly->wk || !ly->wv || !ly->wo ||
+            (m->a->gate_own && !ly->wgate) || !ly->attn_norm || !ly->ffn_norm ||
+            ly->hd != m->head_dim || ly->rec)
             return 0;
     }
     return 1;
@@ -275,7 +279,8 @@ static int make(struct janas_llm_model *m, struct janas_m_npu *n)
     z->make_s = now() - t0;
     n->setup_s += z->make_s;
     if (!ok) {
-        fprintf(stderr, "janas: NPU: MiniCPM5's layers stay apart: %s\n", err);
+        fprintf(stderr, "janas: NPU: the mixture's layers stay apart: %s\n",
+                err);
         janas_npu_cpm_free(n);
         n->cpm = calloc(1, sizeof(*n->cpm));
         if (n->cpm)
@@ -286,8 +291,8 @@ static int make(struct janas_llm_model *m, struct janas_m_npu *n)
     janas_npu_drop_products(n);
     if (getenv("JANAS_NPU_STATS"))
         fprintf(stderr,
-                "janas: NPU: MiniCPM5's %u layers whole, %.1f s to make\n", L,
-                z->make_s);
+                "janas: NPU: the mixture's %u layers whole, %.1f s to make\n",
+                L, z->make_s);
     return 0;
 }
 
@@ -377,12 +382,18 @@ int janas_m_npu_cpm(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
             uint32_t p0 = pos0 + (uint32_t)s * hb;
             m->q = z->q[s], m->kk = z->k[s], m->vv = z->v[s];
             m->att = z->att[s];
+            /* the rotation's tables are the block's, row j its token j:
+               the second half starts hb rows in (a window layer's apart) */
             size_t ro = (size_t)s * hb * (ly->n_rot / 2);
-            m->rope_cos += ro, m->rope_sin += ro;
+            float **rc_ = ly->swa ? &m->rope_cos_swa : &m->rope_cos,
+                  **rs_ = ly->swa ? &m->rope_sin_swa : &m->rope_sin;
+            *rc_ += ro, *rs_ += ro;
             janas_m_attn_core(m, ly, c[s], p0, ta);
-            m->rope_cos -= ro, m->rope_sin -= ro;
-            struct gate_job gj = {z->att[s], z->gt[s], qd, c[s]};
-            janas_pool_run(m->compute, gate_worker, &gj);
+            *rc_ -= ro, *rs_ -= ro;
+            if (ly->wgate) {
+                struct gate_job gj = {z->att[s], z->gt[s], qd, c[s]};
+                janas_pool_run(m->compute, gate_worker, &gj);
+            }
             z->t_cpu += now() - ta;
             rc = janas_npu_mm_begin_v(z->g2[l], s);
         }

@@ -96,6 +96,13 @@ bc3200b06c84314d1cf08e03df7cd632cadee3c78572664b96a755ec3c87e0e1  Zaya1.5-8B-Dif
 6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51  zaya1.5-8b-diffusion-q4km.jns   (gguf2jns)
 ```
 
+**Mellum2.1-12B-A2.5B-Thinking**, from [`JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF`](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF) (revision `42f68c5f`, the file with the MTP block in it, under `mtp/`), a mixture of 64 experts a layer, the first of the `mellum` architecture here. Converted in one step; the experts, 896 wide, are written 1,024 wide, the rest zeros, so the JNS is larger than the GGUF.
+
+```
+51fe54045179ee755bcca8c18a7acdc2bc861203a67e129f20dcd80ff6fbaa4c  mtp/Mellum2.1-12B-A2.5B-Thinking-MTP-Q4_K_M.gguf
+a72cb12ec740c6a64864159af66518206884c9b3038d1f2e323220d651644448  mellum2.1-12b-a2.5b-thinking-q4km.jns   (gguf2jns)
+```
+
 **Aion-1.0-Instruct-2.3B**, from [`Xylolabs/Aion-1.0-Instruct-2.3B-GGUF`](https://huggingface.co/Xylolabs/Aion-1.0-Instruct-2.3B-GGUF) (revision `3c9f5460`; Xylolabs' quantization of [`microsoft/Aion-1.0-Instruct-2.3B`](https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B), with an importance matrix), dense, the first of the `aion` architecture here. Converted in one step.
 
 ```

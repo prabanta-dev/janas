@@ -847,7 +847,7 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
           strcmp(pre, "pixtral") == 0 || strcmp(pre, "deepseek-v3") == 0 ||
           strcmp(pre, "joyai-llm") == 0 || strcmp(pre, "inkling2") == 0 ||
           strcmp(pre, "tekken-num3") == 0 || strcmp(pre, "minicpm5") == 0 ||
-          strcmp(pre, "gpt-4o") == 0)) ||
+          strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "mellum2") == 0)) ||
         strcmp(kind, "gemma4") == 0 ||
         /* SentencePiece's own, by scores (tokenizer_spm.h): Nanbeige */
         (strcmp(kind, "llama") == 0 && strcmp(arch, "nanbeige") == 0);

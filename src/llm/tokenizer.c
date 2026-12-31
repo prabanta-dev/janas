@@ -45,6 +45,7 @@ struct janas_tokenizer {
        merges - the tokens' scores decide (tokenizer_spm.h); NULL elsewhere */
     float *score;
     int merge_all; /* with tekken's expression: no pre-token taken whole */
+    int num1;      /* with gpt2: each digit a pre-token (pre "mellum2") */
     int whole;     /* a pre-token in the vocabulary is that token, unmerged
                       (pre "minicpm5"), as Tekken's */
     int sp_first;  /* a text's first character gets a space before it, if it
@@ -287,7 +288,10 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
     t->num3 = strcmp(pre, "tekken-num3") == 0;
     t->tekken = strcmp(pre, "pixtral") == 0 || strcmp(pre, "tekken") == 0 ||
                 t->o200k || t->num3;
-    t->gpt2 = strcmp(pre, "whisper") == 0 || strcmp(pre, "gpt-2") == 0;
+    /* Mellum 2's: every digit apart first, then GPT-2's expression */
+    t->num1 = strcmp(pre, "mellum2") == 0;
+    t->gpt2 =
+        strcmp(pre, "whisper") == 0 || strcmp(pre, "gpt-2") == 0 || t->num1;
     /* DeepSeek-V3's, and V4's, which llama.cpp calls joyai-llm */
     t->ds3 = strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0;
     uint64_t total = 0;
@@ -510,9 +514,21 @@ static size_t pretoken_end(const uint32_t *cp, size_t n, size_t i, int marks,
  *   's|'t|'re|'ve|'m|'ll|'d | ' '?\p{L}+ | ' '?\p{N}+
  *   | ' '?[^\s\p{L}\p{N}]+ | \s+(?!\S) | \s+
  */
-static size_t gpt2_end(const uint32_t *cp, size_t n, size_t i)
+static size_t gpt2_end(const uint32_t *cp, size_t n, size_t i, int num1)
 {
     uint32_t c = cp[i];
+    /* Mellum 2's (num1): a digit is a pre-token of its own, cut out before
+       anything else - so the text ends at the next digit for what comes
+       before it: a space does not go with a digit, and spaces before one
+       are all one pre-token */
+    if (num1) {
+        if (is_number(c))
+            return i + 1;
+        size_t stop = i;
+        while (stop < n && !is_number(cp[stop]))
+            stop++;
+        n = stop;
+    }
     if (c == '\'' && i + 1 < n) {
         uint32_t a = cp[i + 1], b = i + 2 < n ? cp[i + 2] : 0;
         if (a == 's' || a == 't' || a == 'm' || a == 'd')
@@ -1011,7 +1027,7 @@ static int encode_plain(const struct janas_tokenizer *t, const char *text,
                                           t->o200k  ? 1
                                           : t->num3 ? 2
                                                     : 0)
-                   : t->gpt2 ? gpt2_end(cp, n, i)
+                   : t->gpt2 ? gpt2_end(cp, n, i, t->num1)
                    : t->ds3  ? ds3_piece(cp, n, i, &split)
                              : pretoken_end(cp, n, i, t->marks, t->digits);
         if (((t->tekken && !t->merge_all) || t->whole) &&

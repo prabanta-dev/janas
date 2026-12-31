@@ -165,11 +165,14 @@ static const char *check_ffn(const struct janas_gpu *g,
         !(dt == JANAS_Q4_K || dt == JANAS_Q6_K || dt == JANAS_Q6_K_P ||
           (dt == JANAS_MXFP4 && g->pipe_idmx) ||
           (dt == JANAS_Q3_K && g->pipe_id3) || (dt == JANAS_Q2_0 && q20) ||
+          /* Q5_0 (Mellum 2's down matrices in half its layers): the same
+             tiles, b32_mmid.comp's kind 1 */
+          (dt == JANAS_Q5_0 && g->pipe_idb[1]) ||
           (dt == JANAS_Q5_1 && g->pipe_mvid[6]) ||
           (dt == JANAS_Q8_0 && g->pipe_mvid[7]) ||
           (dt == JANAS_Q5_K && g->pipe_mvid[8] && g->pipe_id5)) ||
-        (md->eff % JANAS_QK && dt != JANAS_Q2_0 && dt != JANAS_Q5_1 &&
-         dt != JANAS_Q8_0) ||
+        (md->eff % JANAS_QK && dt != JANAS_Q2_0 && dt != JANAS_Q5_0 &&
+         dt != JANAS_Q5_1 && dt != JANAS_Q8_0) ||
         ly->gate.rows != md->eff || ly->up.rows != md->eff ||
         ly->gate.cols != md->dm || ly->up.cols != md->dm ||
         ly->down.rows != md->dm || ly->down.cols != md->eff)

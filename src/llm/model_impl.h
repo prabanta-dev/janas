@@ -318,6 +318,10 @@ struct janas_llm_model {
     /* YaRN (arch.h yarn): its factors, which rope_freqs then points at,
        and what the full layers' cosines and sines are multiplied by (1
        elsewhere) */
+    /* which layers see a window (the file's pattern, a byte a layer; NULL:
+       none do), and how many it names */
+    const uint8_t *swa_pat;
+    uint32_t swa_pat_n;
     float *yarn_ff;
     float rope_mscale;
     /* pictures in the sequence (model_media.c): where each begins, its

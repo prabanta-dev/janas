@@ -110,6 +110,13 @@ struct janas_arch {
        layer is rotated (swa_rot): the window layers plainly, the full ones
        with YaRN's frequencies and magnitude (rope.scaling, yarn) */
     int swa_rot, yarn;
+    /* experts whose width is no multiple of 256 (Mellum 2's 896; qwen4exp's
+       640 goes by hc): their down matrix in a type of blocks of 32 or 64 */
+    int ff_narrow;
+    /* a mixture whose layers go on the NPU in two graphs a layer, the
+       attention and the experts on the CPU between them (model_npu_cpm.c):
+       MiniCPM5's, Mellum 2's */
+    int npu_pair;
     int embd_norm; /* the embedding normalized without weights, not scaled;
                       the sandwich's output norms at epsilon 1e-8; the
                       logits times logit_scale before their soft cap */

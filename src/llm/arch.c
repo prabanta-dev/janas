@@ -12,6 +12,17 @@ static const struct janas_arch archs[] = {
     /* Llama 3: Qwen3's dense layers without the heads' norms; its RoPE
        factors (rope_freqs, rope_scaling of type llama3) as Gemma 4's */
     {.name = "llama", .rec = JANAS_REC_NONE, .no_qk_norm = 1},
+    /* JetBrains' Mellum 2: Qwen3's mixture (softmax routing, no shared
+       expert) with Aion's windows and YaRN, its MTP block in the file */
+    {.name = "mellum",
+     .rec = JANAS_REC_NONE,
+     .swa = 1,
+     .swa_same = 1,
+     .swa_rot = 1,
+     .yarn = 1,
+     .ff_narrow = 1,
+     .npu_pair = 1,
+     .nextn_in_file = 1},
     /* Microsoft's Aion 1.0 */
     {.name = "aion",
      .rec = JANAS_REC_NONE,
@@ -28,6 +39,7 @@ static const struct janas_arch archs[] = {
      .no_qk_norm = 1,
      .gate_own = 1,
      .kv16 = 1,
+     .npu_pair = 1,
      .cpm = 1},
     /* Nanbeige 4: Llama's layers, looped */
     {.name = "nanbeige",

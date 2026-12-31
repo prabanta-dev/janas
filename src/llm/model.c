@@ -1035,7 +1035,7 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
                          ? janas_m_npu_layers(m, n, pos0)
                          : 0;
     /* MiniCPM5's mixtures: every layer, the experts between its graphs */
-    if (npu_layers <= 0 && npu_layers != -2 && m->a->cpm && !m->trace &&
+    if (npu_layers <= 0 && npu_layers != -2 && m->a->npu_pair && !m->trace &&
         !m->n_obs && !m->eg && !m->dfl && janas_m_npu_cpm(m, n, pos0) == 0)
         npu_layers = (int)m->n_layer;
     if (npu_layers == -2)

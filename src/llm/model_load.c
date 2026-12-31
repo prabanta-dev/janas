@@ -210,6 +210,7 @@ static int load_swa_rot(struct janas_llm_model *m, const uint8_t **pat)
     snprintf(key, sizeof(key), "%.32s.attention.sliding_window_pattern",
              m->j.h.arch);
     if (janas_jns_meta_bytes(&m->j, key, &np, pat) || np < m->n_layer ||
+        (m->swa_pat_n = (uint32_t)np) == 0 ||
         meta_u32(m, "attention.head_count_kv", &m->n_head_kv) ||
         meta_u32(m, "attention.sliding_window", &m->window) || m->window == 0)
         return -1;
@@ -995,6 +996,22 @@ static int load_mtp(struct janas_llm_model *m, const char *path, char *err,
 
 /* The MTP block inside the main file (qwen35moe: the block after the
    model's layers, tensors nextn.*); its experts are in the main cache. */
+/* Layer l's kind where the model has sliding windows (m->swa_pat): its
+   geometry and rotation, the window layers' or the full ones'. */
+static void layer_window(const struct janas_llm_model *m, struct layer *ly,
+                         uint32_t l)
+{
+    if (!m->swa_pat)
+        return;
+    ly->swa = m->swa_pat[l] != 0;
+    ly->hd = ly->swa ? m->head_swa : m->head_dim;
+    ly->n_kv = ly->swa ? m->n_kv_swa : m->n_head_kv;
+    ly->n_rot = ly->swa                            ? m->n_rot_swa
+                : m->a->swa_same && !m->a->swa_rot ? 0 /* Muse-Glimmer: not
+                                                          rotated */
+                                                   : m->n_rot;
+}
+
 static int load_mtp_internal(struct janas_llm_model *m, char *err,
                              size_t err_len)
 {
@@ -1002,6 +1019,9 @@ static int load_mtp_internal(struct janas_llm_model *m, char *err,
     char name[64];
     m->mtp_layer.rec = 0;
     m->mtp_layer.slot = m->n_attn;
+    /* Mellum 2: the block is a layer of the file's pattern like the others */
+    if (m->a->swa_rot && l < m->swa_pat_n)
+        layer_window(m, &m->mtp_layer, l);
     if (load_layer(m, &m->j, l, &m->mtp_layer, err, err_len) != 0)
         return -1;
     if (m->n_expert && !mtp_experts_ok(m, &m->j.layers[l])) {
@@ -1263,7 +1283,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                   meta_f32(m, "rope.freq_base", &m->rope_base) ||
                   m->k > MAX_K || m->n_head_kv == 0 ||
                   m->n_head % m->n_head_kv || m->head_dim % 8 ||
-                  narrow_refused(m) || (m->d_ff % JANAS_QK && !m->a->hc) ||
+                  narrow_refused(m) ||
+                  (m->d_ff % JANAS_QK && !m->a->hc && !m->a->ff_narrow) ||
                   (m->a->rec && load_ssm_params(m) != 0)) {
         if (narrow_refused(m))
             snprintf(err, err_len,
@@ -1513,6 +1534,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         if (janas_jns_meta_u32(&m->j, key, &nv) == 0 && nv && nv < m->n_vocab)
             m->n_vocab = nv;
     }
+    m->swa_pat = swa_pat;
     m->layers = calloc(m->n_layer, sizeof(*m->layers));
     if (!m->layers)
         goto fail;
@@ -1553,15 +1575,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                 goto fail;
             continue;
         }
-        if (swa_pat) {
-            ly->swa = swa_pat[l] != 0;
-            ly->hd = ly->swa ? m->head_swa : m->head_dim;
-            ly->n_kv = ly->swa ? m->n_kv_swa : m->n_head_kv;
-            ly->n_rot = ly->swa ? m->n_rot_swa
-                        : m->a->swa_same && !m->a->swa_rot
-                            ? 0 /* Muse-Glimmer: not rotated */
-                            : m->n_rot;
-        }
+        layer_window(m, ly, l);
         if (m->n_kv_layers && l >= m->n_kv_layers) {
             /* the slot of the last layer of its kind that has one, as
                llama.cpp takes it: the one before last, or the last */
