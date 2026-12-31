@@ -1087,6 +1087,17 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         snprintf(err, err_len, "architecture %.32s not supported", m->j.h.arch);
         goto fail;
     }
+    /* a looped model's layers as it runs them (jns.h) */
+    if (m->a->loops) {
+        if (janas_jns_loop(&m->j) != 0) {
+            snprintf(err, err_len, "out of memory");
+            goto fail;
+        }
+        m->loop_layers = m->j.loop_layers;
+        uint32_t skip = 0;
+        meta_u32(m, "skip_loop_final_norm", &skip);
+        m->loop_norm = m->loop_layers && !skip;
+    }
     if (!m->j.h.n_layer) { /* resident tensors only: a vision encoder */
         snprintf(err, err_len, "%s holds no layers: not a language model",
                  path);
@@ -1895,11 +1906,14 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     if (o->iq_fast > 0 && m->exp_level == 3 &&
         !(m->gpu && !janas_gpu_shares_host(m->gpu)))
         janas_m_iqt_plan(m, o->iq_fast);
+    /* a looped model's cache holds the file's layers, once */
+    uint32_t held = m->loop_layers ? m->loop_layers : m->n_layer;
     m->cache = janas_expert_cache_create_split(
-        &m->j, m->mtp_own_cache ? m->n_layer : m->j.h.n_layer, m->n_layer,
+        &m->j, m->mtp_own_cache || m->loop_layers ? held : m->j.h.n_layer, held,
         o->cache_bytes, m->exp_level, m->io, err, err_len);
     if (!m->cache)
         goto fail;
+    janas_expert_cache_fold(m->cache, m->loop_layers);
     janas_m_iqt_apply(m);
     /* reads ahead (model_ffn.c janas_m_prefetch): where they pay, of the
        next layer's first 10 experts at most 2 (measured on 30 Sep 2026);

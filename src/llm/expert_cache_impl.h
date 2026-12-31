@@ -129,6 +129,7 @@ struct janas_expert_cache {
        from first on (an MTP block's slots apart: the block's first layer) */
     uint32_t first, n_layer;
     struct janas_expert_cache *wide; /* the MTP block's slots, or NULL */
+    uint32_t fold;  /* a looped model: layer l is layer l % fold; 0: none */
     int asked_wide; /* the outstanding request is the block's (caller only) */
 
     /* the size classes, smallest first, each its slots in a region of the

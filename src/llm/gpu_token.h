@@ -155,6 +155,10 @@ struct janas_gpu_tok_model {
     /* Muse-Glimmer: RoPE on the pairs (2i, 2i + 1), not (i, i + n_rot / 2);
        the epsilon of the sandwich's output norms (eps elsewhere) */
     int rope_adj;
+    /* a looped model (Nanbeige): the layers of one loop, and whether the
+       output norm goes on the residual between two loops; 0: no loops */
+    uint32_t loop_layers;
+    int loop_norm;
     float post_eps;
     uint32_t n_rot_swa, ring_room;
     const float *cs_swa, *sn_swa;

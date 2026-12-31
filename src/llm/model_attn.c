@@ -164,6 +164,32 @@ void janas_m_norm_quant(struct janas_llm_model *m, const float *w,
     janas_pool_run(m->compute, norm_quant_worker, &t);
 }
 
+/* Between two loops of a looped model: the output norm on the residual
+   itself, every row of the block. */
+struct loop_job {
+    struct janas_llm_model *m;
+    uint32_t n;
+};
+
+static void loop_norm_worker(void *arg, int tid, int n_threads)
+{
+    struct loop_job *t = arg;
+    struct janas_llm_model *m = t->m;
+    uint32_t dm = m->d_model;
+    const float *w = f32(m, m->out_norm);
+    for (size_t j = (size_t)tid; j < t->n; j += (size_t)n_threads)
+        rms_norm(m->x + j * dm, m->x + j * dm, w, dm, m->eps);
+}
+
+void janas_m_loop_norm(struct janas_llm_model *m, uint32_t n)
+{
+    struct loop_job t = {.m = m, .n = n};
+    if (n < 2)
+        loop_norm_worker(&t, 0, 1);
+    else
+        janas_pool_run(m->compute, loop_norm_worker, &t);
+}
+
 /* a head's bias added (Qwen2) */
 static void add_bias(float *v, const float *b, uint32_t n)
 {

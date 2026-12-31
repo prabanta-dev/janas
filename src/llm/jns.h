@@ -149,6 +149,9 @@ struct janas_jns {
        as IQ1_T, IQ2's as IQ2_T), where that is more than a read brings;
        0 as read */
     uint64_t slot_grow;
+    /* in memory only: the layers the file holds, where the handle shows
+       them several times over (janas_jns_loop); 0: as the file has them */
+    uint32_t loop_layers;
 };
 
 uint64_t janas_fnv1a(const void *data, size_t n, uint64_t h);
@@ -201,6 +204,10 @@ int janas_jns_meta_strings(const struct janas_jns *j, const char *key,
                            uint64_t *count, const uint8_t **data);
 int janas_jns_meta_ints(const struct janas_jns *j, const char *key,
                         uint64_t *count, const int32_t **data);
+/* An array of 32-bit floats (a tokenizer's scores): *count of them, *data
+   at the first, possibly unaligned: read with memcpy. */
+int janas_jns_meta_floats(const struct janas_jns *j, const char *key,
+                          uint64_t *count, const uint8_t **data);
 /* An array of bytes: bool, u8 or i8 (sliding_window_pattern). */
 int janas_jns_meta_bytes(const struct janas_jns *j, const char *key,
                          uint64_t *count, const uint8_t **data);
@@ -209,6 +216,18 @@ int janas_jns_meta_bytes(const struct janas_jns *j, const char *key,
    array or i is past its end (qwen4exp's n-gram hashes, 64 bits). */
 int janas_jns_meta_uint_at(const struct janas_jns *j, const char *key,
                            uint64_t i, uint64_t *out, uint64_t *count);
+
+/* How many times the model runs its layers (Nanbeige's
+   "<architecture>.num_loops"): 1 for every other model. */
+uint32_t janas_jns_loops(const struct janas_jns *j);
+/*
+ * The handle made to show the layers as the model runs them: the file's
+ * layers once for each loop, one after the other, every copy the same
+ * tables and the same weights (h.n_layer becomes loops times as many, and
+ * "blk.<l>." names a tensor of layer l modulo the file's). Nothing where
+ * the model does not loop. 0, or -1 when memory runs out.
+ */
+int janas_jns_loop(struct janas_jns *j);
 
 /* The tensor of the resident region with this name, or NULL. */
 const struct janas_jns_tensor *janas_jns_tensor(const struct janas_jns *j,

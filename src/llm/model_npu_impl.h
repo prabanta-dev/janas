@@ -125,6 +125,8 @@ struct janas_m_npu {
        Gemma 4 E4B holds 41 of 42 (21 Oct 2026) */
     int partial;
     struct janas_npu_mm *lpre, **lg;
+    uint32_t loop; /* a looped model's layers a loop: lg[l] may be
+                      lg[l - loop], one graph (model_npu.c loop_shared) */
     /* the block in two halves of hb rows, each its buffers (the graphs'
        two bindings): while the NPU runs a layer on one, the CPU does the
        attention or the recurrence of the other. An attention layer's

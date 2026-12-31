@@ -141,6 +141,11 @@ struct janas_llm {
     struct janas_tspecials *tsp; /* its special tokens, by their text */
     char tmpl_err[256];
     int32_t bos_tok; /* tokenizer.ggml.bos_token_id, or -1 */
+    /* a raw text begins as SentencePiece's own tokenizer begins it (model
+       "llama": Nanbeige): bos_tok first where the file asks for it
+       (add_bos_token) and the text does not start with it, then a space
+       before the first word (JANAS_TOK_BEGIN) */
+    int sp_begin, sp_bos;
     /* tokenizer.ggml.clean_spaces: its decoding takes the spaces before
        punctuation away (Hugging Face's clean_up_tokenization_spaces),
        which Janas does not do: said by janas_llm_limits */

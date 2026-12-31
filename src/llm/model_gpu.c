@@ -1112,6 +1112,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .vt = m->vt,
         .vnorm = m->a->swa && !m->a->swa_same,
         .rope_adj = m->a->rope_adj,
+        .loop_layers = m->loop_layers,
+        .loop_norm = m->loop_norm,
         .post_eps = m->post_eps,
         .n_rot_swa = m->a->swa ? m->n_rot_swa : 0,
         .ring_room = room,

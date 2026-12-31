@@ -36,7 +36,12 @@ uint32_t janas_tokenizer_n_vocab(const struct janas_tokenizer *t);
  * their ids; without, they are ordinary text (for text typed by a user).
  * Returns the number of tokens of the whole text, which can exceed max (call
  * again with room for them), or -1 on error.
+ *
+ * special | JANAS_TOK_BEGIN: the text begins a sequence, which matters to
+ * SentencePiece's own tokenizers alone (a space before the first word,
+ * where the model's file asks for it); a piece of a conversation does not.
  */
+#define JANAS_TOK_BEGIN 2
 long janas_tokenizer_encode(const struct janas_tokenizer *t, const char *text,
                             size_t len, int special, int32_t *out, size_t max);
 

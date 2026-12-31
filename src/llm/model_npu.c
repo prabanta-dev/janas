@@ -1623,6 +1623,10 @@ static int layer_graph(struct janas_llm_model *m, struct janas_m_npu *n,
                              npu_ir_const(&ir, "os", "f32", 1, &one,
                                           &ly->out_scale, sizeof(float)));
     }
+    /* a looped model's loop ends here with another to come: the output
+       norm on the residual, which the next loop's first layer reads */
+    if (m->loop_norm && (l + 1) % m->loop_layers == 0 && l + 1 < m->n_layer)
+        x2 = npu_ir_rms_norm(&ir, "ln", x2, f32(m, m->out_norm), d, m->eps);
     npu_ir_result(&ir, x2);
     if (!last)
         in_part(&ir, m, n, l + 1, x2, mode, &ok);
@@ -1774,6 +1778,19 @@ static size_t body_elems(const struct janas_llm_model *m, uint32_t l)
     return e;
 }
 
+/*
+ * A looped model's layer whose graph is the one of the same layer a loop
+ * before: the same weights, the same next layer after it, and the same
+ * buffers, which go by the layer's parity (so only with an even number of
+ * layers a loop). The model's last layer has a graph of its own, with
+ * nothing after it. The NPU then holds the file's layers once.
+ */
+static int loop_shared(const struct janas_llm_model *m, uint32_t l)
+{
+    uint32_t p = m->loop_layers;
+    return p && p % 2 == 0 && l >= p && l + 1 < m->n_layer;
+}
+
 /* how many of the first layers fit the NPU: their INT8 weights within
    JANAS_NPU_LAYERS_MB (default 3700: Qwen3-4B's 36 layers are 3.63 GB, and
    held; a graph beyond what the NPU holds fails, and the layers stop at the
@@ -1785,7 +1802,8 @@ static uint32_t layers_budget(const struct janas_llm_model *m)
            used = in_elems(m, 0);
     uint32_t l = 0;
     while (l < m->n_layer) {
-        size_t add = body_elems(m, l) + (l ? in_elems(m, l) : 0);
+        size_t add =
+            loop_shared(m, l) ? 0 : body_elems(m, l) + (l ? in_elems(m, l) : 0);
         if (used + add > budget)
             break;
         used += add, l++;
@@ -1798,7 +1816,8 @@ static void layers_free(struct janas_m_npu *n, uint32_t n_layer)
     janas_npu_mm_destroy(n->lpre);
     n->lpre = NULL;
     for (uint32_t l = 0; n->lg && l < n_layer; l++)
-        janas_npu_mm_destroy(n->lg[l]);
+        if (!(n->loop && l >= n->loop && n->lg[l] == n->lg[l - n->loop]))
+            janas_npu_mm_destroy(n->lg[l]); /* not a loop's shared one */
     free(n->lg);
     n->lg = NULL;
 }
@@ -1875,8 +1894,13 @@ static int layers_make_(struct janas_llm_model *m, struct janas_m_npu *n)
     prep_begin(n, (int)want + 1);
     int rc = n->lg && want ? first_graph(m, n, mode, err, sizeof err) : -1;
     atomic_fetch_add(&n->prep_done, 1);
+    n->loop = m->loop_layers;
     while (rc == 0 && made < want) {
-        rc = layer_graph(m, n, made, mode, made + 1 == want, err, sizeof err);
+        if (loop_shared(m, made))
+            n->lg[made] = n->lg[made - m->loop_layers];
+        else
+            rc = layer_graph(m, n, made, mode, made + 1 == want, err,
+                             sizeof err);
         made += rc == 0;
         atomic_fetch_add(&n->prep_done, 1);
     }
@@ -1887,7 +1911,8 @@ static int layers_make_(struct janas_llm_model *m, struct janas_m_npu *n)
         if (getenv("JANAS_NPU_STATS"))
             fprintf(stderr, "janas: NPU: %u layers of %u (%s)\n", made, want,
                     err[0] ? err : "no memory");
-        janas_npu_mm_destroy(n->lg[made - 1]);
+        if (!loop_shared(m, made - 1))
+            janas_npu_mm_destroy(n->lg[made - 1]);
         n->lg[made - 1] = NULL;
         rc = layer_graph(m, n, made - 1, mode, 1, err, sizeof err);
     }
@@ -1997,7 +2022,8 @@ int janas_m_npu_layers(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
                    *ca = getenv("JANAS_NPU_A8_CALIB");
         if (!n->amax && n->a8 == 0 && a8 && atoi(a8) > 0 &&
             m->a->rec == JANAS_REC_NONE && !m->a->attn_gate &&
-            !m->a->sandwich && calib_alloc(m, n) == 0) {
+            !m->a->sandwich && !m->loop_layers && /* a graph for two layers */
+            calib_alloc(m, n) == 0) {
             n->a8 = 1;
             n->a8_left = ca && atoi(ca) > 0 ? atoi(ca) : 1;
             /* by default the inputs of q, k, v and of gate, up: on

@@ -96,6 +96,13 @@ bc3200b06c84314d1cf08e03df7cd632cadee3c78572664b96a755ec3c87e0e1  Zaya1.5-8B-Dif
 6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51  zaya1.5-8b-diffusion-q4km.jns   (gguf2jns)
 ```
 
+**Nanbeige4.3-3B**, from [`Nanbeige/Nanbeige4.3-3B-GGUF`](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF) (revision `fe50591c`), dense, the first of the `nanbeige` architecture here: 22 layers that the model runs twice, with a SentencePiece tokenizer. Converted in one step; the file keeps the 22 layers once.
+
+```
+13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8  Nanbeige4.3-3B-Q4_K_M.gguf
+9fc6100270b4b2eda9189d11a7b63b1ab677b2b5c4a65a884a99b58dd93b2221  nanbeige4.3-3b-q4km.jns   (gguf2jns)
+```
+
 **Qwen2.5-0.5B-Instruct**, from [`Qwen/Qwen2.5-0.5B-Instruct-GGUF`](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF) (revision `9217f5db`), dense, 896 wide. Converted in one step.
 
 ```

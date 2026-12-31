@@ -875,6 +875,9 @@ static int std_layer(struct janas_llm_model *m, uint32_t l, uint32_t n,
     }
     if (m->n_obs && janas_m_obs_layer_out(m, l, m->x, n, dm))
         return 1; /* an observer stops the forward here */
+    /* a loop's last layer, with another loop to come */
+    if (m->loop_norm && (l + 1) % m->loop_layers == 0 && l + 1 < m->n_layer)
+        janas_m_loop_norm(m, n);
     return 0;
 }
 

@@ -121,6 +121,8 @@ static float bias_value = 1.f;
 /* 1: the Q8_0 quants differ by their place (1 to 3 times q8_value), so
    that tokens, heads and dimensions are not all alike */
 static int q8_vary;
+/* 1: the Q8_0 quants signed and scattered, -40 to 40 by their place */
+static int q8_mix;
 
 /* not 0: the model's width, and its queries as wide as its heads say */
 static uint32_t narrow_dm;
@@ -276,6 +278,13 @@ static int write_gguf(const char *path, const struct shape *s)
                     w[j + 2 + e] =
                         (uint8_t)(q8_value *
                                   (1 + (int)((place * 7 + (uint64_t)e) % 3)));
+                /* signed and scattered: directions that differ, so that a
+                   layer more or a norm more shows in the logits */
+                for (int e = 0; q8_mix && e < 32; e++) {
+                    uint64_t h =
+                        (place * 32 + (uint64_t)e + 1) * 0x9E3779B97F4A7C15ull;
+                    w[j + 2 + e] = (uint8_t)(int8_t)((int)(h >> 40) % 81 - 40);
+                }
             }
         else if (t[i].type == F32)
             for (uint64_t j = 0; j + 4 <= n; j += 4) {
@@ -475,6 +484,67 @@ static void narrow_case(const char *path)
     CHECK(ok && !memcmp(one, blk, sizeof one),
           "a Qwen2 320 wide: a block's logits differ from its tokens' one "
           "by one");
+    if (m)
+        janas_llm_model_free(m);
+}
+
+/*
+ * A looped model (Nanbeige: the file's layers run num_loops times, each
+ * loop with keys and values of its own, the output norm between two
+ * loops unless the file says not): two loops give other logits than one,
+ * the norm between them others again, and a block the logits of its
+ * tokens one by one, bit for bit.
+ */
+static void loop_case(const char *path)
+{
+    static float once[NV], twice[NV], plain[NV], one[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const two[] = {"num_loops=u:2", NULL};
+    static const char *const bare[] = {"num_loops=u:2",
+                                       "skip_loop_final_norm=u:1", NULL};
+    struct shape s1 = {"nanbeige", 4, 2, Q8_0, Q8_0, 0, 0, 0, NULL};
+    struct shape s2 = s1, s3 = s1;
+    s2.extra = two;
+    s3.extra = bare;
+    char err[512] = "";
+    q8_mix = 1;
+    int ok = write_gguf(path, &s1) == 0 &&
+             last_logits(path, once, err, sizeof err) &&
+             write_gguf(path, &s3) == 0 &&
+             last_logits(path, plain, err, sizeof err) &&
+             write_gguf(path, &s2) == 0 &&
+             last_logits(path, twice, err, sizeof err);
+    q8_mix = 0;
+    CHECK(ok, "a looped model of one layer: no logits (%s)", err);
+    if (!ok)
+        return;
+    double loop = 0, norm = 0, mag = 0;
+    for (uint32_t v = 0; v < NV; v++) {
+        CHECK(isfinite(twice[v]), "a looped model's logit %u is %g", v,
+              twice[v]);
+        mag = fmax(mag, fabs((double)twice[v]));
+        loop = fmax(loop, fabs((double)plain[v] - once[v]));
+        norm = fmax(norm, fabs((double)twice[v] - plain[v]));
+    }
+    CHECK(mag > 0 && loop > 1e-3 * mag,
+          "two loops give one loop's logits (%g apart, largest %g)", loop, mag);
+    CHECK(norm > 1e-3 * mag,
+          "the norm between two loops changes nothing (%g, largest %g)", norm,
+          mag);
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, sizeof err);
+    ok = m != NULL;
+    for (uint32_t j = 0; ok && j < 4; j++)
+        ok = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+    CHECK(ok && !memcmp(one, twice, sizeof one),
+          "a looped model: a block's logits differ from its tokens' one by "
+          "one");
     if (m)
         janas_llm_model_free(m);
 }
@@ -1073,6 +1143,7 @@ int main(void)
     bf16_cases(path);
     qwen2_case(path);
     narrow_case(path);
+    loop_case(path);
     if (!getenv("KEEP"))
         remove(path);
     jns_cases(dir);

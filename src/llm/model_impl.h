@@ -402,6 +402,10 @@ struct janas_llm_model {
     int vmap_mod;
     struct layer *layers;
     const struct janas_jns_tensor *tok_embd, *out_norm, *output;
+    /* a looped model (arch.h loops): the layers of one loop, and whether
+       the output norm goes on the residual between two; 0: no loops */
+    uint32_t loop_layers;
+    int loop_norm;
 
     /* the keys' cache, the values' and each one's scales: allocations */
     size_t kv_bytes, vv_bytes, ks_bytes;
@@ -1084,6 +1088,8 @@ int janas_m_eagle_draft(struct janas_llm_model *m, const int32_t *tokens,
                         int32_t *token, float *conf);
 /* the RoPE tables of a pass's n rows from pos0 (model.c) */
 void janas_m_set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+/* A looped model between two loops: the output norm on m->x's n rows. */
+void janas_m_loop_norm(struct janas_llm_model *m, uint32_t n);
 void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                         uint32_t n, uint32_t pos0);
 void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,

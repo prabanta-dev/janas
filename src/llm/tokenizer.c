@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "tokenizer_spm.h"
 #include "unicode_data.h"
 
 struct merge {
@@ -40,6 +41,11 @@ struct janas_tokenizer {
                    digits in groups of three counted from its end */
     int gpt2;   /* GPT-2's expression (pre "whisper") */
     int ds3;    /* DeepSeek-V3's splits (pre "deepseek-v3", "joyai-llm") */
+    /* SentencePiece's own BPE (model "llama": Nanbeige): with spm, and no
+       merges - the tokens' scores decide (tokenizer_spm.h); NULL elsewhere */
+    float *score;
+    int sp_first; /* a text's first character gets a space before it, if it
+                     has none (add_space_prefix, the scheme "first") */
 };
 
 static uint64_t hash_bytes(const char *s, size_t n)
@@ -211,16 +217,26 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
     const int32_t *types;
     if (err_len)
         err[0] = 0;
+    char pre[32] = "", model[32] = "";
+    janas_jns_meta_str(j, "tokenizer.ggml.pre", pre, sizeof(pre));
+    janas_jns_meta_str(j, "tokenizer.ggml.model", model, sizeof(model));
+    /* SentencePiece's own kind has scores in place of merges */
+    int by_score = strcmp(model, "llama") == 0;
+    uint64_t ns = 0;
+    const uint8_t *scores = NULL;
+    nm = 0;
+    merges = NULL;
     if (janas_jns_meta_strings(j, "tokenizer.ggml.tokens", &n, &toks) != 0 ||
-        janas_jns_meta_strings(j, "tokenizer.ggml.merges", &nm, &merges) != 0 ||
+        (by_score ? janas_jns_meta_floats(j, "tokenizer.ggml.scores", &ns,
+                                          &scores) != 0 ||
+                        ns != n
+                  : janas_jns_meta_strings(j, "tokenizer.ggml.merges", &nm,
+                                           &merges) != 0) ||
         janas_jns_meta_ints(j, "tokenizer.ggml.token_type", &nt, &types) != 0 ||
         nt != n || n == 0 || n > (1u << 24)) {
         snprintf(err, err_len, "no BPE tokenizer in the model file");
         return NULL;
     }
-    char pre[32] = "", model[32] = "";
-    janas_jns_meta_str(j, "tokenizer.ggml.pre", pre, sizeof(pre));
-    janas_jns_meta_str(j, "tokenizer.ggml.model", model, sizeof(model));
     struct janas_tokenizer *t = calloc(1, sizeof(*t));
     if (!t) {
         snprintf(err, err_len, "out of memory");
@@ -230,7 +246,32 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
     /* Qwen4's is Qwen3.5's (llama.cpp's llama-vocab.cpp: the same type) */
     t->marks = strcmp(pre, "qwen35") == 0 || strcmp(pre, "qwen4") == 0;
     t->digits = strcmp(pre, "llama-bpe") == 0 ? 3 : 1;
-    t->spm = strcmp(model, "gemma4") == 0;
+    t->spm = strcmp(model, "gemma4") == 0 || by_score;
+    if (by_score) {
+        char scheme[16] = "";
+        uint32_t prefix = 1; /* SentencePiece's default */
+        janas_jns_meta_u32(j, "tokenizer.ggml.add_space_prefix", &prefix);
+        janas_jns_meta_str(j, "tokenizer.ggml.metaspace.prepend_scheme", scheme,
+                           sizeof(scheme));
+        if (prefix && scheme[0] && strcmp(scheme, "first") != 0) {
+            /* "always": a space before every stretch of text, after a
+               special token too - not written yet */
+            snprintf(err, err_len,
+                     "SentencePiece tokenizer with prepend scheme %s: not "
+                     "supported",
+                     scheme);
+            free(t);
+            return NULL;
+        }
+        t->sp_first = prefix != 0;
+        t->score = malloc(n * sizeof(float));
+        if (!t->score) {
+            free(t);
+            snprintf(err, err_len, "out of memory");
+            return NULL;
+        }
+        memcpy(t->score, scores, n * sizeof(float));
+    }
     t->o200k = strcmp(pre, "inkling2") == 0;
     t->num3 = strcmp(pre, "tekken-num3") == 0;
     t->tekken = strcmp(pre, "pixtral") == 0 || strcmp(pre, "tekken") == 0 ||
@@ -362,6 +403,7 @@ void janas_tokenizer_destroy(struct janas_tokenizer *t)
     free(t->vmap);
     free(t->mmap);
     free(t->special);
+    free(t->score);
     free(t);
 }
 
@@ -891,9 +933,50 @@ static int whole(const struct janas_tokenizer *t, const unsigned char *s,
     return 1;
 }
 
-static int encode_plain(const struct janas_tokenizer *t, const char *text,
-                        size_t len, int32_t *out, size_t max, long *count)
+static int32_t find_text(const void *vocab, const char *s, size_t n)
 {
+    return lookup(vocab, s, n);
+}
+
+/*
+ * Plain text by SentencePiece's own BPE: spaces become U+2581, and a text
+ * that begins a sequence gets one before its first character unless it
+ * has one. The whole stretch at once: nothing cuts it but special tokens.
+ */
+static int encode_scores(const struct janas_tokenizer *t, const char *text,
+                         size_t len, int first, int32_t *out, size_t max,
+                         long *count)
+{
+    if (!len)
+        return 0;
+    unsigned char *e = malloc(3 * len + 3);
+    if (!e)
+        return -1;
+    size_t n = 0;
+    if (first && t->sp_first && text[0] != ' ') {
+        memcpy(e, "\xE2\x96\x81", 3);
+        n = 3;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] == ' ') {
+            memcpy(e + n, "\xE2\x96\x81", 3);
+            n += 3;
+        } else {
+            e[n++] = (unsigned char)text[i];
+        }
+    }
+    int rc = janas_spm_encode(t, find_text, t->score, t->byte_id, e, n, out,
+                              max, count);
+    free(e);
+    return rc;
+}
+
+static int encode_plain(const struct janas_tokenizer *t, const char *text,
+                        size_t len, int first, int32_t *out, size_t max,
+                        long *count)
+{
+    if (t->score)
+        return encode_scores(t, text, len, first, out, max, count);
     if (t->spm)
         return encode_spm(t, text, len, out, max, count);
     uint32_t *cp = malloc((len + 1) * sizeof(uint32_t));
@@ -939,6 +1022,8 @@ long janas_tokenizer_encode(const struct janas_tokenizer *t, const char *text,
 {
     long count = 0;
     size_t start = 0;
+    int begins = (special & JANAS_TOK_BEGIN) != 0;
+    special &= ~JANAS_TOK_BEGIN;
     for (size_t i = 0; special && i < len; i++) {
         for (uint32_t k = 0; k < t->n_special; k++) {
             int32_t id = t->special[k];
@@ -946,7 +1031,8 @@ long janas_tokenizer_encode(const struct janas_tokenizer *t, const char *text,
             if (l == 0 || l > len - i ||
                 memcmp(text + i, t->pool + t->off[id], l) != 0)
                 continue;
-            if (encode_plain(t, text + start, i - start, out, max, &count))
+            if (encode_plain(t, text + start, i - start, begins && !count, out,
+                             max, &count))
                 return -1;
             if ((size_t)count < max)
                 out[count] = id;
@@ -956,7 +1042,8 @@ long janas_tokenizer_encode(const struct janas_tokenizer *t, const char *text,
             break;
         }
     }
-    if (encode_plain(t, text + start, len - start, out, max, &count))
+    if (encode_plain(t, text + start, len - start, begins && !count, out, max,
+                     &count))
         return -1;
     return count;
 }

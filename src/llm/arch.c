@@ -12,6 +12,12 @@ static const struct janas_arch archs[] = {
     /* Llama 3: Qwen3's dense layers without the heads' norms; its RoPE
        factors (rope_freqs, rope_scaling of type llama3) as Gemma 4's */
     {.name = "llama", .rec = JANAS_REC_NONE, .no_qk_norm = 1},
+    /* Nanbeige 4: Llama's layers, looped */
+    {.name = "nanbeige",
+     .rec = JANAS_REC_NONE,
+     .no_qk_norm = 1,
+     .rope_adj = 1,
+     .loops = 1},
     /* Qwen2 and Qwen2.5 (and what is distilled into them): Llama's layers,
        a bias on q, k and v */
     /* its keys and values at sixteen bits: at eight Qwen2.5-1.5B agrees

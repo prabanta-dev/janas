@@ -123,6 +123,9 @@ size_t janas_expert_cache_request_max(const struct janas_expert_cache *c);
 uint64_t janas_expert_cache_cut(const struct janas_expert_cache *c, uint64_t at,
                                 uint64_t end);
 
+/* A model that runs its layers several times (janas_jns_loop): from here
+   on layer l of any call is layer l % layers, the file's own. */
+void janas_expert_cache_fold(struct janas_expert_cache *c, uint32_t layers);
 /*
  * The arena, when it holds every expert of every layer and nothing is
  * being read into it: from then on no slot changes (there is nothing left

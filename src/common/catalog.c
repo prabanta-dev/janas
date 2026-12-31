@@ -138,6 +138,23 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51",
      .ram_gb = 8},
+    /* Nanbeige 4 (nanbeige): 22 layers run twice. Against llama.cpp over a
+       conversation of 300 tokens the most likely token at 293 (31 Dec
+       2026) */
+    {.name = "nanbeige4.3-3b",
+     .what = "Nanbeige4.3-3B, dense, its 22 layers run twice - small, for "
+             "reasoning and tools",
+     .repo = "Nanbeige/Nanbeige4.3-3B-GGUF",
+     .parts = {"Nanbeige4.3-3B-Q4_K_M.gguf"},
+     .part_sha =
+         {"13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8"},
+     .gguf_gb = 2.79,
+     .out = "nanbeige4.3-3b-q4km.jns",
+     .jns_repo = "prabanta-dev/Nanbeige4.3-3B-JNS",
+     .jns_gb = 2.79,
+     .flat_sha =
+         "9fc6100270b4b2eda9189d11a7b63b1ab677b2b5c4a65a884a99b58dd93b2221",
+     .ram_gb = 8},
     {.name = "qwen3.5-0.8b",
      .what = "Qwen3.5-0.8B, dense - a test model of the Qwen3.5 architecture, "
              "not for chatting",

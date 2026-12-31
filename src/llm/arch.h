@@ -80,6 +80,11 @@ struct janas_arch {
        in place of the answer). Where nobody says, it is on
        (janas_llm_reasoning_advised); off stays a choice, with a warning */
     int think_chat;
+    /* Nanbeige 4 (nanbeige): Llama's layers run num_loops times, one
+       after the other with the same weights and keys and values of their
+       own each time, the output norm on the residual between two loops
+       (unless skip_loop_final_norm); RoPE on adjacent pairs */
+    int loops;
     int nc; /* Mistral's NemoChonk (model_nc.c), on Nemotron-H's frame (nh
                set too): three streams of the residual, a mixer and a
                feed-forward a layer, the recurrent layers model_gdp.c's */

@@ -64,7 +64,8 @@ int main(int argc, char **argv)
     if (!text)
         return 1;
     int32_t *ids = malloc((len + 16) * sizeof(int32_t));
-    long n = janas_tokenizer_encode(t, text, len, 1, ids, len + 16);
+    long n = janas_tokenizer_encode(t, text, len, 1 | JANAS_TOK_BEGIN, ids,
+                                    len + 16);
     double t2 = now();
     printf("vocabulary %u tokens, loaded in %.1f ms\n",
            janas_tokenizer_n_vocab(t), 1e3 * (t1 - t0));
@@ -101,7 +102,12 @@ int main(int argc, char **argv)
     for (long i = 0; i < n; i++) {
         char buf[256];
         size_t l = janas_tokenizer_decode(t, ids[i], buf, sizeof(buf));
-        if (w + l > len || memcmp(text + w, buf, l) != 0) {
+        const char *piece = buf;
+        /* the space a SentencePiece tokenizer puts before a text's first
+           word is not the text's */
+        if (i == 0 && l && buf[0] == ' ' && len && text[0] != ' ')
+            piece++, l--;
+        if (w + l > len || memcmp(text + w, piece, l) != 0) {
             printf("round trip: differs at token %ld (byte %zu)\n", i, w);
             bad = 1;
             break;

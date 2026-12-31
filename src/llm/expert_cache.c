@@ -413,6 +413,17 @@ int janas_ec_run_jobs(struct janas_expert_cache *c)
     return rc;
 }
 
+void janas_expert_cache_fold(struct janas_expert_cache *c, uint32_t layers)
+{
+    c->fold = layers;
+}
+
+/* the layer whose slots a looped model's layer reads */
+static uint32_t folded(const struct janas_expert_cache *c, uint32_t layer)
+{
+    return c->fold ? layer % c->fold : layer;
+}
+
 int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e)
 {
     int64_t k = (int64_t)layer * c->j->h.n_expert + e;
@@ -1034,6 +1045,7 @@ static void pf_settle(struct janas_expert_cache *c, int p)
 int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
                                 const uint32_t *ids, size_t n, size_t max)
 {
+    layer = folded(c, layer);
     if (c->wide && layer >= c->n_layer)
         return janas_expert_cache_prefetch(c->wide, layer, ids, n, max);
     int p = (int)(layer & 1);
@@ -1238,6 +1250,7 @@ int janas_expert_cache_begin(struct janas_expert_cache *c, uint32_t layer,
                              const uint32_t *ids, size_t n,
                              const uint8_t **slots, uint8_t *ready)
 {
+    layer = folded(c, layer);
     if (c->wide && layer >= c->n_layer) {
         if (c->outstanding || c->asked_wide)
             return -1;
@@ -1251,6 +1264,7 @@ int janas_expert_cache_begin(struct janas_expert_cache *c, uint32_t layer,
 void janas_expert_cache_demote(struct janas_expert_cache *c, uint32_t layer,
                                const uint32_t *ids, size_t n)
 {
+    layer = folded(c, layer);
     if (c->wide && layer >= c->n_layer) {
         janas_expert_cache_demote(c->wide, layer, ids, n);
         return;
@@ -1281,6 +1295,7 @@ void janas_expert_cache_demote(struct janas_expert_cache *c, uint32_t layer,
 void janas_expert_cache_present(struct janas_expert_cache *c, uint32_t layer,
                                 const uint32_t *ids, size_t n, uint8_t *in)
 {
+    layer = folded(c, layer);
     if (c->wide && layer >= c->n_layer) {
         janas_expert_cache_present(c->wide, layer, ids, n, in);
         return;
@@ -1350,6 +1365,7 @@ int janas_expert_cache_fetch_many(struct janas_expert_cache *c, uint32_t layer,
                                   const uint32_t *ids, size_t n,
                                   const uint8_t **slots)
 {
+    layer = folded(c, layer);
     if (c->wide && layer >= c->n_layer)
         return janas_expert_cache_fetch_many(c->wide, layer, ids, n, slots);
     /* room besides the slots read ahead, which a request never takes */

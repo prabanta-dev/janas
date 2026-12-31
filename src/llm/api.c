@@ -443,6 +443,12 @@ static int32_t find_format(janas_llm *llm, const struct janas_jns *j)
                 bos <= INT32_MAX
             ? (int32_t)bos
             : -1;
+    char kind[32] = "";
+    uint32_t add_bos = 0;
+    janas_jns_meta_str(j, "tokenizer.ggml.model", kind, sizeof(kind));
+    janas_jns_meta_u32(j, "tokenizer.ggml.add_bos_token", &add_bos);
+    llm->sp_begin = strcmp(kind, "llama") == 0;
+    llm->sp_bos = llm->sp_begin && add_bos && llm->bos_tok >= 0;
     if (rc == 0)
         janas_api_template_open(llm, tmpl);
     free(tmpl);
@@ -592,7 +598,9 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
     /* what a token of context costs: keys and values of the layers that
        have them, in the mode's rows (one byte a number by default) with a
        scale per position and KV head */
-    uint32_t n_layer = j->h.n_layer, kv_heads = 0, kv_len = 0, train = 0;
+    /* a looped model keeps keys and values for every loop */
+    uint32_t n_layer = j->h.n_layer * (j->loop_layers ? 1 : janas_jns_loops(j));
+    uint32_t kv_heads = 0, kv_len = 0, train = 0;
     char key[96];
     snprintf(key, sizeof(key), "%.32s.attention.head_count_kv", arch);
     janas_jns_meta_u32(j, key, &kv_heads);
@@ -824,7 +832,9 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
           strcmp(pre, "pixtral") == 0 || strcmp(pre, "deepseek-v3") == 0 ||
           strcmp(pre, "joyai-llm") == 0 || strcmp(pre, "inkling2") == 0 ||
           strcmp(pre, "tekken-num3") == 0)) ||
-        strcmp(kind, "gemma4") == 0;
+        strcmp(kind, "gemma4") == 0 ||
+        /* SentencePiece's own, by scores (tokenizer_spm.h): Nanbeige */
+        (strcmp(kind, "llama") == 0 && strcmp(arch, "nanbeige") == 0);
     if (!known)
         rc = janas_api_fail(JANAS_LLM_EMODEL, "tokenizer %s/%s not supported",
                             kind, pre);

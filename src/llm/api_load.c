@@ -716,6 +716,18 @@ int32_t janas_llm_chat_load(janas_llm_chat *c, int32_t n, const int32_t *roles,
     return janas_llm_chat_run(c);
 }
 
+/* SentencePiece's beginning of sequence before a raw text: where the file
+   asks for it, unless the text itself starts with that token (a prompt
+   written in the model's chat format: Nanbeige's is <|im_start|>) */
+static int sp_bos_wanted(const janas_llm *llm, const char *text, size_t len)
+{
+    if (!llm->sp_bos)
+        return 0;
+    char tok[64];
+    size_t n = janas_tokenizer_decode(llm->tok, llm->bos_tok, tok, sizeof tok);
+    return !(n && n <= sizeof tok && n <= len && memcmp(text, tok, n) == 0);
+}
+
 int32_t janas_llm_chat_prompt(janas_llm_chat *c, const char *text, int32_t len)
 {
     if (!c || !text)
@@ -732,12 +744,15 @@ int32_t janas_llm_chat_prompt(janas_llm_chat *c, const char *text, int32_t len)
     if (((c->llm->format == FORMAT_LLAMA3 ||
           c->llm->format == FORMAT_DEEPSEEK) &&
          janas_api_begin_sequence(c)) ||
+        (sp_bos_wanted(c->llm, text, janas_api_text_len(text, len)) &&
+         janas_api_add_special(c, c->llm->bos_tok)) ||
         janas_api_add_text(c, text, janas_api_text_len(text, len)) != 0)
         return janas_api_fail(JANAS_LLM_ENOMEM, "out of memory");
     c->in_think = 0;
     /* a raw prompt is written in the model's own format, its special tokens
-       too (an editor's <|fim_prefix|>...), as llama.cpp and Ollama read it */
-    c->text_special = 1;
+       too (an editor's <|fim_prefix|>...), as llama.cpp and Ollama read it;
+       a SentencePiece tokenizer's begins with its space */
+    c->text_special = 1 | (c->llm->sp_begin ? JANAS_TOK_BEGIN : 0);
     int32_t rc = load_ids(c, UINT32_MAX);
     c->text_special = 0;
     return rc;

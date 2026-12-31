@@ -362,6 +362,21 @@ int janas_jns_meta_ints(const struct janas_jns *j, const char *key,
     return 0;
 }
 
+int janas_jns_meta_floats(const struct janas_jns *j, const char *key,
+                          uint64_t *count, const uint8_t **data)
+{
+    uint32_t t, et;
+    uint64_t p;
+    if (!find_key(j, key, &t, &p) || t != GG_ARRAY)
+        return -1;
+    memcpy(&et, j->metadata + p, 4);
+    if (et != GG_F32)
+        return -1;
+    memcpy(count, j->metadata + p + 4, 8);
+    *data = j->metadata + p + 12;
+    return 0;
+}
+
 int janas_jns_meta_uint_at(const struct janas_jns *j, const char *key,
                            uint64_t i, uint64_t *out, uint64_t *count)
 {
@@ -418,9 +433,63 @@ int janas_jns_meta_str(const struct janas_jns *j, const char *key, char *out,
     return 0;
 }
 
+uint32_t janas_jns_loops(const struct janas_jns *j)
+{
+    char key[64];
+    uint32_t loops = 1;
+    snprintf(key, sizeof key, "%.32s.num_loops", j->h.arch);
+    if (janas_jns_meta_u32(j, key, &loops) != 0 || loops < 1 || loops > 64)
+        return 1;
+    return loops;
+}
+
+int janas_jns_loop(struct janas_jns *j)
+{
+    uint32_t loops = janas_jns_loops(j), nl = j->h.n_layer, ne = j->h.n_expert;
+    if (loops < 2 || j->loop_layers || !nl)
+        return 0;
+    size_t lb = (size_t)nl * sizeof(*j->layers), eb = (size_t)nl * ne * 8;
+    struct janas_jns_layer *layers = realloc(j->layers, lb * loops);
+    if (layers)
+        j->layers = layers;
+    uint64_t *off = realloc(j->expert_offset, eb * loops);
+    if (off)
+        j->expert_offset = off;
+    uint64_t *sum = realloc(j->expert_sum, eb * loops);
+    if (sum)
+        j->expert_sum = sum;
+    if (!layers || !off || !sum)
+        return -1;
+    for (uint32_t k = 1; k < loops; k++) {
+        memcpy((uint8_t *)j->layers + k * lb, j->layers, lb);
+        memcpy((uint8_t *)j->expert_offset + k * eb, j->expert_offset, eb);
+        memcpy((uint8_t *)j->expert_sum + k * eb, j->expert_sum, eb);
+    }
+    j->loop_layers = nl;
+    j->h.n_layer = nl * loops;
+    return 0;
+}
+
+/* "blk.<l>.rest" of a looped handle as the file names it: l modulo the
+   file's layers. into, or name itself where there is nothing to change. */
+static const char *loop_name(const struct janas_jns *j, const char *name,
+                             char *into, size_t len)
+{
+    if (!j->loop_layers || strncmp(name, "blk.", 4) != 0)
+        return name;
+    char *end;
+    unsigned long l = strtoul(name + 4, &end, 10);
+    if (end == name + 4 || *end != '.' || l < j->loop_layers)
+        return name;
+    snprintf(into, len, "blk.%lu%s", l % j->loop_layers, end);
+    return into;
+}
+
 const struct janas_jns_tensor *janas_jns_tensor(const struct janas_jns *j,
                                                 const char *name)
 {
+    char folded[sizeof(j->tensors[0].name)];
+    name = loop_name(j, name, folded, sizeof folded);
     for (uint64_t t = 0; t < j->h.n_tensor; t++)
         if (strcmp(j->tensors[t].name, name) == 0)
             return &j->tensors[t];

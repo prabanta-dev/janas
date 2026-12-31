@@ -1366,7 +1366,19 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
                     g, t, &bound, X, pl ? YD : 0,
                     janas_gt_addr_of(g, ly->attn_norm, md->dm * 4), l ? XN : 0,
                     0, md->dm, md->eps, n, pl ? zaya_rs(t, l - 1, PAR_ZF) : 0);
-            else
+            else if (l && md->loop_norm && l % md->loop_layers == 0) {
+                /* a looped model's new loop: the residual with the last
+                   feed-forward added goes through the output norm, into
+                   XN, and that is what this layer's norm reads */
+                janas_gt_rec_norm_quant(
+                    g, t, &bound, X, YD,
+                    janas_gt_addr_of(g, md->out_norm, md->dm * 4), 0, XN,
+                    md->dm, md->eps, n);
+                janas_gt_rec_norm_quant(
+                    g, t, &bound, XN, 0,
+                    janas_gt_addr_of(g, ly->attn_norm, md->dm * 4), 0, HDX,
+                    md->dm, md->eps, n);
+            } else
                 janas_gt_rec_norm_quant_s(
                     g, t, &bound, X,
                     !pl            ? 0
