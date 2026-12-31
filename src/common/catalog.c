@@ -138,6 +138,23 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51",
      .ram_gb = 8},
+    /* Microsoft's Aion 1.0 (aion): Qwen3's layers, 20 of 28 behind a
+       window of 2,048 positions, YaRN on the others. Against llama.cpp 293
+       of 300 (31 Dec 2026). Xylolabs' quantization */
+    {.name = "aion-1.0-2.3b",
+     .what = "Aion-1.0-Instruct-2.3B, dense - small and quick, for "
+             "summaries, rewriting and tools",
+     .repo = "Xylolabs/Aion-1.0-Instruct-2.3B-GGUF",
+     .parts = {"Aion-1.0-Instruct-2.3B-Q4_K_M.gguf"},
+     .part_sha =
+         {"4bb0c30555404517bd96e5f22ea758adf8e09a4fe02fc69a22b88de563353a97"},
+     .gguf_gb = 1.57,
+     .out = "aion-1.0-instruct-2.3b-q4km.jns",
+     .jns_repo = "prabanta-dev/Aion-1.0-Instruct-2.3B-JNS",
+     .jns_gb = 1.57,
+     .flat_sha =
+         "a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836",
+     .ram_gb = 4},
     /* OpenBMB's MiniCPM5 mixture (minicpm5_moe): a dense layer, then 27
        of 160 experts, 16 a token, beside a shared one (31 Dec 2026) */
     {.name = "minicpm5-15b-a2.5b",

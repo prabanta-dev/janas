@@ -185,6 +185,19 @@ void janas_m_set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
     set_rope(m, n, pos0);
 }
 
+/* YaRN's magnitude on the full layers' tables (rows of pairs) */
+static void rope_scale(const struct janas_llm_model *m, float *cs, float *sn,
+                       size_t rows)
+{
+    if (m->rope_mscale == 1.0f || m->rope_mscale == 0.0f)
+        return;
+    size_t k = rows * (m->n_rot / 2);
+    for (size_t i = 0; i < k; i++) {
+        cs[i] *= m->rope_mscale;
+        sn[i] *= m->rope_mscale;
+    }
+}
+
 static void set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
 {
     if (janas_m_on_cur(m) && m->cur->n_media &&
@@ -195,10 +208,13 @@ static void set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
             size_t r = (size_t)m->part_row0[i] * (m->n_rot / 2);
             rope_table(m->rope_cos + r, m->rope_sin + r, m->parts[i].n,
                        m->parts[i].pos0, m->n_rot, m->rope_base, m->rope_freqs);
+            rope_scale(m, m->rope_cos + r, m->rope_sin + r, m->parts[i].n);
         }
-    else
+    else {
         rope_table(m->rope_cos, m->rope_sin, n, pos0, m->n_rot, m->rope_base,
                    m->rope_freqs);
+        rope_scale(m, m->rope_cos, m->rope_sin, n);
+    }
     if (m->a->swa && !janas_m_on_cur(m)) /* the sliding layers' too */
         for (uint32_t i = 0; i < m->n_parts; i++) {
             size_t r = (size_t)m->part_row0[i] * (m->n_rot_swa / 2);
@@ -383,9 +399,10 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
         /* Nemotron-H's attention has no RoPE (its n_rot is the buffers'):
            the keys move, nothing to turn back */
         /* nor Muse-Glimmer's full layers */
-        uint32_t n_rot = m->a->nh || (m->a->swa_same && !swa) ? 0
-                         : swa                                ? m->n_rot_swa
-                                                              : m->n_rot;
+        uint32_t n_rot = m->a->nh || (m->a->swa_same && !m->a->swa_rot && !swa)
+                             ? 0
+                         : swa ? m->n_rot_swa
+                               : m->n_rot;
         uint32_t half = n_rot / 2;
         float base = swa ? m->rope_base_swa : m->rope_base;
         const float *ff = swa ? NULL : m->rope_freqs;

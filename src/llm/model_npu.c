@@ -1723,16 +1723,20 @@ static int layers_fit(const struct janas_llm_model *m)
     /* ... and Muse-Glimmer's, Gemma 4's frame with output gates of their
        own (a product more of the input part) */
     int gemma = a->sandwich && a->swa && a->rec == JANAS_REC_NONE;
+    /* Aion's: Qwen3's layers, the windows being the attention's affair */
+    int plain_swa = a->swa_rot && !a->sandwich;
     if ((a->rec != JANAS_REC_NONE && a->rec != JANAS_REC_Q35) ||
         (a->attn_gate && a->rec != JANAS_REC_Q35) || a->shared_expert ||
-        a->hc || a->zaya || ((a->sandwich || a->swa || m->ple_dim) && !gemma) ||
+        a->hc || a->zaya ||
+        ((a->sandwich || (a->swa && !plain_swa) || m->ple_dim) && !gemma) ||
         m->n_expert > 1 || m->pred_fn || !m->cache)
         return 0;
     uint32_t qd = 0;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
         if (!ly->attn_norm || !ly->ffn_norm || ly->pre_norm2 || ly->sh_w[0] ||
-            (!gemma && (ly->post_attn || ly->post_ffn || ly->swa)) ||
+            (!gemma &&
+             (ly->post_attn || ly->post_ffn || (ly->swa && !plain_swa))) ||
             (gemma && (!ly->post_attn || !ly->post_ffn)) ||
             (m->ple_dim && (!ly->ple_gate || !ly->ple_proj || !ly->ple_post)))
             return 0;

@@ -32,6 +32,7 @@
 #include "gpu.h"
 #include "matvec.h"
 #include "quant.h"
+#include "rope_yarn.h"
 #include "vmath.h"
 
 #include "lamq.h"
@@ -197,6 +198,54 @@ static void swa_same_geometry(struct janas_llm_model *m)
     m->head_swa = m->head_dim;
     m->n_rot_swa = m->n_rot;
     m->rope_base_swa = m->rope_base;
+    if (m->a->swa_rot) /* Aion: the window layers' own base, if said */
+        meta_f32(m, "rope.freq_base_swa", &m->rope_base_swa);
+}
+
+/* Aion's: which layers see a window, and how long it is */
+static int load_swa_rot(struct janas_llm_model *m, const uint8_t **pat)
+{
+    char key[128];
+    uint64_t np = 0;
+    snprintf(key, sizeof(key), "%.32s.attention.sliding_window_pattern",
+             m->j.h.arch);
+    if (janas_jns_meta_bytes(&m->j, key, &np, pat) || np < m->n_layer ||
+        meta_u32(m, "attention.head_count_kv", &m->n_head_kv) ||
+        meta_u32(m, "attention.sliding_window", &m->window) || m->window == 0)
+        return -1;
+    m->softcap = 0.0f;
+    return 0;
+}
+
+/*
+ * YaRN on the full layers' rotation (rope.scaling.type "yarn";
+ * rope_yarn.h): the angles' factors go where a file's rope_freqs go (the
+ * angle divided by them), the magnitude in rope_mscale.
+ * 0, or -1 (keys missing or out of range, no memory).
+ */
+static int load_yarn(struct janas_llm_model *m)
+{
+    char key[128], type[16] = "";
+    snprintf(key, sizeof key, "%.32s.rope.scaling.type", m->j.h.arch);
+    if (janas_jns_meta_str(&m->j, key, type, sizeof type) != 0 ||
+        strcmp(type, "yarn") != 0)
+        return 0; /* no scaling: plain RoPE */
+    float s = 0, fast = 32.0f, slow = 1.0f;
+    uint32_t orig = 0, half = m->n_rot / 2;
+    meta_f32(m, "rope.scaling.yarn_beta_fast", &fast);
+    meta_f32(m, "rope.scaling.yarn_beta_slow", &slow);
+    if (meta_f32(m, "rope.scaling.factor", &s) ||
+        meta_u32(m, "rope.scaling.original_context_length", &orig) ||
+        !(s >= 1.0f) || !orig || !(fast > 0) || !(slow > 0) || !half)
+        return -1;
+    if (!(m->yarn_ff = malloc(half * sizeof(float))))
+        return -1;
+    if (janas_yarn_factors(m->n_rot, m->rope_base, s, orig, fast, slow,
+                           m->yarn_ff) != 0)
+        return -1;
+    m->rope_freqs = m->yarn_ff;
+    m->rope_mscale = janas_yarn_magnitude(s);
+    return 0;
 }
 
 static int load_swa_params(struct janas_llm_model *m, const uint8_t **pat)
@@ -1204,10 +1253,11 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         : m->a->ink
             ? janas_m_ink_params(m) != 0
             : meta_u32(m, "attention.head_count", &m->n_head) ||
-                  (m->a->swa_same ? load_swa_same(m, &swa_pat)
-                   : m->a->swa    ? load_swa_params(m, &swa_pat)
-                                  : meta_u32(m, "attention.head_count_kv",
-                                             &m->n_head_kv)) ||
+                  (m->a->swa_rot    ? load_swa_rot(m, &swa_pat)
+                   : m->a->swa_same ? load_swa_same(m, &swa_pat)
+                   : m->a->swa      ? load_swa_params(m, &swa_pat)
+                                    : meta_u32(m, "attention.head_count_kv",
+                                               &m->n_head_kv)) ||
                   key_length(m) ||
                   meta_f32(m, "attention.layer_norm_rms_epsilon", &m->eps) ||
                   meta_f32(m, "rope.freq_base", &m->rope_base) ||
@@ -1507,9 +1557,10 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             ly->swa = swa_pat[l] != 0;
             ly->hd = ly->swa ? m->head_swa : m->head_dim;
             ly->n_kv = ly->swa ? m->n_kv_swa : m->n_head_kv;
-            ly->n_rot = ly->swa          ? m->n_rot_swa
-                        : m->a->swa_same ? 0 /* Muse-Glimmer: not rotated */
-                                         : m->n_rot;
+            ly->n_rot = ly->swa ? m->n_rot_swa
+                        : m->a->swa_same && !m->a->swa_rot
+                            ? 0 /* Muse-Glimmer: not rotated */
+                            : m->n_rot;
         }
         if (m->n_kv_layers && l >= m->n_kv_layers) {
             /* the slot of the last layer of its kind that has one, as
@@ -1540,7 +1591,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         char key[128], type[16] = "";
         snprintf(key, sizeof key, "%.32s.rope.scaling.type", m->j.h.arch);
         m->rope_unread[0] = 0;
-        if (!m->a->ds4 &&
+        if (!m->a->ds4 && !m->a->yarn && /* Aion's YaRN too (load_yarn) */
             janas_jns_meta_str(&m->j, key, type, sizeof type) == 0 && type[0] &&
             strcmp(type, "none") != 0) {
             uint32_t orig = 0;
@@ -1583,6 +1634,13 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             goto fail;
         }
         m->rope_freqs = rf ? f32(m, rf) : NULL;
+        m->rope_mscale = 1.0f;
+        if (m->a->yarn && !rf && load_yarn(m) != 0) {
+            snprintf(err, err_len,
+                     "the rotation's YaRN scaling: keys "
+                     "missing or out of range");
+            goto fail;
+        }
     }
     m->blk = janas_llm_prefill_block(&m->j, o ? o->min_block : 0);
     /* the sliding-window layers keep a ring of positions, not the whole
@@ -2372,6 +2430,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     free(m->vv_off);
     free(m->ks_off);
     free(m->kv_cap);
+    free(m->yarn_ff);
     free(m->kv_ring);
     free(m->kv_swa);
     free(m->kv_hd);

@@ -96,6 +96,13 @@ bc3200b06c84314d1cf08e03df7cd632cadee3c78572664b96a755ec3c87e0e1  Zaya1.5-8B-Dif
 6ab830961ceb3ef4fe01a0bd822250227795094403b85a2b9d8e7f848735ad51  zaya1.5-8b-diffusion-q4km.jns   (gguf2jns)
 ```
 
+**Aion-1.0-Instruct-2.3B**, from [`Xylolabs/Aion-1.0-Instruct-2.3B-GGUF`](https://huggingface.co/Xylolabs/Aion-1.0-Instruct-2.3B-GGUF) (revision `3c9f5460`; Xylolabs' quantization of [`microsoft/Aion-1.0-Instruct-2.3B`](https://huggingface.co/microsoft/Aion-1.0-Instruct-2.3B), with an importance matrix), dense, the first of the `aion` architecture here. Converted in one step.
+
+```
+4bb0c30555404517bd96e5f22ea758adf8e09a4fe02fc69a22b88de563353a97  Aion-1.0-Instruct-2.3B-Q4_K_M.gguf
+a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836  aion-1.0-instruct-2.3b-q4km.jns   (gguf2jns)
+```
+
 **MiniCPM5-15B-A2.5B**, from [`openbmb/MiniCPM5-15B-A2.5B-GGUF`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) (revision `b88a7997`), the first of the `minicpm5_moe` architecture here: a dense layer, then 27 mixtures of 160 experts with a shared one. Converted in one step; the dense layer's feed-forward and the shared experts stay whole beside the experts' slots.
 
 ```

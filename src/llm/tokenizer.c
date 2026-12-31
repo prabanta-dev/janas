@@ -44,10 +44,11 @@ struct janas_tokenizer {
     /* SentencePiece's own BPE (model "llama": Nanbeige): with spm, and no
        merges - the tokens' scores decide (tokenizer_spm.h); NULL elsewhere */
     float *score;
-    int whole;    /* a pre-token in the vocabulary is that token, unmerged
-                     (pre "minicpm5"), as Tekken's */
-    int sp_first; /* a text's first character gets a space before it, if it
-                     has none (add_space_prefix, the scheme "first") */
+    int merge_all; /* with tekken's expression: no pre-token taken whole */
+    int whole;     /* a pre-token in the vocabulary is that token, unmerged
+                      (pre "minicpm5"), as Tekken's */
+    int sp_first;  /* a text's first character gets a space before it, if it
+                      has none (add_space_prefix, the scheme "first") */
 };
 
 static uint64_t hash_bytes(const char *s, size_t n)
@@ -279,7 +280,10 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
         }
         memcpy(t->score, scores, n * sizeof(float));
     }
-    t->o200k = strcmp(pre, "inkling2") == 0;
+    /* o200k's expression: Inkling's, and "gpt-4o" (Aion), whose pre-tokens
+       all go through the merges */
+    t->merge_all = strcmp(pre, "gpt-4o") == 0;
+    t->o200k = strcmp(pre, "inkling2") == 0 || t->merge_all;
     t->num3 = strcmp(pre, "tekken-num3") == 0;
     t->tekken = strcmp(pre, "pixtral") == 0 || strcmp(pre, "tekken") == 0 ||
                 t->o200k || t->num3;
@@ -1010,7 +1014,7 @@ static int encode_plain(const struct janas_tokenizer *t, const char *text,
                    : t->gpt2 ? gpt2_end(cp, n, i)
                    : t->ds3  ? ds3_piece(cp, n, i, &split)
                              : pretoken_end(cp, n, i, t->marks, t->digits);
-        if ((t->tekken || t->whole) &&
+        if (((t->tekken && !t->merge_all) || t->whole) &&
             whole(t, (const unsigned char *)text + at[i], at[e] - at[i], out,
                   max, count)) {
             i = e;

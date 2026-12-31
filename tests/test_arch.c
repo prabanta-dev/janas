@@ -35,7 +35,8 @@ int main(void)
         "qwen3",     "llama",         "qwen3moe", "qwen3next",
         "qwen35moe", "qwen35",        "qwen4exp", "nemotron_h_moe",
         "deepseek4", "inkling2_loop", "gemma4",   "muse-glimmer",
-        "nanbeige",  "zaya1",         "qwen2",    "minicpm5_moe"};
+        "nanbeige",  "zaya1",         "qwen2",    "minicpm5_moe",
+        "aion"};
     for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
         found(known[i], 1);
     /* llama.cpp's names of models Janas does not run, each the beginning

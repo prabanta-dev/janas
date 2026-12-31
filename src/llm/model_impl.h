@@ -315,6 +315,11 @@ struct janas_llm_model {
        1e-8) and the factor of the logits before their soft cap (1: none) */
     float post_eps, logit_scale;
     const float *rope_freqs;
+    /* YaRN (arch.h yarn): its factors, which rope_freqs then points at,
+       and what the full layers' cosines and sines are multiplied by (1
+       elsewhere) */
+    float *yarn_ff;
+    float rope_mscale;
     /* pictures in the sequence (model_media.c): where each begins, its
        grid of tokens and their embeddings; the multimodal RoPE's sections
        (rope.dimension_sections, Qwen3.5: 11, 11, 10; 0: none), which give

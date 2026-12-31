@@ -97,14 +97,19 @@ struct janas_arch {
                feed-forward a layer, the recurrent layers model_gdp.c's */
     /* Meta's Muse-Glimmer (muse-glimmer): Gemma 4's sandwich norms and
        sliding windows with parts of its own */
-    int gate_own;  /* the attention's output gate from a matrix of its own
-                      (attn_gate), sigmoid(gate) * output before attn_output */
-    int swa_same;  /* the sliding layers have the full layers' geometry
-                      (heads, KV heads): V has a matrix in every layer and is
-                      not normalized, the scores are scaled by 1/sqrt(head);
-                      the sliding layers alone are rotated (RoPE), the full
-                      ones see no positions */
-    int rope_adj;  /* RoPE turns the pairs (2i, 2i + 1), not (i, i + n/2) */
+    int gate_own; /* the attention's output gate from a matrix of its own
+                     (attn_gate), sigmoid(gate) * output before attn_output */
+    int swa_same; /* the sliding layers have the full layers' geometry
+                     (heads, KV heads): V has a matrix in every layer and is
+                     not normalized, the scores are scaled by 1/sqrt(head);
+                     the sliding layers alone are rotated (RoPE), the full
+                     ones see no positions */
+    int rope_adj; /* RoPE turns the pairs (2i, 2i + 1), not (i, i + n/2) */
+    /* Microsoft's Aion (aion): Qwen3's dense layers, most of them seeing a
+       window of the last positions (swa, swa_same: one geometry). Every
+       layer is rotated (swa_rot): the window layers plainly, the full ones
+       with YaRN's frequencies and magnitude (rope.scaling, yarn) */
+    int swa_rot, yarn;
     int embd_norm; /* the embedding normalized without weights, not scaled;
                       the sandwich's output norms at epsilon 1e-8; the
                       logits times logit_scale before their soft cap */
