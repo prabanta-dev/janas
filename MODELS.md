@@ -110,6 +110,13 @@ a72cb12ec740c6a64864159af66518206884c9b3038d1f2e323220d651644448  mellum2.1-12b-
 a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836  aion-1.0-instruct-2.3b-q4km.jns   (gguf2jns)
 ```
 
+**MiniCPM5-2B**, from [`openbmb/MiniCPM5-2B-GGUF`](https://huggingface.co/openbmb/MiniCPM5-2B-GGUF) (revision `8ad02b78`), dense, of the `llama` architecture with MiniCPM5's tokenizer and template. Converted in one step.
+
+```
+ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd  MiniCPM5-2B-Q4_K_M.gguf
+832f8eab51f996a046ce74e214290d83862e005d6065be1e86f78c85acd6c95a  minicpm5-2b-q4km.jns   (gguf2jns)
+```
+
 **MiniCPM5-15B-A2.5B**, from [`openbmb/MiniCPM5-15B-A2.5B-GGUF`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF) (revision `b88a7997`), the first of the `minicpm5_moe` architecture here: a dense layer, then 27 mixtures of 160 experts with a shared one. Converted in one step; the dense layer's feed-forward and the shared experts stay whole beside the experts' slots.
 
 ```

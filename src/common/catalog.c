@@ -172,6 +172,21 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836",
      .ram_gb = 4},
+    /* OpenBMB's MiniCPM5-2B: dense, the llama architecture with MiniCPM5's
+       tokenizer and template. Against llama.cpp 294 of 300 (31 Dec 2026) */
+    {.name = "minicpm5-2b",
+     .what = "MiniCPM5-2B, dense - small, for reasoning and tools",
+     .repo = "openbmb/MiniCPM5-2B-GGUF",
+     .parts = {"MiniCPM5-2B-Q4_K_M.gguf"},
+     .part_sha =
+         {"ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd"},
+     .gguf_gb = 1.56,
+     .out = "minicpm5-2b-q4km.jns",
+     .jns_repo = "prabanta-dev/MiniCPM5-2B-JNS",
+     .jns_gb = 1.56,
+     .flat_sha =
+         "832f8eab51f996a046ce74e214290d83862e005d6065be1e86f78c85acd6c95a",
+     .ram_gb = 4},
     /* OpenBMB's MiniCPM5 mixture (minicpm5_moe): a dense layer, then 27
        of 160 experts, 16 a token, beside a shared one (31 Dec 2026) */
     {.name = "minicpm5-15b-a2.5b",
