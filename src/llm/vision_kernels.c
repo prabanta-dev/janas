@@ -497,6 +497,7 @@ static void rtile_plain(const float *ap, const float *bp, uint32_t kn,
 static void rgemm_panels(const struct rgemm *g, const float *ap, uint32_t i0,
                          uint32_t nr, int fast)
 {
+    (void)fast; /* one way alone where there is no x86-64 */
     uint32_t groups = (g->n + RG_TOKENS - 1) / RG_TOKENS;
     size_t panel = (size_t)g->cols * RG_ROWS;
     for (uint32_t j = 0; j < g->n; j++) /* the sums start at the bias */

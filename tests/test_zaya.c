@@ -32,6 +32,15 @@
  * The numbers themselves are compared with llama.cpp's outside the suite
  * (tests/llm_eval.c on the model's own file).
  */
+#ifdef _WIN32
+#include <stdio.h>
+int main(void)
+{
+    /* child processes, alarms and the tools beside the test: POSIX's */
+    printf("test_zaya: skipped (not on Windows)\n");
+    return 0;
+}
+#else
 #include <ftw.h>
 #include <math.h>
 #include <stdint.h>
@@ -797,3 +806,4 @@ int main(void)
     printf("test_zaya: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
+#endif

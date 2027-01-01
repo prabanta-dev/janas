@@ -147,6 +147,8 @@ static void test_sampling(void)
 
 /* ---- a toy Dory as a GGUF file ---- */
 
+#ifdef __linux__
+
 enum {
     TD = 256,
     TV = 512,
@@ -431,7 +433,6 @@ static double apart(const float *a, const float *b)
 
 static void test_toy(void)
 {
-#ifdef __linux__
     static float two[6][TV], one[6][TV], last[6][TV], blk[TV], again[TV];
     char path[512], err[256] = "";
     const char *home = getenv("HOME");
@@ -489,8 +490,12 @@ static void test_toy(void)
     if (m)
         janas_llm_model_free(m);
     remove(path);
-#endif
 }
+#else
+static void test_toy(void)
+{
+}
+#endif
 
 int main(void)
 {
