@@ -416,8 +416,8 @@ static void test_atem(void)
     janas_buf_free(&args);
     const char *bad[] = {
         "<atem:invoke name=\"nope\">\n</atem:invoke>",
-        "<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">"
-        "Rome\n</atem:invoke>",
+        ("<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">"
+         "Rome\n</atem:invoke>"),
         "<atem:invoke name=\"get_weather"};
     for (int i = 0; i < 3; i++) {
         CHECK(janas_tools_parse(JANAS_TOOLS_ATEM, t, bad[i], strlen(bad[i]),
