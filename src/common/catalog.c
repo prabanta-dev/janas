@@ -203,6 +203,20 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "789181625c7251a0b8a88cc1072570de633b38708c0028371f83966eb59849d8",
      .ram_gb = 8},
+    {.name = "granite-4.2-30b",
+     .what = "Granite 4.2 30B, IBM's large dense model - reasoning on "
+             "request, tools; Apache 2.0",
+     .repo = "ibm-granite/granite-4.2-30b-GGUF",
+     .parts = {"granite-4.2-30b-Q4_K_M.gguf"},
+     .part_sha =
+         {"f299dace85d77ee0e24ca0b6720bd211b1f4cd1f65b9c0a2111e79692e29c9be"},
+     .gguf_gb = 17.72,
+     .out = "granite-4.2-30b-q4km.jns",
+     .jns_repo = "prabanta-dev/granite-4.2-30b-JNS",
+     .jns_gb = 17.72,
+     .flat_sha =
+         "162b38dc746f8a4e35e2b7fb53f3b558f345e9f56836edf7ab4111569486f90d",
+     .ram_gb = 32},
     /* Liquid AI's LFM2.5 (lfm2, lfm2moe): LFM3's short convolutions beside
        plain attention; the mixture, 64 experts a layer and 4 a token past
        two dense layers. Under Liquid's LFM Open License v1.0, as LFM3

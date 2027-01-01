@@ -65,6 +65,11 @@ static int mix_kind(const struct janas_jns_tensor *t)
     return 0;
 }
 
+int janas_m_gpu_dense_room(uint32_t n_expert, uint32_t n_layer, size_t slots)
+{
+    return n_expert > 1 || slots >= n_layer;
+}
+
 static const char *not_for_gpu(const struct janas_llm_model *m)
 {
     if (!m->gpu || m->gpu_off)
@@ -174,6 +179,14 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
                 (m->layers[l].exp_scale && !m->layers[l].pre_norm2))
                 return "a mixture the token's shaders do not take yet";
     }
+    /* a dense model's plan holds every layer's feed-forward where the
+       cache put it: all of them must stay there at once. (Until 1 Jan 2027
+       a cache with fewer slots than layers was planned all the same: the
+       later layers took the earlier ones' slots, whose addresses the plan
+       kept - Granite 4.2 30B with 14000 MiB, 25 of 300 tokens right) */
+    if (!janas_m_gpu_dense_room(m->n_expert, m->n_layer,
+                                janas_expert_cache_slots(m->cache)))
+        return "a cache smaller than the model's feed-forwards";
     if (!janas_m_gpu_tier(m) && (m->arena_gpu != 1 || m->arena_stale))
         return "the feed-forward weights are not on the GPU";
     for (uint32_t l = 0; l < m->n_layer; l++) {

@@ -73,6 +73,18 @@ int main(void)
     check(1671168, (uint64_t)40 * 256 * 1671168, 1);
     /* and the 3-bit 30B's, its 48 layers' 128 experts and the guard */
     check(2236416, (uint64_t)48 * 128 * 2236416 + 4096, 1);
+    /* the whole pass of a dense model plans every layer's feed-forward
+       where the cache holds it: fewer slots than layers, and the later
+       layers take the earlier ones' slots under the plan (Granite 4.2 30B,
+       64 layers and room for 57: wrong logits until 1 Jan 2027) */
+    if (janas_m_gpu_dense_room(1, 64, 57) ||
+        !janas_m_gpu_dense_room(1, 64, 64) ||
+        !janas_m_gpu_dense_room(1, 64, 65) ||
+        !janas_m_gpu_dense_room(128, 48, 57)) {
+        printf("a dense model's plan with too few slots, or a mixture's "
+               "refused\n");
+        failures++;
+    }
     printf("test_import_regions: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

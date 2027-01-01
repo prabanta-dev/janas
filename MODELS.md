@@ -119,6 +119,13 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**Granite 4.2 30B**, from [`ibm-granite/granite-4.2-30b-GGUF`](https://huggingface.co/ibm-granite/granite-4.2-30b-GGUF) (revision `b9528693`), IBM's own Q4_K_M; Apache 2.0. Converted in one step.
+
+```
+f299dace85d77ee0e24ca0b6720bd211b1f4cd1f65b9c0a2111e79692e29c9be  granite-4.2-30b-Q4_K_M.gguf
+162b38dc746f8a4e35e2b7fb53f3b558f345e9f56836edf7ab4111569486f90d  granite-4.2-30b-q4km.jns   (gguf2jns)
+```
+
 **Granite 4.2 3B** and **Granite 4.2 8B**, from [`ibm-granite/granite-4.2-3b-GGUF`](https://huggingface.co/ibm-granite/granite-4.2-3b-GGUF) (revision `c40945d7`) and [`ibm-granite/granite-4.2-8b-GGUF`](https://huggingface.co/ibm-granite/granite-4.2-8b-GGUF) (revision `40810e10`), IBM's own Q4_K_M, the first of the `granite` architecture here; Apache 2.0. Converted in one step each.
 
 ```

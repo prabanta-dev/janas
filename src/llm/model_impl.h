@@ -951,6 +951,11 @@ uint64_t janas_m_import_len(uint64_t from, uint64_t end, uint64_t bytes,
                             uint64_t unit);
 int janas_m_gpu_import(struct janas_llm_model *m, const uint8_t *p,
                        uint64_t bytes, uint64_t unit);
+/* 1 when the GPU's whole pass may plan a model's feed-forwards from a
+   cache of slots slots: a dense model's (n_expert 1) are all held at once,
+   one a layer, where the plan found them; a mixture asks for its experts
+   block by block. */
+int janas_m_gpu_dense_room(uint32_t n_expert, uint32_t n_layer, size_t slots);
 /* A buffer the products read or write, in whole pages, listed for the GPU
    to be given (model_load.c); janas_aligned_free releases it. */
 float *janas_m_out_alloc(struct janas_llm_model *m, size_t bytes);
