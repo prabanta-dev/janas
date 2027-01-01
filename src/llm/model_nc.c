@@ -116,6 +116,10 @@ int janas_m_nc_params(struct janas_llm_model *m)
     m->n_vh = NC_STEPS * m->n_kh;
     /* q | k | v */
     m->conv_ch = m->n_kh * (m->ds + NC_STEPS * (m->ds + m->ssm_hd));
+    m->gdp_vpg = 1; /* a value head a group */
+    m->gdp_qo = 0;
+    m->gdp_ko = m->n_kh * m->ds;
+    m->gdp_vo = m->gdp_ko + NC_STEPS * m->n_kh * m->ds;
     if (m->conv_ch % 8)
         return -1;
     /* ... then the output's gate */

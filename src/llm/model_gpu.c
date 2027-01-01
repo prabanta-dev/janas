@@ -108,6 +108,10 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
     /* Ling 3.0's: a decay a key dimension (gdn_kda.comp), an attention
        from a latent (gpu_token_mla.c) */
     int kda = m->a->rec == JANAS_REC_KDA;
+    /* NVIDIA's Dory 2.0 (gpu_token_dory.c): a file whose matrices are all
+       BF16; it has no feed-forward slots, so nothing of the cache's below */
+    if (m->a->dory)
+        return janas_m_dory_gpu_why(m);
     if ((m->a->rec && !q35 && !sconv && !kda) || (m->a->attn_gate && !q35))
         return "an architecture the token's shaders do not take yet";
     /* per-layer embeddings: the branch's matrices f32, as E2B's and E4B's */
@@ -616,7 +620,9 @@ static int sync_state(struct janas_llm_model *m, int to_device)
     struct janas_gpu *g = m->gpu;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
-        if (ly->rec)
+        /* (a one-part layer that is no attention has no cache: Dory 2.0's
+           feed-forwards) */
+        if (ly->rec || (m->a->nh && ly->nh_kind != JANAS_NH_ATTN))
             continue;
         uint32_t s = ly->slot;
         size_t kb = m->kv_off[s + 1] - m->kv_off[s],
@@ -930,6 +936,10 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         struct janas_gpu_tok_layer *g = &m->gtok_layers[l];
         uint32_t e0 = 0;
         const uint8_t *slot = NULL;
+        if (m->a->dory) { /* one part a layer, its own (model_dory.c) */
+            janas_m_dory_gpu_layer(m, l, g);
+            continue;
+        }
         if (moe) { /* the experts' slots are asked block by block */
         } else if (janas_expert_cache_fetch(m->cache, l, &e0, 1, &slot) != 0) {
             snprintf(err, len, "the feed-forward of layer %u unreadable", l);
@@ -1160,7 +1170,9 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         }
     }
     uint32_t a0 = 0; /* the first attention layer: the cache's capacity */
-    while (a0 < m->n_layer && m->layers[a0].rec)
+    while (a0 < m->n_layer &&
+           (m->layers[a0].rec ||
+            (m->a->dory && m->layers[a0].nh_kind != JANAS_NH_ATTN)))
         a0++;
     if (a0 == m->n_layer) {
         snprintf(err, len, "no attention layer");
@@ -1270,6 +1282,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .ng_layer = m->n_layer};
     if (m->a->hc && hc_build(m, err, len) != 0)
         return -1;
+    if (m->a->dory)
+        janas_m_dory_gpu_model(m, &m->gtok_md);
     if (m->a->zaya)
         janas_m_zaya_gpu_model(m, &m->gtok_md);
     if (m->hd.block && hd_for_gpu(m, &m->gtok_md, err, len) != 0)

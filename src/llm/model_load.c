@@ -1481,6 +1481,10 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         meta_u32(m, "skip_loop_final_norm", &skip);
         m->loop_norm = m->loop_layers && !skip;
     }
+    /* Dory 2.0: its block's layers once a loop (model_dory.c) */
+    if (m->a->dory &&
+        janas_m_dory_unroll(m, o->loops, o->loop_cache, err, err_len) != 0)
+        goto fail;
     if (!m->j.h.n_layer) { /* resident tensors only: a vision encoder */
         snprintf(err, err_len, "%s holds no layers: not a language model",
                  path);
@@ -1892,7 +1896,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             ly->hd = m->head_dim;
             ly->n_kv = (uint32_t)m->n_head_kv;
             ly->n_rot = 0; /* no RoPE */
-            ly->slot = ly->rec                        ? m->n_rec++
+            ly->slot = m->a->dory ? janas_m_dory_slot(m, l, ly)
+                       : ly->rec  ? m->n_rec++
                        : ly->nh_kind == JANAS_NH_ATTN ? m->n_attn++
                                                       : UINT32_MAX;
             if (janas_m_nh_layer_load(m, l, ly, err, err_len) != 0)
@@ -2008,7 +2013,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     for (uint32_t l = 0; l <= m->n_layer; l++) {
         const struct layer *ly = l < m->n_layer ? &m->layers[l] : &m->mtp_layer;
         if (ly->rec || (l == m->n_layer && !m->mtp) || m->a->ds4 || m->a->ink ||
-            (m->a->nh && l < m->n_layer && ly->nh_kind == JANAS_NH_MOE))
+            (m->a->nh && l < m->n_layer && ly->nh_kind != JANAS_NH_ATTN))
             continue;
         m->kv_hd[ly->slot] = ly->hd;
         m->kv_heads[ly->slot] = ly->n_kv;

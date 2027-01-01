@@ -72,6 +72,10 @@ export interface OpenOptions {
     quality?: "lowest" | "low" | "medium" | "high";
     /** The numbers of the KV cache: "auto" (default: 16 for Gemma 4, "k8v4" where the memory does not hold every expert, else 8), "8" and "16" (integers with a scale), "k8v4" (values at four bits, 22% less memory), "fp16" (half floats, as llama.cpp), "bf16" (bfloat16, as the model's reference). */
     kv?: "auto" | "8" | "16" | "k8v4" | "fp16" | "bf16";
+    /** For a model that runs a block of its layers several times (NVIDIA's Dory 2.0: 1 to 4): how many; more loops, a better answer at more computing a token. Default: the number the model's file says. */
+    loops?: number;
+    /** Where such a model's looped attentions keep their keys and values: "per-loop" a cache a loop, "last-loop" one that each loop writes over (one loop's memory). Default: as the model's file says. */
+    loopCache?: "per-loop" | "last-loop";
 }
 
 /** An open model. */

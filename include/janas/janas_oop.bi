@@ -239,6 +239,8 @@ public:
     declare const property ExpertBits() as long
     declare const property Attention() as AttentionMode
     declare const property KvCache() as KvCacheMode '' the mode chosen
+    declare const property Loops() as long    '' the loops a looped model runs (0: none)
+    declare const property LoopsMost() as long '' the most it may be asked for
     declare const property EmbedDim() as long '' 0: the model gives no embeddings
     declare function Embed(byref text as const string, vector() as single, _
                            byval dims as long = 0) as boolean
@@ -853,6 +855,16 @@ end property
 property Model.KvCache() as KvCacheMode
     if this.IsOpen = false then return KvCacheMode.Auto
     return cast(KvCacheMode, janas_llm_kv_mode(hs->llm))
+end property
+
+property Model.Loops() as long
+    if this.IsOpen = false then return 0
+    return janas_llm_loops(hs->llm)
+end property
+
+property Model.LoopsMost() as long
+    if this.IsOpen = false then return 0
+    return janas_llm_max_loops(hs->llm)
 end property
 
 property Model.EmbedDim() as long

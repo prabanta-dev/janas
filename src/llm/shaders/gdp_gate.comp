@@ -1,0 +1,65 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2027 Maurizio Cammalleri */
+#version 450
+// A gated delta product layer's last step before its output product, as
+// model_gdp.c's gate_worker does: the raw output times SiLU(z), each group
+// of gw numbers (a key head's value rows) over its root mean square, times
+// the weights w; as floats into out, rounded to bf16 for the product. A
+// workgroup per 256 numbers and token (y), a number a thread: each makes
+// its group's sum itself, in the numbers' order.
+// The token's first threads also log its betas and decays as gdp_rec.comp
+// used them (bd: 2 nv a token) into lb and ld (the layer's log, nv a row)
+// at row (the position buffer's word 4) + y, where that word is not all
+// ones.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+
+// att, z: n rows of d floats; w: d floats; out: n rows of d
+layout(push_constant) uniform P { uvec2 att, z, w, out_, bd, lb, ld, pos; uint d, nv, gw; float eps; } p;
+
+float round_bf16(float f)
+{
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u)
+        return f; /* NaN */
+    u = (u + (0x7fffu + ((u >> 16) & 1u))) & 0xffff0000u;
+    return uintBitsToFloat(u);
+}
+
+float gated(uint o)
+{
+    float zv = F(p.z).v[o];
+    precise float s = zv / (1.0 + exp(-zv));
+    precise float g = F(p.att).v[o] * s;
+    return g;
+}
+
+void main()
+{
+    uint e = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    uint lr = RP(p.pos).v[4];
+    if (lr != 0xffffffffu && e < p.nv) {
+        W(p.lb).v[(lr + t) * p.nv + e] = F(p.bd).v[t * 2u * p.nv + e];
+        W(p.ld).v[(lr + t) * p.nv + e] = F(p.bd).v[t * 2u * p.nv + p.nv + e];
+    }
+    if (e >= p.d)
+        return;
+    uint g0 = e / p.gw * p.gw;
+    precise float ss = 0.0;
+    for (uint k = 0u; k < p.gw; k++) {
+        float v = gated(t * p.d + g0 + k);
+        precise float q = v * v;
+        ss = ss + q;
+    }
+    precise float mean = ss / float(p.gw);
+    precise float sc = 1.0 / sqrt(mean + p.eps);
+    precise float a = gated(t * p.d + e) * sc;
+    precise float y = a * F(p.w).v[e];
+    W(p.out_).v[t * p.d + e] = round_bf16(y);
+}

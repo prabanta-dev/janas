@@ -97,6 +97,12 @@ void janas_api_read_rec(janas_llm *llm, const struct janas_jns *j)
         if (n == 0)
             r->repeat_penalty = 1;
     }
+    /* NVIDIA's Dory 2.0: its file is silent too, and its card recommends
+       temperature 1.0 and top-p 0.95 */
+    if (!strcmp(j->h.arch, "dory2") && r->temperature < 0 && r->top_p < 0) {
+        r->temperature = 1.0f;
+        r->top_p = 0.95f;
+    }
     char seq[sizeof r->samplers];
     uint8_t st[JANAS_SAMPLE_MAX_STAGES];
     if (janas_jns_meta_str(j, "general.sampling.sequence", seq, sizeof seq) ==

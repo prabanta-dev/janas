@@ -150,6 +150,17 @@ static int open_options(napi_env env, napi_value o, struct open_job *oj)
         return -1;
     if (r)
         oj->p.kv_mode = k;
+    /* a looped model's loops and its looped attentions' cache (Dory 2.0) */
+    if ((r = janas_node_opt_int(env, o, w, "loops", 1, 64, &i)) < 0)
+        return -1;
+    if (r)
+        oj->p.loops = (int32_t)i;
+    /* in the order of JANAS_LLM_LOOP_CACHE_*, from PER_LOOP (1) */
+    static const char *const lc[] = {"per-loop", "last-loop", NULL};
+    if ((r = choice(env, o, "loopCache", lc, &k)) < 0)
+        return -1;
+    if (r)
+        oj->p.loop_cache = k + 1;
     return 0;
 }
 

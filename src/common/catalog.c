@@ -321,6 +321,25 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "dce86cd77cabc3682bfae638a6ca1334cd4c25ed09e13bd300555e17d776d655",
      .ram_gb = 16},
+    /* NVIDIA's Dory 2.0 (dory2): a block of its layers run one to four
+       times, gated delta products, attentions and feed-forwards; NVIDIA's
+       own BF16 file, under the OpenMDW-1.1 of the Nemotrons below. Against
+       the llama.cpp branch its card names 295 of 300 at two loops (1 Jan
+       2027) */
+    {.name = "dory-2.0-4b",
+     .what = "NVIDIA Nemotron Labs Dory2.0-4B, dense, its middle layers run "
+             "one to four times - reasoning, tools",
+     .repo = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+     .parts = {"NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf"},
+     .part_sha =
+         {"2639c877b28309e260f677b17e75cc6500ed64eefb7242d0e2e8ba3103dd6dcf"},
+     .gguf_gb = 8.24,
+     .out = "dory2.0-4b-bf16.jns",
+     .jns_repo = "prabanta-dev/NVIDIA-Nemotron-Labs-Dory2.0-4B-JNS",
+     .jns_gb = 8.24,
+     .flat_sha =
+         "b1e3c109d235c3bcafbbe97332376445218f3b32eaf8cca6eb66c9e359f77c6b",
+     .ram_gb = 16},
     /* Z.ai's GLM-4.7-Flash (deepseek2): DeepSeek-V2's attention from a
        latent in every layer, 64 experts a layer and 4 a token past a dense
        first layer; Unsloth's Q4_K_M. Against llama.cpp 296 of 300 (1 Jan

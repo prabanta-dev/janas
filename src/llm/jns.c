@@ -466,7 +466,63 @@ int janas_jns_loop(struct janas_jns *j)
         memcpy((uint8_t *)j->expert_sum + k * eb, j->expert_sum, eb);
     }
     j->loop_layers = nl;
+    j->loop_first = 0;
+    j->loop_times = loops;
     j->h.n_layer = nl * loops;
+    return 0;
+}
+
+uint32_t janas_jns_file_layer(const struct janas_jns *j, uint32_t l)
+{
+    if (!j->loop_layers || l < j->loop_first)
+        return l;
+    uint32_t r = l - j->loop_first;
+    if (r < j->loop_layers * j->loop_times)
+        return j->loop_first + r % j->loop_layers;
+    return l - j->loop_layers * (j->loop_times - 1);
+}
+
+int janas_jns_loop_span(struct janas_jns *j, uint32_t first, uint32_t count,
+                        uint32_t times)
+{
+    uint32_t nl = j->h.n_layer, ne = j->h.n_expert;
+    if (j->loop_layers || !count || !times || times > 64 || first > nl ||
+        count > nl - first)
+        return -1;
+    if (times == 1)
+        return 0;
+    uint32_t shown = nl + count * (times - 1);
+    size_t eb = (size_t)ne * 8;
+    struct janas_jns_layer *layers = malloc((size_t)shown * sizeof(*layers));
+    size_t tb = shown * eb > 0 ? shown * eb : 1;
+    uint64_t *off = malloc(tb);
+    uint64_t *sum = malloc(tb);
+    if (!layers || !off || !sum) {
+        free(layers);
+        free(off);
+        free(sum);
+        return -1;
+    }
+    for (uint32_t l = 0; l < shown; l++) {
+        uint32_t r = l - first;
+        uint32_t p = l < first           ? l
+                     : r < count * times ? first + r % count
+                                         : l - count * (times - 1);
+        layers[l] = j->layers[p];
+        memcpy((uint8_t *)off + l * eb, (uint8_t *)j->expert_offset + p * eb,
+               eb);
+        memcpy((uint8_t *)sum + l * eb, (uint8_t *)j->expert_sum + p * eb, eb);
+    }
+    free(j->layers);
+    free(j->expert_offset);
+    free(j->expert_sum);
+    j->layers = layers;
+    j->expert_offset = off;
+    j->expert_sum = sum;
+    j->loop_layers = count;
+    j->loop_first = first;
+    j->loop_times = times;
+    j->h.n_layer = shown;
     return 0;
 }
 
@@ -479,9 +535,12 @@ static const char *loop_name(const struct janas_jns *j, const char *name,
         return name;
     char *end;
     unsigned long l = strtoul(name + 4, &end, 10);
-    if (end == name + 4 || *end != '.' || l < j->loop_layers)
+    if (end == name + 4 || *end != '.' || l > UINT32_MAX)
         return name;
-    snprintf(into, len, "blk.%lu%s", l % j->loop_layers, end);
+    uint32_t p = janas_jns_file_layer(j, (uint32_t)l);
+    if (p == l)
+        return name;
+    snprintf(into, len, "blk.%u%s", p, end);
     return into;
 }
 

@@ -122,6 +122,11 @@ struct layer {
        their choice's bias, the latent projections, its shared expert
        (up, down: relu^2, no gate) */
     int nh_kind;
+    /* Dory 2.0: the loop's condition as this layer uses it - 1 + gamma,
+       beta, 1 + gate (d_model each), the adapter's gate - and its adapter;
+       NULL in an input layer */
+    float *dy_vec;
+    const struct janas_jns_tensor *dy_down, *dy_up;
     const float *conv_b, *ssm_dd;
     float in_scale, out_scale2;
     uint32_t n_exp;
@@ -146,7 +151,8 @@ struct layer {
     struct ink_layer *inkl;
 };
 
-enum { JANAS_NH_MAMBA, JANAS_NH_ATTN, JANAS_NH_MOE };
+/* (JANAS_NH_FFN: Dory 2.0's feed-forward alone, model_dory.c) */
+enum { JANAS_NH_MAMBA, JANAS_NH_ATTN, JANAS_NH_MOE, JANAS_NH_FFN };
 enum { JANAS_NC_NONE, JANAS_NC_DENSE, JANAS_NC_MOE };
 
 _Static_assert(JANAS_ATTN_MAX_BLOCK == JANAS_LLM_MAX_BLOCK, "block size");
@@ -444,6 +450,23 @@ struct janas_llm_model {
        mixer (floats and blocks), the feed-forward's own input's blocks
        while the experts read the shortcut, the last read's weights */
     float relu_clamp, decay_min;
+    /* the gated delta product's layout (model_gdp.c): value heads a key
+       group, and where q, k and v begin among the conv's channels */
+    uint32_t gdp_vpg, gdp_qo, gdp_ko, gdp_vo;
+    /* not NULL (Dory 2.0, model_dory.c): a layer's output times these
+       d_model numbers before it joins the residual (janas_m_residual) */
+    const float *res_gate;
+    /* Dory 2.0 (model_dory.c): the file's input, looped and output layers,
+       the loops run and the most a condition knows, the condition's and
+       the adapters' widths, the pattern's letters a file layer; the loops'
+       vectors, the block's buffers, the adapter's rows */
+    uint32_t dy_in, dy_rec, dy_out, dy_loops, dy_max_loops, dy_cond, dy_rank;
+    int dy_mix, dy_last_loop;
+    char dy_pattern[256];
+    float *dy_loop, *dy_buf, *dy_ad, *dy_xb, *dy_yb, *dy_gpu_loop;
+    struct janas_block_q8k *dy_adq;
+    const float *dy_entry_norm, *dy_update_b;
+    const struct janas_jns_tensor *dy_update;
     float *nc_s, *nc_sc_xn;
     struct janas_block_q8k *nc_sc_xq, *nc_xq;
     const float *nc_head_read;
@@ -1575,6 +1598,48 @@ void janas_m_nh_updown(struct janas_llm_model *m,
                        const struct janas_jns_tensor *up,
                        const struct janas_jns_tensor *down, uint32_t n);
 /* model_nc.c: NemoChonk, behind model_nh.c's calls */
+/* model_dory.c: NVIDIA's Dory 2.0 on the same frame. unroll: the handle
+   made to show the layers as the model runs them, before they are counted;
+   slot: a shown layer's place for its state (an attention of the block may
+   share its first loop's) */
+int janas_m_dory_unroll(struct janas_llm_model *m, uint32_t loops, int cache,
+                        char *err, size_t err_len);
+int janas_m_dory_kind(struct janas_llm_model *m, uint32_t l);
+uint32_t janas_m_dory_slot(struct janas_llm_model *m, uint32_t l,
+                           const struct layer *ly);
+int janas_m_dory_params(struct janas_llm_model *m);
+int janas_m_dory_layer_load(struct janas_llm_model *m, uint32_t l,
+                            struct layer *ly, char *err, size_t err_len);
+int janas_m_dory_alloc(struct janas_llm_model *m);
+void janas_m_dory_free(struct janas_llm_model *m);
+int janas_m_dory_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0);
+/* model_npu_dory.c: its layers whole on the NPU. ready: 1 where a block of
+   nt tokens may go that way (the graphs made the first time); layer: shown
+   layer l done there, the residual updated - 0, or -1 (nothing done: the
+   CPU takes the layer), -2 (its state moved and its output is lost) */
+int janas_m_npu_dory_ready(struct janas_llm_model *m, uint32_t nt);
+int janas_m_npu_dory_layer(struct janas_llm_model *m, uint32_t l, uint32_t nt,
+                           uint32_t pos0);
+/* model_gdp.c: the middle of a gated delta product layer on the block's
+   rows of big, ba and att (its products made by the caller) */
+void janas_m_gdp_core(struct janas_llm_model *m, const struct layer *ly,
+                      uint32_t n, double ta);
+/* ... for the GPU's whole pass (gpu_token_dory.c): why the file is not for
+   it (NULL: it is), a layer's description, the model's */
+struct janas_gpu_tok_layer;
+struct janas_gpu_tok_model;
+const char *janas_m_dory_gpu_why(const struct janas_llm_model *m);
+void janas_m_dory_gpu_layer(const struct janas_llm_model *m, uint32_t l,
+                            struct janas_gpu_tok_layer *g);
+void janas_m_dory_gpu_model(struct janas_llm_model *m,
+                            struct janas_gpu_tok_model *md);
+/* One product of a Dory layer: y (n rows of rows numbers, ys floats apart;
+   0: rows) = w xf, xf n rows of cols floats. BF16 weights read the floats
+   rounded to bf16 (janas_m_bf16_product), other types their Q8_K. */
+void janas_m_dory_product(struct janas_llm_model *m,
+                          const struct janas_jns_tensor *w, const float *xf,
+                          float *y, uint32_t rows, uint32_t cols, uint32_t n,
+                          uint32_t ys);
 int janas_m_nc_kind(struct janas_llm_model *m, uint32_t l);
 int janas_m_nc_params(struct janas_llm_model *m);
 int janas_m_nc_layer_load(struct janas_llm_model *m, uint32_t l,

@@ -172,6 +172,19 @@ struct janas_gpu_tok_layer {
     float *ix_pool;
     /* ZAYA's (the model's zaya_rw; NULL elsewhere): then no router16 */
     const struct janas_gpu_tok_zaya *zaya;
+    /* NVIDIA's Dory 2.0 (the model's dory; gpu_token_dory.c): the layer's
+       one part - 0 a gated delta product, 1 an attention, 2 a feed-forward
+       - and its BF16 matrices where the file has them, in the part's order
+       (q, k, v, the output's gate, the betas', the alphas', the output's;
+       q, k, v, the output's; up, down); the loop's condition as the layer
+       uses it (1 + gamma, shift, 1 + gate: dm each, then the adapter's gate
+       of dy_rank; NULL: an input layer) and its adapter's two matrices.
+       conv_w, dt, ssm_a and ssm_norm as a recurrent layer's, dt and ssm_a
+       a number a value head */
+    int dy_kind;
+    const uint16_t *dy_w[7];
+    const float *dy_vec;
+    const uint16_t *dy_down, *dy_up;
 };
 
 struct janas_gpu_tok_model {
@@ -214,6 +227,19 @@ struct janas_gpu_tok_model {
        output norm goes on the residual between two loops; 0: no loops */
     uint32_t loop_layers;
     int loop_norm;
+    /* NVIDIA's Dory 2.0 (gpu_token_dory.c; 0: not): its input layers, its
+       block's layers and the loops run (n_layer the layers as they are
+       run), the adapters' rank, the feed-forwards' width; the delta
+       product's value heads a key head (nkh key heads of ds = 64, nv betas
+       a token, three a value head) and where the keys and the query begin
+       among the convolution's channels (the values first); a loop's
+       vectors (entry scale, entry shift, mix, exit gate: 4 dm a loop),
+       the state's alphas, the entry's norm, the update's bias and its
+       BF16 matrix (dm x dm) */
+    int dory, dy_mix;
+    uint32_t dy_in, dy_rec, dy_loops, dy_rank, dy_sf, dy_vpg, dy_ko, dy_qo;
+    const float *dy_loopv, *dy_alpha, *dy_entry_norm, *dy_update_b;
+    const uint16_t *dy_update;
     float route_scale; /* MiniCPM5's weights' scale (layers' exp_bias) */
     /* Ling 3.0: the experts in route_groups groups, a token's from
        route_groups_used of them (0: no groups; at most 64) */

@@ -82,6 +82,11 @@ static void usage(FILE *f)
         "                    ones not in memory left out (the same prompt may\n"
         "                    then give another text), medium four bits only,\n"
         "                    high nothing lowered\n"
+        "  --loops N         a looped model's loops (Dory 2.0: 1 to 4;\n"
+        "                    default: as the model's file says)\n"
+        "  --loop-cache C    its looped attentions' cache: per-loop, or\n"
+        "                    last-loop (one loop's memory; default: as the\n"
+        "                    file says)\n"
         "  --kv K            the numbers of the KV cache: auto (default: 16\n"
         "                    for Gemma 4, k8v4 where the memory does not\n"
         "                    hold every expert, else 8), 8 or 16 (integers\n"
@@ -249,6 +254,8 @@ static const char *const OPTIONS[] = {"--help",
                                       "--mode",
                                       "--quality",
                                       "--kv",
+                                      "--loops",
+                                      "--loop-cache",
                                       "--think",
                                       "--embedding-model",
                                       "--speech-model",
@@ -520,6 +527,12 @@ int main(int argc, char **argv)
             static const char *const kv[] = {"auto", "8",    "16",
                                              "k8v4", "fp16", "bf16"};
             c->llm.kv_mode = choice(argc, argv, &i, kv, 6);
+        } else if (!strcmp(a, "--loops")) {
+            c->llm.loops = (int32_t)num(argc, argv, &i, 1, 64);
+        } else if (!strcmp(a, "--loop-cache")) {
+            /* JANAS_LLM_LOOP_CACHE_*, from PER_LOOP (1) */
+            static const char *const lc[] = {"per-loop", "last-loop"};
+            c->llm.loop_cache = choice(argc, argv, &i, lc, 2) + 1;
         } else if (!strcmp(a, "--mode")) {
             static const char *const modes[] = {"auto", "eco", "max"};
             int m = choice(argc, argv, &i, modes, 3);

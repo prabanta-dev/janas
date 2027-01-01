@@ -409,6 +409,13 @@ static void usage(void)
         "                   to sixteen bits with an exact integer sum,\n"
         "                   twice as fast for an error of 3e-5\n"
         "                   (default: fast)\n"
+        "  --loops <n>      a looped model's loops (Dory 2.0: 1 to 4, more\n"
+        "                   for a better answer at more computing a token;\n"
+        "                   default: as the model's file says)\n"
+        "  --loop-cache <per-loop|last-loop>\n"
+        "                   its looped attentions' keys and values: a\n"
+        "                   cache a loop, or one the loops write over\n"
+        "                   (one loop's memory; default: as the file says)\n"
         "  --kv <auto|8|16|k8v4|fp16|bf16>\n"
         "                   the numbers of the KV cache: 8 or 16 bits with\n"
         "                   a scale, k8v4 (values at four bits, 22%% less\n"
@@ -1349,6 +1356,8 @@ static const char *const OPTIONS[] = {"--no-spec",
                                       "--bits",
                                       "--attention",
                                       "--kv",
+                                      "--loops",
+                                      "--loop-cache",
                                       "--system",
                                       "--mcp-config",
                                       "--progress",
@@ -1656,6 +1665,15 @@ static int take_options(int n, char **w, struct chat_opts *o, char *why,
             if ((k = opt_choice(a, v, KV, 6, why, why_len)) < 0)
                 return -1;
             o->mp->kv_mode = k;
+        } else if (strcmp(a, "--loops") == 0) {
+            if (opt_int(a, v, 1, 64, &x, why, why_len) != 0)
+                return -1;
+            o->mp->loops = (int32_t)x;
+        } else if (strcmp(a, "--loop-cache") == 0) {
+            static const char *const LC[] = {"per-loop", "last-loop"};
+            if ((k = opt_choice(a, v, LC, 2, why, why_len)) < 0)
+                return -1;
+            o->mp->loop_cache = k + 1; /* JANAS_LLM_LOOP_CACHE_* */
         } else if (strcmp(a, "--system") == 0)
             *o->system_arg = v;
         else if (strcmp(a, "--mcp-config") == 0)
@@ -1995,6 +2013,13 @@ static void conf_write(const char *path, const struct chat_opts *o)
         fprintf(f, "--attention fast\n");
     if (m->kv_mode != JANAS_LLM_KV_AUTO)
         fprintf(f, "--kv %s\n", janas_llm_kv_name(m->kv_mode));
+    if (m->loops > 0)
+        fprintf(f, "--loops %d\n", (int)m->loops);
+    if (m->loop_cache == JANAS_LLM_LOOP_CACHE_PER_LOOP ||
+        m->loop_cache == JANAS_LLM_LOOP_CACHE_LAST_LOOP)
+        fprintf(f, "--loop-cache %s\n",
+                m->loop_cache == JANAS_LLM_LOOP_CACHE_PER_LOOP ? "per-loop"
+                                                               : "last-loop");
     fprintf(f, "--mode %s\n",
             m->mode == JANAS_LLM_MODE_ECO   ? "eco"
             : m->mode == JANAS_LLM_MODE_MAX ? "max"
@@ -3097,7 +3122,8 @@ int main(int argc, char **argv)
                         was.expert_bits != mp.expert_bits ||
                         was.head_bits != mp.head_bits ||
                         was.attn_scores != mp.attn_scores ||
-                        was.kv_mode != mp.kv_mode ||
+                        was.kv_mode != mp.kv_mode || was.loops != mp.loops ||
+                        was.loop_cache != mp.loop_cache ||
                         was.mtp_path != mp.mtp_path)
                         term_printf(&term,
                                     "context, cache, bits, attention, the KV "

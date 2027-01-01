@@ -152,6 +152,9 @@ struct janas_jns {
     /* in memory only: the layers the file holds, where the handle shows
        them several times over (janas_jns_loop); 0: as the file has them */
     uint32_t loop_layers;
+    /* ... where the layers shown several times begin (0: the whole model)
+       and how many times they are shown (janas_jns_loop_span) */
+    uint32_t loop_first, loop_times;
 };
 
 uint64_t janas_fnv1a(const void *data, size_t n, uint64_t h);
@@ -228,6 +231,19 @@ uint32_t janas_jns_loops(const struct janas_jns *j);
  * the model does not loop. 0, or -1 when memory runs out.
  */
 int janas_jns_loop(struct janas_jns *j);
+/*
+ * The same for a span of the file's layers (NVIDIA's Dory 2.0: input
+ * layers, a block run several times, output layers): the count layers from
+ * first shown times times one after the other, the layers before and after
+ * them once. h.n_layer grows by count * (times - 1), and "blk.<l>." names
+ * the file's layer of the shown layer l (janas_jns_file_layer). 0, or -1:
+ * a span outside the layers, a handle looped already, no memory.
+ */
+int janas_jns_loop_span(struct janas_jns *j, uint32_t first, uint32_t count,
+                        uint32_t times);
+/* The file's layer a layer of the handle shows: l itself where nothing
+   loops. */
+uint32_t janas_jns_file_layer(const struct janas_jns *j, uint32_t l);
 
 /* The tensor of the resident region with this name, or NULL. */
 const struct janas_jns_tensor *janas_jns_tensor(const struct janas_jns *j,

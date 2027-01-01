@@ -278,8 +278,10 @@ int janas_ec_split(struct janas_ec_part *p, uint64_t budget, size_t least)
         struct janas_ec_class *k = &p->cls[c];
         before[c] = k->n;
         low[c] = k->keys < least ? k->keys : least;
-        if (low[c] && !k->size) /* slots of nothing: none to hold */
-            return -1;
+        /* slots of nothing: none to hold, and none asked for (a model
+           whose every weight is resident: NVIDIA's Dory 2.0) */
+        if (!k->size)
+            low[c] = 0;
         if (k->n < low[c]) {
             used += (uint64_t)(low[c] - k->n) * k->size;
             k->n = low[c];

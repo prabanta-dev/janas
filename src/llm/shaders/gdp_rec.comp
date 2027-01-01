@@ -1,0 +1,91 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2027 Maurizio Cammalleri */
+#version 450
+// The gated delta product's recurrence of a block, as model_gdp.c's
+// scan_worker does it token after token with deltanet.c's step: value head
+// h (of nvh, vpg of them on key head g = h / vpg) keeps a state of sv = 32
+// rows over ds = 64 key numbers, in floats. A token makes three updates of
+// it and one read -
+//   step s:  x = M[r] (times the head's decay at s = 0), sk = x . k_s,
+//            d = (v_s[r] - sk) beta_s, M[r] = x + d k_s
+//   after the last: out[r] = (M[r] . q) scale
+// A thread a row, its 64 numbers with it for the whole block; a workgroup a
+// value head. The state is read from the half the position buffer's word 1
+// names and written to the one its word 2 does. A call that starts before
+// the end of the last one first replays the a tokens of it that were kept
+// (word 3): their rows of the convolution come first, their betas and
+// decay from the log (lb, ld: nv a row), their outputs are not wanted, and
+// the state after them goes back into the half it was read from; then the
+// call's n tokens, their betas and decay from bd (per token the nv betas -
+// step by step, a value head each - then nv decays, the first nvh read).
+// The same operations as the CPU's, the sums in the numbers' order: not
+// its bits (the CPU sums in eight lanes).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+
+// co: a + n rows of cc channels - v (3 steps of di), k (3 steps of nkh
+// heads of 64) at ko, q (nkh heads) at qo; att: n rows of di; state: two
+// halves of hs floats, this layer's nvh x 32 x 64 at so
+layout(push_constant) uniform P {
+    uvec2 co, att, state, pos, lb, ld, bd;
+    uint cc, nv, nvh, vpg, n, hs, so, di, ko, qo;
+    float scale;
+} p;
+
+void main()
+{
+    uint h = gl_WorkGroupID.x, r = gl_LocalInvocationID.x, g = h / p.vpg;
+    R CO = R(p.co);
+    W O = W(p.att), S = W(p.state);
+    RP PS = RP(p.pos);
+    uint row = p.so + (h * 32u + r) * 64u;
+    uint src = PS.v[1] * p.hs + row, dst = PS.v[2] * p.hs + row;
+    float x[64];
+    for (uint i = 0u; i < 64u; i++)
+        x[i] = S.v[src + i];
+    uint ar = PS.v[3]; /* the tokens replayed */
+    uint nkh = p.nvh / p.vpg;
+    for (uint j = 0u; j < ar + p.n; j++) {
+        uint cb = j * p.cc;
+        float dec;
+        if (j < ar)
+            dec = R(p.ld).v[j * p.nv + h];
+        else
+            dec = R(p.bd).v[(j - ar) * 2u * p.nv + p.nv + h];
+        for (uint s = 0u; s < 3u; s++) {
+            float beta;
+            if (j < ar)
+                beta = R(p.lb).v[j * p.nv + s * p.nvh + h];
+            else
+                beta = R(p.bd).v[(j - ar) * 2u * p.nv + s * p.nvh + h];
+            uint kb = cb + p.ko + (s * nkh + g) * 64u;
+            float sk = 0.0;
+            for (uint i = 0u; i < 64u; i++) {
+                if (s == 0u)
+                    x[i] *= dec;
+                sk = fma(x[i], CO.v[kb + i], sk);
+            }
+            float d = (CO.v[cb + s * p.di + h * 32u + r] - sk) * beta;
+            for (uint i = 0u; i < 64u; i++)
+                x[i] = fma(d, CO.v[kb + i], x[i]);
+        }
+        if (j >= ar) {
+            uint qb = cb + p.qo + g * 64u;
+            float sq = 0.0;
+            for (uint i = 0u; i < 64u; i++)
+                sq = fma(x[i], CO.v[qb + i], sq);
+            O.v[(j - ar) * p.di + h * 32u + r] = sq * p.scale;
+        }
+        if (j + 1u == ar) /* the base, past the replayed tokens: in place */
+            for (uint i = 0u; i < 64u; i++)
+                S.v[src + i] = x[i];
+    }
+    for (uint i = 0u; i < 64u; i++)
+        S.v[dst + i] = x[i];
+}

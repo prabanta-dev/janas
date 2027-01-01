@@ -409,13 +409,16 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                     POS = B + t->o_pos;
     /* (K2-Horizon's mixtures have no value matrix either: their values
        routed, gpu_token_mova.c) */
-    int v_is_k = ly->wv.type == 0 && !ly->vexps;
+    /* (Dory 2.0's q, k and v are its own products: no tasks here) */
+    int v_is_k = !md->dory && ly->wv.type == 0 && !ly->vexps;
     /* a layer reading another's keys and values (Gemma 4's E2B, E4B):
        its queries alone */
-    int own_kv = ly->wk.type != 0;
+    int own_kv = md->dory || ly->wk.type != 0;
     /* q, k and v of each token side by side, qs floats a token; a
        gated query (qwen3.5) head by head, its gates apart */
-    if (ly->mla_kbt) { /* Ling 3.0: from a latent, with its gates */
+    if (md->dory) {
+        /* Dory 2.0: made by its own products (gpu_token_dory.c) */
+    } else if (ly->mla_kbt) { /* Ling 3.0: from a latent, with its gates */
         if (janas_gt_mla_prep(g, t, md, ly, (uint32_t)(ly - md->layers), bound,
                               n) != 0)
             return -1;
@@ -438,7 +441,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         }
     } else if (janas_gt_rec_product(g, t, bound, &ly->wq, 0, QKV, n, qs) != 0)
         return -1;
-    if (own_kv && !ly->mla_kbt &&
+    if (own_kv && !ly->mla_kbt && !md->dory &&
         (janas_gt_rec_product(g, t, bound, &ly->wk, 0, QKV + (size_t)qd * 4, n,
                               qs) != 0 ||
          (!v_is_k && !ly->vexps &&
@@ -575,6 +578,8 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         janas_g_push_addr(pm.xf, B + t->o_hdx);
     else if (ly->mla_kbt) /* cut to the values' width after */
         janas_g_push_addr(pm.xf, janas_gt_mla_xf(t, md));
+    else if (md->dory) /* its output product reads the floats */
+        janas_g_push_addr(pm.xf, janas_gt_dory_attf(t, md));
     janas_gt_bind(g, bound, t->p_am);
     janas_gt_push(g, &pm, sizeof(pm));
     g->vkCmdDispatch(g->cb, JANAS_QKN(qd), n, 1);
@@ -585,6 +590,8 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (ly->mla_kbt && janas_gt_mla_out(g, t, md, ly, bound, n) != 0)
         return -1;
     janas_gt_stamp(g, t, PH_MERGE);
+    if (md->dory) /* the output's product is the caller's */
+        return 0;
     /* the output projection */
     if (janas_gt_rec_product(g, t, bound, &ly->wo, 0, YWO, n, 0) != 0)
         return -1;

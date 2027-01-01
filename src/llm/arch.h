@@ -96,6 +96,11 @@ struct janas_arch {
        normalized to one, times expert_weights_scale) beside a shared
        expert that has no gate */
     int cpm;
+    /* NVIDIA's Dory 2.0 (model_dory.c), on Nemotron-H's frame (nh set
+       too): input layers, a block run one to four times with a condition a
+       loop, output layers; a layer a gated delta product, an attention or
+       a feed-forward */
+    int dory;
     int nc; /* Mistral's NemoChonk (model_nc.c), on Nemotron-H's frame (nh
                set too): three streams of the residual, a mixer and a
                feed-forward a layer, the recurrent layers model_gdp.c's */

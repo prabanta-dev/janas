@@ -21,6 +21,13 @@
  * then out times SiLU(attn_gate x), an RMS norm over each group's ssm_hd
  * numbers times ssm_norm, and attn_output.
  *
+ * NVIDIA's Dory 2.0 (model_dory.c) has the same layer with a group's rows
+ * in several value heads (m->gdp_vpg of them, each with a decay and betas
+ * of its own on the group's keys and query: as many states as value heads,
+ * laid one after the other in the group's) and the conv's channels in
+ * another order (v | k | q: m->gdp_qo, gdp_ko, gdp_vo say where each
+ * begins).
+ *
  * The state is in float in ssm_buf (two uint16 units a number), with the
  * two buffers, the replay of logged tokens and the log of DeltaNet's
  * layers (model_rec.c): log_mixed holds the conv's inputs, log_beta the
@@ -109,7 +116,9 @@ static void scan_worker(void *arg, int tid, int n_threads)
     struct janas_llm_model *m = a->m;
     uint32_t ng = m->n_kh, hd = m->ssm_hd, ds = m->ds, cc = m->conv_ch;
     uint32_t nv = m->n_vh, di = m->d_inner, rp = m->cur->replay;
-    uint32_t ko = ng * ds, vo = ko + GDP_STEPS * ng * ds;
+    uint32_t qo = m->gdp_qo, ko = m->gdp_ko, vo = m->gdp_vo;
+    /* a group's value heads, each sv rows of its state */
+    uint32_t vpg = m->gdp_vpg ? m->gdp_vpg : 1, sv = hd / vpg, nh = ng * vpg;
     size_t per = (size_t)ng * hd * ds; /* floats a layer */
     size_t sz = (size_t)m->n_rec * per;
     float *base = (float *)(void *)m->cur->ssm_buf;
@@ -127,7 +136,7 @@ static void scan_worker(void *arg, int tid, int n_threads)
                 M = D;
             }
             float *co = m->conv_out + (size_t)t * cc;
-            float *q = co + (size_t)g * ds;
+            float *q = co + qo + (size_t)g * ds;
             l2_norm(q, ds, 1e-6f);
             for (uint32_t s = 0; s < GDP_STEPS; s++) {
                 float *k = co + ko + ((size_t)s * ng + g) * ds;
@@ -135,12 +144,17 @@ static void scan_worker(void *arg, int tid, int n_threads)
                 l2_norm(k, ds, 1e-6f);
                 /* the state decays on the first step, is read on the last */
                 int last = s == GDP_STEPS - 1 && t >= rp;
-                janas_gdn_step(
-                    M, q, k, v, s ? 1.0f : m->decay[(size_t)t * nv + g],
-                    m->beta[(size_t)t * nv + s * ng + g], scale,
-                    last ? m->att + (size_t)(t - rp) * di + (size_t)g * hd
-                         : junk,
-                    ds, hd);
+                for (uint32_t r = 0; r < vpg; r++) {
+                    uint32_t h = g * vpg + r;
+                    janas_gdn_step(M + (size_t)r * sv * ds, q, k,
+                                   v + (size_t)r * sv,
+                                   s ? 1.0f : m->decay[(size_t)t * nv + h],
+                                   m->beta[(size_t)t * nv + s * nh + h], scale,
+                                   last ? m->att + (size_t)(t - rp) * di +
+                                              (size_t)g * hd + (size_t)r * sv
+                                        : junk,
+                                   ds, sv);
+                }
             }
         }
     }
@@ -173,7 +187,8 @@ static void gate_worker(void *arg, int tid, int n_threads)
 static void gdp_core(struct janas_llm_model *m, const struct layer *ly,
                      uint32_t n, double ta)
 {
-    uint32_t ng = m->n_kh, nv = m->n_vh, cc = m->conv_ch;
+    uint32_t ng = m->n_kh * (m->gdp_vpg ? m->gdp_vpg : 1); /* value heads */
+    uint32_t nv = m->n_vh, cc = m->conv_ch;
     uint32_t di = m->d_inner, qz = m->qkvz_dim, rp = m->cur->replay;
     size_t L = JANAS_LLM_MAX_BLOCK;
     float *lm = m->cur->log_mixed + (size_t)ly->slot * L * cc;
@@ -242,20 +257,30 @@ void janas_m_gdp_layer(struct janas_llm_model *m, const struct layer *ly,
 {
     uint32_t dm = m->d_model, ng = m->n_kh, ds = m->ds, hd = m->ssm_hd;
     uint32_t nv = m->n_vh, di = m->d_inner, qz = m->qkvz_dim;
-    uint32_t ko = ng * ds, vo = ko + GDP_STEPS * ng * ds;
+    uint32_t qo = m->gdp_qo, ko = m->gdp_ko, vo = m->gdp_vo;
+    uint32_t nh = ng * (m->gdp_vpg ? m->gdp_vpg : 1); /* value heads */
     size_t nbi = di / JANAS_QK;
     double ta = now();
     /* q | k | v in the conv's channel order, the gate after them; the
        betas, then the alphas, a token's side by side */
     struct janas_matvec_task t[6] = {
-        product(m, ly->wq, m->big, ng * ds, qz, n),
+        product(m, ly->wq, m->big + qo, ng * ds, qz, n),
         product(m, ly->wk, m->big + ko, GDP_STEPS * ng * ds, qz, n),
         product(m, ly->wv, m->big + vo, GDP_STEPS * ng * hd, qz, n),
         product(m, ly->wgate, m->big + m->conv_ch, di, qz, n),
         product(m, ly->nc_beta, m->ba, nv, 2 * nv, n),
-        product(m, ly->nc_alpha, m->ba + nv, ng, 2 * nv, n)};
-    janas_m_products(m, janas_m_gpu(m, 0), t, 3);
-    janas_m_products(m, janas_m_gpu(m, 0), t + 3, 3);
+        product(m, ly->nc_alpha, m->ba + nv, nh, 2 * nv, n)};
+    if (m->a->dory) {
+        /* Dory 2.0's: each from the layer's floats (model_dory.c) */
+        const struct janas_jns_tensor *w[6] = {
+            ly->wq, ly->wk, ly->wv, ly->wgate, ly->nc_beta, ly->nc_alpha};
+        for (int i = 0; i < 6; i++)
+            janas_m_dory_product(m, w[i], m->xn, t[i].y, (uint32_t)t[i].rows,
+                                 dm, n, (uint32_t)t[i].y_stride);
+    } else {
+        janas_m_products(m, janas_m_gpu(m, 0), t, 3);
+        janas_m_products(m, janas_m_gpu(m, 0), t + 3, 3);
+    }
     if (janas_m_on_cur(m)) {
         gdp_core(m, ly, n, ta);
     } else {
@@ -277,18 +302,27 @@ void janas_m_gdp_layer(struct janas_llm_model *m, const struct layer *ly,
         m->cur = cur;
     }
     double tc = now();
-    for (uint32_t j = 0; j < n; j++)
-        janas_q8k_quantize(m->att + (size_t)j * di, m->attq + j * nbi, di);
-    struct janas_matvec_task to = {.type = (int)ly->wo->type,
-                                   .w = data(m, ly->wo),
-                                   .x = m->attq,
-                                   .y = m->xn,
-                                   .rows = dm,
-                                   .cols = di,
-                                   .n_vec = n};
-    janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
-    for (size_t i = 0; i < (size_t)n * dm; i++)
-        m->x[i] += m->xn[i];
+    if (m->a->dory) {
+        janas_m_dory_product(m, ly->wo, m->att, m->xn, dm, di, n, 0);
+    } else {
+        for (uint32_t j = 0; j < n; j++)
+            janas_q8k_quantize(m->att + (size_t)j * di, m->attq + j * nbi, di);
+        struct janas_matvec_task to = {.type = (int)ly->wo->type,
+                                       .w = data(m, ly->wo),
+                                       .x = m->attq,
+                                       .y = m->xn,
+                                       .rows = dm,
+                                       .cols = di,
+                                       .n_vec = n};
+        janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
+    }
     trace_row(m, "gdp_out", m->xn + (size_t)(n - 1) * dm, dm);
+    janas_m_residual(m, n);
     m->phase[JANAS_PH_WO] += now() - tc;
+}
+
+void janas_m_gdp_core(struct janas_llm_model *m, const struct layer *ly,
+                      uint32_t n, double ta)
+{
+    gdp_core(m, ly, n, ta);
 }

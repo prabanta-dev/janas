@@ -92,6 +92,12 @@ struct janas_llm_params {
      * per cent; on a mixture of experts a second token costs nearer thirty,
      * because it routes to other experts, and a whole model guessing is too
      * dear. Qwen3-0.6B for Qwen3-4B gives about 1.14x.
+     *
+     * "self": the model's own file. For a model that runs a block of its
+     * layers several times (NVIDIA's Dory 2.0) a drafting model runs it
+     * once, so the model drafts at one loop the tokens it verifies at the
+     * loops asked; it is opened a second time, with its weights in memory
+     * a second time.
      */
     const char *draft_path;
     int32_t mode;        /* JANAS_LLM_MODE_* (default auto) */
@@ -163,7 +169,29 @@ struct janas_llm_params {
      * 16, k8v4, fp16, bf16) overrides.
      */
     int32_t kv_mode;
+    /*
+     * For a model that runs a block of its layers several times (NVIDIA's
+     * Dory 2.0: one to four loops, more loops for a better answer at more
+     * computing a token): how many. 0 (default): the number its file says;
+     * a number past the model's most is that most. A model without loops
+     * takes no notice. The environment variable JANAS_DORY_LOOPS overrides.
+     */
+    int32_t loops;
+    /*
+     * ... and where such a model's looped attentions keep their keys and
+     * values, JANAS_LLM_LOOP_CACHE_*. AUTO (default): as its file says.
+     * PER_LOOP: a cache a loop. LAST_LOOP: one cache, each loop writing
+     * over the loop before - the memory of one loop whatever their number,
+     * answers close to PER_LOOP's, and a reply that depends on how many
+     * tokens a pass holds. The environment variable JANAS_DORY_CACHE
+     * (per_loop, last_loop) overrides.
+     */
+    int32_t loop_cache;
 };
+
+#define JANAS_LLM_LOOP_CACHE_AUTO 0
+#define JANAS_LLM_LOOP_CACHE_PER_LOOP 1
+#define JANAS_LLM_LOOP_CACHE_LAST_LOOP 2
 
 #define JANAS_LLM_KV_AUTO 0
 #define JANAS_LLM_KV_8 1
@@ -223,6 +251,11 @@ JANAS_LLM_API int32_t janas_llm_memory(const janas_llm *llm, uint64_t *resident,
 /* The mode of an open model's KV cache (JANAS_LLM_KV_*, never AUTO: what
    the engine chose), or -1 without a model. */
 JANAS_LLM_API int32_t janas_llm_kv_mode(const janas_llm *llm);
+/* The loops an open model runs its block of layers (janas_llm_params.loops,
+   resolved), and the most it may be asked for; 0 for a model that has no
+   such block. */
+JANAS_LLM_API int32_t janas_llm_loops(const janas_llm *llm);
+JANAS_LLM_API int32_t janas_llm_max_loops(const janas_llm *llm);
 /* A mode's name ("auto", "8", "16", "k8v4", "fp16", "bf16"), and the mode
    of a name ("f16" too), -1 for none. */
 JANAS_LLM_API const char *janas_llm_kv_name(int32_t mode);

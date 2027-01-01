@@ -63,6 +63,8 @@ static uint64_t meta_at(struct janas_llm_model *m, const char *suffix,
 
 int janas_m_nh_kind(struct janas_llm_model *m, uint32_t l)
 {
+    if (m->a->dory)
+        return janas_m_dory_kind(m, l);
     if (m->a->nc)
         return janas_m_nc_kind(m, l);
     if (meta_at(m, "attention.head_count_kv", l))
@@ -74,6 +76,8 @@ int janas_m_nh_kind(struct janas_llm_model *m, uint32_t l)
 
 int janas_m_nh_params(struct janas_llm_model *m)
 {
+    if (m->a->dory)
+        return janas_m_dory_params(m);
     if (m->a->nc)
         return janas_m_nc_params(m);
     uint32_t heads_kv = 0;
@@ -159,6 +163,8 @@ static float scale_of(struct janas_llm_model *m, uint32_t l, const char *suffix)
 int janas_m_nh_layer_load(struct janas_llm_model *m, uint32_t l,
                           struct layer *ly, char *err, size_t err_len)
 {
+    if (m->a->dory)
+        return janas_m_dory_layer_load(m, l, ly, err, err_len);
     if (m->a->nc)
         return janas_m_nc_layer_load(m, l, ly, err, err_len);
     uint32_t dm = m->d_model;
@@ -236,6 +242,8 @@ int janas_m_nh_layer_load(struct janas_llm_model *m, uint32_t l,
 
 int janas_m_nh_alloc(struct janas_llm_model *m)
 {
+    if (m->a->dory)
+        return janas_m_dory_alloc(m);
     size_t B = m->blk, L = m->moe_lat, S = m->sh_ff;
     m->lat = malloc(B * L * sizeof(float));
     m->lat_acc = malloc(B * L * sizeof(float));
@@ -255,6 +263,7 @@ void janas_m_nh_free(struct janas_llm_model *m)
     free(m->sh_h);
     free(m->sh_hq);
     janas_m_nc_free(m);
+    janas_m_dory_free(m);
 }
 
 /* relu^2 of a block's rows of sf numbers (tok_job's first), quantized;
@@ -301,12 +310,13 @@ void janas_m_nh_updown(struct janas_llm_model *m,
                                      .cols = sf,
                                      .n_vec = n};
     janas_m_products(m, janas_m_gpu(m, 1), &down, 1);
-    for (size_t i = 0; i < (size_t)n * dm; i++)
-        m->x[i] += m->xn[i];
+    janas_m_residual(m, n);
 }
 
 int janas_m_nh_layers(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
 {
+    if (m->a->dory)
+        return janas_m_dory_layers(m, n, pos0);
     if (m->a->nc)
         return janas_m_nc_layers(m, n, pos0);
     uint32_t dm = m->d_model;

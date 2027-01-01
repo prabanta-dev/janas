@@ -72,6 +72,10 @@ struct janas_llm_options {
                            (janas_llm_open makes the choice that weighs the
                            memory); environment JANAS_KV overrides */
     int no_mtp;         /* 1: no MTP block, not even the one inside the file */
+    uint32_t loops;     /* a looped model's loops (Dory 2.0); 0: its file's */
+    int loop_cache;     /* its looped attentions' cache: 0 its file's, 1 a
+                           loop its own, 2 one for all (llm.h
+                           JANAS_LLM_LOOP_CACHE_*) */
     int iq_fast;        /* experts in the types with a grid made over for
                            the CPU where they are used (model_iqt.c): 1 IQ1_M,
                            2 the IQ2 types too, 3 IQ3_XXS too, 0 none; with x86-64's
@@ -92,6 +96,10 @@ uint64_t janas_iqt_slot_grow(const struct janas_jns *j, uint32_t n_layer,
 int janas_llm_model_iqt(const struct janas_llm_model *m);
 /* the mode of its KV cache (kv_format.h JANAS_KV_*, resolved: never AUTO) */
 int janas_llm_model_kv_mode(const struct janas_llm_model *m);
+/* the loops a looped model runs and the most it takes (0, 0: no loops) */
+uint32_t janas_llm_model_loops(const struct janas_llm_model *m, uint32_t *max);
+/* 1: its looped attentions keep one cache for all the loops (last_loop) */
+int janas_llm_model_loop_shared(const struct janas_llm_model *m);
 
 struct janas_llm_model *janas_llm_model_load(const char *path,
                                              const struct janas_llm_options *o,

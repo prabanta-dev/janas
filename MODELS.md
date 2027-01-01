@@ -119,6 +119,13 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**Dory2.0-4B**, from [`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF) (revision `6bdd1322`), NVIDIA's own BF16 file, the first of the `dory2` architecture here; under the OpenMDW License Agreement 1.1, as the Nemotron 3.5 Bolt above, passed on with the licence and NVIDIA's model card and notes. Converted in one step: it has no feed-forward slots, every tensor stays where the file has it.
+
+```
+2639c877b28309e260f677b17e75cc6500ed64eefb7242d0e2e8ba3103dd6dcf  NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf
+b1e3c109d235c3bcafbbe97332376445218f3b32eaf8cca6eb66c9e359f77c6b  dory2.0-4b-bf16.jns   (gguf2jns)
+```
+
 **GLM-4.7-Flash**, from [`unsloth/GLM-4.7-Flash-GGUF`](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) (revision `0d32489e`), Unsloth's Q4_K_M of Z.ai's GLM-4.7-Flash (made with an importance matrix, its metadata says), the first of the `deepseek2` architecture here; MIT, as the original model's card says. Converted in one step; its first layer's dense feed-forward stays whole beside the experts' slots.
 
 ```

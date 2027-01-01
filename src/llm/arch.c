@@ -177,6 +177,12 @@ static const struct janas_arch archs[] = {
      .no_qk_norm = 1,
      .nh = 1,
      .nc = 1},
+    /* NVIDIA's Dory 2.0: Nemotron-H's frame, a block of its layers looped */
+    {.name = "dory2",
+     .rec = JANAS_REC_GDP,
+     .no_qk_norm = 1,
+     .nh = 1,
+     .dory = 1},
     /* DeepSeek-V4-Flash */
     {.name = "deepseek4", .rec = JANAS_REC_NONE, .ds4 = 1},
     /* Thinking Machines' Inkling-2-Mini */

@@ -154,7 +154,8 @@ struct janas_m_npu {
     struct npu_hc *hc;
     /* ZAYA's (model_npu_zaya.c), the same */
     struct npu_zy *zy;
-    struct npu_cpm *cpm; /* MiniCPM5's whole layers (model_npu_cpm.c) */
+    struct npu_cpm *cpm;   /* MiniCPM5's whole layers (model_npu_cpm.c) */
+    struct npu_dory *dory; /* Dory 2.0's (model_npu_dory.c) */
 };
 
 /* ---- model_npu.c's helpers, for model_npu_hc.c ---- */
@@ -187,5 +188,6 @@ void janas_npu_hc_free(struct janas_m_npu *n);
 /* model_npu_zaya.c: ZAYA's */
 void janas_npu_zaya_free(struct janas_m_npu *n);
 void janas_npu_cpm_free(struct janas_m_npu *n);
+void janas_npu_dory_free(struct janas_m_npu *n);
 
 #endif

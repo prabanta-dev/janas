@@ -421,6 +421,12 @@ struct janas_gpu_tok {
     VkShaderModule sm_mh;
     VkPipeline p_mh;
     size_t o_mla;
+    /* Dory 2.0's (gpu_token_dory.c): its four shaders (the elementwise
+       steps, the delta product's norms, recurrence and gate), its part of
+       the buffer */
+    VkShaderModule sm_dy[4];
+    VkPipeline p_dy[4];
+    size_t o_dy;
     size_t *par;      /* per layer: its parameters' offsets in buf (PAR_*) */
     struct stage buf; /* every intermediate, one allocation */
     /* on a card with memory of its own buf is in that memory (its map this
@@ -730,6 +736,25 @@ int janas_gt_rec_ffn(struct janas_gpu *g, struct janas_gpu_tok *t,
                      const struct janas_matvec_task *up,
                      const struct janas_matvec_task *down, uint32_t n,
                      VkDeviceAddress out);
+
+/* gpu_token_dory.c: NVIDIA's Dory 2.0. Its part of the token's buffer for
+   blocks of nb tokens; why its shapes or addresses do not fit (NULL: they
+   do); its shaders and constant vectors; the whole block's commands (every
+   layer as it is run, the loops, the output head for tokens first on);
+   where its attentions' outputs go as floats */
+size_t janas_gt_dory_bytes(const struct janas_gpu_tok_model *md, size_t nb);
+const char *janas_gt_dory_check(const struct janas_gpu *g,
+                                const struct janas_gpu_tok_model *md);
+int janas_gt_dory_create(struct janas_gpu *g, struct janas_gpu_tok *t,
+                         const struct janas_gpu_tok_model *md);
+void janas_gt_dory_destroy(struct janas_gpu *g, struct janas_gpu_tok *t);
+int janas_gt_record_dory(struct janas_gpu *g, struct janas_gpu_tok *t,
+                         const struct janas_gpu_tok_model *md,
+                         const struct janas_gpu_tok_layer *layers,
+                         const struct janas_matvec_task *output, uint32_t n,
+                         uint32_t first, int hid, VkPipeline *bound);
+VkDeviceAddress janas_gt_dory_attf(const struct janas_gpu_tok *t,
+                                   const struct janas_gpu_tok_model *md);
 
 /* gpu_token_hc.c: qwen4exp's streams. A mix (k 0 before the token mixer,
    1 before the feed-forward, 2 the output's) of the streams into the

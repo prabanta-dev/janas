@@ -932,7 +932,9 @@ int janas_gg_open(const char *path, int layout, int options,
                       "%s: a layer has fewer experts than are used", path);
                 goto fail;
             }
-    } else
+    } else if (strcmp(g->arch, "dory2") != 0)
+        /* (NVIDIA's Dory 2.0: one part a layer, a feed-forward of up and
+           down alone in some - plain tensors all, no slot) */
         for (uint64_t l = 0; l < g->n_layer; l++)
             g->layer_ne[l] = g->n_expert;
     if (g->n_used > g->n_expert) {

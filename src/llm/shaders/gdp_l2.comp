@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2027 Maurizio Cammalleri */
+#version 450
+// A gated delta product layer's keys and query after the convolution
+// (gdn_conv.comp), as model_gdp.c normalizes them: each head of hd = 64
+// channels from channel off on - the keys of every step, then the query -
+// over its L2 norm, x / sqrt(sum x^2 + eps), in place. A workgroup per head
+// (x) and row (y) - the a rows replayed (the position buffer's word 3) and
+// the call's n - a channel a thread.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+
+layout(push_constant) uniform P { uvec2 x, pos; uint cc, off; float eps; uint n; } p;
+
+void main()
+{
+    uint i = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    if (t >= RP(p.pos).v[3] + p.n)
+        return;
+    F X = F(p.x);
+    uint o = t * p.cc + p.off + h * 64u;
+    /* the sum in the channels' order, as the CPU's loop: every thread of
+       the head makes it (64 numbers), none waits for another */
+    precise float ss = 0.0;
+    for (uint k = 0u; k < 64u; k++) {
+        precise float q = X.v[o + k] * X.v[o + k];
+        ss = ss + q;
+    }
+    barrier(); /* every thread has read the head before one writes it */
+    precise float inv = 1.0 / sqrt(ss + p.eps);
+    X.v[o + i] = X.v[o + i] * inv;
+}

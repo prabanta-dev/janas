@@ -78,6 +78,14 @@ function setForm(x) {
              ["bf16", T("bfloat16 (bf16), as the model's makers keep them")]]
             .map(([d, l]) => `<option value="${d}"${v.kv === d ? " selected" : ""}>${l}</option>`).join("")}</select>
         <span class="note">${T("What it has read of the chat is kept as numbers (the KV cache): fewer bits leave more memory to the model and to longer chats, more bits keep them closer to the model's own arithmetic.")}</span></label>
+      <label>${T("Loops of a model that runs its middle layers more than once (Dory 2.0)")}
+        <select name="loops"><option value="">${T("as the model's file says")}</option>
+          ${["1", "2", "3", "4"].map(d => `<option value="${d}"${v.loops === d ? " selected" : ""}>${d}</option>`).join("")}</select>
+        <span class="note">${T("More loops give better answers and slower ones. Only for models that loop: the others take no notice.")}</span></label>
+      <label>${T("What a looping model keeps of the chat, loop by loop")}
+        <select name="loop_cache"><option value="">${T("as the model's file says")}</option>
+          ${[["per-loop", T("a memory for each loop")], ["last-loop", T("one memory for all the loops: less memory")]]
+            .map(([d, l]) => `<option value="${d}"${v.loop_cache === d ? " selected" : ""}>${l}</option>`).join("")}</select></label>
       <label>${T("Chats answered at the same time")} <input name="parallel" type="number" min="1" max="8" placeholder="${T("from the memory")}" value="${esc(String(v.parallel || ""))}">
         <span class="note">${T("For other programs using the model through the server too: each one takes memory of its own.")}</span></label>
     </details>
@@ -91,7 +99,7 @@ async function saveSettings(f) {
   if (f.think.value) v.think = f.think.value === "on";
   else if ((modelInfo[f.dataset.m] || {}).think_advised) v.think = false; /* a no that is not the model's own start */
   if (f.eco.checked) v.eco = true;
-  for (const n of ["prompt_on", "drafts_on", "reply_on", "gpu_api", "kv"]) if (f[n].value) v[n] = f[n].value;
+  for (const n of ["prompt_on", "drafts_on", "reply_on", "gpu_api", "kv", "loops", "loop_cache"]) if (f[n].value) v[n] = f[n].value;
   /* its sampling: what is filled (kept as it was when the breakers are
      not JSON, which is said) */
   const smp = samplingRead(f);

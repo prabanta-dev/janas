@@ -364,7 +364,12 @@ static void residual_worker(void *arg, int tid, int n_threads)
     uint32_t dm = t->m->d_model;
     for (uint32_t j = (uint32_t)tid; j < t->n; j += (uint32_t)n_threads) {
         float *x = t->m->x + (size_t)j * dm;
-        const float *y = t->m->xn + (size_t)j * dm;
+        const float *y = t->m->xn + (size_t)j * dm, *g = t->m->res_gate;
+        if (g) { /* Dory 2.0: the output times the loop's gate */
+            for (uint32_t i = 0; i < dm; i++)
+                x[i] += y[i] * g[i];
+            continue;
+        }
         for (uint32_t i = 0; i < dm; i++)
             x[i] += y[i];
     }
@@ -372,9 +377,14 @@ static void residual_worker(void *arg, int tid, int n_threads)
 
 void janas_m_residual(struct janas_llm_model *m, uint32_t n)
 {
-    if (n < 2) {
+    if (n < 2 && !m->res_gate) {
         for (uint32_t i = 0; i < n * m->d_model; i++)
             m->x[i] += m->xn[i];
+        return;
+    }
+    if (n < 2) {
+        struct tok_job one = {.m = m, .n = n};
+        residual_worker(&one, 0, 1);
         return;
     }
     struct tok_job t = {.m = m, .n = n};

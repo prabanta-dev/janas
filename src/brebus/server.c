@@ -490,7 +490,7 @@ static int brebus_server_start_one(struct brebus *b, const char *body, size_t n,
     snprintf(exe, sizeof exe, "%s/janas-server%s", b->bin_dir, b->suffix);
     v->port = (unsigned short)(b->port + 1 + slot);
     snprintf(port, sizeof port, "%u", v->port);
-    const char *argv[48 + 2 * MAX_ORIGINS];
+    const char *argv[56 + 2 * MAX_ORIGINS];
     int k = 0;
     argv[k++] = exe;
     argv[k++] = m[at].path;
@@ -638,6 +638,21 @@ static int brebus_server_start_one(struct brebus *b, const char *body, size_t n,
         snprintf(kv_v, sizeof kv_v, "%s", kv);
         argv[k++] = "--kv";
         argv[k++] = kv_v;
+    }
+    /* a looping model's loops and its loops' cache (Dory 2.0), when the
+       user chose them: else the model's file's */
+    static char lp_v[4], lc_v[12];
+    const char *lp = o ? janas_json_str(janas_json_get(o, "loops")) : NULL;
+    if (lp && lp[0] >= '1' && lp[0] <= '4' && !lp[1]) {
+        snprintf(lp_v, sizeof lp_v, "%s", lp);
+        argv[k++] = "--loops";
+        argv[k++] = lp_v;
+    }
+    const char *lc = o ? janas_json_str(janas_json_get(o, "loop_cache")) : NULL;
+    if (lc && (!strcmp(lc, "per-loop") || !strcmp(lc, "last-loop"))) {
+        snprintf(lc_v, sizeof lc_v, "%s", lc);
+        argv[k++] = "--loop-cache";
+        argv[k++] = lc_v;
     }
     argv[k] = NULL;
     /* the GPU's way, when the user chose one: else Janas's (Vulkan, then
@@ -1300,7 +1315,8 @@ void brebus_server_start_last(struct brebus *b)
         janas_json_write(&body, tp);
     }
     static const char *const STR[] = {"prompt_on", "drafts_on", "reply_on",
-                                      "gpu_api", "kv"};
+                                      "gpu_api",   "kv",        "loops",
+                                      "loop_cache"};
     for (size_t i = 0; s && i < sizeof STR / sizeof *STR; i++) {
         const char *v = janas_json_str(janas_json_get(s, STR[i]));
         if (v) {

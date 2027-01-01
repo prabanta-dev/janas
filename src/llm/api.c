@@ -771,6 +771,25 @@ static void mem_need(const struct janas_jns *j, uint32_t n_ctx, int mtp_file,
                 kv_heads = (uint32_t)h;
         }
     }
+    /* NVIDIA's Dory 2.0: its attentions are the stars of the pattern, the
+       looped block's once a loop (the most loops: a cache the loops share
+       needs less, which is not known here) */
+    if (a && a->dory) {
+        char patn[256] = "";
+        uint32_t n_in = 0, n_rec = 0, most = 1, stars = 0;
+        snprintf(key, sizeof(key), "%.32s.layer_pattern", arch);
+        janas_jns_meta_str(j, key, patn, sizeof(patn));
+        snprintf(key, sizeof(key), "%.32s.input_layer_count", arch);
+        janas_jns_meta_u32(j, key, &n_in);
+        snprintf(key, sizeof(key), "%.32s.recurrent_layer_count", arch);
+        janas_jns_meta_u32(j, key, &n_rec);
+        snprintf(key, sizeof(key), "%.32s.loop_conditioning.max_loops", arch);
+        janas_jns_meta_u32(j, key, &most);
+        for (uint32_t i = 0; patn[i]; i++)
+            if (patn[i] == '*')
+                stars += i >= n_in && i < n_in + n_rec ? most : 1;
+        kv_token = (uint64_t)stars * kv_heads * kv_pos(kv_mode, kv_len);
+    }
     if (!kv_token || kv_token > (1 << 20))
         kv_token = 64 << 10; /* unsaid or odd: the old bound */
     /* qwen4exp's sparse attention: its indexer keeps every position's key
@@ -1120,6 +1139,8 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         .min_block = pic_block,
         .no_mtp = p.no_mtp,
         .kv_mode = kv_mode,
+        .loops = p.loops > 0 ? (uint32_t)p.loops : 0,
+        .loop_cache = p.loop_cache,
         .iq_fast = iq_fast};
     llm->path = strdup(path);
     llm->m = janas_llm_model_load(path, &mo, err, sizeof(err));
@@ -1141,6 +1162,11 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
         dmo.use_gpu = 0;
         /* the caller's mode, or the draft family's own */
         dmo.kv_mode = p.kv_mode;
+        /* a looped model drafts at one loop (Dory 2.0, whose makers draft
+           so: "self", the model's own file, drafts for the loops asked) */
+        dmo.loops = 1;
+        if (strcmp(p.draft_path, "self") == 0)
+            p.draft_path = path;
         dmo.shared_compute = janas_llm_model_compute(llm->m);
         llm->draft = janas_llm_model_load(p.draft_path, &dmo, err, sizeof(err));
         if (!llm->draft) {
@@ -1297,6 +1323,19 @@ int32_t janas_llm_memory(const janas_llm *llm, uint64_t *resident,
     if (kv)
         *kv = k;
     return 0;
+}
+
+int32_t janas_llm_loops(const janas_llm *llm)
+{
+    return llm && llm->m ? (int32_t)janas_llm_model_loops(llm->m, NULL) : 0;
+}
+
+int32_t janas_llm_max_loops(const janas_llm *llm)
+{
+    uint32_t most = 0;
+    if (llm && llm->m)
+        janas_llm_model_loops(llm->m, &most);
+    return (int32_t)most;
 }
 
 int32_t janas_llm_kv_mode(const janas_llm *llm)
@@ -1517,10 +1556,17 @@ int32_t janas_llm_describe(const janas_llm *llm, char *buf, int32_t cap,
         snprintf(attn, sizeof(attn), ", attention scores at 16 bits%s",
                  janas_llm_model_attn_scores_auto(llm->m) ? " (long context)"
                                                           : "");
+    /* a looped model (Dory 2.0): the loops it runs, of those it may */
+    char loops[64] = "";
+    uint32_t most = 0, run = janas_llm_model_loops(llm->m, &most);
+    if (run)
+        snprintf(loops, sizeof(loops), ", %u of %u loops%s", run, most,
+                 janas_llm_model_loop_shared(llm->m) ? " on one attention cache"
+                                                     : "");
     snprintf(w->desc, sizeof(w->desc),
-             "%s (%s), context %u tokens (KV cache %s), expert cache %.1f "
+             "%s (%s)%s, context %u tokens (KV cache %s), expert cache %.1f "
              "GiB, up to %d compute threads, %s kernels%s, drafts %s%s%s%s",
-             llm->name[0] ? llm->name : "model", llm->arch, llm->n_ctx,
+             llm->name[0] ? llm->name : "model", llm->arch, loops, llm->n_ctx,
              janas_kv_mode_name(janas_llm_model_kv_mode(llm->m)),
              (double)llm->cache_bytes / (1 << 30), llm->n_compute,
              janas_q4k_kernel_name(), gpu,

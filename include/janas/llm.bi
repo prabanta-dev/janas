@@ -64,6 +64,11 @@ const JANAS_LLM_KV_K8V4 = 3
 const JANAS_LLM_KV_FP16 = 4
 const JANAS_LLM_KV_BF16 = 5
 
+'' a looped model's attention cache (janas_llm_params.loop_cache)
+const JANAS_LLM_LOOP_CACHE_AUTO = 0
+const JANAS_LLM_LOOP_CACHE_PER_LOOP = 1
+const JANAS_LLM_LOOP_CACHE_LAST_LOOP = 2
+
 type janas_llm as any       '' an open model
 type janas_llm_chat as any  '' a conversation
 
@@ -87,6 +92,10 @@ type janas_llm_params
                               '' block inside the model's file
     kv_mode     as long      '' JANAS_LLM_KV_*: the KV cache's numbers
                               '' (0: the engine chooses)
+    loops       as long      '' a looped model's loops (Dory 2.0: 1 to 4);
+                              '' 0: as its file says
+    loop_cache  as long      '' JANAS_LLM_LOOP_CACHE_*: a cache a loop, or
+                              '' one the loops share (0: as the file says)
 end type
 
 type janas_llm_chat_params
@@ -250,6 +259,8 @@ declare function janas_llm_memory(byval llm as const janas_llm ptr, _
 '' The mode of an open model's KV cache (JANAS_LLM_KV_*, never AUTO), -1
 '' without a model; a mode's name, and the mode of a name (-1: none).
 declare function janas_llm_kv_mode(byval llm as const janas_llm ptr) as long
+declare function janas_llm_loops(byval llm as const janas_llm ptr) as long
+declare function janas_llm_max_loops(byval llm as const janas_llm ptr) as long
 declare function janas_llm_kv_name(byval mode as long) as const zstring ptr
 declare function janas_llm_kv_parse(byval name_ as const zstring ptr) as long
 '' The model's multi-token prediction file beside it (see llm.h), its path

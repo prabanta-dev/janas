@@ -326,6 +326,10 @@ static int check_model(const struct janas_gpu *g,
     /* its shaders add in clusters of 8 lanes and use the row shaders */
     if (g->sg < 8)
         return fail(err, len, "subgroups of fewer than 8 lanes");
+    if (md->dory) { /* its own shapes and addresses (gpu_token_dory.c) */
+        const char *why = janas_gt_dory_check(g, md);
+        return why ? fail(err, len, why) : 0;
+    }
     /* the queries up to 16384 numbers a token (Gemma-4-31B's full layers:
        32 heads of 512), their products' rows and wo's columns as any
        other's; the shaders' own bounds are a head's and a workgroup's,
@@ -723,6 +727,8 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         t->o_sc3 = take(&at, nb * 3 * md->conv_ch * 4);
     if (md->mla_rank)
         t->o_mla = take(&at, janas_gt_mla_bytes(md, nb));
+    if (md->dory)
+        t->o_dy = take(&at, janas_gt_dory_bytes(md, nb));
     if (md->n_rec) {
         t->o_mix = take(&at, nb * md->conv_ch * 4);
         t->o_z = take(&at, nb * md->d_inner * 4);
@@ -992,6 +998,11 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         janas_gpu_tok_destroy(g, t);
         return NULL;
     }
+    if (md->dory && janas_gt_dory_create(g, t, md) != 0) {
+        fail(err, err_len, "cannot create Dory's shaders");
+        janas_gpu_tok_destroy(g, t);
+        return NULL;
+    }
     /* ... and attn_k_b transposed, copied once */
     for (uint32_t l = 0; md->mla_rank && l < md->n_layer; l++) {
         const struct janas_gpu_tok_layer *ly = &md->layers[l];
@@ -1199,6 +1210,7 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
     janas_gt_mova_destroy(g, t);
     janas_gt_sconv_destroy(g, t);
     janas_gt_mla_destroy(g, t);
+    janas_gt_dory_destroy(g, t);
     janas_gt_tier_destroy(g, t);
     free(t->par);
     free(t->cnt);
@@ -1497,6 +1509,12 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
             goto end;
         nl = 0; /* nothing more of the loops below */
     }
+    if (md->dory) { /* its layers, loops and output head */
+        if (janas_gt_record_dory(g, t, md, layers, output, n, first, hid,
+                                 &bound) != 0)
+            return -1;
+        nl = 0;
+    }
     for (uint32_t l = 0; l < nl; l++) {
         const struct janas_gpu_tok_layer *ly = &layers[l];
         int on = seg < 0 || seg == (int)l;
@@ -1604,7 +1622,7 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* the last feed-forward added, the final norm, the output head for
        tokens first .. n - 1 (none: the residual left in X, the next block's
        keys and values already in the cache) */
-    if (!md->hc && (seg < 0 || seg == (int)nl)) {
+    if (!md->hc && !md->dory && (seg < 0 || seg == (int)nl)) {
         if (md->n_expert) {
             janas_gt_rec_experts(g, t, md, &layers[nl - 1], &bound, YD, n,
                                  part);
