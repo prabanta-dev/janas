@@ -49,6 +49,20 @@ void janas_gdn_step_h_ref(uint16_t *M, const float *q, const float *k,
                           const float *v, float decay, float beta, float scale,
                           float *o, size_t dim, size_t rows);
 
+/*
+ * The half-precision step with a decay a key index (Ling 3.0's KDA, the
+ * operator's kda case in llama.cpp): S[i][j] *= decay[i], decay dim
+ * numbers, the rest as above. dim at most 256.
+ */
+void janas_gdn_step_hv(uint16_t *M, const float *q, const float *k,
+                       const float *v, const float *decay, float beta,
+                       float scale, float *o, size_t dim, size_t rows);
+
+/* Its portable version, the same bits. */
+void janas_gdn_step_hv_ref(uint16_t *M, const float *q, const float *k,
+                           const float *v, const float *decay, float beta,
+                           float scale, float *o, size_t dim, size_t rows);
+
 /* "avx2" or "ref": the kernel janas_gdn_step uses on this machine. */
 const char *janas_gdn_kernel_name(void);
 

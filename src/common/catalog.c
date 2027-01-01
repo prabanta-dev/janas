@@ -172,6 +172,24 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836",
      .ram_gb = 4},
+    /* Ant Group's Ling 3.0 (bailingmoe3): a Gated DeltaNet with a decay a
+       key dimension in 18 of 24 layers, an attention from a latent in the
+       others, 128 experts in 8 groups. MIT. Against llama.cpp 297 of 300
+       (1 Jan 2027) */
+    {.name = "ling-3.0-tiny",
+     .what = "Ling 3.0 tiny, 128 experts a layer, 8 a token, recurrent "
+             "layers beside attention - reasoning on request, tools; MIT",
+     .repo = "inclusionAI/Ling-3.0-tiny-GGUF",
+     .parts = {"Ling-3.0-tiny-Q4_K_M.gguf"},
+     .part_sha =
+         {"246d67d45f5b0c7447ca0ce0bdb8b46b8a47b593c5068635dc16422c051d7be9"},
+     .gguf_gb = 4.82,
+     .out = "ling-3.0-tiny-q4km.jns",
+     .jns_repo = "prabanta-dev/Ling-3.0-tiny-JNS",
+     .jns_gb = 4.83,
+     .flat_sha =
+         "728a020e1f908df085b2239484eb20b9d534109296a6f887d29536c023f5e00c",
+     .ram_gb = 8},
     /* IBM's Granite 4.2 (granite): Llama's layers, the attention's scale
        said in the file. Apache 2.0. Against llama.cpp 288 and 295 of 300
        (31 Dec 2026) */

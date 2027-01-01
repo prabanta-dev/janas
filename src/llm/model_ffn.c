@@ -722,9 +722,10 @@ static void route_tok(struct janas_llm_model *m, const struct layer *ly,
     if (ly && ly->exp_bias && m->a->cpm) {
         /* MiniCPM5's, deterministic: the GPU's moe_topk.comp the same */
         uint32_t kk = m->k_use;
-        janas_route_sigmoid(m->router + (size_t)j * m->n_expert, ly->exp_bias,
-                            ly->n_exp, kk, m->route_scale, m->pair_exp + j * kk,
-                            m->pair_w + j * kk);
+        janas_route_sigmoid_groups(
+            m->router + (size_t)j * m->n_expert, ly->exp_bias, ly->n_exp, kk,
+            m->route_scale, m->route_groups ? m->route_groups : 1,
+            m->route_groups_used, m->pair_exp + j * kk, m->pair_w + j * kk);
         for (uint32_t i = 0; i < kk; i++)
             m->pair_tok[j * kk + i] = j;
         return;
@@ -916,6 +917,13 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
             route_tok(m, ly, 0);
         else
             janas_pool_run(m->compute, route_worker, &tj);
+        if (m->trace >= 2) { /* the last token's experts and weights */
+            fprintf(stderr, "  experts       ");
+            for (uint32_t i = 0; i < k; i++)
+                fprintf(stderr, " %u:%.4f", m->pair_exp[(n - 1) * k + i],
+                        (double)m->pair_w[(n - 1) * k + i]);
+            fprintf(stderr, "\n");
+        }
         /* an expert's own output scale, folded into its weight (Gemma 4) */
         if (ly->exp_scale)
             for (uint32_t p = 0; p < n * k; p++)
@@ -1037,6 +1045,17 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
         if (nd <= c0 + chunk)
             break;
     }
+    if (m->trace >= 2 && n < 2) /* each expert's output: its weight, norm */
+        for (uint32_t g = 0; g < nt; g++) {
+            uint32_t p = m->order[g];
+            const float *d = m->dout + (size_t)g * m->moe_w;
+            double ss = 0;
+            for (uint32_t i = 0; i < m->moe_w; i++)
+                ss += (double)d[i] * d[i];
+            fprintf(stderr, "  expert %4d w %.4f norm %9.4f  %9.4f %9.4f\n",
+                    p < np ? (int)m->pair_exp[p] : -1, (double)m->pair_w[p],
+                    sqrt(ss), (double)d[0], (double)d[1]);
+        }
     if (n < 2) {
         EX_T(
             ex_axpy, for (uint32_t g = 0; g < nt; g++) {

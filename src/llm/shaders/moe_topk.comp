@@ -28,7 +28,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer UO
 // eb (if set): MiniCPM5's routing, as route.c janas_route_sigmoid - a
 // score the sigmoid of the logit, the choice by score plus eb's bias, the
 // weights the chosen scores over their sum (at least 2^-14), times scale
-layout(push_constant) uniform P { uvec2 r, pe, pw, shw, es, eb; uint ne, rs, k, n, sh; float scale; } p;
+// groups > 1 (with eb: Ling 3.0's, route.c janas_route_sigmoid_groups): the
+// experts in groups equal groups, a token's from the gused best - a
+// group's score the sum of its two largest choices, the first of equals
+layout(push_constant) uniform P { uvec2 r, pe, pw, shw, es, eb; uint ne, rs, k, n, sh; float scale; uint groups, gused; } p;
 
 const uint MAXK = 16u, MAXE = 512u; // k <= 16, ne <= 512
 const uint NONE = 0xffffffffu;
@@ -38,6 +41,7 @@ shared float sp[MAXE]; /* with eb: the scores, sv the scores plus bias */
 shared float rv[64];
 shared uint ri[64];
 shared uint taken[MAXE / 32u];
+shared float gsc[64]; /* the groups' scores (groups <= 64) */
 shared uint ids[MAXK];
 shared float w[MAXK];
 
@@ -127,6 +131,47 @@ void main()
     }
     mx = rv[0];
     barrier();
+    if (p.groups > 1u) {
+        /* an invocation a group: its largest choice and the next */
+        uint per = p.ne / p.groups;
+        if (id < p.groups) {
+            uint a = NONE, b = NONE;
+            for (uint e = id * per; e < (id + 1u) * per; e++)
+                if (a == NONE || sv[e] > sv[a])
+                    a = e;
+            for (uint e = id * per; e < (id + 1u) * per; e++)
+                if (e != a && (b == NONE || sv[e] > sv[b]))
+                    b = e;
+            precise float s2 = sv[a] + sv[b];
+            gsc[id] = s2;
+        }
+        barrier();
+        if (id == 0u) {
+            /* the gused best groups; the experts of the others are out */
+            uint gt0 = 0u, gt1 = 0u; /* groups taken, 64 bits */
+            for (uint i = 0u; i < p.gused; i++) {
+                uint best = NONE;
+                for (uint q = 0u; q < p.groups; q++) {
+                    bool tk = q < 32u ? (gt0 & (1u << q)) != 0u
+                                      : (gt1 & (1u << (q - 32u))) != 0u;
+                    if (!tk && (best == NONE || gsc[q] > gsc[best]))
+                        best = q;
+                }
+                if (best < 32u)
+                    gt0 |= 1u << best;
+                else
+                    gt1 |= 1u << (best - 32u);
+            }
+            for (uint e = 0u; e < p.ne; e++) {
+                uint q = e / per;
+                bool tk = q < 32u ? (gt0 & (1u << q)) != 0u
+                                  : (gt1 & (1u << (q - 32u))) != 0u;
+                if (!tk)
+                    taken[e / 32u] |= 1u << (e % 32u);
+            }
+        }
+        barrier();
+    }
     for (uint i = 0u; i < p.k; i++) {
         /* each invocation's largest not taken (the first of equals: e
            grows), then the largest of those, the lower index of equals */

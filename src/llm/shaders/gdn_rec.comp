@@ -40,10 +40,14 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP 
 // att: n rows of nv ds; state: two halves of hs sixteen-bit numbers, this
 // layer's nv ds ds at so; lb, ld: the log's betas and decays, nv a row; bd:
 // n rows of 2 nv
+// kda (Ling 3.0): the decay is a number a key dimension, in co's channels
+// past q, k and v - gdn_kda.comp's, which gdn_conv.comp passes through for
+// the replayed rows and the block's alike
 layout(push_constant) uniform P {
     uvec2 co, att, state, pos, lb, ld, bd;
     uint cc, nv, nkh, n, hs, so, vmap_mod;
     float scale;
+    uint kda;
 } p;
 
 void main()
@@ -89,9 +93,18 @@ void main()
             qv[m] = CO4.v[qo + m];
         }
         float sk = 0.0;
-        [[unroll]] for (uint i = 0; i < 16u; i++) {
-            x[i] *= dec;
-            sk = fma(x[i], kv[i / 4u][i % 4u], sk);
+        if (p.kda != 0u) {
+            /* this thread's sixteen decays, of the row's own numbers */
+            uint db = j * p.cc + 3u * kd + h * 128u + e0;
+            [[unroll]] for (uint i = 0; i < 16u; i++) {
+                x[i] *= CO.v[db + i];
+                sk = fma(x[i], kv[i / 4u][i % 4u], sk);
+            }
+        } else {
+            [[unroll]] for (uint i = 0; i < 16u; i++) {
+                x[i] *= dec;
+                sk = fma(x[i], kv[i / 4u][i % 4u], sk);
+            }
         }
         sk = subgroupClusteredAdd(sk, 8u);
         float d = (CO.v[j * p.cc + 2u * kd + h * 128u + r] - sk) * beta;

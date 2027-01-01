@@ -207,10 +207,39 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
                        (VkDeviceAddress)ly->slot * md->log_rows * md->nv * 4
                  : 0,
         BD = B + t->o_bd;
-    /* q|k|v (the convolution's channels) and z */
-    if (janas_gt_rec_product(g, t, bound, &ly->ssm_qkv, 0, MIX, n, cc) != 0 ||
-        janas_gt_rec_product(g, t, bound, &ly->ssm_z, 0, Z, n, md->d_inner) !=
-            0)
+    if (md->kda) {
+        /* Ling 3.0: q, k, v and the decays' product side by side in the
+           convolution's rows, the output gates in z; then the decays made
+           of their product, where it is (gdn_kda.comp) */
+        const struct janas_matvec_task *w4[4] = {&ly->kda_q, &ly->kda_k,
+                                                 &ly->kda_v, &ly->kda_f};
+        for (uint32_t i = 0; i < 4; i++)
+            if (janas_gt_rec_product(g, t, bound, w4[i], 0,
+                                     MIX + (VkDeviceAddress)i * md->d_inner * 4,
+                                     n, cc) != 0)
+                return -1;
+        if (janas_gt_rec_product(g, t, bound, &ly->ssm_z, 0, Z, n,
+                                 md->d_inner) != 0)
+            return -1;
+        janas_g_compute_barrier(g);
+        struct push_gkda pk = {.cc = cc,
+                               .off = 3 * md->d_inner,
+                               .d = md->d_inner,
+                               .ds = md->ds,
+                               .n = n,
+                               .bound = md->kda_lb};
+        janas_g_push_addr(pk.mixed, MIX);
+        janas_g_push_addr(pk.dt, B + pr[PAR_DT]);
+        janas_g_push_addr(pk.a, B + pr[PAR_A]);
+        janas_gt_bind(g, bound, t->p_gk);
+        janas_gt_push(g, &pk, sizeof(pk));
+        g->vkCmdDispatch(g->cb, md->d_inner / 256, n, 1);
+        janas_g_compute_barrier(g);
+    } else if (janas_gt_rec_product(g, t, bound, &ly->ssm_qkv, 0, MIX, n, cc) !=
+                   0 ||
+               janas_gt_rec_product(g, t, bound, &ly->ssm_z, 0, Z, n,
+                                    md->d_inner) != 0)
+        /* q|k|v (the convolution's channels) and z */
         return -1;
     janas_gt_stamp(g, t, PH_SSM_PROD);
     /* the betas and decays, per token, from the normalized input at f32:
@@ -248,8 +277,12 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     uint32_t hs_c = md->n_rec * (md->d_conv - 1) * cc,
              so_c = ly->slot * (md->d_conv - 1) * cc;
     VkDeviceAddress CS = janas_gt_addr_of(g, md->conv_state, (size_t)hs_c * 8);
-    struct push_gconv pc = {
-        .cc = cc, .d = md->d_conv, .hs = hs_c, .so = so_c, .n = n};
+    struct push_gconv pc = {.cc = cc,
+                            .d = md->d_conv,
+                            .hs = hs_c,
+                            .so = so_c,
+                            .n = n,
+                            .pass = md->kda ? 3 * md->d_inner : 0};
     janas_g_push_addr(pc.mixed, MIX);
     janas_g_push_addr(pc.out, CONV);
     janas_g_push_addr(pc.w, B + pr[PAR_CONV]);
@@ -287,7 +320,8 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
                            .hs = hs_s,
                            .so = so_s,
                            .vmap_mod = (uint32_t)md->vmap_mod,
-                           .scale = 1.0f / sqrtf((float)md->ds)};
+                           .scale = 1.0f / sqrtf((float)md->ds),
+                           .kda = (uint32_t)md->kda};
     janas_g_push_addr(pg.co, CONV);
     janas_g_push_addr(pg.att, ATT);
     janas_g_push_addr(pg.state,
@@ -301,8 +335,10 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     g->vkCmdDispatch(g->cb, md->nv * (md->ds / 16), 1, 1);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_SSM_REC);
-    struct push_ggate pq = {
-        .d = md->d_inner, .nv = md->nv, .eps = md->eps, .sig = md->hc != 0};
+    struct push_ggate pq = {.d = md->d_inner,
+                            .nv = md->nv,
+                            .eps = md->eps,
+                            .sig = md->hc != 0 || md->kda};
     janas_g_push_addr(pq.att, ATT);
     janas_g_push_addr(pq.z, Z);
     janas_g_push_addr(pq.w, B + pr[PAR_NORM]);
@@ -379,7 +415,11 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     int own_kv = ly->wk.type != 0;
     /* q, k and v of each token side by side, qs floats a token; a
        gated query (qwen3.5) head by head, its gates apart */
-    if (md->gated_q) {
+    if (ly->mla_kbt) { /* Ling 3.0: from a latent, with its gates */
+        if (janas_gt_mla_prep(g, t, md, ly, (uint32_t)(ly - md->layers), bound,
+                              n) != 0)
+            return -1;
+    } else if (md->gated_q) {
         size_t rb =
             (size_t)(md->dm / JANAS_QK) * janas_qtype_block_size(ly->wq.type);
         if (!rb) /* a repacked type (JANAS_GPU_REPACK): no rows to cut */
@@ -398,7 +438,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         }
     } else if (janas_gt_rec_product(g, t, bound, &ly->wq, 0, QKV, n, qs) != 0)
         return -1;
-    if (own_kv &&
+    if (own_kv && !ly->mla_kbt &&
         (janas_gt_rec_product(g, t, bound, &ly->wk, 0, QKV + (size_t)qd * 4, n,
                               qs) != 0 ||
          (!v_is_k && !ly->vexps &&
@@ -411,7 +451,9 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         return -1;
     /* Muse-Glimmer: the output gates from the same input, qd a token
        (Spark-X: a gate a head, as many as the matrix has rows) */
-    if (janas_gt_gate_f(md, ly))
+    if (ly->mla_kbt) {
+        /* (made with its products) */
+    } else if (janas_gt_gate_f(md, ly))
         janas_gt_rec_bf16(
             g, bound,
             janas_gt_addr_of(g, ly->agate.w,
@@ -528,6 +570,8 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_push_addr(pm.pos, POS);
     if (t->hd_block) /* the output turned before wo */
         janas_g_push_addr(pm.xf, B + t->o_hdx);
+    else if (ly->mla_kbt) /* cut to the values' width after */
+        janas_g_push_addr(pm.xf, janas_gt_mla_xf(t, md));
     janas_gt_bind(g, bound, t->p_am);
     janas_gt_push(g, &pm, sizeof(pm));
     g->vkCmdDispatch(g->cb, JANAS_QKN(qd), n, 1);
@@ -535,6 +579,8 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (t->hd_block)
         janas_gt_rec_hd(g, t, bound, B + t->o_hdx, qd, n, 0, B + t->o_q256,
                         B + t->o_q32, 0);
+    if (ly->mla_kbt && janas_gt_mla_out(g, t, md, ly, bound, n) != 0)
+        return -1;
     janas_gt_stamp(g, t, PH_MERGE);
     /* the output projection */
     if (janas_gt_rec_product(g, t, bound, &ly->wo, 0, YWO, n, 0) != 0)

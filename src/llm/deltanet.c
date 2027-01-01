@@ -50,6 +50,27 @@ static float row_step(float *r, const float *q, const float *k, float v,
     return sum16(a) * scale;
 }
 
+/* row_step with a decay a key index (decay[i] in place of one number) */
+static float row_step_v(float *r, const float *q, const float *k, float v,
+                        const float *decay, float beta, float scale, size_t dim)
+{
+    float a[16] = {0};
+    for (size_t i = 0; i < dim; i++) {
+        r[i] *= decay[i];
+        a[(i / 8) % 2 * 8 + i % 8] =
+            fmaf(r[i], k[i], a[(i / 8) % 2 * 8 + i % 8]);
+    }
+    float d = (v - sum16(a)) * beta;
+    for (int x = 0; x < 16; x++)
+        a[x] = 0.0f;
+    for (size_t i = 0; i < dim; i++) {
+        r[i] = fmaf(d, k[i], r[i]);
+        a[(i / 8) % 2 * 8 + i % 8] =
+            fmaf(r[i], q[i], a[(i / 8) % 2 * 8 + i % 8]);
+    }
+    return sum16(a) * scale;
+}
+
 void janas_gdn_step_ref(float *M, const float *q, const float *k,
                         const float *v, float decay, float beta, float scale,
                         float *o, size_t dim, size_t rows)
@@ -135,7 +156,59 @@ void janas_gdn_step_h_ref(uint16_t *M, const float *q, const float *k,
     }
 }
 
+void janas_gdn_step_hv_ref(uint16_t *M, const float *q, const float *k,
+                           const float *v, const float *decay, float beta,
+                           float scale, float *o, size_t dim, size_t rows)
+{
+    float r[256];
+    for (size_t j = 0; j < rows; j++) {
+        uint16_t *m = M + j * dim;
+        for (size_t i = 0; i < dim; i++)
+            r[i] = janas_fp16_to_fp32(m[i]);
+        o[j] = row_step_v(r, q, k, v[j], decay, beta, scale, dim);
+        for (size_t i = 0; i < dim; i++)
+            m[i] = janas_fp32_to_fp16(r[i]);
+    }
+}
+
 #if defined(__x86_64__)
+/* gdn_step_h_avx2 with the decay read by eights */
+__attribute__((target("avx2,fma,f16c"))) static void
+gdn_step_hv_avx2(uint16_t *M, const float *q, const float *k, const float *v,
+                 const float *decay, float beta, float scale, float *o,
+                 size_t dim, size_t rows)
+{
+    float r[256];
+    for (size_t j = 0; j < rows; j++) {
+        uint16_t *m = M + j * dim;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        for (size_t i = 0; i < dim; i += 8) {
+            __m256 x = _mm256_mul_ps(
+                _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(m + i))),
+                _mm256_loadu_ps(decay + i));
+            _mm256_storeu_ps(r + i, x);
+            if (i / 8 % 2)
+                a1 = _mm256_fmadd_ps(x, _mm256_loadu_ps(k + i), a1);
+            else
+                a0 = _mm256_fmadd_ps(x, _mm256_loadu_ps(k + i), a0);
+        }
+        float d = (v[j] - hsum(_mm256_add_ps(a0, a1))) * beta;
+        __m256 vdl = _mm256_set1_ps(d);
+        a0 = _mm256_setzero_ps();
+        a1 = _mm256_setzero_ps();
+        for (size_t i = 0; i < dim; i += 8) {
+            __m256 x = _mm256_fmadd_ps(vdl, _mm256_loadu_ps(k + i),
+                                       _mm256_loadu_ps(r + i));
+            _mm_storeu_si128((__m128i *)(m + i), _mm256_cvtps_ph(x, 0));
+            if (i / 8 % 2)
+                a1 = _mm256_fmadd_ps(x, _mm256_loadu_ps(q + i), a1);
+            else
+                a0 = _mm256_fmadd_ps(x, _mm256_loadu_ps(q + i), a0);
+        }
+        o[j] = hsum(_mm256_add_ps(a0, a1)) * scale;
+    }
+}
+
 __attribute__((target("avx2,fma,f16c"))) static void
 gdn_step_h_avx2(uint16_t *M, const float *q, const float *k, const float *v,
                 float decay, float beta, float scale, float *o, size_t dim,
@@ -228,6 +301,20 @@ void janas_gdn_step_h(uint16_t *M, const float *q, const float *k,
     }
 #endif
     janas_gdn_step_h_ref(M, q, k, v, decay, beta, scale, o, dim, rows);
+}
+
+void janas_gdn_step_hv(uint16_t *M, const float *q, const float *k,
+                       const float *v, const float *decay, float beta,
+                       float scale, float *o, size_t dim, size_t rows)
+{
+    assert(dim % 8 == 0 && dim <= 256);
+#if defined(__x86_64__)
+    if (use_avx2 && use_f16c) {
+        gdn_step_hv_avx2(M, q, k, v, decay, beta, scale, o, dim, rows);
+        return;
+    }
+#endif
+    janas_gdn_step_hv_ref(M, q, k, v, decay, beta, scale, o, dim, rows);
 }
 
 const char *janas_gdn_kernel_name(void)

@@ -34,6 +34,7 @@
 #include "gdn_gate.h"    /* janas_spv_gdn_gate */
 #include "gdn_ba.h"      /* janas_spv_gdn_ba */
 #include "gdn_act.h"     /* janas_spv_gdn_act */
+#include "gdn_kda.h"     /* janas_spv_gdn_kda */
 #include "moe_topk.h"    /* janas_spv_moe_topk */
 #include "moe_gather.h"  /* janas_spv_moe_gather */
 #include "moe_combine.h" /* janas_spv_moe_combine */
@@ -386,10 +387,16 @@ static int check_model(const struct janas_gpu *g,
     if (md->n_expert &&
         (md->n_expert > 512 || md->k == 0 || md->k > 16 ||
          md->k > md->n_expert || md->eff % 32 || !md->fetch || !g->pipe_id4 ||
+         md->route_groups > 64 || /* (moe_topk.comp: a thread a group) */
          !g->pipe_id6 || !g->pipe_id6s || !g->pipea || !g->pipe_dm[0]))
         return fail(err, len, "a mixture the token's shaders do not take");
     if (md->n_rec && md->sconv) { /* LFM3's short convolutions */
         const char *why = janas_gt_sconv_fits(g, md);
+        if (why)
+            return fail(err, len, why);
+    }
+    if (md->mla_rank) { /* Ling 3.0's attention from a latent */
+        const char *why = janas_gt_mla_fits(md);
         if (why)
             return fail(err, len, why);
     }
@@ -398,7 +405,9 @@ static int check_model(const struct janas_gpu *g,
          md->d_inner != md->nv * md->ds || md->nv > 64 || !md->nkh ||
          md->nv % md->nkh || md->d_conv < 2 || md->d_conv > 8 ||
          md->d_inner > md->dm * 4 ||
-         md->conv_ch != 2 * md->nkh * md->ds + md->d_inner ||
+         md->conv_ch != (md->kda ? 4 : 1) * md->d_inner +
+                            (md->kda ? 0 : 2 * md->nkh * md->ds) ||
+         (md->kda && md->nkh != md->nv) ||
          !janas_gt_addr_of(g, md->ssm_state,
                            2 * (size_t)md->n_rec * md->nv * md->ds * md->ds *
                                2) ||
@@ -415,11 +424,17 @@ static int check_model(const struct janas_gpu *g,
             return -1;
         }
         if (ly->rec) {
-            const struct janas_matvec_task *r[3] = {
-                md->sconv ? &ly->sc_in : &ly->ssm_qkv,
+            /* (Ling 3.0: q, k, v and the decays' in place of q|k|v) */
+            const struct janas_matvec_task *r[6] = {
+                md->sconv ? &ly->sc_in
+                : md->kda ? &ly->kda_q
+                          : &ly->ssm_qkv,
                 md->sconv ? &ly->sc_out : &ly->ssm_z,
-                md->sconv ? &ly->sc_out : &ly->ssm_out};
-            for (int i = 0; i < 3; i++)
+                md->sconv ? &ly->sc_out : &ly->ssm_out,
+                &ly->kda_k,
+                &ly->kda_v,
+                &ly->kda_f};
+            for (int i = 0; i < (md->kda ? 6 : 3); i++)
                 if (!janas_gpu_can(g, r[i])) {
                     snprintf(err, len,
                              "layer %u: a weight the GPU cannot compute "
@@ -431,6 +446,21 @@ static int check_model(const struct janas_gpu *g,
                             !janas_gt_addr_of(g, ly->ffn_norm, md->dm * 4)))
                 return fail(err, len, "a norm out of the GPU's reach");
             continue;
+        }
+        if (ly->mla_kbt) { /* its own products, and their norms */
+            const struct janas_matvec_task *u[2] = {&ly->mla_qa, &ly->mla_kva};
+            for (int i = 0; i < 2; i++)
+                if (!janas_gpu_can(g, u[i])) {
+                    snprintf(err, len,
+                             "layer %u: a weight the GPU cannot compute "
+                             "(the latent's product %d, type %d)",
+                             l, i, u[i]->type);
+                    return -1;
+                }
+            if (!janas_qtype_row_bytes(ly->mla_kva.type, md->dm) ||
+                !janas_gt_addr_of(g, ly->mla_qn, md->mla_qrank * 4) ||
+                !janas_gt_addr_of(g, ly->mla_kn, md->mla_rank * 4))
+                return fail(err, len, "a latent's norm out of the GPU's reach");
         }
         const struct janas_matvec_task *t[5] = {&ly->wq, &ly->wk, &ly->wv,
                                                 &ly->wo, &ly->agate};
@@ -680,6 +710,8 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         t->o_gate = take(&at, nb * qd * 4);
     if (md->n_rec && md->sconv)
         t->o_sc3 = take(&at, nb * 3 * md->conv_ch * 4);
+    if (md->mla_rank)
+        t->o_mla = take(&at, janas_gt_mla_bytes(md, nb));
     if (md->n_rec) {
         t->o_mix = take(&at, nb * md->conv_ch * 4);
         t->o_z = take(&at, nb * md->d_inner * 4);
@@ -809,6 +841,11 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
             size_t *pr = t->par + (size_t)l * PAR_N;
             if (ne && !md->zaya_rw)
                 pr[PAR_R] = take(&at, (size_t)(ne + 1) * md->dm * 4);
+            if (md->layers[l].mla_kbt)
+                pr[PAR_KBT] =
+                    take(&at, (size_t)md->n_head *
+                                  (md->layers[l].hd - md->layers[l].n_rot) *
+                                  md->mla_rank * 4);
             if (md->zaya_rw) { /* its residuals' vectors */
                 pr[PAR_ZA] = take(&at, (size_t)3 * md->dm * 4);
                 pr[PAR_ZF] = take(&at, (size_t)3 * md->dm * 4);
@@ -817,7 +854,8 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
                 continue;
             pr[PAR_BA] = take(&at, 2 * (size_t)md->nv * md->dm * 4);
             pr[PAR_CONV] = take(&at, (size_t)md->d_conv * md->conv_ch * 4);
-            pr[PAR_DT] = take(&at, md->nv * 4);
+            /* (Ling 3.0: a number a dimension) */
+            pr[PAR_DT] = take(&at, (md->kda ? md->d_inner : md->nv) * 4);
             pr[PAR_A] = take(&at, md->nv * 4);
             pr[PAR_NORM] = take(&at, md->ds * 4);
         }
@@ -877,6 +915,9 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
                                 &t->sm_gb, &t->p_gb, 0) != VK_SUCCESS ||
           janas_g_make_pipeline(g, janas_spv_gdn_act, sizeof(janas_spv_gdn_act),
                                 &t->sm_gx, &t->p_gx, 0) != VK_SUCCESS ||
+          (md->kda && janas_g_make_pipeline(
+                          g, janas_spv_gdn_kda, sizeof(janas_spv_gdn_kda),
+                          &t->sm_gk, &t->p_gk, 0) != VK_SUCCESS) ||
           !g->pipe_dm[0])) ||
         (ne && (janas_g_make_pipeline(g, janas_spv_moe_topk,
                                       sizeof(janas_spv_moe_topk), &t->sm_tk,
@@ -935,6 +976,22 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         janas_gpu_tok_destroy(g, t);
         return NULL;
     }
+    if (md->mla_rank && janas_gt_mla_create(g, t) != 0) {
+        fail(err, err_len, "cannot create the latent attention's shader");
+        janas_gpu_tok_destroy(g, t);
+        return NULL;
+    }
+    /* ... and attn_k_b transposed, copied once */
+    for (uint32_t l = 0; md->mla_rank && l < md->n_layer; l++) {
+        const struct janas_gpu_tok_layer *ly = &md->layers[l];
+        if (!ly->mla_kbt)
+            continue;
+        size_t o = t->par[(size_t)l * PAR_N + PAR_KBT],
+               nbk =
+                   (size_t)md->n_head * (ly->hd - ly->n_rot) * md->mla_rank * 4;
+        memcpy(t->buf.map + o, ly->mla_kbt, nbk);
+        janas_gt_sync_range(g, t, o, nbk, 1);
+    }
     if (md->n_rec && md->sconv && janas_gt_sconv_create(g, t) != 0) {
         fail(err, err_len, "cannot create the short convolutions' shader");
         janas_gpu_tok_destroy(g, t);
@@ -965,10 +1022,14 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
             continue;
         }
         memcpy(t->buf.map + pr[PAR_BA], ly->ssm_beta, nvd);
-        memcpy(t->buf.map + pr[PAR_BA] + nvd, ly->ssm_alpha, nvd);
+        if (ly->ssm_alpha)
+            memcpy(t->buf.map + pr[PAR_BA] + nvd, ly->ssm_alpha, nvd);
+        else /* Ling 3.0: betas alone, the decays gdn_kda.comp's */
+            memset(t->buf.map + pr[PAR_BA] + nvd, 0, nvd);
         memcpy(t->buf.map + pr[PAR_CONV], ly->conv_w,
                (size_t)md->d_conv * md->conv_ch * 4);
-        memcpy(t->buf.map + pr[PAR_DT], ly->dt, md->nv * 4);
+        memcpy(t->buf.map + pr[PAR_DT], ly->dt,
+               (md->kda ? md->d_inner : md->nv) * 4);
         memcpy(t->buf.map + pr[PAR_A], ly->ssm_a, md->nv * 4);
         memcpy(t->buf.map + pr[PAR_NORM], ly->ssm_norm, md->ds * 4);
         janas_gt_sync_range(g, t, pr[PAR_BA],
@@ -1117,11 +1178,16 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
                             t->sm_gs, t->sm_gl,  t->sm_gr, t->sm_gg, t->sm_tk,
                             t->sm_ga, t->sm_cb,  t->sm_sm, t->sm_gb, t->sm_gx,
                             t->sm_pl, t->sm_at2, t->sm_pa, t->sm_hd, t->sm_att};
+    if (t->p_gk)
+        g->vkDestroyPipeline(g->dev, t->p_gk, NULL);
+    if (t->sm_gk)
+        g->vkDestroyShaderModule(g->dev, t->sm_gk, NULL);
     janas_gt_hc_destroy(g, t);
     janas_gt_qsa_destroy(g, t);
     janas_gt_zaya_destroy(g, t);
     janas_gt_mova_destroy(g, t);
     janas_gt_sconv_destroy(g, t);
+    janas_gt_mla_destroy(g, t);
     janas_gt_tier_destroy(g, t);
     free(t->par);
     free(t->cnt);

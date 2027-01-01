@@ -119,6 +119,13 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**Ling 3.0 tiny**, from [`inclusionAI/Ling-3.0-tiny-GGUF`](https://huggingface.co/inclusionAI/Ling-3.0-tiny-GGUF) (revision `01b850e2`), Ant Group's own Q4_K_M, the first of the `bailingmoe3` architecture here; MIT. Converted in one step; its first layer's dense feed-forward stays whole beside the experts' slots.
+
+```
+246d67d45f5b0c7447ca0ce0bdb8b46b8a47b593c5068635dc16422c051d7be9  Ling-3.0-tiny-Q4_K_M.gguf
+728a020e1f908df085b2239484eb20b9d534109296a6f887d29536c023f5e00c  ling-3.0-tiny-q4km.jns   (gguf2jns)
+```
+
 **Granite 4.2 30B**, from [`ibm-granite/granite-4.2-30b-GGUF`](https://huggingface.co/ibm-granite/granite-4.2-30b-GGUF) (revision `b9528693`), IBM's own Q4_K_M; Apache 2.0. Converted in one step.
 
 ```

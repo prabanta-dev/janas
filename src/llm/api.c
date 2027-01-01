@@ -893,7 +893,9 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
          (strcmp(pre, "qwen2") == 0 || strcmp(pre, "qwen35") == 0 ||
           /* Hunyuan's is Qwen2's expression (llama.cpp: the same) */
           strcmp(pre, "hunyuan") == 0 || strcmp(pre, "lfm2") == 0 ||
-          strcmp(pre, "granite-docling") == 0 || strcmp(pre, "qwen4") == 0 ||
+          strcmp(pre, "granite-docling") == 0 ||
+          /* Ling's is Qwen2's expression, written otherwise */
+          strcmp(pre, "bailingmoe2") == 0 || strcmp(pre, "qwen4") == 0 ||
           strcmp(pre, "llama-bpe") == 0 || strcmp(pre, "pixtral") == 0 ||
           strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0 ||
           strcmp(pre, "inkling2") == 0 || strcmp(pre, "tekken-num3") == 0 ||

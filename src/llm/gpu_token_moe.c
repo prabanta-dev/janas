@@ -60,7 +60,9 @@ int janas_gt_rec_router(struct janas_gpu *g, struct janas_gpu_tok *t,
                          .k = md->k,
                          .n = n,
                          .sh = ly->sh_gate != NULL,
-                         .scale = md->route_scale};
+                         .scale = md->route_scale,
+                         .groups = md->route_groups,
+                         .gused = md->route_groups_used};
     /* MiniCPM5's routing: by sigmoids, with this bias for the choice */
     janas_g_push_addr(
         pk.eb, ly->exp_bias ? janas_gt_addr_of(g, ly->exp_bias, ne * 4) : 0);

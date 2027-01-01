@@ -16,7 +16,16 @@
  *                        LFM2's that is a short convolution, the input's
  *                        product alone (b, c and x), the convolution on
  *                        the CPU (model_sconv.c) and its output product
- *                        in graph 2
+ *                        in graph 2; in a recurrent layer of Ling 3.0's, q,
+ *                        k, v, the decays' and the output gates'
+ *                        products and the norm itself (the betas are
+ *                        the CPU's), the recurrence on the CPU
+ *                        (model_rec.c); in an attention of Ling 3.0's,
+ *                        from a latent (model_mla.c), the whole chain -
+ *                        the query's half, its norm, the queries; the
+ *                        latent, its norm, the values; the key's
+ *                        positional part; the gates - and the CPU lays
+ *                        the heads
  *   the CPU              the attention (a window layer's too, with its
  *                        own rotation), its output gated
  *   graph 2              the output product, the residual, the
@@ -51,8 +60,12 @@ struct npu_cpm {
     float *x[2], *x1[2], *hf[2], *acc[2], *att[2], *q[2], *k[2], *v[2];
     float *gt[2];
     float *hn[2];  /* K2-Horizon: the attention's normalized input */
-    float *bcx[2]; /* LFM2: a short convolution's b, c and x */
-    int failed;    /* could not be made: the CPU's path from then on */
+    float *bcx[2]; /* LFM2: a short convolution's b, c and x; Ling 3.0: a
+                      recurrent layer's q, k, v, decays' and gates'
+                      products */
+    float *lat[2], *kpe[2]; /* Ling 3.0's attention: the latent, the key's
+                               positional part */
+    int failed;             /* could not be made: the CPU's path from then on */
     uint64_t passes;
     double t_wait, t_cpu, make_s;
 };
@@ -74,6 +87,103 @@ static int product(struct npu_ir *ir, struct janas_llm_model *m,
         npu_ir_matmul_tb(ir, nm[1], h16,
                          janas_npu_weights(ir, nm[0], f, rows, cols, ok), NULL),
         "f32");
+}
+
+/* the same of a matrix already in floats (f, freed) */
+static int product_f(struct npu_ir *ir, float *f, size_t rows, size_t cols,
+                     const char *const nm[3], int h16, int *ok)
+{
+    if (!f) {
+        *ok = 0;
+        return -1;
+    }
+    return npu_ir_convert(
+        ir, nm[2],
+        npu_ir_matmul_tb(ir, nm[1], h16,
+                         janas_npu_weights(ir, nm[0], f, rows, cols, ok), NULL),
+        "f32");
+}
+
+/* rows r0 .. r0 + n of the matrix f (cols wide) on their own (malloc'd) */
+static float *rows_of(const float *f, size_t r0, size_t n, size_t cols)
+{
+    float *p = f ? malloc(n * cols * sizeof(float)) : NULL;
+    if (p)
+        memcpy(p, f + r0 * cols, n * cols * sizeof(float));
+    return p;
+}
+
+/* Ling 3.0's recurrent layer: its five products as one, d_inner rows each
+   - q, k, v, the decays', the output gates' - as model_rec.c lays them */
+static float *kda_weights(struct janas_llm_model *m, const struct layer *ly)
+{
+    const struct janas_jns_tensor *t[5] = {ly->kda_q, ly->kda_k, ly->kda_v,
+                                           ly->ssm_f, ly->ssm_z};
+    size_t di = m->d_inner, d = m->d_model;
+    float *f = malloc(5 * di * d * sizeof(float));
+    for (int p = 0; f && p < 5; p++) {
+        float *one =
+            janas_npu_deq_matrix(m, (int)t[p]->type, data(m, t[p]), di, d);
+        if (!one) {
+            free(f);
+            return NULL;
+        }
+        memcpy(f + (size_t)p * di * d, one, di * d * sizeof(float));
+        free(one);
+    }
+    return f;
+}
+
+/* graph 1's part of an attention of Ling 3.0's, from the layer's norm hn
+   (h16 at half precision): the results the queries, the normalized
+   latent, the key's positional part, the values, the gates */
+static void mla_chain(struct npu_ir *ir, struct janas_llm_model *m,
+                      const struct layer *ly, int h16, int *ok)
+{
+    static const char *const nm[6][3] = {
+        {"wqa", "qa", "qa32"},    {"wqb", "qf", "qf32"},
+        {"wlat", "lat", "lat32"}, {"wkpe", "kpe", "kpe32"},
+        {"wvb", "vf", "vf32"},    {"wg", "g", "g32"}};
+    const struct janas_jns_tensor *qa = janas_m_mla_tensor(ly, 0),
+                                  *qn = janas_m_mla_tensor(ly, 1),
+                                  *qb = janas_m_mla_tensor(ly, 2),
+                                  *kva = janas_m_mla_tensor(ly, 3),
+                                  *kn = janas_m_mla_tensor(ly, 4),
+                                  *vb = janas_m_mla_tensor(ly, 5),
+                                  *gt = janas_m_mla_tensor(ly, 6);
+    size_t d = m->d_model, r = m->mla_rank, qr = m->mla_qrank;
+    size_t rot = ly->n_rot, qd = (size_t)m->n_head * ly->hd,
+           od = (size_t)m->n_head * m->mla_vd;
+    int a = product_f(
+        ir, janas_npu_deq_matrix(m, (int)qa->type, data(m, qa), qr, d), qr, d,
+        nm[0], h16, ok);
+    if (!*ok)
+        return;
+    int an = npu_ir_rms_norm_g(ir, "qan", a, f32(m, qn), (int)qr, m->eps, 1);
+    int qf = product_f(
+        ir, janas_npu_deq_matrix(m, (int)qb->type, data(m, qb), qd, qr), qd, qr,
+        nm[1], npu_ir_convert(ir, "qan16", an, "f16"), ok);
+    float *kv =
+        janas_npu_deq_matrix(m, (int)kva->type, data(m, kva), r + rot, d);
+    int lat = product_f(ir, rows_of(kv, 0, r, d), r, d, nm[2], h16, ok);
+    int kpe = product_f(ir, rows_of(kv, r, rot, d), rot, d, nm[3], h16, ok);
+    free(kv);
+    if (!*ok)
+        return;
+    int ln = npu_ir_rms_norm_g(ir, "latn", lat, f32(m, kn), (int)r, m->eps, 1);
+    int vf = product_f(
+        ir, janas_npu_deq_matrix(m, (int)vb->type, data(m, vb), od, r), od, r,
+        nm[4], npu_ir_convert(ir, "latn16", ln, "f16"), ok);
+    int g = product_f(
+        ir, janas_npu_deq_matrix(m, (int)gt->type, data(m, gt), m->n_head, d),
+        m->n_head, d, nm[5], h16, ok);
+    if (!*ok)
+        return;
+    npu_ir_result(ir, qf);
+    npu_ir_result(ir, ln);
+    npu_ir_result(ir, kpe);
+    npu_ir_result(ir, vf);
+    npu_ir_result(ir, g);
 }
 
 static struct janas_npu_mm *made(struct janas_m_npu *n, struct npu_ir *ir,
@@ -113,6 +223,61 @@ static struct janas_npu_mm *graph1(struct janas_llm_model *m,
     int hn = npu_ir_rms_norm_g(&ir, "hn", x, f32(m, ly->attn_norm), d, m->eps,
                                (int)m->norm_groups);
     int h16 = npu_ir_convert(&ir, "hn16", hn, "f16");
+    int kda = m->a->rec == JANAS_REC_KDA;
+    if (ly->rec && kda) { /* Ling 3.0's: five products, and the norm */
+        static const char *const kn[3] = {"wkda", "kda", "kda32"};
+        int di5 = 5 * (int)m->d_inner;
+        int r = product_f(&ir, kda_weights(m, ly), (size_t)di5, (size_t)d, kn,
+                          h16, &ok);
+        if (!ok) {
+            npu_ir_end(&ir);
+            npu_ir_free(&ir);
+            snprintf(err, len, "layer %u: a type the NPU does not take", l);
+            return NULL;
+        }
+        npu_ir_result(&ir, r);
+        npu_ir_result(&ir, hn);
+        float *ra[2][8];
+        int rr[8], rc[8], rn = 0;
+        for (int s = 0; s < 2; s++) {
+            rn = 0;
+            if (l) {
+                ra[s][rn] = z->x1[s], rr[rn] = B, rc[rn++] = d;
+                ra[s][rn] = z->acc[s], rr[rn] = B, rc[rn++] = d;
+            }
+            ra[s][rn] = z->x[s], rr[rn] = B, rc[rn++] = d;
+            ra[s][rn] = z->bcx[s], rr[rn] = B, rc[rn++] = di5;
+            ra[s][rn] = z->hn[s], rr[rn] = B, rc[rn++] = d;
+        }
+        return made(n, &ir, rn, ra, rr, rc, l, err, len);
+    }
+    if (ly->mla) { /* Ling 3.0's attention from a latent */
+        mla_chain(&ir, m, ly, h16, &ok);
+        if (!ok) {
+            npu_ir_end(&ir);
+            npu_ir_free(&ir);
+            snprintf(err, len, "layer %u: a type the NPU does not take", l);
+            return NULL;
+        }
+        float *ra[2][8];
+        int rr[8], rc[8], rn = 0;
+        for (int s = 0; s < 2; s++) {
+            rn = 0;
+            if (l) {
+                ra[s][rn] = z->x1[s], rr[rn] = B, rc[rn++] = d;
+                ra[s][rn] = z->acc[s], rr[rn] = B, rc[rn++] = d;
+            }
+            ra[s][rn] = z->x[s], rr[rn] = B, rc[rn++] = d;
+            ra[s][rn] = z->q[s], rr[rn] = B,
+            rc[rn++] = (int)(m->n_head * ly->hd);
+            ra[s][rn] = z->lat[s], rr[rn] = B, rc[rn++] = (int)m->mla_rank;
+            ra[s][rn] = z->kpe[s], rr[rn] = B, rc[rn++] = (int)ly->n_rot;
+            ra[s][rn] = z->v[s], rr[rn] = B,
+            rc[rn++] = (int)(m->n_head * m->mla_vd);
+            ra[s][rn] = z->gt[s], rr[rn] = B, rc[rn++] = (int)m->n_head;
+        }
+        return made(n, &ir, rn, ra, rr, rc, l, err, len);
+    }
     if (ly->rec) { /* LFM2's short convolution: b, c and x */
         static const char *const bn[3] = {"wbcx", "bcx", "bcx32"};
         int r = product(&ir, m, ly->sc_in, bn, h16, &ok);
@@ -184,17 +349,27 @@ static struct janas_npu_mm *graph2(struct janas_llm_model *m,
 {
     struct npu_cpm *z = n->cpm;
     const struct layer *ly = &m->layers[l];
-    /* (a short convolution's output is as wide as the model) */
+    /* (a short convolution's output is as wide as the model; Ling 3.0's
+       recurrent layer's d_inner, its attention's n_head x the values'
+       width) */
+    int kda = m->a->rec == JANAS_REC_KDA;
     int B = z->hb, d = (int)m->d_model,
-        qd = ly->rec ? d : (int)(m->n_head * ly->hd), ok = 1;
+        qd = ly->rec && kda ? (int)m->d_inner
+             : ly->rec      ? d
+             : ly->mla      ? (int)(m->n_head * m->mla_vd)
+                            : (int)(m->n_head * ly->hd),
+        ok = 1;
     int ad[2] = {B, qd}, xd[2] = {B, d};
     struct npu_ir ir;
     npu_ir_begin(&ir, "janas_cpm2");
     int la = npu_ir_param(&ir, "att", "f32", 2, ad);
     int lx = npu_ir_param(&ir, "x", "f32", 2, xd);
     static const char *const on[3] = {"wo", "o", "o32"};
-    int o = product(&ir, m, ly->rec ? ly->sc_out : ly->wo, on,
-                    npu_ir_convert(&ir, "a16", la, "f16"), &ok);
+    int o = product(&ir, m,
+                    ly->rec && kda ? ly->ssm_out
+                    : ly->rec      ? ly->sc_out
+                                   : ly->wo,
+                    on, npu_ir_convert(&ir, "a16", la, "f16"), &ok);
     if (!ok) {
         npu_ir_end(&ir);
         npu_ir_free(&ir);
@@ -235,9 +410,9 @@ void janas_npu_cpm_free(struct janas_m_npu *n)
         janas_npu_mm_destroy(z->g2[l]);
     free(z->g1), free(z->g2);
     for (int s = 0; s < 2; s++) {
-        float *b[] = {z->x[s],   z->x1[s], z->hf[s], z->acc[s],
-                      z->att[s], z->q[s],  z->k[s],  z->v[s],
-                      z->gt[s],  z->hn[s], z->bcx[s]};
+        float *b[] = {z->x[s],   z->x1[s],  z->hf[s], z->acc[s], z->att[s],
+                      z->q[s],   z->k[s],   z->v[s],  z->gt[s],  z->hn[s],
+                      z->bcx[s], z->lat[s], z->kpe[s]};
         for (size_t i = 0; i < sizeof b / sizeof *b; i++)
             if (b[i])
                 janas_npu_free(n->u, b[i]);
@@ -263,9 +438,22 @@ static int fits(const struct janas_llm_model *m)
         return 0;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
-        if (ly->rec) { /* only LFM2's short convolutions */
+        if (ly->rec && m->a->rec == JANAS_REC_KDA) { /* Ling 3.0's */
+            if (!ly->kda_q || !ly->kda_k || !ly->kda_v || !ly->ssm_f ||
+                !ly->ssm_z || !ly->ssm_out || !ly->ssm_beta || !ly->attn_norm ||
+                !ly->ffn_norm)
+                return 0;
+            continue;
+        }
+        if (ly->rec) { /* else only LFM2's short convolutions */
             if (m->a->rec != JANAS_REC_SCONV || !ly->sc_in || !ly->sc_out ||
                 !ly->attn_norm || !ly->ffn_norm)
+                return 0;
+            continue;
+        }
+        if (ly->mla) { /* its tensors checked at load */
+            if (!ly->wo || !ly->attn_norm || !ly->ffn_norm ||
+                ly->hd != m->head_dim)
                 return 0;
             continue;
         }
@@ -310,10 +498,16 @@ static int make(struct janas_llm_model *m, struct janas_m_npu *n)
         z->k[s] = nalloc(n, B * kv, &ok);
         z->v[s] = nalloc(n, B * kv, &ok);
         z->gt[s] = nalloc(n, B * qd, &ok);
-        if (m->n_vexp)
+        if (m->n_vexp || m->a->rec == JANAS_REC_KDA)
             z->hn[s] = nalloc(n, B * d, &ok);
         if (m->a->rec == JANAS_REC_SCONV)
             z->bcx[s] = nalloc(n, B * 3 * d, &ok);
+        if (m->a->rec == JANAS_REC_KDA)
+            z->bcx[s] = nalloc(n, B * 5 * m->d_inner, &ok);
+        if (m->a->mla) {
+            z->lat[s] = nalloc(n, B * m->mla_rank, &ok);
+            z->kpe[s] = nalloc(n, B * m->n_rot, &ok);
+        }
     }
     char err[256] = "no memory";
     janas_npu_prep_begin(n, 2 * (int)L);
@@ -446,6 +640,23 @@ int janas_m_npu_cpm(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
             }
             double ta = now();
             uint32_t p0 = pos0 + (uint32_t)s * hb;
+            if (ly->rec && m->a->rec == JANAS_REC_KDA) {
+                /* Ling 3.0's recurrence on the CPU, from the graph's
+                   products and the betas of its norm; the second half
+                   goes on from the state the first left */
+                float *sbig = m->big;
+                uint32_t rp = m->cur->replay;
+                m->big = z->bcx[s], m->att = z->att[s];
+                janas_m_rec_ba(m, ly, z->hn[s], c[s]);
+                if (s)
+                    m->cur->replay = 0, m->rec_cont = 1;
+                janas_m_rec_core(m, ly, c[s], ta);
+                m->cur->replay = rp, m->rec_cont = 0;
+                m->big = sbig;
+                z->t_cpu += now() - ta;
+                rc = janas_npu_mm_begin_v(z->g2[l], s);
+                continue;
+            }
             if (ly->rec) {
                 /* LFM2's short convolution on the CPU: the second half
                    goes on from the state the first left, the tokens to
@@ -472,7 +683,11 @@ int janas_m_npu_cpm(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
             *rc_ += ro, *rs_ += ro;
             if (ly->v_exps)
                 routed_values(m, z, ly, s, c[s]);
-            janas_m_attn_core(m, ly, c[s], p0, ta);
+            if (ly->mla) /* the heads laid, the attention, its gates */
+                janas_m_mla_core(m, ly, c[s], p0, z->lat[s], m->mla_rank,
+                                 z->kpe[s], ly->n_rot, z->gt[s], ta);
+            else
+                janas_m_attn_core(m, ly, c[s], p0, ta);
             *rc_ -= ro, *rs_ -= ro;
             if (ly->wgate) {
                 struct gate_job gj = {z->att[s], z->gt[s], qd, c[s],

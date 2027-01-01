@@ -105,7 +105,10 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
        product of their own (attn_merge.comp gates as it does qwen3.5's) */
     /* LFM3's short convolutions (gpu_token_sconv.c) beside its attention */
     int sconv = m->a->rec == JANAS_REC_SCONV;
-    if ((m->a->rec && !q35 && !sconv) || (m->a->attn_gate && !q35))
+    /* Ling 3.0's: a decay a key dimension (gdn_kda.comp), an attention
+       from a latent (gpu_token_mla.c) */
+    int kda = m->a->rec == JANAS_REC_KDA;
+    if ((m->a->rec && !q35 && !sconv && !kda) || (m->a->attn_gate && !q35))
         return "an architecture the token's shaders do not take yet";
     /* per-layer embeddings: the branch's matrices f32, as E2B's and E4B's */
     for (uint32_t l = 0; m->ple_dim && l < m->n_layer; l++)
@@ -196,6 +199,15 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
                 return "a layer the token's shaders do not take yet";
             continue;
         }
+        if (ly->rec && kda) {
+            if (!ly->kda_q || !ly->kda_k || !ly->kda_v || !ly->ssm_f ||
+                !ly->ssm_z || !ly->ssm_out || !ly->ssm_beta || !ly->conv_t ||
+                !ly->ssm_norm)
+                return "a layer the token's shaders do not take yet";
+            continue;
+        }
+        if (ly->mla) /* its tensors checked at load */
+            continue;
         if (ly->rec) {
             /* qwen3next's fused q|k|v|z is moved apart in build */
             if ((!ly->ssm_qkv && !ly->ssm_in) || (!ly->ssm_z && !ly->ssm_in) ||
@@ -956,6 +968,22 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
             g->post_attn = ly->post_attn ? f32(m, ly->post_attn) : NULL;
             g->post_ffn = ly->post_ffn ? f32(m, ly->post_ffn) : NULL;
             g->out_scale = ly->out_scale;
+        } else if (ly->rec && m->a->rec == JANAS_REC_KDA) {
+            /* Ling 3.0's: q, k, v and the decays' products, the gates' */
+            g->rec = 1;
+            g->slot = ly->slot;
+            g->kda_q = task_of(m, ly->kda_q, m->d_inner, dm);
+            g->kda_k = task_of(m, ly->kda_k, m->d_inner, dm);
+            g->kda_v = task_of(m, ly->kda_v, m->d_inner, dm);
+            g->kda_f = task_of(m, ly->ssm_f, m->d_inner, dm);
+            g->ssm_z = task_of(m, ly->ssm_z, m->d_inner, dm);
+            g->ssm_out = task_of(m, ly->ssm_out, dm, m->d_inner);
+            g->ssm_beta = ly->ssm_beta;
+            g->ssm_alpha = NULL;
+            g->conv_w = ly->conv_t;
+            g->dt = f32(m, ly->dt_bias);
+            g->ssm_a = f32(m, ly->ssm_a);
+            g->ssm_norm = f32(m, ly->ssm_norm);
         } else if (ly->rec) {
             g->rec = 1;
             g->slot = ly->slot;
@@ -999,10 +1027,13 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
             g->q_bias = ly->q_bias ? f32(m, ly->q_bias) : NULL;
             g->k_bias = ly->k_bias ? f32(m, ly->k_bias) : NULL;
             g->v_bias = ly->v_bias ? f32(m, ly->v_bias) : NULL;
-            g->wq = task_of(m, ly->wq, m->a->attn_gate ? 2 * qd : qd, dm);
+            if (ly->mla) /* Ling 3.0's, from a latent (model_mla.c) */
+                janas_m_mla_gpu_layer(m, ly, g);
+            else
+                g->wq = task_of(m, ly->wq, m->a->attn_gate ? 2 * qd : qd, dm);
             /* none (type 0): another layer's keys and values (Gemma 4's
                E2B, E4B); V is K (its full layers) */
-            if (ly->wk)
+            if (ly->wk && !ly->mla)
                 g->wk = task_of(m, ly->wk, kvd, dm);
             if (ly->wv)
                 g->wv = task_of(m, ly->wv, kvd, dm);
@@ -1018,7 +1049,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
                 g->ple_proj = f32(m, ly->ple_proj);
                 g->ple_post = f32(m, ly->ple_post);
             }
-            g->wo = task_of(m, ly->wo, dm, qd);
+            if (!ly->mla)
+                g->wo = task_of(m, ly->wo, dm, qd);
             if (ly->wgate)
                 g->agate =
                     task_of(m, ly->wgate, m->a->head_gate ? m->n_head : qd, dm);
@@ -1165,6 +1197,11 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .gate_soft = m->a->gate_soft,
         .qk_post_rope = m->a->qk_post_rope,
         .sconv = m->a->rec == JANAS_REC_SCONV,
+        .kda = m->a->rec == JANAS_REC_KDA,
+        .kda_lb = m->kda_lb,
+        .mla_rank = m->mla_rank,
+        .mla_qrank = m->mla_qrank,
+        .mla_vd = m->mla_vd,
         /* Gemma 4: the q and k norms scale the scores */
         .attn_scale = m->attn_scale > 0.0f           ? m->attn_scale
                       : m->a->swa && !m->a->swa_same ? 1.0f
@@ -1177,6 +1214,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .loop_layers = m->loop_layers,
         .loop_norm = m->loop_norm,
         .route_scale = m->route_scale,
+        .route_groups = m->route_groups,
+        .route_groups_used = m->route_groups_used,
         .post_eps = m->post_eps,
         .n_rot_swa = m->a->swa ? m->n_rot_swa : 0,
         .ring_room = room,

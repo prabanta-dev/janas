@@ -144,8 +144,62 @@ static int narrow_refused(const struct janas_llm_model *m)
 }
 
 /* Hyperparameters of the Gated DeltaNet layers. */
+/* Ling 3.0: which layers are recurrent (the file's KV heads, one count a
+   layer: 0), the recurrence's sizes - as many heads as the attention's,
+   kda.head_dim wide - and the attention's, read as plain heads of their
+   own keys and values (model_mla.c): key_length_mla wide, as many KV heads
+   as heads. The frame's channels: q, k and v through the convolution, then
+   the decays, which go with them in the log of a call; big holds the
+   output gates after. */
+static int load_kda_mla(struct janas_llm_model *m)
+{
+    char key[128];
+    uint64_t nk = 0;
+    uint32_t safe = 1, hk = 0;
+    snprintf(key, sizeof(key), "%.32s.attention.head_count_kv", m->j.h.arch);
+    if (janas_jns_meta_ints(&m->j, key, &nk, &m->kv_layer) || nk < m->n_layer)
+        return -1;
+    for (uint32_t l = 0; l < m->n_layer; l++) {
+        int32_t h;
+        memcpy(&h, m->kv_layer + l, 4);
+        if (h != 0 && h != 1) /* one latent a position, or none */
+            return -1;
+    }
+    meta_u32(m, "kda.safe_gate", &safe);
+    if (meta_u32(m, "ssm.conv_kernel", &m->d_conv) ||
+        meta_u32(m, "kda.head_dim", &m->ds) ||
+        meta_f32(m, "kda.gate_lower_bound", &m->kda_lb) ||
+        meta_u32(m, "attention.key_length_mla", &hk) ||
+        meta_u32(m, "attention.value_length_mla", &m->mla_vd) ||
+        meta_u32(m, "attention.kv_lora_rank", &m->mla_rank) ||
+        meta_u32(m, "attention.q_lora_rank", &m->mla_qrank) ||
+        meta_u32(m, "rope.dimension_count", &m->n_rot))
+        return -1;
+    if (!safe || !(m->kda_lb < 0.0f) || m->d_conv < 2 || m->d_conv > MAX_CONV ||
+        m->ds == 0 || m->ds % SSM_ROWS || m->ds > MAX_SSM_DIM ||
+        m->n_head == 0 || m->n_head > 4096 || hk > 1024 || hk % 8 ||
+        m->n_rot == 0 || m->n_rot % 2 || m->n_rot >= hk || m->mla_vd == 0 ||
+        m->mla_vd > hk || m->mla_rank == 0 || m->mla_rank > 8192 ||
+        m->mla_rank % JANAS_QK || m->mla_qrank == 0 || m->mla_qrank > 8192 ||
+        m->mla_qrank % JANAS_QK || (m->n_head * m->mla_vd) % JANAS_QK)
+        return -1;
+    m->mla_nope = hk - m->n_rot;
+    m->head_dim = hk;
+    m->n_head_kv = m->n_head;
+    m->n_kh = m->n_vh = m->n_head;
+    m->d_inner = m->n_head * m->ds;
+    if (m->d_inner % JANAS_QK)
+        return -1;
+    m->conv_ch = 4 * m->d_inner;
+    m->qkvz_dim = 5 * m->d_inner;
+    m->ssm_per = (size_t)m->n_vh * m->ds * m->ds;
+    return 0;
+}
+
 static int load_ssm_params(struct janas_llm_model *m)
 {
+    if (m->a->rec == JANAS_REC_KDA) /* read with its attention's */
+        return 0;
     if (meta_u32(m, "ssm.conv_kernel", &m->d_conv) ||
         meta_u32(m, "ssm.state_size", &m->ds) ||
         meta_u32(m, "ssm.group_count", &m->n_kh) ||
@@ -666,6 +720,55 @@ static int cpm_mixture_layer(struct janas_llm_model *m,
     return resident_ffn(m, j, l, names, ly, err, err_len);
 }
 
+/* A recurrent layer of Ling 3.0: q, k and v each from its matrix and
+   through its convolution (the three laid as one of conv_ch channels, the
+   decays' channels left at zero: no convolution reads them), the products
+   of the decay and of the output gate, the betas as floats. */
+static int kda_layer(struct janas_llm_model *m, const struct janas_jns *j,
+                     uint32_t l, struct layer *ly, char *err, size_t err_len)
+{
+    static const char *const cn[3] = {
+        "ssm_conv1d_q.weight", "ssm_conv1d_k.weight", "ssm_conv1d_v.weight"};
+    uint32_t dm = m->d_model, di = m->d_inner, dc = m->d_conv, cc = m->conv_ch;
+    char name[64];
+#define KDA(field, suffix, kind, d0, d1)                                       \
+    snprintf(name, sizeof(name), "blk.%u." suffix, l);                         \
+    if (!(ly->field = need(j, name, kind, d0, d1, err, err_len)))              \
+        return -1;
+    KDA(kda_q, "attn_q.weight", T_QUANT, dm, di)
+    KDA(kda_k, "attn_k.weight", T_QUANT, dm, di)
+    KDA(kda_v, "attn_v.weight", T_QUANT, dm, di)
+    KDA(ssm_f, "ssm_f_a.weight", T_QUANT, dm, di)
+    KDA(ssm_z, "ssm_g_a.weight", T_QUANT, dm, di)
+    KDA(dt_bias, "ssm_dt.bias", T_F32, di, 0)
+    KDA(ssm_a, "ssm_a", T_F32, 1, m->n_vh)
+    KDA(ssm_norm, "ssm_norm.weight", T_F32, m->ds, 0)
+    KDA(ssm_out, "attn_output.weight", T_QUANT, di, dm)
+#undef KDA
+    if (rows_f32(m, j, l, "ssm_beta.weight", dm, m->n_vh, &ly->ssm_beta,
+                 &ly->beta_own, err, err_len))
+        return -1;
+    ly->conv_t = calloc((size_t)dc * cc, sizeof(float));
+    if (!ly->conv_t) {
+        snprintf(err, err_len, "out of memory");
+        return -1;
+    }
+    for (uint32_t p = 0; p < 3; p++) {
+        snprintf(name, sizeof(name), "blk.%u.%s", l, cn[p]);
+        const struct janas_jns_tensor *t = janas_jns_tensor(j, name);
+        if (!t || t->type != 0 || t->n_dims != 3 || t->dims[0] != dc ||
+            t->dims[1] != 1 || t->dims[2] != di) {
+            snprintf(err, err_len, "tensor %s missing or unexpected", name);
+            return -1;
+        }
+        const float *k = f32(m, t);
+        for (uint32_t c = 0; c < di; c++)
+            for (uint32_t i = 0; i < dc; i++)
+                ly->conv_t[(size_t)i * cc + p * di + c] = k[(size_t)c * dc + i];
+    }
+    return 0;
+}
+
 static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
                       uint32_t l, struct layer *ly, char *err, size_t err_len)
 {
@@ -691,6 +794,12 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
     }
     if (ly->rec && m->a->rec == JANAS_REC_SCONV) {
         if (janas_m_sconv_load(m, j, l, ly, err, err_len) != 0)
+            return -1;
+    } else if (ly->rec && m->a->rec == JANAS_REC_KDA) {
+        if (kda_layer(m, j, l, ly, err, err_len) != 0)
+            return -1;
+    } else if (m->a->mla) {
+        if (janas_m_mla_load(m, j, l, ly, err, err_len) != 0)
             return -1;
     } else if (ly->rec) {
         uint32_t s = m->ds;
@@ -1347,6 +1456,20 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             norm = 1;
             m->route_scale = 1.0f;
         }
+        /* Ling 3.0: the experts in groups, some of them a token */
+        meta_u32(m, "expert_group_count", &m->route_groups);
+        meta_u32(m, "expert_group_used_count", &m->route_groups_used);
+        if (m->route_groups <= 1)
+            m->route_groups = m->route_groups_used = 0;
+        if (m->route_groups &&
+            (m->n_expert % m->route_groups ||
+             m->n_expert / m->route_groups < 2 || m->route_groups_used == 0 ||
+             m->route_groups_used > m->route_groups ||
+             (uint64_t)m->route_groups_used * (m->n_expert / m->route_groups) <
+                 m->k)) {
+            snprintf(err, err_len, "inconsistent groups of experts");
+            goto fail;
+        }
         if (func != 2 || !norm || m->n_vexp > 4096 || m->k_vexp > m->n_vexp ||
             m->k_vexp > 64 || (m->n_vexp && !m->k_vexp) ||
             (janas_jns_meta_f32(&m->j, key, &m->route_scale) != 0 && !lfm)) {
@@ -1375,12 +1498,14 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             ? janas_m_ink_params(m) != 0
             : meta_u32(m, "attention.head_count", &m->n_head) ||
                   (m->a->rec == JANAS_REC_SCONV ? load_sconv(m, &swa_pat)
+                   : m->a->mla                  ? load_kda_mla(m)
                    : m->a->swa_rot              ? load_swa_rot(m, &swa_pat)
                    : m->a->swa_same             ? load_swa_same(m, &swa_pat)
                    : m->a->swa                  ? load_swa_params(m, &swa_pat)
                                : meta_u32(m, "attention.head_count_kv",
                                           &m->n_head_kv)) ||
-                  key_length(m) ||
+                  /* (Ling's heads: set with its layers' kinds) */
+                  (!m->a->mla && key_length(m)) ||
                   meta_f32(m, "attention.layer_norm_rms_epsilon", &m->eps) ||
                   meta_f32(m, "rope.freq_base", &m->rope_base) ||
                   m->k > MAX_K || m->n_head_kv == 0 ||
@@ -2101,7 +2226,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->moe_w = dm;
     m->moe_xq = m->xq;
     m->moe_out = m->x;
-    if ((m->a->nh && janas_m_nh_alloc(m) != 0) ||
+    if ((m->a->mla && janas_m_mla_alloc(m, B) != 0) ||
+        (m->a->nh && janas_m_nh_alloc(m) != 0) ||
         (m->a->ds4 && janas_m_ds4_alloc(m) != 0) ||
         (m->a->ink && janas_m_ink_alloc(m) != 0) ||
         (m->a->zaya && janas_m_zaya_alloc(m) != 0)) {
@@ -2557,6 +2683,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     janas_m_ds4_free(m);
     janas_m_ink_free(m);
     janas_m_zaya_free(m);
+    janas_m_mla_free(m);
     janas_m_mova_free(m);
     janas_m_qsa_free(m);
     if (m->layers)

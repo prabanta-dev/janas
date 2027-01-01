@@ -131,6 +131,9 @@ static int head_norm_vary;
 /* a Spark-X's queries, keys and values: 0 fused in one matrix, as its files
    have them; 1 three matrices of the same weights */
 static int spark_split;
+/* a toy Ling 3.0's one layer: 0 the recurrent kind, 1 the attention from a
+   latent */
+static int ling_attn;
 /* not 0: the model's width, and its queries as wide as its heads say */
 static uint32_t narrow_dm;
 /* not 0: of a model narrow_dm wide only this many dimensions are in use -
@@ -148,7 +151,7 @@ static uint32_t live_dm;
 static int write_gguf(const char *path, const struct shape *s)
 {
     enum { VE = 4 }; /* a toy K2-Horizon mixture's value experts */
-    struct tensor t[28];
+    struct tensor t[36];
     int nt = 0;
     /* (Hunyuan's dense models have Qwen3's tensors) */
     int q3 = !strncmp(s->arch, "qwen3", 5) || !strcmp(s->arch, "hunyuan-dense"),
@@ -181,7 +184,46 @@ static int write_gguf(const char *path, const struct shape *s)
     /* LFM3: the toy's one layer a short convolution of three taps, no
        attention at all */
     int lfm = !strcmp(s->arch, "lfm3") || !strcmp(s->arch, "lfm2");
-    if (lfm) {
+    /* Ling 3.0: a recurrent layer - q, k and v each a matrix and a
+       convolution of four taps, the decays' and the gates' products, 4
+       heads of 64 - or an attention from a latent of rank 256, heads of
+       32 numbers with positions and 96 without, values of 64 */
+    int ling = !strcmp(s->arch, "bailingmoe3");
+    if (ling && !ling_attn) {
+        static const char *const m5[5] = {"attn_q", "attn_k", "attn_v",
+                                          "ssm_f_a", "ssm_g_a"};
+        static const char *const c3[3] = {"q", "k", "v"};
+        char nm[64];
+        for (int i = 0; i < 5; i++) {
+            snprintf(nm, sizeof nm, "blk.0.%s.weight", m5[i]);
+            T(nm, dm, 256, Q8_0);
+            t[nt - 1].place0 = (uint64_t)i * 977;
+        }
+        for (int i = 0; i < 3; i++) {
+            snprintf(nm, sizeof nm, "blk.0.ssm_conv1d_%s.weight", c3[i]);
+            T(nm, 4, 1, F32);
+            t[nt - 1].d2 = 256;
+        }
+        T("blk.0.ssm_beta.weight", dm, 4, Q8_0);
+        T("blk.0.ssm_dt.bias", 256, 0, F32);
+        T("blk.0.ssm_a", 1, 4, F32);
+        T("blk.0.ssm_norm.weight", 64, 0, F32);
+        T("blk.0.attn_output.weight", 256, dm, Q8_0);
+    } else if (ling) {
+        T("blk.0.attn_q_a.weight", dm, 256, Q8_0);
+        T("blk.0.attn_q_a_norm.weight", 256, 0, F32);
+        T("blk.0.attn_q_b.weight", 256, 4 * 128, Q8_0);
+        t[nt - 1].place0 = 311;
+        T("blk.0.attn_kv_a_mqa.weight", dm, 256 + 32, Q8_0);
+        t[nt - 1].place0 = 1733;
+        T("blk.0.attn_kv_a_norm.weight", 256, 0, F32);
+        T("blk.0.attn_k_b.weight", 96, 256, Q8_0);
+        t[nt - 1].d2 = 4, t[nt - 1].place0 = 59;
+        T("blk.0.attn_v_b.weight", 256, 64, Q8_0);
+        t[nt - 1].d2 = 4, t[nt - 1].place0 = 4021;
+        T("blk.0.attn_gate.weight", dm, 4, Q8_0);
+        T("blk.0.attn_output.weight", 256, dm, Q8_0);
+    } else if (lfm) {
         T("blk.0.shortconv.in_proj.weight", dm, 3 * dm, Q8_0);
         T("blk.0.shortconv.conv.weight", 3, dm, F32);
         T("blk.0.shortconv.out_proj.weight", dm, dm, Q8_0);
@@ -202,7 +244,7 @@ static int write_gguf(const char *path, const struct shape *s)
             t[nt - 1].place0 = sp ? (uint64_t)(qd + kd) * (dm / 32) : 0;
         }
     }
-    if (!lfm)
+    if (!lfm && !ling)
         T("blk.0.attn_output.weight", qd, dm, Q8_0);
     if (sp) /* ... and a gate a head on the attention's output */
         T("blk.0.attn_gate.weight", dm, heads, BF16);
@@ -224,7 +266,7 @@ static int write_gguf(const char *path, const struct shape *s)
         t[nt - 1].d2 = s->experts;
         T("blk.0.ffn_down_exps.weight", FF, dm, s->ffn_type);
         t[nt - 1].d2 = s->experts;
-        if (mova) {
+        if (mova || ling) {
             T("blk.0.ffn_gate_shexp.weight", dm, FF, Q8_0);
             T("blk.0.ffn_up_shexp.weight", dm, FF, Q8_0);
             T("blk.0.ffn_down_shexp.weight", FF, dm, Q8_0);
@@ -255,7 +297,8 @@ static int write_gguf(const char *path, const struct shape *s)
     while (s->extra && s->extra[n_extra])
         n_extra++;
     /* (LFM3 says its KV heads layer by layer: among the case's keys) */
-    u64(&b, (s->experts ? 14 : 11) + n_extra - (q2 ? 1 : 0) - (lfm ? 1 : 0));
+    u64(&b, (s->experts ? 14 : 11) + n_extra - (q2 ? 1 : 0) -
+                (lfm || ling ? 1 : 0));
     char k[96];
     kv_str(&b, "general.architecture", s->arch);
 #define KU(name, v) snprintf(k, sizeof k, "%s." name, s->arch), kv_u32(&b, k, v)
@@ -264,7 +307,7 @@ static int write_gguf(const char *path, const struct shape *s)
     KU("embedding_length", dm);
     KU("feed_forward_length", FF);
     KU("attention.head_count", heads);
-    if (!lfm)
+    if (!lfm && !ling) /* (Ling's too: an array, among the case's keys) */
         KU("attention.head_count_kv", kv);
     if (!q2)
         KU("attention.key_length", s->hd ? s->hd : HD);
@@ -892,6 +935,113 @@ static void granite_case(const char *path)
           "a Granite that says its rotation is on is not the plain one (%s)",
           err);
     q8_mix = 0;
+}
+
+/* Ling 3.0 (bailingmoe3), its two kinds of layer one at a time, each before
+   a mixture of 8 experts in 4 groups.
+   The recurrent kind: the state carries - the last of four tokens gives
+   other logits than the same token alone - a block gives its tokens'
+   logits one by one (the state, the convolutions' and the log from call
+   to call), and the decay reaches the state: another lower bound gives
+   other logits at the fourth token and the same at the first, where the
+   state is empty.
+   The attention from a latent: the tokens before are seen, and a block
+   gives its tokens' logits one by one (the keys and values in the cache). */
+static void ling_case(const char *path, int attn)
+{
+    static float blk[NV], one[NV], alone[NV], other[NV], first[2][NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const rec[] = {"attention.head_count_kv=a:0",
+                                      "ssm.conv_kernel=u:4",
+                                      "kda.head_dim=u:64",
+                                      "kda.gate_lower_bound=f:-5",
+                                      "attention.key_length_mla=u:128",
+                                      "attention.value_length_mla=u:64",
+                                      "attention.kv_lora_rank=u:256",
+                                      "attention.q_lora_rank=u:256",
+                                      "rope.dimension_count=u:32",
+                                      "expert_weights_norm=t:1",
+                                      "expert_weights_scale=f:2.5",
+                                      "expert_group_count=u:4",
+                                      "expert_group_used_count=u:2",
+                                      NULL};
+    static const char *keys[14];
+    size_t nk = 0;
+    for (; rec[nk]; nk++)
+        keys[nk] = rec[nk];
+    keys[nk] = NULL;
+    if (attn)
+        keys[0] = "attention.head_count_kv=a:1";
+    struct shape s = {"bailingmoe3", 4, 4, Q8_0, Q8_0, 8, 0, 0, keys};
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    char err[512] = "";
+    const char *what = attn ? "attention" : "recurrent layer";
+    q8_mix = 1, ling_attn = attn;
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, blk, err, sizeof err);
+    struct janas_llm_model *m =
+        ok ? janas_llm_model_load(path, &o, err, sizeof err) : NULL;
+    ok = ok && m != NULL;
+    for (uint32_t j = 0; ok && j < 4; j++) {
+        ok = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+        if (j == 0)
+            memcpy(first[0], one, sizeof one);
+    }
+    if (m)
+        janas_llm_model_free(m);
+    m = ok ? janas_llm_model_load(path, &o, err, sizeof err) : NULL;
+    ok = ok && m && janas_llm_model_forward(m, tok + 3, 1, 0, alone, 0) == 0;
+    if (m)
+        janas_llm_model_free(m);
+    CHECK(ok, "a Ling's %s: no logits (%s)", what, err);
+    if (ok) {
+        double mag = 0, apart = 0;
+        for (uint32_t v = 0; v < NV; v++) {
+            CHECK(isfinite(blk[v]), "a Ling's logit %u is %g", v, blk[v]);
+            mag = fmax(mag, fabs((double)blk[v]));
+            apart = fmax(apart, fabs((double)blk[v] - alone[v]));
+        }
+        CHECK(!memcmp(blk, one, sizeof blk),
+              "a Ling's %s: a block's logits differ from its tokens' one by "
+              "one",
+              what);
+        CHECK(mag > 0 && apart > 1e-4 * mag,
+              "a Ling's %s does not see the tokens before (%g apart, largest "
+              "%g)",
+              what, apart, mag);
+    }
+    if (ok && !attn) { /* the decay's bound */
+        keys[3] = "kda.gate_lower_bound=f:-0.01";
+        ok = write_gguf(path, &s) == 0 &&
+             last_logits(path, other, err, sizeof err);
+        m = ok ? janas_llm_model_load(path, &o, err, sizeof err) : NULL;
+        ok = ok && m && janas_llm_model_forward(m, tok, 1, 0, first[1], 0) == 0;
+        if (m)
+            janas_llm_model_free(m);
+        double mag = 0, apart = 0;
+        for (uint32_t v = 0; ok && v < NV; v++) {
+            mag = fmax(mag, fabs((double)blk[v]));
+            apart = fmax(apart, fabs((double)blk[v] - other[v]));
+        }
+        CHECK(ok && apart > 1e-4 * mag,
+              "a Ling's decay does not reach the state (%g apart, largest "
+              "%g; %s)",
+              apart, mag, err);
+        CHECK(ok && !memcmp(first[0], first[1], sizeof first[0]),
+              "a Ling's decay changes the first token, whose state is empty");
+        /* a bound that is not negative is no decay at all: refused */
+        keys[3] = "kda.gate_lower_bound=f:0.5";
+        err[0] = 0;
+        CHECK(write_gguf(path, &s) == 0 && !opens(path, err, sizeof err),
+              "a Ling with a positive bound of the decay was not refused");
+    }
+    q8_mix = 0, ling_attn = 0;
 }
 
 /* LFM3 (lfm3): a layer that is a short convolution with a state
@@ -1549,6 +1699,8 @@ int main(void)
     mova_case(path);
     hunyuan_case(path);
     granite_case(path);
+    ling_case(path, 0);
+    ling_case(path, 1);
     lfm_case(path, "lfm3");
     lfm_case(path, "lfm2");
     if (!getenv("KEEP"))

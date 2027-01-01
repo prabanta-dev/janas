@@ -89,6 +89,7 @@ struct push_gconv {
     uint32_t mixed[2], out[2], w[2], state[2], pos[2], log[2];
     uint32_t cc, d, hs, so, n;
     uint32_t plain; /* LFM3's short convolution: no SiLU */
+    uint32_t pass;  /* Ling 3.0: the channels from here on as they are */
 };
 struct push_scm { /* sconv_mul.comp */
     uint32_t a[2], b[2], out[2], pos[2];
@@ -104,10 +105,20 @@ struct push_gl2 {
     float eps;
     uint32_t n;
 };
+struct push_mh { /* mla_heads.comp */
+    uint32_t qf[2], kpe[2], kn[2], vf[2], qkv[2], xf[2], o[2];
+    uint32_t nh, hd, rot, vd, qs, n, mode;
+};
+struct push_gkda { /* gdn_kda.comp */
+    uint32_t mixed[2], dt[2], a[2];
+    uint32_t cc, off, d, ds, n;
+    float bound;
+};
 struct push_grec {
     uint32_t co[2], att[2], state[2], pos[2], lb[2], ld[2], bd[2];
     uint32_t cc, nv, nkh, n, hs, so, vmap_mod;
     float scale;
+    uint32_t kda;
 };
 struct push_gba { /* gdn_ba.comp */
     uint32_t w[2], x[2], y[2], dt[2], a[2];
@@ -142,6 +153,9 @@ struct push_tk {
     uint32_t r[2], pe[2], pw[2], shw[2], es[2], eb[2];
     uint32_t ne, rs, k, n, sh;
     float scale;
+    /* Ling 3.0: the experts in groups groups, a token's from gused of
+       them (0 or 1: no groups) */
+    uint32_t groups, gused;
 };
 struct push_vt { /* mova_table.comp */
     uint32_t w[2], x[2], y[2], pe[2], tab[2];
@@ -395,6 +409,14 @@ struct janas_gpu_tok {
        block, sm_gx: those of a long one's raw dot products) */
     VkShaderModule sm_gc, sm_gs, sm_gl, sm_gr, sm_gg, sm_gb, sm_gx;
     VkPipeline p_gc, p_gs, p_gl, p_gr, p_gg, p_gb, p_gx;
+    /* Ling 3.0's decays a key dimension (gdn_kda.comp) */
+    VkShaderModule sm_gk;
+    VkPipeline p_gk;
+    /* ... and its attention from a latent (gpu_token_mla.c): the shader
+       that lays the heads, the layer's scratch */
+    VkShaderModule sm_mh;
+    VkPipeline p_mh;
+    size_t o_mla;
     size_t *par;      /* per layer: its parameters' offsets in buf (PAR_*) */
     struct stage buf; /* every intermediate, one allocation */
     /* on a card with memory of its own buf is in that memory (its map this
@@ -541,6 +563,9 @@ enum {
     PAR_A,
     PAR_NORM,
     PAR_R,
+    /* Ling 3.0's attention: attn_k_b transposed, as floats (n_head x nope
+       rows of rank) */
+    PAR_KBT,
     /* ZAYA's residuals, three vectors of dm each: the attention's, the
        mixture's */
     PAR_ZA,
@@ -641,6 +666,26 @@ void janas_gt_rec_post_norm(struct janas_gpu *g, struct janas_gpu_tok *t,
    janas_gt_sconv_create / _destroy: the pipeline. janas_gt_rec_sconv:
    layer l on the block normalized in q256, its output in YWO (and through
    the layer's post norm in o_post); 0, or -1. */
+/* Ling 3.0's attention from a latent (gpu_token_mla.c). _fits: NULL, or
+   why its shapes are not taken; _bytes: the layer's scratch for blocks of
+   nb tokens; _create / _destroy: the pipeline; _prep: the layer's products
+   up to the heads in o_qkv, as janas_gt_rec_attn's own leave them; _xf:
+   where the attention's gated outputs go as floats; _out: those cut to the
+   values' width and quantized for the output's product. */
+const char *janas_gt_mla_fits(const struct janas_gpu_tok_model *md);
+size_t janas_gt_mla_bytes(const struct janas_gpu_tok_model *md, size_t nb);
+int janas_gt_mla_create(struct janas_gpu *g, struct janas_gpu_tok *t);
+void janas_gt_mla_destroy(struct janas_gpu *g, struct janas_gpu_tok *t);
+int janas_gt_mla_prep(struct janas_gpu *g, struct janas_gpu_tok *t,
+                      const struct janas_gpu_tok_model *md,
+                      const struct janas_gpu_tok_layer *ly, uint32_t l,
+                      VkPipeline *bound, uint32_t n);
+VkDeviceAddress janas_gt_mla_xf(const struct janas_gpu_tok *t,
+                                const struct janas_gpu_tok_model *md);
+int janas_gt_mla_out(struct janas_gpu *g, struct janas_gpu_tok *t,
+                     const struct janas_gpu_tok_model *md,
+                     const struct janas_gpu_tok_layer *ly, VkPipeline *bound,
+                     uint32_t n);
 const char *janas_gt_sconv_fits(const struct janas_gpu *g,
                                 const struct janas_gpu_tok_model *md);
 int janas_gt_sconv_create(struct janas_gpu *g, struct janas_gpu_tok *t);

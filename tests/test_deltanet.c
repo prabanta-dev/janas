@@ -200,6 +200,71 @@ static void same_bits(size_t dim)
     free(H2);
 }
 
+/* The step with a decay a key index (Ling 3.0's KDA): the portable one and
+   the processor's the same bits; with one number in every place, the bits
+   of the step that takes one number; and against the operator written
+   plainly in double - each column of the state by its own decay, the
+   delta rule, the output - within the half-precision state's error. */
+static void decay_by_index(size_t dim)
+{
+    size_t n = dim * dim;
+    uint16_t *H1 = calloc(n, 2), *H2 = calloc(n, 2), *H3 = calloc(n, 2),
+             *H4 = calloc(n, 2);
+    double *S = calloc(n, sizeof(double)); /* S[j * dim + i] */
+    float q[256], k[256], v[256], dv[256], one[256], o1[256], o2[256], o3[256],
+        o4[256];
+    int same = 1, as_one = 1;
+    double worst = 0;
+    for (int t = 0; t < 16; t++) {
+        for (size_t i = 0; i < dim; i++) {
+            q[i] = rndf(-1, 1);
+            k[i] = rndf(-1, 1);
+            v[i] = rndf(-2, 2);
+            dv[i] = expf(rndf(-5.0f, 0.0f));
+        }
+        unit(q, dim);
+        unit(k, dim);
+        float d1 = expf(rndf(-0.5f, 0.0f)), beta = rndf(0.05f, 0.95f);
+        float sc = 1.0f / sqrtf((float)dim);
+        for (size_t i = 0; i < dim; i++)
+            one[i] = d1;
+        janas_gdn_step_hv(H1, q, k, v, dv, beta, sc, o1, dim, dim);
+        janas_gdn_step_hv_ref(H2, q, k, v, dv, beta, sc, o2, dim, dim);
+        janas_gdn_step_hv(H3, q, k, v, one, beta, sc, o3, dim, dim);
+        janas_gdn_step_h(H4, q, k, v, d1, beta, sc, o4, dim, dim);
+        same &= !memcmp(o1, o2, dim * 4);
+        as_one &= !memcmp(o3, o4, dim * 4);
+        for (size_t j = 0; j < dim; j++) {
+            double dot = 0, out = 0;
+            for (size_t i = 0; i < dim; i++) {
+                S[j * dim + i] *= (double)dv[i];
+                dot += S[j * dim + i] * (double)k[i];
+            }
+            double dl = ((double)v[j] - dot) * (double)beta;
+            for (size_t i = 0; i < dim; i++) {
+                S[j * dim + i] += (double)k[i] * dl;
+                out += S[j * dim + i] * (double)q[i];
+            }
+            worst = fmax(worst, fabs(out * (double)sc - (double)o1[j]));
+        }
+    }
+    same &= !memcmp(H1, H2, n * 2);
+    as_one &= !memcmp(H3, H4, n * 2);
+    CHECK(same, "dim %zu: the portable step with a decay an index differs",
+          dim);
+    CHECK(as_one,
+          "dim %zu: a decay an index, all the same, is not the one decay", dim);
+    CHECK(worst < 2e-3, "dim %zu: a decay an index is %g from the operator",
+          dim, worst);
+    printf("dim %3zu: decay by key index %s, %.2g from the operator\n", dim,
+           same && as_one ? "bit-identical" : "DIFFERS", worst);
+    free(H1);
+    free(H2);
+    free(H3);
+    free(H4);
+    free(S);
+}
+
 int main(void)
 {
     /* a test that deadlocks must fail, not hold the suite for ever */
@@ -212,6 +277,8 @@ int main(void)
     run_h(128, 256);
     for (size_t i = 0; i < sizeof(dims) / sizeof(dims[0]); i++)
         same_bits(dims[i]);
+    for (size_t i = 0; i < sizeof(dims) / sizeof(dims[0]); i++)
+        decay_by_index(dims[i]);
     printf("kernel: %s\n", janas_gdn_kernel_name());
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);

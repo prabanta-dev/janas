@@ -42,11 +42,36 @@ void janas_route_topk(const float *r, uint32_t ne, uint32_t k, uint32_t *ids,
 void janas_route_sigmoid(const float *r, const float *bias, uint32_t ne,
                          uint32_t k, float scale, uint32_t *ids, float *w)
 {
+    janas_route_sigmoid_groups(r, bias, ne, k, scale, 1, 1, ids, w);
+}
+
+void janas_route_sigmoid_groups(const float *r, const float *bias, uint32_t ne,
+                                uint32_t k, float scale, uint32_t groups,
+                                uint32_t groups_used, uint32_t *ids, float *w)
+{
     uint8_t taken[4096] = {0}; /* n_expert <= 4096, checked at load */
     float p[4096], sel[4096];
     for (uint32_t e = 0; e < ne; e++) {
         p[e] = janas_sigmoid_det(r[e]);
         sel[e] = p[e] + bias[e];
+    }
+    if (groups > 1) {
+        /* a group's score: its two largest choices' sum; the experts of
+           the groups not among the groups_used best are out */
+        uint32_t per = ne / groups;
+        float gs[4096];
+        uint8_t gtaken[4096] = {0};
+        for (uint32_t g = 0; g < groups; g++) {
+            uint8_t none[4096] = {0};
+            const float *s = sel + (size_t)g * per;
+            uint32_t a = largest(s, per, none);
+            none[a] = 1;
+            gs[g] = s[a] + s[largest(s, per, none)];
+        }
+        for (uint32_t i = 0; i < groups_used; i++)
+            gtaken[largest(gs, groups, gtaken)] = 1;
+        for (uint32_t e = 0; e < ne; e++)
+            taken[e] = !gtaken[e / per];
     }
     float wsum = 0.0f;
     for (uint32_t i = 0; i < k; i++) {

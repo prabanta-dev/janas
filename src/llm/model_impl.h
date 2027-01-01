@@ -47,6 +47,11 @@ struct layer {
     const struct janas_jns_tensor *attn_norm, *wq, *wk, *wv, *wo, *q_norm,
         *k_norm, *ffn_norm, *gate_inp;
     const struct zaya_layer *zyl; /* ZAYA's own weights (model_zaya.c) */
+    struct mla_layer *mla;        /* Ling 3.0's attention (model_mla.c) */
+    /* Ling 3.0's recurrent layers (JANAS_REC_KDA): q, k and v each from a
+       matrix of its own (d_inner rows), the decay's product (ssm_f;
+       the output gate's is ssm_z) */
+    const struct janas_jns_tensor *kda_q, *kda_k, *kda_v, *ssm_f;
     /* Qwen2: added to q, k and v after their products; NULL elsewhere */
     const struct janas_jns_tensor *q_bias, *k_bias, *v_bias;
     /* Muse-Glimmer: the attention's output gate, d_model -> heads * head */
@@ -307,6 +312,17 @@ struct janas_llm_model {
     /* 1 while a draft head's block runs: its weights are its own, not
        rotated (the model's embedding and output head still are) */
     int hd_off;
+    /* Ling 3.0: the decay's lower bound in logs (kda.gate_lower_bound,
+       negative), and its attention's sizes (model_mla.c): the latent's
+       rank, the query's, the part of a head without positions, the
+       values' width a head, and its scratch */
+    /* ... and its mixtures' groups of experts: a token's experts come from
+       route_groups_used of route_groups (0: no groups) */
+    uint32_t route_groups, route_groups_used;
+    float kda_lb;
+    uint32_t mla_rank, mla_qrank, mla_nope, mla_vd;
+    float *mla_f;
+    struct janas_block_q8k *mla_q;
     /* Granite: the attention's scores times this (the file's
        attention.scale); 0: 1 / sqrt(head), as everywhere else */
     float attn_scale;
@@ -1415,6 +1431,29 @@ int janas_m_ink_rewind_ok(const struct janas_llm_model *m, uint32_t n);
    memory (observed: the model's own experts, shown to a route observer:
    every token's best expert, taken or not); the layers of a pass. */
 enum { JANAS_ZAYA_MAX_ROWS = 1024 };
+/* Ling 3.0's attention (model_mla.c): a layer's tensors, the model's
+   scratch, the layer itself on the normalized block */
+int janas_m_mla_load(struct janas_llm_model *m, const struct janas_jns *j,
+                     uint32_t l, struct layer *ly, char *err, size_t err_len);
+int janas_m_mla_alloc(struct janas_llm_model *m, size_t block);
+void janas_m_mla_free(struct janas_llm_model *m);
+void janas_m_mla_layer(struct janas_llm_model *m, const struct layer *ly,
+                       uint32_t n, uint32_t pos0);
+/* Its middle, on m->q and m->vv as the products give them (model_mla.c):
+   the heads laid, the attention, the outputs gated and cut into m->att, a
+   token's n_head x mla_vd numbers after the other's. */
+void janas_m_mla_core(struct janas_llm_model *m, const struct layer *ly,
+                      uint32_t n, uint32_t pos0, const float *lat, size_t ls,
+                      const float *kpe, size_t ks, const float *gt, double ta);
+/* The layer's tensors for the NPU's graphs (model_npu_cpm.c): 0 the
+   query's half, 1 its norm, 2 the queries', 3 the latent's with the
+   positional part, 4 the latent's norm, 5 the values', 6 the gates' */
+const struct janas_jns_tensor *janas_m_mla_tensor(const struct layer *ly,
+                                                  int which);
+struct janas_gpu_tok_layer;
+void janas_m_mla_gpu_layer(const struct janas_llm_model *m,
+                           const struct layer *ly,
+                           struct janas_gpu_tok_layer *g);
 int janas_m_zaya_layer_load(struct janas_llm_model *m, uint32_t l,
                             struct layer *ly, char *err, size_t err_len);
 int janas_m_zaya_alloc(struct janas_llm_model *m);

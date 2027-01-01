@@ -24,7 +24,11 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP 
 // a + n rows of cc; w: d rows of cc; state: two halves of hs floats, this
 // layer's (d - 1) rows of cc at so in each
 // plain (LFM3's short convolution, model_sconv.c): the sum as it is, no SiLU
-layout(push_constant) uniform P { uvec2 mixed, out_, w, state, pos, log_; uint cc, d, hs, so, n, plain; } p;
+// pass (Ling 3.0's decays, not 0): the channels from pass on are not
+// convolved - a row's own numbers go to out as they are, the replayed
+// rows' from the log, which the layer's next steps have written over by
+// the time the recurrence reads them
+layout(push_constant) uniform P { uvec2 mixed, out_, w, state, pos, log_; uint cc, d, hs, so, n, plain, pass; } p;
 
 void main()
 {
@@ -34,13 +38,16 @@ void main()
         return;
     R M = R(p.mixed), L = R(p.log_), Wt = R(p.w), S = R(p.state);
     uint base = RP(p.pos).v[1] * p.hs + p.so;
-    float s = 0.0;
+    float s = 0.0, own = 0.0;
     for (uint i = 0; i < p.d; i++) {
         int r = int(t) - int(p.d) + 1 + int(i);
         float x = r >= int(a) ? M.v[uint(r - int(a)) * p.cc + c]
                   : r >= 0    ? L.v[uint(r) * p.cc + c]
                               : S.v[base + uint(int(p.d) - 1 + r) * p.cc + c];
         s = i == 0u ? x * Wt.v[c] : fma(x, Wt.v[i * p.cc + c], s);
+        own = x; /* the last: the row itself */
     }
-    W(p.out_).v[t * p.cc + c] = p.plain != 0u ? s : s / (1.0 + exp(-s));
+    W(p.out_).v[t * p.cc + c] = p.pass != 0u && c >= p.pass ? own
+                                : p.plain != 0u             ? s
+                                                            : s / (1.0 + exp(-s));
 }

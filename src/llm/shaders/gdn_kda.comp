@@ -1,0 +1,33 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// Ling 3.0's decays (model_rec.c, JANAS_REC_KDA): the recurrence's state
+// fades by a number a key dimension, exp(bound * sigmoid((f + dt) * a)) -
+// f the product of the layer's input by ssm_f_a, dt a number a dimension,
+// a one a head, bound negative. f comes in the rows of the convolution's
+// input, in the channels past q, k and v (at off, d of them, a row cc
+// apart), and the decays are written over it: the rows go to the layer's
+// log with them, and a call that replays tokens reads them back from it.
+// A thread a number.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+
+// mixed: n rows of cc; dt: d numbers; a: d / ds numbers
+layout(push_constant) uniform P { uvec2 mixed, dt, a; uint cc, off, d, ds, n; float bound; } p;
+
+void main()
+{
+    uint c = gl_GlobalInvocationID.x, j = gl_GlobalInvocationID.y;
+    if (c >= p.d || j >= p.n)
+        return;
+    F M = F(p.mixed);
+    uint at = j * p.cc + p.off + c;
+    float x = (M.v[at] + R(p.dt).v[c]) * R(p.a).v[c / p.ds];
+    float s = 1.0 / (1.0 + exp(-x));
+    M.v[at] = exp(p.bound * s);
+}

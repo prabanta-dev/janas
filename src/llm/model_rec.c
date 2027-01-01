@@ -127,13 +127,16 @@ static void conv_worker(void *arg, int tid, int n_threads)
     struct ssm_job *a = arg;
     struct janas_llm_model *m = a->m;
     uint32_t cc = m->conv_ch, ds = m->ds, kd = m->n_kh * ds;
+    /* Ling 3.0: the channels past q, k and v are the decays', not
+       convolved */
+    uint32_t ce = m->a->rec == JANAS_REC_KDA ? 3 * m->d_inner : cc;
     size_t sz = (size_t)m->n_rec * (m->d_conv - 1) * cc;
     float *src = m->cur->conv_buf +
                  (size_t)(m->rec_cont ? 1 - m->cur->src : m->cur->src) * sz +
                  (size_t)a->ly->slot * (m->d_conv - 1) * cc;
     float *dst = m->cur->conv_buf + (size_t)(1 - m->cur->src) * sz +
                  (size_t)a->ly->slot * (m->d_conv - 1) * cc;
-    for (uint32_t c0 = (uint32_t)tid * ds; c0 < cc;
+    for (uint32_t c0 = (uint32_t)tid * ds; c0 < ce;
          c0 += (uint32_t)n_threads * ds) {
 #if defined(__x86_64__)
         if (m->avx2)
@@ -169,6 +172,7 @@ static void rec_worker(void *arg, int tid, int n_threads)
     uint32_t ds = m->ds, nv = m->n_vh, rf = nv / m->n_kh, kd = m->n_kh * ds;
     uint32_t cc = m->conv_ch, blocks = ds / SSM_ROWS;
     size_t sz = (size_t)m->n_rec * nv * ds * ds;
+    int kda = m->a->rec == JANAS_REC_KDA;
     float scale = 1.0f / sqrtf((float)ds), junk[SSM_ROWS];
     for (uint32_t it = (uint32_t)tid; it < nv * blocks;
          it += (uint32_t)n_threads) {
@@ -191,10 +195,18 @@ static void rec_worker(void *arg, int tid, int n_threads)
                            : m->att +
                                  (size_t)(t - m->cur->replay) * m->d_inner +
                                  (size_t)h * ds + r0;
-            janas_gdn_step_h(
-                M, co + (size_t)g * ds, co + kd + (size_t)g * ds,
-                co + 2 * kd + (size_t)h * ds + r0, m->decay[(size_t)t * nv + h],
-                m->beta[(size_t)t * nv + h], scale, o, ds, SSM_ROWS);
+            if (kda) /* a decay a key dimension, beside q, k and v */
+                janas_gdn_step_hv(
+                    M, co + (size_t)g * ds, co + kd + (size_t)g * ds,
+                    co + 2 * kd + (size_t)h * ds + r0,
+                    m->mixed + (size_t)t * cc + 3 * kd + (size_t)h * ds,
+                    m->beta[(size_t)t * nv + h], scale, o, ds, SSM_ROWS);
+            else
+                janas_gdn_step_h(
+                    M, co + (size_t)g * ds, co + kd + (size_t)g * ds,
+                    co + 2 * kd + (size_t)h * ds + r0,
+                    m->decay[(size_t)t * nv + h], m->beta[(size_t)t * nv + h],
+                    scale, o, ds, SSM_ROWS);
         }
     }
 }
@@ -237,26 +249,28 @@ static void gate_worker(void *arg, int tid, int n_threads)
     struct janas_llm_model *m = a->m;
     uint32_t ds = m->ds, nv = m->n_vh, rf = nv / m->n_kh;
     uint32_t gsz = 2 * ds + 2 * ds * rf;
+    /* the gate a sigmoid: qwen4exp's, and Ling 3.0's */
+    int kda = m->a->rec == JANAS_REC_KDA, sig = m->a->hc || kda;
     const float *w = f32(m, a->ly->ssm_norm);
     for (uint32_t it = (uint32_t)tid; it < a->n * nv;
          it += (uint32_t)n_threads) {
         uint32_t j = it / nv, h = it % nv, g = h / rf, r = h % rf;
         float *o = m->att + (size_t)j * m->d_inner + (size_t)h * ds;
         const float *z =
-            a->ly->ssm_qkv
+            a->ly->ssm_qkv || kda
                 ? m->big + (size_t)j * m->qkvz_dim + m->conv_ch + (size_t)h * ds
                 : m->big + (size_t)j * m->qkvz_dim + (size_t)g * gsz + 2 * ds +
                       ds * rf + r * ds;
 #if defined(__x86_64__)
         if (m->avx2) {
-            gate_avx2(o, z, w, ds, m->eps, m->a->hc);
+            gate_avx2(o, z, w, ds, m->eps, sig);
             continue;
         }
 #endif
         rms_norm(o, o, w, ds, m->eps);
         for (uint32_t i = 0; i < ds; i++)
-            o[i] *= m->a->hc ? 1.0f / (1.0f + janas_expf(-z[i]))
-                             : z[i] / (1.0f + janas_expf(-z[i]));
+            o[i] *= sig ? 1.0f / (1.0f + janas_expf(-z[i]))
+                        : z[i] / (1.0f + janas_expf(-z[i]));
     }
 }
 
@@ -284,8 +298,9 @@ static void ba_worker(void *arg, int tid, int n_threads)
         const float *xj = b->xn + (size_t)j * dm;
         m->ba[(size_t)j * 2 * nv + h] =
             janas_dot_f32(wb + (size_t)h * dm, xj, dm);
-        m->ba[(size_t)j * 2 * nv + nv + h] =
-            janas_dot_f32(wa + (size_t)h * dm, xj, dm);
+        if (wa) /* (Ling 3.0 has betas alone) */
+            m->ba[(size_t)j * 2 * nv + nv + h] =
+                janas_dot_f32(wa + (size_t)h * dm, xj, dm);
     }
 }
 
@@ -307,7 +322,24 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
         janas_m_sconv_layer(m, ly, n);
         return;
     }
-    if (m->a->rec == JANAS_REC_Q35) {
+    if (m->a->rec == JANAS_REC_KDA) {
+        /* Ling 3.0: q, k, v, the decays' product and the output gates',
+           d_inner rows each, side by side in big */
+        const struct janas_jns_tensor *w[5] = {ly->kda_q, ly->kda_k, ly->kda_v,
+                                               ly->ssm_f, ly->ssm_z};
+        struct janas_matvec_task t[5];
+        for (int p = 0; p < 5; p++)
+            t[p] = (struct janas_matvec_task){.type = (int)w[p]->type,
+                                              .w = data(m, w[p]),
+                                              .x = m->xq,
+                                              .y = m->big + p * m->d_inner,
+                                              .rows = m->d_inner,
+                                              .cols = dm,
+                                              .n_vec = n,
+                                              .y_stride = m->qkvz_dim};
+        janas_m_products(m, janas_m_gpu(m, 0), t, 5);
+        janas_m_rec_ba(m, ly, m->xn, n);
+    } else if (m->a->rec == JANAS_REC_Q35) {
         /* q|k|v and z side by side in big (row stride qkvz_dim) */
         struct janas_matvec_task t[2] = {{.type = (int)ly->ssm_qkv->type,
                                           .w = data(m, ly->ssm_qkv),
@@ -458,6 +490,24 @@ void janas_m_rec_core(struct janas_llm_model *m, const struct layer *ly,
         const float *src = m->big + (size_t)j * m->qkvz_dim;
         float *mx = m->mixed + (size_t)(a + j) * cc;
         const float *b = m->ba + (size_t)j * 2 * nv;
+        if (m->a->rec == JANAS_REC_KDA) {
+            /* q, k and v as they are; beside them the decays, a number a
+               key dimension: exp(bound * sigmoid((f + dt) * a)), the
+               bound negative, a one number a head */
+            uint32_t di = m->d_inner;
+            const float *f = src + 3 * di;
+            memcpy(mx, src, (size_t)3 * di * sizeof(float));
+            for (uint32_t h = 0; h < nv; h++) {
+                m->beta[(size_t)(a + j) * nv + h] = sigmoid(b[h]);
+                m->decay[(size_t)(a + j) * nv + h] = 1.0f; /* unused */
+                for (uint32_t i = 0; i < ds; i++) {
+                    uint32_t c = h * ds + i;
+                    mx[3 * di + c] =
+                        janas_expf(m->kda_lb * sigmoid((f[c] + dt[c]) * A[h]));
+                }
+            }
+            continue;
+        }
         if (m->a->rec == JANAS_REC_Q35) {
             /* already in the convolution's channel order */
             memcpy(mx, src, (size_t)cc * sizeof(float));

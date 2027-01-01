@@ -111,6 +111,19 @@ struct janas_gpu_tok_layer {
        slot, its row of att_in) */
     int rec;
     struct janas_matvec_task ssm_qkv, ssm_z, ssm_out;
+    /* Ling 3.0's recurrent layers (the model's kda): q, k and v each a
+       product of d_inner rows, and the decays' (ssm_z the output gates');
+       dt then d_inner numbers, ssm_alpha NULL */
+    struct janas_matvec_task kda_q, kda_k, kda_v, kda_f;
+    /* Ling 3.0's attention from a latent (the model's mla; model_mla.c):
+       the query's half and its norm, the queries', the latent's with the
+       key's positional part and the latent's norm, the values', and
+       attn_k_b transposed as floats (n_head x (hd - n_rot) rows of
+       mla_rank; NULL: a plain attention). wq, wk and wv are then the
+       queries', the latent's and the values' too; agate the gate a head;
+       wo reads n_head x mla_vd numbers */
+    struct janas_matvec_task mla_qa, mla_qb, mla_kva, mla_vb;
+    const float *mla_qn, *mla_kn, *mla_kbt;
     const float *ssm_beta, *ssm_alpha, *conv_w, *dt, *ssm_a, *ssm_norm;
     uint32_t slot;
     /* a mixture's layer (the model's n_expert > 1): the router (n_expert x
@@ -174,6 +187,14 @@ struct janas_gpu_tok_model {
     /* LFM3: the recurrent layers are short convolutions (model_sconv.c;
        gpu_token_sconv.c), their products in the layers' sc_in and sc_out */
     int sconv;
+    /* Ling 3.0: the recurrent layers' decay a number a key dimension
+       (model_rec.c JANAS_REC_KDA), its bound in logs; conv_ch is then four
+       times d_inner - q, k, v and the decays */
+    int kda;
+    float kda_lb;
+    /* ... and its attention's sizes: the latent's rank, the query's, the
+       values' width a head (0: no such attention) */
+    uint32_t mla_rank, mla_qrank, mla_vd;
     float eps, attn_scale;
     /* Gemma 4: GELU in place of SiLU, V normalized without weights; kt
        and vt the formats of the cache's key and value rows (kv_format.h:
@@ -191,6 +212,9 @@ struct janas_gpu_tok_model {
     uint32_t loop_layers;
     int loop_norm;
     float route_scale; /* MiniCPM5's weights' scale (layers' exp_bias) */
+    /* Ling 3.0: the experts in route_groups groups, a token's from
+       route_groups_used of them (0: no groups; at most 64) */
+    uint32_t route_groups, route_groups_used;
     float post_eps;
     uint32_t n_rot_swa, ring_room;
     const float *cs_swa, *sn_swa;

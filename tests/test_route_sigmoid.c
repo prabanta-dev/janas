@@ -66,6 +66,31 @@ int main(void)
     for (int i = 0; i < K; i++)
         CHECK(isfinite(w[i]) && w[i] >= 0 && w[i] < 1e-9f,
               "a weight of a vanishing score: %g", w[i]);
+    /* Ling 3.0's groups: the 8 experts in 4 groups of 2, a token's from
+       the 2 best groups - a group's score its two choices' sum. Groups 3
+       (experts 6 and 7, with the bias on 7) and 2 (4 and 5) win: expert 2,
+       second without groups (it ties with 5, and comes first), is in a
+       group left out; 7 is taken, its weight without the bias. One group
+       of all: the choice without groups. */
+    {
+        const float b2[NE] = {0, 0, 0, 0, 0, 0, 0, 0.2f};
+        uint32_t g[K], plain[K];
+        float gw[K], pw[K];
+        janas_route_sigmoid_groups(r, b2, NE, K, scale, 4, 2, g, gw);
+        CHECK(g[0] == 6 && g[1] == 5 && g[2] == 7,
+              "the choice by groups: %u %u %u, wanted 6 5 7", g[0], g[1], g[2]);
+        double s3 = sig(2.0) + sig(0.5) + sig(-0.5);
+        CHECK(fabs(gw[2] - sig(-0.5) / s3 * scale) <= 1e-5,
+              "a weight by groups: %.9g, wanted %.9g", gw[2],
+              sig(-0.5) / s3 * scale);
+        janas_route_sigmoid(r, b2, NE, K, scale, plain, pw);
+        CHECK(plain[0] == 6 && plain[1] == 2 && plain[2] == 5,
+              "the choice without groups: %u %u %u, wanted 6 2 5", plain[0],
+              plain[1], plain[2]);
+        janas_route_sigmoid_groups(r, b2, NE, K, scale, 1, 1, g, gw);
+        CHECK(!memcmp(g, plain, sizeof g) && !memcmp(gw, pw, sizeof gw),
+              "one group of all is not the choice without groups");
+    }
     printf("test_route_sigmoid: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

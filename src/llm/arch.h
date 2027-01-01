@@ -17,7 +17,9 @@ enum janas_rec {
     JANAS_REC_Q35,    /* qwen35: q|k|v, z, alpha, beta from four */
     JANAS_REC_MAMBA2, /* nemotron_h_moe: Mamba-2 (model_mamba.c) */
     JANAS_REC_GDP,    /* nemochonk: gated delta product (model_gdp.c) */
-    JANAS_REC_SCONV   /* lfm3: a short causal convolution (model_sconv.c) */
+    JANAS_REC_SCONV,  /* lfm3: a short causal convolution (model_sconv.c) */
+    JANAS_REC_KDA     /* bailingmoe3: q, k and v from three matrices, each
+                         through its convolution, a decay a key dimension */
 };
 
 struct janas_arch {
@@ -151,6 +153,13 @@ struct janas_arch {
        scales are 1 in the files there are, and a file with another is
        refused */
     int scales_key;
+    /* Ant Group's Ling 3.0 (bailingmoe3): layers of two kinds, as the
+       file's head_count_kv says one by one - 0, a Gated DeltaNet whose
+       decay is a number a key dimension (rec JANAS_REC_KDA, model_rec.c);
+       else an attention whose keys and values come from one latent vector
+       a position, of low rank (mla, model_mla.c), with a gate a head - and
+       MiniCPM5's feed-forwards (cpm) */
+    int mla;
     /* Tencent's Hunyuan dense models (hunyuan-dense: Hy-MT2, Hy-MT3):
        Qwen3's layers, but the norms of the queries' and the keys' heads
        come after the rotation, not before */

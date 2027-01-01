@@ -1,0 +1,51 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// Ling 3.0's attention from a latent (model_mla.c, gpu_token_mla.c): the
+// heads as the attention's shaders read them, and back.
+// mode 0: head h of token j into qkv (qs floats a token: the queries, the
+// keys at nh hd, the values at 2 nh hd) - the part with positions first:
+//   q = [ qf's last rot | qf's first np ]       (qf: nh heads of np + rot)
+//   k = [ kpe (rot, one for all the heads) | kn's np of the head ]
+//   v = [ vf's vd of the head | zeros ]
+// mode 1: the attention's output of a head (hd floats in xf, as
+// attn_merge.comp leaves them, gated) cut to its first vd, into out.
+// A workgroup a head and token, its numbers over 64 threads.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { float v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 qf, kpe, kn, vf, qkv, xf, o;
+    uint nh, hd, rot, vd, qs, n, mode;
+} p;
+
+void main()
+{
+    uint h = gl_WorkGroupID.x, j = gl_WorkGroupID.y, id = gl_LocalInvocationID.x;
+    uint np = p.hd - p.rot, qd = p.nh * p.hd;
+    if (p.mode == 1u) {
+        for (uint e = id; e < p.vd; e += 64u)
+            W(p.o).v[(j * p.nh + h) * p.vd + e] = R(p.xf).v[j * qd + h * p.hd + e];
+        return;
+    }
+    W Q = W(p.qkv);
+    for (uint e = id; e < p.hd; e += 64u) {
+        uint at = j * p.qs + h * p.hd + e;
+        float q, k;
+        if (e < p.rot) {
+            q = R(p.qf).v[j * qd + h * p.hd + np + e];
+            k = R(p.kpe).v[j * p.rot + e];
+        } else {
+            q = R(p.qf).v[j * qd + h * p.hd + (e - p.rot)];
+            k = R(p.kn).v[(j * p.nh + h) * np + (e - p.rot)];
+        }
+        Q.v[at] = q;
+        Q.v[at + qd] = k;
+        Q.v[at + 2u * qd] = e < p.vd ? R(p.vf).v[(j * p.nh + h) * p.vd + e] : 0.0;
+    }
+}

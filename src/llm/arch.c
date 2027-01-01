@@ -21,6 +21,14 @@ static const struct janas_arch archs[] = {
      .gate_own = 1,
      .head_gate = 1,
      .post_norms = 1},
+    /* Ant Group's Ling 3.0 */
+    {.name = "bailingmoe3",
+     .rec = JANAS_REC_KDA,
+     .no_qk_norm = 1,
+     .rope_adj = 1,
+     .cpm = 1,
+     .npu_pair = 1,
+     .mla = 1},
     /* IBM's Granite 4 */
     {.name = "granite",
      .rec = JANAS_REC_NONE,

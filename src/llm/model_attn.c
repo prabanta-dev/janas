@@ -408,6 +408,10 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
 {
     uint32_t dm = m->d_model, hd = ly->hd;
     uint32_t qd = m->n_head * hd, kvd = ly->n_kv * hd;
+    if (ly->mla) { /* Ling 3.0's, from a latent (model_mla.c) */
+        janas_m_mla_layer(m, ly, n, pos0);
+        return;
+    }
     double ta = now();
     /* qwen3next: each query head is followed by its output gate */
     float *qout = m->a->attn_gate ? m->big : m->q;
