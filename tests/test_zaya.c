@@ -48,6 +48,7 @@ int main(void)
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -589,17 +590,24 @@ static int gpu_passes(const char *path, int copy)
     return failures;
 }
 
+extern char **environ;
+
+/* The test's own program, as it was started: a GPU case runs it again */
+static const char *self_path;
+
 /* gpu_passes in a process of its own (the GPU's settings are read once a
-   process), its failures added to this one's. */
+   process), its failures added to this one's. The program started again
+   with the case as its arguments, not a fork: a process with threads that
+   forks and goes on is refused by macOS's Objective-C, which the GPU's
+   way there uses. */
 static void gpu_case(const char *path, int copy)
 {
     fflush(stdout);
-    pid_t kid = fork();
-    if (kid == 0) {
-        int bad = gpu_passes(path, copy);
-        fflush(stdout);
-        _exit(bad ? 1 : 0);
-    }
+    char *const argv[] = {(char *)self_path, "gpu", (char *)path,
+                          copy ? "1" : "0", NULL};
+    pid_t kid = -1;
+    if (posix_spawn(&kid, self_path, NULL, NULL, argv, environ) != 0)
+        kid = -1;
     int st = 0;
     CHECK(kid > 0 && waitpid(kid, &st, 0) == kid && WIFEXITED(st) &&
               WEXITSTATUS(st) == 0,
@@ -757,10 +765,22 @@ static void gpu_whole(const char *path)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     /* a test that deadlocks must fail, not hold the suite for ever */
     alarm(300);
+    self_path = argv[0];
+    /* a GPU case of the test above: the model is written, the settings are
+       in the environment; the CPU's logits again, then the GPU's */
+    if (argc == 4 && !strcmp(argv[1], "gpu")) {
+        if (!by_cpu(argv[2])) {
+            printf("FAIL: the GPU's case: no logits on the CPU\n");
+            return 1;
+        }
+        int bad = gpu_passes(argv[2], atoi(argv[3]));
+        fflush(stdout);
+        return bad ? 1 : 0;
+    }
     /* in $HOME/tmp, as the other tests' files */
     const char *home = getenv("HOME");
     char path[600], state_path[600], scratch[600];

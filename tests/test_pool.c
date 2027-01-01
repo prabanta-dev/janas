@@ -60,7 +60,10 @@ static int asleep(const struct janas_pool *p, int n)
  * The spin is a time. Asked for 300 ms, the workers of a run are all still
  * awake 30 ms after it and asleep some time after the 300: counted in turns,
  * as it was, 300000 of them were over in 12 ms on one kind of core and in 7
- * on another. Asked for none, they sleep at once.
+ * on another. Asked for none, they sleep at once. The time is counted from
+ * before the run: a worker starts its spin inside it, and the thread that
+ * reads the clock after it may have waited for a core the spinning workers
+ * held (macOS's runner: "asleep after 216 ms of 300").
  */
 static int spin_is_a_time(void)
 {
@@ -73,8 +76,8 @@ static int spin_is_a_time(void)
     int failures = 0;
     struct job j = {.expect_n = W};
     janas_pool_set_spin(p, SPIN_MS * 1000);
-    janas_pool_run(p, fn, &j);
     double t0 = seconds();
+    janas_pool_run(p, fn, &j);
     nap(30);
     /* only a wait cut short fails here: a slow machine makes it longer */
     if (seconds() - t0 < SPIN_MS * 1e-3 * 0.8 && janas_pool_sleepers(p) != 0) {
