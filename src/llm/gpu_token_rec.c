@@ -564,6 +564,9 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                       md->gated_q || ly->agate.type ? B + t->o_gate : 0);
     if (md->ix_heads)
         janas_g_push_addr(pm.list, B + t->o_ixlist);
+    if (ly->sinks)
+        janas_g_push_addr(pm.sink,
+                          janas_gt_addr_of(g, ly->sinks, md->n_head * 4));
     janas_g_push_addr(pm.part, B + t->o_part);
     janas_g_push_addr(pm.q256, B + t->o_q256);
     janas_g_push_addr(pm.q32, B + t->o_q32);

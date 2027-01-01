@@ -60,6 +60,9 @@ struct janas_gpu_tok_zaya {
    n_vec are the GPU's own. */
 struct janas_gpu_tok_layer {
     const float *attn_norm, *q_norm, *k_norm, *ffn_norm;
+    /* Flint: a sink a query head in the attention's softmax (n_head
+       logits; NULL: none) */
+    const float *sinks;
     /* Qwen2: added to q (all its heads), k and v after their products;
        NULL elsewhere. Only where the heads have no norms */
     const float *q_bias, *k_bias, *v_bias;

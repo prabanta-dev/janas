@@ -48,6 +48,7 @@ struct layer {
         *k_norm, *ffn_norm, *gate_inp;
     const struct zaya_layer *zyl; /* ZAYA's own weights (model_zaya.c) */
     struct mla_layer *mla;        /* Ling 3.0's attention (model_mla.c) */
+    const float *sinks;           /* Flint: a sink a query head (n_head) */
     /* Ling 3.0's recurrent layers (JANAS_REC_KDA): q, k and v each from a
        matrix of its own (d_inner rows), the decay's product (ssm_f;
        the output gate's is ssm_z) */
@@ -319,6 +320,10 @@ struct janas_llm_model {
     /* ... and its mixtures' groups of experts: a token's experts come from
        route_groups_used of route_groups (0: no groups) */
     uint32_t route_groups, route_groups_used;
+    /* a bias of the choice of zeros, for a mixture whose file has none
+       (Flint), in memory the GPU reaches */
+    float *zero_bias;
+    size_t zero_bias_bytes;
     float kda_lb;
     uint32_t mla_rank, mla_qrank, mla_nope, mla_vd;
     float *mla_f;

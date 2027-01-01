@@ -170,6 +170,19 @@ static void add_stop(janas_llm *llm, int32_t t)
         llm->stop[llm->n_stop++] = t;
 }
 
+int janas_api_file_stops(const struct janas_jns *j, int32_t *out, int cap)
+{
+    uint64_t t, n = 0;
+    int k = 0;
+    for (uint64_t i = 0;
+         k < cap && janas_jns_meta_uint_at(j, "tokenizer.ggml.eog_token_ids", i,
+                                           &t, &n) == 0;
+         i++)
+        if (t <= INT32_MAX)
+            out[k++] = (int32_t)t;
+    return k;
+}
+
 /*
  * Replies made of messages with a recipient (chat.h, rcp_start), where a
  * family with no format of its own has a template that writes them and the
@@ -478,6 +491,11 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
     if (janas_jns_meta_u32(j, "tokenizer.ggml.eom_token_id", &endt) == 0 &&
         endt <= INT32_MAX && (int32_t)endt != llm->rcp_eom)
         add_stop(llm, (int32_t)endt);
+    /* ... and the list of them, where the file has one */
+    int32_t eog[JANAS_GEN_MAX_STOP];
+    int n_eog = janas_api_file_stops(j, eog, JANAS_GEN_MAX_STOP);
+    for (int i = 0; i < n_eog; i++)
+        add_stop(llm, eog[i]);
     /* an embedding model: how its states make one vector */
     char arch[32] = "", key[96];
     uint32_t v;
@@ -906,10 +924,11 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
           strcmp(pre, "bailingmoe2") == 0 || strcmp(pre, "qwen4") == 0 ||
           strcmp(pre, "llama-bpe") == 0 || strcmp(pre, "pixtral") == 0 ||
           strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0 ||
-          strcmp(pre, "hunyuan-dense") == 0 || strcmp(pre, "inkling2") == 0 ||
-          strcmp(pre, "tekken-num3") == 0 || strcmp(pre, "minicpm5") == 0 ||
-          strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "mellum2") == 0 ||
-          strcmp(pre, "spark2_5") == 0 || strcmp(pre, "k2-horizon") == 0)) ||
+          strcmp(pre, "hunyuan-dense") == 0 || strcmp(pre, "flint") == 0 ||
+          strcmp(pre, "inkling2") == 0 || strcmp(pre, "tekken-num3") == 0 ||
+          strcmp(pre, "minicpm5") == 0 || strcmp(pre, "gpt-4o") == 0 ||
+          strcmp(pre, "mellum2") == 0 || strcmp(pre, "spark2_5") == 0 ||
+          strcmp(pre, "k2-horizon") == 0)) ||
         strcmp(kind, "gemma4") == 0 ||
         /* SentencePiece's own, by scores (tokenizer_spm.h): Nanbeige */
         (strcmp(kind, "llama") == 0 && strcmp(arch, "nanbeige") == 0);

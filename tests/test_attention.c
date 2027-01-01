@@ -76,6 +76,11 @@ static float rndf(float lo, float hi)
     return lo + (hi - lo) * (float)(rng_state >> 40) / (float)(1u << 24);
 }
 
+/* not NULL: a sink a query head (janas_attn_set_sinks), for run() */
+static const float *test_sinks;
+/* the sink of the head reference() is called for; NAN: none */
+static double ref_sink = NAN;
+
 /* Attention of query q (one head) over positions 0 .. n_pos - 1. */
 static void reference(const float *q, const int8_t *K, const float *ks,
                       const int8_t *V, const float *vs, uint32_t n_pos,
@@ -98,6 +103,8 @@ static void reference(const float *q, const int8_t *K, const float *ks,
         for (uint32_t i = 0; i < hd; i++)
             out[i] += w * (double)V[(size_t)t * hd + i] * vs[t];
     }
+    if (!isnan(ref_sink)) /* one more term, with no value */
+        sum += exp(ref_sink - mx);
     for (uint32_t i = 0; i < hd; i++)
         out[i] /= sum;
     free(s);
@@ -127,6 +134,7 @@ static void run(struct janas_pool *pool, uint32_t n_head, uint32_t n_kv,
     }
     for (size_t i = 0; i < n * qd; i++)
         q[i] = rndf(-3, 3);
+    janas_attn_set_sinks(a, test_sinks);
     janas_attn_run(a, pool, q, K, ks, V, vs, n, pos0, blk);
     feed(blk, n * qd * sizeof(float));
     double worst = 0;
@@ -139,8 +147,10 @@ static void run(struct janas_pool *pool, uint32_t n_head, uint32_t n_kv,
         for (uint32_t h = 0; h < n_head; h++) {
             size_t base = (size_t)(h / group) * n_ctx * hd;
             size_t sb = (size_t)(h / group) * n_ctx;
+            ref_sink = test_sinks ? (double)test_sinks[h] : NAN;
             reference(q + j * qd + (size_t)h * hd, K + base, ks + sb, V + base,
                       vs + sb, pos0 + j + 1, hd, ref);
+            ref_sink = NAN;
             for (uint32_t i = 0; i < hd; i++) {
                 double e = fabs(ref[i] - blk[j * qd + (size_t)h * hd + i]);
                 if (e > worst)
@@ -626,6 +636,22 @@ int main(void)
         run(pool, 16, 2, 256, 1024, 700, 5, sc);
         run(pool, 32, 4, 128, 1024, 300, 64, sc); /* qwen3moe geometry */
         run(pool, 12, 4, 64, 600, 511, 3, sc);    /* 3 heads per group */
+    }
+    /* a sink a head (Flint): logits from far under the scores to far over
+       them, where the sink takes nearly all the weight; the blocks still
+       their tokens' bits, the outputs the reference's with the sink in
+       its sum */
+    {
+        static float sinks[32];
+        for (int h = 0; h < 32; h++)
+            sinks[h] = -40.0f + 6.5f * (float)h;
+        test_sinks = sinks;
+        printf("with a sink a head:\n");
+        run(pool, 16, 2, 256, 1024, 0, 64, JANAS_ATTN_FLOAT);
+        run(pool, 32, 4, 128, 1024, 300, 64, JANAS_ATTN_FLOAT);
+        run(pool, 32, 4, 128, 1024, 300, 64, JANAS_ATTN_INT16);
+        run(pool, 12, 4, 64, 600, 511, 3, JANAS_ATTN_FLOAT);
+        test_sinks = NULL;
     }
     run16(pool, 16, 8, 256, 1024, 0, 64, 0);
     run16(pool, 16, 8, 256, 2048, 700, 64, 256); /* a window of 256 */

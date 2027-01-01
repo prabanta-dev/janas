@@ -582,6 +582,8 @@ static void attn_core(struct janas_llm_model *m, const struct layer *ly,
             if (both)
                 janas_attn_set_last(ly->swa ? m->attn_swa : m->attn,
                                     m->att_last + s);
+            /* (Flint: the layer's sink a head; NULL elsewhere) */
+            janas_attn_set_sinks(ly->swa ? m->attn_swa : m->attn, ly->sinks);
             janas_attn_run(ly->swa ? m->attn_swa : m->attn, m->compute,
                            m->q + (size_t)(r0 + s) * qd, kc, kcs, vc, vcs, len,
                            pt->pos0 + s, m->att + (size_t)(r0 + s) * qd);

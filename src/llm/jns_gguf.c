@@ -899,6 +899,7 @@ int janas_gg_open(const char *path, int layout, int options,
                  strcmp(g->arch, "lfm2moe") == 0 ||     /* LFM2's too */
                  strcmp(g->arch, "bailingmoe3") == 0 || /* and Ling 3.0's */
                  strcmp(g->arch, "hy_v3") == 0 ||       /* and Hunyuan v3's */
+                 strcmp(g->arch, "flint") == 0 ||       /* and Flint's */
                  /* K2-Horizon's mixture: the same */
                  (strcmp(g->arch, "k2-horizon") == 0 && !dense) ||
                  strcmp(g->arch, "nemochonk") == 0;

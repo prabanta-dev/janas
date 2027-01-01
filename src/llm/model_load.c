@@ -234,6 +234,18 @@ static int load_swa_same(struct janas_llm_model *m, const uint8_t **pat)
              m->j.h.arch);
     if (janas_jns_meta_bytes(&m->j, key, &np, pat) || np < m->n_layer)
         return -1;
+    /* Flint says which layers turn their heads: the windowed ones, as
+       here; a file that says otherwise is not read wrong */
+    const uint8_t *rot;
+    uint64_t nr = 0;
+    snprintf(key, sizeof(key), "%.32s.attention.rope_pattern", m->j.h.arch);
+    if (janas_jns_meta_bytes(&m->j, key, &nr, &rot) == 0) {
+        if (m->a->swa_rot || nr < m->n_layer)
+            return -1;
+        for (uint32_t l = 0; l < m->n_layer; l++)
+            if (!rot[l] != !(*pat)[l])
+                return -1;
+    }
     m->softcap = 0.0f;
     meta_f32(m, "final_logit_softcapping", &m->softcap);
     meta_f32(m, "logit_scale", &m->logit_scale);
@@ -712,9 +724,28 @@ static int cpm_mixture_layer(struct janas_llm_model *m,
     snprintf(name, sizeof(name), "blk.%u.exp_probs_b.bias", l);
     if (!janas_jns_tensor(j, name))
         snprintf(name, sizeof(name), "blk.%u.exp_probs_b", l);
-    if (!(eb = need(j, name, T_F32, m->n_expert, 0, err, err_len)))
-        return -1;
-    ly->exp_bias = f32(m, eb);
+    if (!janas_jns_tensor(j, name) && m->a->sinks) {
+        /* Flint's files have none: a bias of zeros, the choice by the
+           scores alone - one for every layer, whole pages of its own that
+           the GPU is given as it is the weights (the routing shader takes
+           the bias's address as the sign of this routing) */
+        if (!m->zero_bias) {
+            m->zero_bias_bytes =
+                (m->n_expert * sizeof(float) + 4095) & ~(size_t)4095;
+            m->zero_bias = janas_aligned_alloc(4096, m->zero_bias_bytes);
+            if (m->zero_bias)
+                memset(m->zero_bias, 0, m->zero_bias_bytes);
+        }
+        if (!m->zero_bias) {
+            snprintf(err, err_len, "out of memory");
+            return -1;
+        }
+        ly->exp_bias = m->zero_bias;
+    } else {
+        if (!(eb = need(j, name, T_F32, m->n_expert, 0, err, err_len)))
+            return -1;
+        ly->exp_bias = f32(m, eb);
+    }
     ly->n_exp = m->n_expert;
     /* (LFM2's mixture has no shared expert) */
     snprintf(name, sizeof(name), "blk.%u.%s", l, names[0]);
@@ -855,6 +886,11 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
         }
         if (!m->a->no_qk_norm) {
             NEED(q_norm, "attn_q_norm.weight", T_F32, ly->hd, 0)
+        }
+        if (m->a->sinks) { /* Flint: a logit a head */
+            const struct janas_jns_tensor *sk;
+            NEED_T(sk, "attn_sinks.weight", m->n_head)
+            ly->sinks = f32(m, sk);
         }
         if (m->a->qkv_bias) {
             NEED(q_bias, "attn_q.bias", T_F32, qd, 0)
@@ -2573,6 +2609,11 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         if (m->mtp_res && janas_gpu_import(m->gpu, m->mtp_res,
                                            m->mtp_j.h.resident_bytes) != 0)
             m->gpu_off = 1;
+        /* a bias of zeros made here (Flint): a weight as the file's, on a
+           card with memory of its own too - left out there, the whole pass
+           routed by the softmax and gave 200 of 300 tokens right */
+        if (m->zero_bias)
+            janas_gpu_import(m->gpu, m->zero_bias, m->zero_bias_bytes);
         /* the products' outputs too, so that the GPU writes them where the
            engine reads them: through a staging buffer they cost a copy on
            one thread, 0.4-2.8 ms a block of a layer on Qwen3-4B (9 Oct
@@ -2719,6 +2760,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
                   m->cur->log_decay,
                   m->ple,
                   m->ple_g,
+                  m->zero_bias,
                   m->cur->ssm_buf,
                   m->cur->kcache,
                   m->cur->vcache,

@@ -47,6 +47,7 @@ struct janas_tokenizer {
     int merge_all; /* with tekken's expression: no pre-token taken whole */
     int num1;      /* with gpt2: each digit a pre-token (pre "mellum2") */
     int spark;     /* with ds3: Spark-X's third expression (pre "spark2_5") */
+    int flint;     /* with ds3: Flint's third expression (pre "flint") */
     int32_t unk;   /* tokenizer.ggml.unknown_token_id, or -1 */
     int whole;     /* a pre-token in the vocabulary is that token, unmerged
                       (pre "minicpm5"), as Tekken's */
@@ -215,6 +216,22 @@ static int is_symbol(uint32_t c)
     return in_ranges(janas_uni_symbol, NR(janas_uni_symbol), c);
 }
 
+/* The cased letters' categories: Lu, Ll, Lt (Flint's words go by them) */
+static int is_upper(uint32_t c)
+{
+    return in_ranges(janas_uni_upper, NR(janas_uni_upper), c);
+}
+
+static int is_lower(uint32_t c)
+{
+    return in_ranges(janas_uni_lower, NR(janas_uni_lower), c);
+}
+
+static int is_title(uint32_t c)
+{
+    return in_ranges(janas_uni_title, NR(janas_uni_title), c);
+}
+
 struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
                                                char *err, size_t err_len)
 {
@@ -308,9 +325,11 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
             : -1;
     /* Spark-X's: the same first splits, a third expression of its own */
     t->spark = strcmp(pre, "spark2_5") == 0;
+    /* Flint's: the same first splits, a third expression of its own */
+    t->flint = strcmp(pre, "flint") == 0;
     /* (and Hunyuan v3's files "hunyuan-dense": the same expressions) */
     t->ds3 = strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0 ||
-             strcmp(pre, "hunyuan-dense") == 0 || t->spark;
+             strcmp(pre, "hunyuan-dense") == 0 || t->spark || t->flint;
     uint64_t total = 0;
     const uint8_t *p = toks;
     for (uint64_t i = 0; i < n; i++) {
@@ -772,11 +791,127 @@ static size_t ds3_end(const uint32_t *cp, size_t n, size_t i, int spark)
 #undef ASCII_LETTER
 }
 
+/*
+ * Flint's third expression (llama.cpp's unicode_split_flint_words), on what
+ * its first two splits leave - DeepSeek-V3's, the digits by threes and the
+ * CJK runs:
+ *   [^\r\n\p{L}\p{N}]?U*W+C? | [^\r\n\p{L}\p{N}]?U+W*C?
+ *   | ' '?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+ * o200k's words by Unicode's own cases: U a mark or a letter that is not
+ * lowercase, W a mark or a letter neither uppercase nor titlecase, C an
+ * English contraction (a long s ends one as an s does). The optional first
+ * character is tried with each alternative before without it. The end of
+ * the match at i, or i where nothing matches.
+ */
+static int flint_up(uint32_t c)
+{
+    return is_mark(c) || (is_letter(c) && !is_lower(c));
+}
+
+static int flint_lo(uint32_t c)
+{
+    return is_mark(c) || (is_letter(c) && !is_upper(c) && !is_title(c));
+}
+
+static uint32_t flint_fold(uint32_t c)
+{
+    return c == 0x017F ? 's' : c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+static size_t flint_contraction(const uint32_t *cp, size_t n, size_t e)
+{
+    if (e + 1 >= n || cp[e] != '\'')
+        return e;
+    uint32_t a = flint_fold(cp[e + 1]);
+    if (a == 's' || a == 't' || a == 'm' || a == 'd')
+        return e + 2;
+    if (e + 2 < n) {
+        uint32_t b = flint_fold(cp[e + 2]);
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') ||
+            (a == 'l' && b == 'l'))
+            return e + 3;
+    }
+    return e;
+}
+
+/* U*W+C? from p: its end, or p */
+static size_t flint_word1(const uint32_t *cp, size_t n, size_t p)
+{
+    size_t u = p, e = p;
+    while (u < n && flint_up(cp[u]))
+        u++;
+    if (u < n && flint_lo(cp[u])) {
+        e = u;
+        while (e < n && flint_lo(cp[e]))
+            e++;
+    } else {
+        /* U* gives back down to the last character W takes */
+        for (size_t i = u; i > p; i--)
+            if (flint_lo(cp[i - 1])) {
+                e = i;
+                break;
+            }
+    }
+    return e == p ? p : flint_contraction(cp, n, e);
+}
+
+/* U+W*C? from p: its end, or p */
+static size_t flint_word2(const uint32_t *cp, size_t n, size_t p)
+{
+    size_t e = p;
+    while (e < n && flint_up(cp[e]))
+        e++;
+    if (e == p)
+        return p;
+    while (e < n && flint_lo(cp[e]))
+        e++;
+    return flint_contraction(cp, n, e);
+}
+
+static size_t flint_end(const uint32_t *cp, size_t n, size_t i)
+{
+#define PS(c) (is_punct(c) || is_symbol(c))
+    uint32_t c = cp[i];
+    int lead = !is_newline(c) && !is_letter(c) && !is_number(c);
+    size_t e;
+    if (lead && i + 1 < n && (e = flint_word1(cp, n, i + 1)) > i + 1)
+        return e;
+    if ((e = flint_word1(cp, n, i)) > i)
+        return e;
+    if (lead && i + 1 < n && (e = flint_word2(cp, n, i + 1)) > i + 1)
+        return e;
+    if ((e = flint_word2(cp, n, i)) > i)
+        return e;
+    size_t k = i + (c == ' ' && i + 1 < n && PS(cp[i + 1]));
+    if (PS(cp[k])) {
+        while (k < n && PS(cp[k]))
+            k++;
+        while (k < n && is_newline(cp[k]))
+            k++;
+        return k;
+    }
+    if (is_space(c)) {
+        size_t s = i, last_nl = 0;
+        while (s < n && is_space(cp[s])) {
+            if (is_newline(cp[s]))
+                last_nl = s + 1;
+            s++;
+        }
+        if (last_nl)
+            return last_nl;
+        if (s - i > 1 && s < n)
+            return s - 1; /* leave the last space to the next word */
+        return s;
+    }
+    return i;
+#undef PS
+}
+
 /* The end of DeepSeek-V3's piece at i: the first two splits' runs, else
    the third expression's match, else the characters up to the next place
    any of them matches. */
 static size_t ds3_piece(const uint32_t *cp, size_t n, size_t i, size_t *split,
-                        int spark)
+                        int kind)
 {
     if (is_number(cp[i])) {
         size_t e = i + 1;
@@ -799,12 +934,16 @@ static size_t ds3_piece(const uint32_t *cp, size_t n, size_t i, size_t *split,
         while (lim < n && !is_number(cp[lim]) && !is_cjk(cp[lim]))
             lim++;
     *split = lim;
-    size_t e = ds3_end(cp, lim, i, spark);
+    /* kind: 0 its own third expression, 1 Spark-X's, 2 Flint's */
+#define THIRD(at)                                                              \
+    (kind == 2 ? flint_end(cp, lim, at) : ds3_end(cp, lim, at, kind == 1))
+    size_t e = THIRD(i);
     if (e > i)
         return e;
-    while (e < lim && ds3_end(cp, lim, e, spark) == e)
+    while (e < lim && THIRD(e) == e)
         e++;
     return e;
+#undef THIRD
 }
 
 struct cand {
@@ -1074,7 +1213,10 @@ static int encode_plain(const struct janas_tokenizer *t, const char *text,
                                           : t->num3 ? 2
                                                     : 0)
                    : t->gpt2 ? gpt2_end(cp, n, i, t->num1)
-                   : t->ds3  ? ds3_piece(cp, n, i, &split, t->spark)
+                   : t->ds3  ? ds3_piece(cp, n, i, &split,
+                                        t->flint   ? 2
+                                         : t->spark ? 1
+                                                    : 0)
                              : pretoken_end(cp, n, i, t->marks, t->digits);
         if (((t->tekken && !t->merge_all) || t->whole) &&
             whole(t, (const unsigned char *)text + at[i], at[e] - at[i], out,

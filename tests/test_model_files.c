@@ -134,6 +134,8 @@ static int spark_split;
 /* a toy Ling 3.0's one layer: 0 the recurrent kind, 1 the attention from a
    latent */
 static int ling_attn;
+/* a toy Flint's sinks: this logit for every head */
+static float sink_value;
 /* not 0: the model's width, and its queries as wide as its heads say */
 static uint32_t narrow_dm;
 /* not 0: of a model narrow_dm wide only this many dimensions are in use -
@@ -189,6 +191,7 @@ static int write_gguf(const char *path, const struct shape *s)
        heads of 64 - or an attention from a latent of rank 256, heads of
        32 numbers with positions and 96 without, values of 64 */
     int ling = !strcmp(s->arch, "bailingmoe3");
+    int flint = !strcmp(s->arch, "flint");
     if (ling && !ling_attn) {
         static const char *const m5[5] = {"attn_q", "attn_k", "attn_v",
                                           "ssm_f_a", "ssm_g_a"};
@@ -248,10 +251,12 @@ static int write_gguf(const char *path, const struct shape *s)
         T("blk.0.attn_output.weight", qd, dm, Q8_0);
     if (sp) /* ... and a gate a head on the attention's output */
         T("blk.0.attn_gate.weight", dm, heads, BF16);
-    if (q3) {
+    if (q3 || flint) {
         T("blk.0.attn_q_norm.weight", HD, 0, F32);
         T("blk.0.attn_k_norm.weight", HD, 0, F32);
     }
+    if (flint) /* a logit a head in the softmax, with no value */
+        T("blk.0.attn_sinks.weight", heads, 0, F32);
     if (q2) { /* Qwen2: a bias on q, k and v, and no key_length said */
         T("blk.0.attn_q.bias", qd, 0, F32);
         T("blk.0.attn_k.bias", kd, 0, F32);
@@ -266,12 +271,13 @@ static int write_gguf(const char *path, const struct shape *s)
         t[nt - 1].d2 = s->experts;
         T("blk.0.ffn_down_exps.weight", FF, dm, s->ffn_type);
         t[nt - 1].d2 = s->experts;
-        if (mova || ling) {
+        if (mova || ling || flint) {
             T("blk.0.ffn_gate_shexp.weight", dm, FF, Q8_0);
             T("blk.0.ffn_up_shexp.weight", dm, FF, Q8_0);
             T("blk.0.ffn_down_shexp.weight", FF, dm, Q8_0);
-            T("blk.0.exp_probs_b.bias", s->experts, 0, F32);
         }
+        if (mova || ling) /* (Flint's files have no bias of the choice) */
+            T("blk.0.exp_probs_b.bias", s->experts, 0, F32);
     } else {
         T("blk.0.ffn_gate.weight", dm, FF, s->ffn_type);
         T("blk.0.ffn_up.weight", dm, FF, s->ffn_type);
@@ -396,6 +402,8 @@ static int write_gguf(const char *path, const struct shape *s)
                 if (live_dm && t[i].d0 == dm && !t[i].d1)
                     one = j / 4 < live_dm ? sqrtf((float)live_dm / (float)dm)
                                           : 0.f;
+                if (strstr(t[i].name, "attn_sinks"))
+                    one = sink_value;
                 /* the heads' norms with weights that differ: a rotation
                    does not commute with them */
                 if (head_norm_vary && strstr(t[i].name, "_norm.weight") &&
@@ -935,6 +943,76 @@ static void granite_case(const char *path)
           "a Granite that says its rotation is on is not the plain one (%s)",
           err);
     q8_mix = 0;
+}
+
+/* Flint (flint): Qwen3's attention with a sink a head in its softmax, a
+   mixture of MiniCPM5's kind whose files have no bias for the choice. One
+   layer of 8 experts: it opens and a block gives its tokens' logits one by
+   one; the sinks reach the attention - sinks far above every score leave
+   it nothing, and the logits are others than with sinks far below, which
+   add nothing; and a file whose rotated layers are not its windowed ones
+   is refused, not read with the rotation where the windows are. */
+static void flint_case(const char *path)
+{
+    static float low[NV], high[NV], one[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const keys[] = {"attention.sliding_window_pattern=b:0",
+                                       "attention.sliding_window=u:8",
+                                       "attention.rope_pattern=b:0",
+                                       "expert_weights_norm=t:1",
+                                       "expert_weights_scale=f:1",
+                                       NULL};
+    static const char *const other[] = {"attention.sliding_window_pattern=b:0",
+                                        "attention.sliding_window=u:8",
+                                        "attention.rope_pattern=b:1",
+                                        "expert_weights_norm=t:1",
+                                        "expert_weights_scale=f:1",
+                                        NULL};
+    struct shape s = {"flint", 4, 2, Q8_0, Q8_0, 8, 0, 0, keys};
+    char err[512] = "";
+    q8_mix = 1;
+    sink_value = -1e4f;
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, low, err, sizeof err);
+    CHECK(ok, "a Flint of one layer: no logits (%s)", err);
+    if (ok) {
+        struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                      .n_ctx = 64,
+                                      .compute_cpus = cpus,
+                                      .n_compute = 2,
+                                      .io_cpus = cpus,
+                                      .n_io = 1};
+        struct janas_llm_model *m =
+            janas_llm_model_load(path, &o, err, sizeof err);
+        int fw = m != NULL;
+        for (uint32_t j = 0; fw && j < 4; j++)
+            fw = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+        CHECK(fw && !memcmp(one, low, sizeof one),
+              "a Flint: a block's logits differ from its tokens' one by one");
+        if (m)
+            janas_llm_model_free(m);
+    }
+    sink_value = 1e4f;
+    ok = ok && write_gguf(path, &s) == 0 &&
+         last_logits(path, high, err, sizeof err);
+    if (ok) {
+        double mag = 0, apart = 0;
+        for (uint32_t v = 0; v < NV; v++) {
+            CHECK(isfinite(low[v]) && isfinite(high[v]),
+                  "a Flint's logit %u is %g, %g", v, low[v], high[v]);
+            mag = fmax(mag, fabs((double)low[v]));
+            apart = fmax(apart, fabs((double)low[v] - high[v]));
+        }
+        CHECK(mag > 0 && apart > 1e-3 * mag,
+              "a Flint's sinks do not reach the attention (%g apart, "
+              "largest %g)",
+              apart, mag);
+    }
+    s.extra = other, err[0] = 0;
+    CHECK(write_gguf(path, &s) == 0 && !opens(path, err, sizeof err),
+          "a Flint that rotates a layer without a window was not refused");
+    sink_value = 0, q8_mix = 0;
 }
 
 /* Ling 3.0 (bailingmoe3), its two kinds of layer one at a time, each before
@@ -1699,6 +1777,7 @@ int main(void)
     mova_case(path);
     hunyuan_case(path);
     granite_case(path);
+    flint_case(path);
     ling_case(path, 0);
     ling_case(path, 1);
     lfm_case(path, "lfm3");

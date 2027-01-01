@@ -160,10 +160,11 @@ void janas_gt_rec_experts(struct janas_gpu *g, struct janas_gpu_tok *t,
     g->vkCmdDispatch(g->cb, np, 1, 1);
     janas_g_compute_barrier(g);
     experts_product(g, t, bound, by_rows(g, t, gtp, n),
-                    gtp == JANAS_MXFP4  ? g->pipe_idmx
-                    : gtp == JANAS_Q3_K ? g->pipe_id3
-                    : gtp == JANAS_Q2_0 ? g->pipe_idb[2]
-                                        : g->pipe_id4,
+                    janas_g_iqm_pipe(g, gtp) ? janas_g_iqm_pipe(g, gtp)
+                    : gtp == JANAS_MXFP4     ? g->pipe_idmx
+                    : gtp == JANAS_Q3_K      ? g->pipe_id3
+                    : gtp == JANAS_Q2_0      ? g->pipe_idb[2]
+                                             : g->pipe_id4,
                     B + t->o_tab1, md->eff, md->dm, nbd, t->tiles1, md->dm / 32,
                     t->o_ind);
     janas_g_compute_barrier(g);
@@ -178,14 +179,15 @@ void janas_gt_rec_experts(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_ACT);
     experts_product(g, t, bound, by_rows(g, t, dt, n),
-                    dt == JANAS_Q4_K    ? g->pipe_id4
-                    : dt == JANAS_Q6_K  ? g->pipe_id6s
-                    : dt == JANAS_MXFP4 ? g->pipe_idmx
-                    : dt == JANAS_Q3_K  ? g->pipe_id3
-                    : dt == JANAS_Q2_0  ? g->pipe_idb[2]
-                    : dt == JANAS_Q5_0  ? g->pipe_idb[1]
-                    : dt == JANAS_Q5_K  ? g->pipe_id5
-                                        : g->pipe_id6,
+                    janas_g_iqm_pipe(g, dt) ? janas_g_iqm_pipe(g, dt)
+                    : dt == JANAS_Q4_K      ? g->pipe_id4
+                    : dt == JANAS_Q6_K      ? g->pipe_id6s
+                    : dt == JANAS_MXFP4     ? g->pipe_idmx
+                    : dt == JANAS_Q3_K      ? g->pipe_id3
+                    : dt == JANAS_Q2_0      ? g->pipe_idb[2]
+                    : dt == JANAS_Q5_0      ? g->pipe_idb[1]
+                    : dt == JANAS_Q5_K      ? g->pipe_id5
+                                            : g->pipe_id6,
                     B + t->o_tab2, md->dm, md->eff, nbf, t->tiles2,
                     md->eff / 32, t->o_ind + 16);
     janas_g_compute_barrier(g);

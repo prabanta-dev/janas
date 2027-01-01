@@ -77,6 +77,18 @@ void janas_api_read_rec(janas_llm *llm, const struct janas_jns *j)
         r->top_k = (int32_t)u;
     if (janas_jns_meta_u32(j, "general.sampling.mirostat", &u) == 0 && u <= 2)
         r->mirostat = (int32_t)u;
+    /* RecursiveSI's Flint: its files say nothing of sampling, its card
+       does ("Recommended generation settings": temperature 1.0, top-p
+       0.95, top-k 20, which its makers' server applies when a request
+       omits them; at temperature 0 its reasoning ran on for 900 tokens
+       counting the words of its own story). A file that says any of the
+       three is its own. */
+    if (!strcmp(j->h.arch, "flint") && r->temperature < 0 && r->top_p < 0 &&
+        r->top_k < 0) {
+        r->temperature = 1.0f;
+        r->top_p = 0.95f;
+        r->top_k = 20;
+    }
     /* llama.cpp's window: -1 the whole context (here: the whole reply), 0
        none (the penalties off) */
     if (janas_jns_meta_u32(j, "general.sampling.penalty_last_n", &u) == 0) {

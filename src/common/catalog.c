@@ -321,6 +321,25 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "dce86cd77cabc3682bfae638a6ca1334cd4c25ed09e13bd300555e17d776d655",
      .ram_gb = 16},
+    /* Recursive's Flint (flint): Qwen3's attention with a sink a head and
+       windows in three layers of four, 256 experts a layer and 6 a token
+       past two dense layers; Unsloth's three-bit file (experts in IQ2_S,
+       IQ3_XXS, IQ3_S and IQ4_XS). Against llama.cpp 289 of 300 (1 Jan
+       2027) */
+    {.name = "flint",
+     .what = "Flint Preview, 256 experts a layer, 6 a token - coding "
+             "agents, reasoning",
+     .repo = "unsloth/flint-GGUF",
+     .parts = {"flint-UD-Q3_K_XL.gguf"},
+     .part_sha =
+         {"91b8d85ab6ff7fb095d9a972f9afa6f3fa2b9acb642867a079f3e013ea3c350c"},
+     .gguf_gb = 18.49,
+     .out = "flint-preview-q3kxl.jns",
+     .jns_repo = "prabanta-dev/flint-JNS",
+     .jns_gb = 18.50,
+     .flat_sha =
+         "aaaf2d3d29fdcd0b8e5849553dfebad337e56a4f04c6d89196059f95b75ac7fd",
+     .ram_gb = 16},
     {.name = "hy-mt2-7b",
      .what = "Hy-MT2-7B, dense - translation between languages",
      .repo = "tencent/Hy-MT2-7B-GGUF",

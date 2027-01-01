@@ -24,7 +24,7 @@ enum janas_spec_mode {
     JANAS_SPEC_DRAFT = 3,  /* drafts from a second, smaller model */
 };
 
-#define JANAS_GEN_MAX_STOP 4
+#define JANAS_GEN_MAX_STOP 8
 /* the longest chain of drafts a pass verifies (spec_k) */
 #define JANAS_GEN_MAX_K 16
 

@@ -473,6 +473,11 @@ const struct region *janas_g_find_region(const struct janas_gpu *g,
 void janas_g_push_addr(uint32_t out[2], VkDeviceAddress a);
 void janas_g_compute_barrier(struct janas_gpu *g);
 int janas_g_x_in_32(int type);
+/* iqk_mmid.comp's pipeline for experts of a type (Q2_K, the IQ1, IQ2 and
+   IQ3 kinds, IQ4_XS: activations in groups of 256, the tables and the push
+   constants of the other *_mmid), or VK_NULL_HANDLE: another type, or a
+   driver without it. */
+VkPipeline janas_g_iqm_pipe(const struct janas_gpu *g, int type);
 int janas_g_copy_asked(void); /* JANAS_GPU_COPY=1 */
 /*
  * Records the product of rows of a task (its weights in a region the GPU

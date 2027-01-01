@@ -83,6 +83,8 @@ struct push_am {
     uint32_t turn;       /* 1: values of four bits, the sums left turned */
     uint32_t gh;         /* Spark-X: a gate a head, for its gh outputs */
     uint32_t soft;       /* K2-Horizon's mixture: the gate log2(1 + 2^g) */
+    uint32_t pad;        /* (the address after it 8-byte aligned) */
+    uint32_t sink[2];    /* Flint: a logit a query head, if set */
 };
 /* the Gated DeltaNet shaders (gdn_*.comp) */
 struct push_gconv {
@@ -294,6 +296,8 @@ _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(offsetof(struct push_qk, pos) % 8 == 0, "push layout");
 _Static_assert(offsetof(struct push_at, pos) % 8 == 0, "push layout");
 _Static_assert(offsetof(struct push_am, pos) % 8 == 0, "push layout");
+_Static_assert(offsetof(struct push_am, sink) % 8 == 0, "push layout");
+_Static_assert(sizeof(struct push_am) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(offsetof(struct push_nq, rs) % 8 == 0, "push layout");
 _Static_assert(sizeof(struct push_zc) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(sizeof(struct push_grec) <= JANAS_G_PUSH_BYTES, "push size");

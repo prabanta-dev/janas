@@ -1021,7 +1021,8 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
             g->post_attn = ly->post_attn ? f32(m, ly->post_attn) : NULL;
             g->post_ffn = ly->post_ffn ? f32(m, ly->post_ffn) : NULL;
             g->out_scale = ly->out_scale;
-            g->slot = ly->slot; /* its KV slot: att_in's row (qwen4exp) */
+            g->slot = ly->slot;   /* its KV slot: att_in's row (qwen4exp) */
+            g->sinks = ly->sinks; /* Flint's */
             g->q_norm = ly->q_norm ? f32(m, ly->q_norm) : NULL; /* llama */
             g->k_norm = ly->k_norm ? f32(m, ly->k_norm) : NULL;
             g->q_bias = ly->q_bias ? f32(m, ly->q_bias) : NULL;

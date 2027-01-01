@@ -21,6 +21,14 @@ static const struct janas_arch archs[] = {
      .gate_own = 1,
      .head_gate = 1,
      .post_norms = 1},
+    /* RecursiveSI's Flint */
+    {.name = "flint",
+     .rec = JANAS_REC_NONE,
+     .swa = 1,
+     .swa_same = 1,
+     .cpm = 1,
+     .npu_pair = 1,
+     .sinks = 1},
     /* Ant Group's Ling 3.0 */
     {.name = "bailingmoe3",
      .rec = JANAS_REC_KDA,

@@ -2489,6 +2489,12 @@ static int iqm_kind(int type)
                                   : iqk_index(type);
 }
 
+VkPipeline janas_g_iqm_pipe(const struct janas_gpu *g, int type)
+{
+    int k = iqm_kind(type);
+    return k >= 0 ? g->pipe_iqm[k] : VK_NULL_HANDLE;
+}
+
 /* Whether rows of t that end inside a group of 256 (qwen4exp's widths of
    640) are for the GPU: the types of b32_matvec.comp, rows of whole
    words. */

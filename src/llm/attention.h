@@ -74,6 +74,11 @@ void janas_attn_destroy(struct janas_attn *a);
 /* The scale of the scores, 1 / sqrt(head_dim) until set (Gemma 4: 1, its
    q and k norms do the scaling). */
 void janas_attn_set_scale(struct janas_attn *a, float scale);
+/* A sink a query head (Flint's attn_sinks; n_head logits, kept by the
+   caller): in the softmax over a token's positions a head's sink is one
+   more term, e^sink, that takes its share of the weight and has no value -
+   the positions' weights add to less than one. NULL (the default): none. */
+void janas_attn_set_sinks(struct janas_attn *a, const float *sinks);
 /* A sliding window: token p sees positions p - window + 1 .. p only; 0 (the
    default) for all. The cache still holds every position. */
 void janas_attn_set_window(struct janas_attn *a, uint32_t window);

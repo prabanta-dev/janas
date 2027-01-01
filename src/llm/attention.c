@@ -54,6 +54,9 @@ struct janas_attn {
     uint32_t window;   /* a token sees the last window positions; 0: all */
     const uint32_t *last; /* the next call's last position a token sees
                              (janas_attn_set_last); NULL: its own */
+    const float *sinks;   /* a logit a query head that takes weight and
+                             gives no value (janas_attn_set_sinks); NULL:
+                             none */
     atomic_uint *done;    /* chunks finished, per (KV head, subgroup) */
 };
 
@@ -1148,6 +1151,21 @@ static void merge_one(struct attn_job *a, uint32_t j, uint32_t h)
         sum = fmaf(w, pm[1], sum);
         janas_axpy_fma_f32(out, w, pm + 2, hd);
     }
+    /* the head's sink (Flint): one more term of the softmax's sum, e^sink,
+       with no value of its own - the weights of the positions add to less
+       than one. Its logit against the largest score: above it, the sum
+       and the values are brought down to it */
+    if (A->sinks) {
+        float ds = A->sinks[h] - mx;
+        if (ds > 0.0f) {
+            float w = ds > 80.0f ? 0.0f : janas_exp_det(-ds);
+            sum = sum * w + 1.0f;
+            for (uint32_t i = 0; i < hd; i++)
+                out[i] *= w;
+        } else {
+            sum += ds < -80.0f ? 0.0f : janas_exp_det(ds);
+        }
+    }
     float inv = 1.0f / sum;
     for (uint32_t i = 0; i < hd; i++)
         out[i] *= inv;
@@ -1282,6 +1300,11 @@ struct janas_attn *janas_attn_create(uint32_t n_head, uint32_t n_head_kv,
 void janas_attn_set_scale(struct janas_attn *a, float scale)
 {
     a->scale = scale;
+}
+
+void janas_attn_set_sinks(struct janas_attn *a, const float *sinks)
+{
+    a->sinks = sinks;
 }
 
 void janas_attn_set_last(struct janas_attn *a, const uint32_t *last)

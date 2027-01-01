@@ -46,6 +46,9 @@ layout(push_constant) uniform P {
     uint soft; /* not 0 (K2-Horizon's mixture): the gate is log2(1 + 2^g),
                   not the sigmoid - near the CPU's janas_gate_soft, not
                   its bits (the driver's exp and log) */
+    uint pad;  /* (the address after it is 8-byte aligned) */
+    uvec2 sink; /* if set (Flint): a logit a query head, one more term of
+                   the softmax's sum with no value (attention.c merge_one) */
 } p;
 
 shared float m8[32];        /* the block's maxima, eight values each */
@@ -141,6 +144,21 @@ float merged(uint j0, uint h, uint i, uint c0, uint runs)
         float f = d >= -80.0 ? exp_det(d) : 0.0;
         L = fma(f, PR.v[o + hd + 1u], L);
         a = fma(f, PR.v[o + i], a);
+    }
+    if (set(p.sink)) {
+        /* the head's sink against the largest score, as merge_one: above
+           it, the sum and the value brought down to it */
+        precise float ds = R(p.sink).v[h] - M;
+        if (ds > 0.0) {
+            float w = ds > 80.0 ? 0.0 : exp_det(-ds);
+            precise float lw = L * w;
+            L = lw + 1.0;
+            precise float aw = a * w;
+            a = aw;
+        } else {
+            precise float ls = L + (ds < -80.0 ? 0.0 : exp_det(ds));
+            L = ls;
+        }
     }
     precise float v = a * div_cr(1.0, L);
     return v;

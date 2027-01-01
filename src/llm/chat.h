@@ -474,6 +474,12 @@ int32_t janas_api_copy_out(const char *s, size_t n, char *buf, int32_t cap,
                            int32_t *len);
 size_t janas_api_text_len(const char *text, int32_t len);
 int janas_api_is_stop(const janas_llm *llm, int32_t t);
+/* The ends of generation a file lists ("tokenizer.ggml.eog_token_ids":
+   Flint's end of text and the three marks that open another's turn, which
+   no other key names): up to cap of them into out, their number returned;
+   0 where the file has no list. A reply stops at each. */
+struct janas_jns;
+int janas_api_file_stops(const struct janas_jns *j, int32_t *out, int cap);
 /* What identifies an assistant's turn among the remembered ones: its
    answer, trimmed, and its calls. */
 void janas_api_memo_key(struct janas_buf *b, const char *text, size_t n,

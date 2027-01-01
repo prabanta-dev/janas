@@ -160,6 +160,13 @@ struct janas_arch {
        a position, of low rank (mla, model_mla.c), with a gate a head - and
        MiniCPM5's feed-forwards (cpm) */
     int mla;
+    /* RecursiveSI's Flint (flint): Qwen3's attention with a sink a head in
+       its softmax (sinks: attn_sinks, a logit that takes weight and gives
+       no value), windows in most layers with the rotation in those alone
+       (swa, swa_same: Muse-Glimmer's, which the file's rope pattern must
+       say), MiniCPM5's feed-forwards (cpm) with or without a bias for the
+       choice */
+    int sinks;
     /* Tencent's Hunyuan dense models (hunyuan-dense: Hy-MT2, Hy-MT3):
        Qwen3's layers, but the norms of the queries' and the keys' heads
        come after the rotation, not before */

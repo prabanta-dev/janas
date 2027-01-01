@@ -3,7 +3,9 @@
 /*
  * gen_unicode.c - generates src/llm/unicode_data.h: code point ranges of the
  * Unicode letter (L*), number (N*), mark (M*), punctuation (P*) and symbol
- * (S*) categories and of the White_Space property, for the pre-tokenizer of src/llm/tokenizer.c.
+ * (S*) categories, of the cased letters' three (Lu, Ll, Lt: Flint's words
+ * go by them) and of the White_Space property, for the pre-tokenizer of
+ * src/llm/tokenizer.c.
  *
  * It reads the Unicode Character Database: the general categories from
  * UnicodeData.txt (a code point it does not list is unassigned, Cn), the
@@ -29,6 +31,8 @@ static const uint32_t WHITE_SPACE[][2] = {
 /* the first letter of each code point's general category; 'C' when the
    database does not list it */
 static char major[N_CP];
+/* ... and the second */
+static char minor[N_CP];
 
 static FILE *open_in(const char *dir, const char *name)
 {
@@ -48,6 +52,7 @@ static int read_categories(const char *dir)
     if (!f)
         return -1;
     memset(major, 'C', sizeof major);
+    memset(minor, 'n', sizeof minor);
     char line[1024];
     long first = -1, lines = 0;
     while (fgets(line, sizeof line, f)) {
@@ -68,9 +73,11 @@ static int read_categories(const char *dir)
                 return -1;
             }
             memset(major + first, cat[1], (size_t)(cp - first + 1));
+            memset(minor + first, cat[2], (size_t)(cp - first + 1));
             first = -1;
         } else {
             major[cp] = cat[1];
+            minor[cp] = cat[2];
             if (name_n >= 8 && !memcmp(cat - 8, ", First>", 8))
                 first = cp;
         }
@@ -125,6 +132,23 @@ static void emit_category(const char *name, char c)
     printf("};\n");
 }
 
+/* the ranges of the category of two letters c, d (Lu, Ll, Lt) */
+static void emit_category2(const char *name, char c, char d)
+{
+    emit_head(name);
+    long start = -1;
+    for (long cp = 0; cp <= N_CP; cp++) {
+        int ok = cp < N_CP && major[cp] == c && minor[cp] == d;
+        if (ok && start < 0) {
+            start = cp;
+        } else if (!ok && start >= 0) {
+            printf("    {0x%lX, 0x%lX},\n", start, cp - 1);
+            start = -1;
+        }
+    }
+    printf("};\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -149,6 +173,9 @@ int main(int argc, char **argv)
     emit_category("janas_uni_mark", 'M');
     emit_category("janas_uni_punct", 'P');
     emit_category("janas_uni_symbol", 'S');
+    emit_category2("janas_uni_upper", 'L', 'u');
+    emit_category2("janas_uni_lower", 'L', 'l');
+    emit_category2("janas_uni_title", 'L', 't');
     emit_head("janas_uni_space");
     for (size_t i = 0; i < sizeof WHITE_SPACE / sizeof *WHITE_SPACE; i++)
         printf("    {0x%X, 0x%X},\n", WHITE_SPACE[i][0], WHITE_SPACE[i][1]);

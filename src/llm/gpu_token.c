@@ -160,11 +160,14 @@ static const char *check_ffn(const struct janas_gpu *g,
     int gt = ly->gate.type, dt = ly->down.type;
     /* Q2_0 (qwen4exp's): b32_mmid.comp, rows of 640 too */
     int q20 = g->pipe_idb[2] != VK_NULL_HANDLE;
+    /* the IQ kinds and IQ4_XS (Flint's Q3_K_XL: IQ2_S, IQ3_XXS, IQ3_S and
+       IQ4_XS experts): iqk_mmid.comp's tiles */
     if (!(gt == JANAS_Q4_K || (gt == JANAS_MXFP4 && g->pipe_idmx) ||
-          (gt == JANAS_Q3_K && g->pipe_id3) || (gt == JANAS_Q2_0 && q20)) ||
+          (gt == JANAS_Q3_K && g->pipe_id3) || (gt == JANAS_Q2_0 && q20) ||
+          janas_g_iqm_pipe(g, gt)) ||
         ly->up.type != gt ||
         !(dt == JANAS_Q4_K || dt == JANAS_Q6_K || dt == JANAS_Q6_K_P ||
-          (dt == JANAS_MXFP4 && g->pipe_idmx) ||
+          janas_g_iqm_pipe(g, dt) || (dt == JANAS_MXFP4 && g->pipe_idmx) ||
           (dt == JANAS_Q3_K && g->pipe_id3) || (dt == JANAS_Q2_0 && q20) ||
           /* Q5_0 (Mellum 2's down matrices in half its layers): the same
              tiles, b32_mmid.comp's kind 1 */
@@ -487,6 +490,14 @@ static int check_model(const struct janas_gpu *g,
             }
         if (md->gated_q && (ly->wq.type == JANAS_Q6_K_P || ly->wq.plane[0]))
             return fail(err, len, "a gated query in planes");
+        if (ly->sinks && !janas_gt_addr_of(g, ly->sinks, md->n_head * 4))
+            return fail(err, len, "a layer's sinks out of the GPU's reach");
+        /* without its address the routing shader would choose by the
+           softmax: another model */
+        if (md->n_expert && ly->exp_bias &&
+            !janas_gt_addr_of(g, ly->exp_bias, md->n_expert * 4))
+            return fail(err, len,
+                        "a layer's bias of the choice out of the GPU's reach");
         /* one gate a query's number, and one way of gating a model */
         if (ly->agate.type &&
             (md->gated_q || (ly->agate.rows != md->n_head * ly->hd &&
