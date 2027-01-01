@@ -45,6 +45,9 @@ static const struct janas_arch archs[] = {
      .out_norm_embd = 1,
      .cpm = 1,
      .npu_pair = 1},
+    /* Tencent's Hunyuan v3 mixtures (Hy-MT2-30B-A3B): Qwen3's attention,
+       MiniCPM5's feed-forwards */
+    {.name = "hy_v3", .rec = JANAS_REC_NONE, .cpm = 1, .npu_pair = 1},
     /* Tencent's Hunyuan dense models (Hy-MT2, Hy-MT3) */
     {.name = "hunyuan-dense", .rec = JANAS_REC_NONE, .qk_post_rope = 1},
     /* IFM's K2-Horizon, the dense ones */

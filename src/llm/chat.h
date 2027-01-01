@@ -72,9 +72,15 @@ struct janas_tmpl {
        reasoning_effort not in ('xhigh', 'high', 'low', 'off')); none: any */
     char levels[8][12];
     int n_levels;
+    /* the level it takes where the caller names none or one it does not
+       list (Hunyuan v3's: set reasoning_effort = 'no_think'); "": not
+       said */
+    char def_level[12];
 };
 /* t's levels read from its source (api_template.c) */
 void janas_api_template_levels(struct janas_tmpl *t, const char *src);
+/* 1 when level is a name of no reasoning (off, none, no_think) */
+int janas_api_effort_is_off(const char *level);
 /* the level of t for an effort asked: itself, else the nearest of the
    usual names (none, minimal, low, medium, high, xhigh), the higher of two
    as near; NULL when none can take its place */

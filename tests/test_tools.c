@@ -530,6 +530,33 @@ static void test_argkv(void)
           "parse K2-Horizon's: %s %s", name.p, args.p);
     janas_buf_free(&name);
     janas_buf_free(&args);
+    /* Hunyuan v3's: a mark of its own after the name, lines between; a
+       call with no arguments is the name and the mark alone; a name that
+       is only the mark is no call */
+    const char *hy = "get_weather<tool_sep>\n<arg_key>city</arg_key>\n"
+                     "<arg_value>Rome</arg_value>\n<arg_key>days</arg_key>\n"
+                     "<arg_value>2</arg_value>\n";
+    CHECK(janas_tools_parse(JANAS_TOOLS_ARGKV, t, hy, strlen(hy), &name,
+                            &args) == 0 &&
+              strcmp(name.p, "get_weather") == 0 &&
+              strcmp(args.p, "{\"city\": \"Rome\", \"days\": 2}") == 0,
+          "parse Hunyuan's: %s %s", name.p, args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *hy0 = "get_weather <tool_sep>\n";
+    CHECK(janas_tools_parse(JANAS_TOOLS_ARGKV, t, hy0, strlen(hy0), &name,
+                            &args) == 0 &&
+              strcmp(name.p, "get_weather") == 0 && strcmp(args.p, "{}") == 0,
+          "parse Hunyuan's, no arguments: %s %s", name.p, args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *hyx = "<tool_sep>\n<arg_key>city</arg_key><arg_value>Rome"
+                      "</arg_value>";
+    CHECK(janas_tools_parse(JANAS_TOOLS_ARGKV, t, hyx, strlen(hyx), &name,
+                            &args) != 0,
+          "Hunyuan's, a call without a name taken");
+    janas_buf_free(&name);
+    janas_buf_free(&args);
     const char *bad[] = {"nope<arg_key>city</arg_key><arg_value>x</arg_value>",
                          "get_weather<arg_key>city</arg_key><arg_value>Rome",
                          "<arg_key>city</arg_key><arg_value>Rome</arg_value>"};

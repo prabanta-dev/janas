@@ -1367,6 +1367,13 @@ static int parse_argkv(const struct janas_toolset *t, const char *s, size_t n,
     const char *k = find(s, n, ko);
     size_t fn = k ? (size_t)(k - s) : n;
     const char *f = trim(s, &fn);
+    /* (Hunyuan v3 ends the name with a mark of its own) */
+    static const char sep[] = "<tool_sep>";
+    if (fn >= sizeof sep - 1 &&
+        !memcmp(f + fn - (sizeof sep - 1), sep, sizeof sep - 1)) {
+        fn -= sizeof sep - 1;
+        f = trim(f, &fn);
+    }
     int fi = fn ? janas_toolset_find(t, f, fn) : -1;
     if (fi < 0)
         return -1;

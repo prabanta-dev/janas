@@ -308,8 +308,9 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
             : -1;
     /* Spark-X's: the same first splits, a third expression of its own */
     t->spark = strcmp(pre, "spark2_5") == 0;
+    /* (and Hunyuan v3's files "hunyuan-dense": the same expressions) */
     t->ds3 = strcmp(pre, "deepseek-v3") == 0 || strcmp(pre, "joyai-llm") == 0 ||
-             t->spark;
+             strcmp(pre, "hunyuan-dense") == 0 || t->spark;
     uint64_t total = 0;
     const uint8_t *p = toks;
     for (uint64_t i = 0; i < n; i++) {
@@ -411,11 +412,14 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
         int l = put_utf8(cp, u);
         t->byte_id[b] = lookup(t, u, (size_t)l);
         t->cp_byte[cp] = (uint8_t)b;
-        /* the bytes no UTF-8 text holds (C0, C1, F5 to FF) may have no
-           token (Spark-X's vocabulary): in a text that is not UTF-8 they
-           become the unknown token, or nothing where the model has none */
-        int never = b == 0xC0 || b == 0xC1 || b >= 0xF5;
-        if (t->byte_id[b] < 0 && !never) {
+        /* a byte may have no token: those no UTF-8 text holds (C0, C1, F5
+           to FF: Spark-X's vocabulary), a control character (Hunyuan v3's
+           has none for the carriage return). In a text they become the
+           unknown token, or nothing where the model has none - as
+           llama.cpp, which leaves out a byte it finds no token for. A
+           vocabulary without its letters is not one: the printable ASCII
+           must be there */
+        if (t->byte_id[b] < 0 && b >= 33 && b <= 126) {
             snprintf(err, err_len, "byte %d has no token", b);
             goto fail;
         }

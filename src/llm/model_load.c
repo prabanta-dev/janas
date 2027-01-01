@@ -708,7 +708,10 @@ static int cpm_mixture_layer(struct janas_llm_model *m,
                                          "ffn_down_shexp.weight"};
     char name[64];
     const struct janas_jns_tensor *eb;
+    /* (Hunyuan v3's files name it without the suffix) */
     snprintf(name, sizeof(name), "blk.%u.exp_probs_b.bias", l);
+    if (!janas_jns_tensor(j, name))
+        snprintf(name, sizeof(name), "blk.%u.exp_probs_b", l);
     if (!(eb = need(j, name, T_F32, m->n_expert, 0, err, err_len)))
         return -1;
     ly->exp_bias = f32(m, eb);

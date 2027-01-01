@@ -308,6 +308,24 @@ void janas_api_end_calls(janas_llm_chat *c)
  */
 static void take(janas_llm_chat *c, int32_t t)
 {
+    /* JANAS_REPLY_TRACE=1: each token of the reply as the model gives it,
+       its id and its text, on the standard error - to see what a reply
+       was before its marks were read */
+    static int trace = -1;
+    if (trace < 0) {
+        const char *e = getenv("JANAS_REPLY_TRACE");
+        trace = e && atoi(e) > 0;
+    }
+    if (trace) {
+        char tx[96];
+        int32_t n = 0;
+        if (janas_llm_token_text(c->llm, t, tx, sizeof tx - 1, &n) !=
+                JANAS_LLM_OK ||
+            n < 0 || n >= (int32_t)sizeof tx)
+            n = 0;
+        tx[n] = 0;
+        fprintf(stderr, "reply token %d [%s]\n", t, tx);
+    }
     const janas_llm *llm = c->llm;
     char tmp[1024];
     if (llm->rcp_start >= 0 && c->in_call && take_call_message(c, t))

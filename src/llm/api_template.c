@@ -187,15 +187,29 @@ void janas_api_template_levels(struct janas_tmpl *t, const char *src)
     }
     if (!t->n_levels)
         levels_compared(t, src);
+    /* its own default, where it sets one: set reasoning_effort = 'x' */
+    t->def_level[0] = 0;
+    const char *d = t->n_levels ? strstr(src, "set reasoning_effort = ") : NULL;
+    if (d) {
+        d += strlen("set reasoning_effort = ");
+        char q = *d;
+        const char *e = q == '\'' || q == '"' ? strchr(d + 1, q) : NULL;
+        if (e && e - d - 1 < (long)sizeof t->def_level) {
+            memcpy(t->def_level, d + 1, (size_t)(e - d - 1));
+            t->def_level[e - d - 1] = 0;
+        }
+    }
 }
 
 /* an effort's place among the usual names: -1 not one of them */
 static int effort_rank(const char *s)
 {
-    static const char *const names[] = {"off",    "none", "minimal", "low",
-                                        "medium", "high", "xhigh",   "max"};
-    static const int rank[] = {0, 0, 1, 2, 3, 4, 5, 6};
-    for (int i = 0; i < 8; i++)
+    /* (no_think: Hunyuan v3's name for none) */
+    static const char *const names[] = {"off",     "none",  "no_think",
+                                        "minimal", "low",   "medium",
+                                        "high",    "xhigh", "max"};
+    static const int rank[] = {0, 0, 0, 1, 2, 3, 4, 5, 6};
+    for (int i = 0; i < 9; i++)
         if (!strcmp(s, names[i]))
             return rank[i];
     return -1;
@@ -204,6 +218,11 @@ static int effort_rank(const char *s)
 /* the template's level for an effort asked (OpenAI's names, or the
    template's own): itself when it has it, else the nearest, the higher of
    two as near; NULL when it has none to take its place */
+int janas_api_effort_is_off(const char *level)
+{
+    return level && effort_rank(level) == 0;
+}
+
 const char *janas_api_effort_level(const struct janas_tmpl *t, const char *want)
 {
     int r = effort_rank(want), best = -1, bd = 99;
@@ -610,6 +629,11 @@ int janas_api_template_vars(const janas_llm_chat *c, size_t upto, int gen,
             level = janas_api_effort_level(t, "off");
         else if (want[0])
             level = janas_api_effort_level(t, want);
+        /* reasoning asked for, no effort named, and the template's own
+           default is none (Hunyuan v3's): its middle level, the higher of
+           two as near */
+        else if (think > 0 && janas_api_effort_is_off(t->def_level))
+            level = janas_api_effort_level(t, "medium");
         if (level && effort_rank(level) == 0 && think > 0)
             think = 0; /* asked for at an effort of off */
         janas_json_free(kd);

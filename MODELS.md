@@ -119,6 +119,13 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**Hy-MT2-30B-A3B**, from [`tencent/Hy-MT2-30B-A3B-GGUF`](https://huggingface.co/tencent/Hy-MT2-30B-A3B-GGUF) (revision `97f607ae`), Tencent's own Q4_K_M (made with an importance matrix, its metadata says), the first of the `hy_v3` architecture here; Apache 2.0. Converted in one step; its first layer's dense feed-forward stays whole beside the experts' slots.
+
+```
+bb44b11bb0f7cd3d1321645b41e911cd3de2e473731227fc6bf37aa18b543f88  Hy-MT2-30B-A3B-Q4_K_M.gguf
+dce86cd77cabc3682bfae638a6ca1334cd4c25ed09e13bd300555e17d776d655  hy-mt2-30b-a3b-q4km.jns   (gguf2jns)
+```
+
 **Ling 3.0 tiny**, from [`inclusionAI/Ling-3.0-tiny-GGUF`](https://huggingface.co/inclusionAI/Ling-3.0-tiny-GGUF) (revision `01b850e2`), Ant Group's own Q4_K_M, the first of the `bailingmoe3` architecture here; MIT. Converted in one step; its first layer's dense feed-forward stays whole beside the experts' slots.
 
 ```

@@ -922,6 +922,25 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
             for (uint32_t i = 0; i < k; i++)
                 fprintf(stderr, " %u:%.4f", m->pair_exp[(n - 1) * k + i],
                         (double)m->pair_w[(n - 1) * k + i]);
+            /* ... and, for a choice by sigmoids with a bias, how far the
+               last expert taken is from the first left out: a token whose
+               margin is next to nothing takes other experts for a last
+               bit of its input */
+            if (ly->exp_bias && m->a->cpm) {
+                const float *r = m->router + (size_t)(n - 1) * m->n_expert;
+                float in = INFINITY, out = -INFINITY;
+                for (uint32_t e = 0; e < ly->n_exp; e++) {
+                    float sc = 1.0f / (1.0f + expf(-r[e])) + ly->exp_bias[e];
+                    int taken = 0;
+                    for (uint32_t i = 0; i < k; i++)
+                        taken |= m->pair_exp[(n - 1) * k + i] == e;
+                    if (taken)
+                        in = sc < in ? sc : in;
+                    else
+                        out = sc > out ? sc : out;
+                }
+                fprintf(stderr, "  margin %.6f", (double)(in - out));
+            }
             fprintf(stderr, "\n");
         }
         /* an expert's own output scale, folded into its weight (Gemma 4) */

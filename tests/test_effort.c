@@ -56,6 +56,10 @@ int main(void)
         printf("FAIL a map's keys: %d levels\n", t.n_levels);
         fails++;
     }
+    if (t.def_level[0]) {
+        printf("FAIL a map: a default of its own, %s\n", t.def_level);
+        fails++;
+    }
     same("a map: none, nearest", janas_api_effort_level(&t, "none"), "low");
     same("a map: xhigh", janas_api_effort_level(&t, "xhigh"), "xhigh");
     same("a map: max", janas_api_effort_level(&t, "max"), "xhigh");
@@ -85,6 +89,29 @@ int main(void)
         fails++;
     }
     same("no list", janas_api_effort_level(&t, "low"), NULL);
+    /* Hunyuan v3's: three levels, none of them called off, and a default
+       of its own that is no reasoning - reasoning off is its no_think,
+       and reasoning asked with no effort named goes to its middle level,
+       the higher of the two as near */
+    janas_api_template_levels(
+        &t, "{%- if not reasoning_effort is defined or reasoning_effort not "
+            "in ['high', 'low', 'no_think'] %}{%- set reasoning_effort = "
+            "'no_think' %}{%- endif %}");
+    if (t.n_levels != 3 || strcmp(t.def_level, "no_think")) {
+        printf("FAIL Hunyuan's list: %d levels, default %s\n", t.n_levels,
+               t.def_level);
+        fails++;
+    }
+    same("Hunyuan: off", janas_api_effort_level(&t, "off"), "no_think");
+    same("Hunyuan: none", janas_api_effort_level(&t, "none"), "no_think");
+    same("Hunyuan: medium", janas_api_effort_level(&t, "medium"), "high");
+    same("Hunyuan: minimal", janas_api_effort_level(&t, "minimal"), "low");
+    if (!janas_api_effort_is_off("no_think") ||
+        janas_api_effort_is_off("low") || janas_api_effort_is_off("") ||
+        janas_api_effort_is_off(NULL)) {
+        printf("FAIL the names of no reasoning\n");
+        fails++;
+    }
     if (!fails)
         printf("test_effort: ok\n");
     return fails != 0;

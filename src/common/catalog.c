@@ -304,6 +304,23 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "b74906284e2b1cfe011c4848a3cf271c8ef48c858f774b6e95735128f5f65a8b",
      .ram_gb = 8},
+    /* Tencent's Hunyuan v3 mixture (hy_v3): Qwen3's attention, 128 experts
+       a layer and 8 a token past a dense first layer. Against llama.cpp
+       293 of 300 (1 Jan 2027) */
+    {.name = "hy-mt2-30b-a3b",
+     .what = "Hy-MT2-30B-A3B, 128 experts a layer, 8 a token - translation "
+             "between languages",
+     .repo = "tencent/Hy-MT2-30B-A3B-GGUF",
+     .parts = {"Hy-MT2-30B-A3B-Q4_K_M.gguf"},
+     .part_sha =
+         {"bb44b11bb0f7cd3d1321645b41e911cd3de2e473731227fc6bf37aa18b543f88"},
+     .gguf_gb = 18.24,
+     .out = "hy-mt2-30b-a3b-q4km.jns",
+     .jns_repo = "prabanta-dev/Hy-MT2-30B-A3B-JNS",
+     .jns_gb = 18.24,
+     .flat_sha =
+         "dce86cd77cabc3682bfae638a6ca1334cd4c25ed09e13bd300555e17d776d655",
+     .ram_gb = 16},
     {.name = "hy-mt2-7b",
      .what = "Hy-MT2-7B, dense - translation between languages",
      .repo = "tencent/Hy-MT2-7B-GGUF",
