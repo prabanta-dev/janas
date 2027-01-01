@@ -145,6 +145,12 @@ struct janas_arch {
        norms after the parts); the output's norm is named after the
        embeddings, token_embd_norm (out_norm_embd) */
     int out_norm_embd;
+    /* IBM's Granite (granite): Llama's layers with scales said in the
+       file - the attention's scores times attention.scale in place of
+       1 / sqrt(head) (scales_key); its embedding, residual and logit
+       scales are 1 in the files there are, and a file with another is
+       refused */
+    int scales_key;
     /* Tencent's Hunyuan dense models (hunyuan-dense: Hy-MT2, Hy-MT3):
        Qwen3's layers, but the norms of the queries' and the keys' heads
        come after the rotation, not before */

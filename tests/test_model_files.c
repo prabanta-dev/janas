@@ -111,7 +111,8 @@ struct shape {
     int mtp;          /* an MTP block's tensors too */
     uint32_t hd;      /* the key's width (key_length); 0: 64 */
     /* more keys, after the architecture's name: "name=u:123" or
-       "name=f:1.5" ("a:" an array of one u32, "b:" of one bool), up to 24 */
+       "name=f:1.5" ("a:" an array of one u32, "b:" of one bool, "t:" a bool),
+       up to 24 */
     const char *const *extra;
 };
 
@@ -286,6 +287,10 @@ static int write_gguf(const char *path, const struct shape *s)
         } else if (e[1] == 'b') { /* an array of one bool */
             uint8_t v = (uint8_t)strtoul(e + 3, NULL, 10);
             str(&b, k), u32(&b, 9), u32(&b, 7), u64(&b, 1);
+            put(&b, &v, 1);
+        } else if (e[1] == 't') { /* a bool */
+            uint8_t v = (uint8_t)strtoul(e + 3, NULL, 10);
+            str(&b, k), u32(&b, 7);
             put(&b, &v, 1);
         } else
             kv_f32(&b, k, strtof(e + 3, NULL));
@@ -822,6 +827,71 @@ static void hunyuan_case(const char *path)
           "a Hunyuan: a block's logits differ from its tokens' one by one");
     if (m)
         janas_llm_model_free(m);
+}
+
+/* Granite (granite): Llama's layers, the attention's scores times the
+   file's attention.scale. The scale must reach the scores - another scale
+   gives other logits (a tiny one: the toy's scores are so large that
+   scales near each other pick the same token alone), and no scale said is
+   1 / sqrt(head), 0.125 here -
+   and a file whose embedding, residual or logit scale is not 1 is
+   refused, not read as if it were. */
+static void granite_case(const char *path)
+{
+    static float file[NV], root[NV], said[NV];
+    static const char *const tiny[] = {"attention.scale=f:0.000001",
+                                       "logit_scale=f:1", NULL};
+    static const char *const k8[] = {"attention.scale=f:0.125", NULL};
+    static const char *const bad[3][2] = {{"embedding_scale=f:12", NULL},
+                                          {"residual_scale=f:0.22", NULL},
+                                          {"logit_scale=f:8", NULL}};
+    struct shape s = {"granite", 4, 2, Q8_0, Q8_0, 0, 0, 0, tiny};
+    char err[512] = "";
+    q8_mix = 1;
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, file, err, sizeof err);
+    s.extra = NULL;
+    ok = ok && write_gguf(path, &s) == 0 &&
+         last_logits(path, root, err, sizeof err);
+    s.extra = k8;
+    ok = ok && write_gguf(path, &s) == 0 &&
+         last_logits(path, said, err, sizeof err);
+    CHECK(ok, "a Granite of one layer: no logits (%s)", err);
+    if (ok) {
+        double mag = 0, apart = 0;
+        for (uint32_t v = 0; v < NV; v++) {
+            CHECK(isfinite(file[v]), "a Granite's logit %u is %g", v, file[v]);
+            mag = fmax(mag, fabs((double)file[v]));
+            apart = fmax(apart, fabs((double)file[v] - root[v]));
+        }
+        CHECK(mag > 0 && apart > 1e-3 * mag,
+              "a Granite's attention.scale does not reach the scores (%g "
+              "apart, largest %g)",
+              apart, mag);
+        CHECK(!memcmp(root, said, sizeof root),
+              "a Granite with no scale said is not one with 1 / sqrt(head)");
+    }
+    for (int i = 0; i < 3; i++) {
+        s.extra = bad[i];
+        err[0] = 0;
+        CHECK(write_gguf(path, &s) == 0 && !opens(path, err, sizeof err) &&
+                  strstr(err, "scale"),
+              "a Granite with %s was not refused (%s)", bad[i][0], err);
+    }
+    /* its switch for the rotation: off is another model, on is this one */
+    static const char *const no_rot[] = {"rope.scaling.finetuned=t:0", NULL};
+    static const char *const rot[] = {"rope.scaling.finetuned=t:1", NULL};
+    s.extra = no_rot, err[0] = 0;
+    CHECK(write_gguf(path, &s) == 0 && !opens(path, err, sizeof err) &&
+              strstr(err, "rotation"),
+          "a Granite without the rotation was not refused (%s)", err);
+    s.extra = rot;
+    CHECK(write_gguf(path, &s) == 0 &&
+              last_logits(path, said, err, sizeof err) &&
+              !memcmp(root, said, sizeof root),
+          "a Granite that says its rotation is on is not the plain one (%s)",
+          err);
+    q8_mix = 0;
 }
 
 /* LFM3 (lfm3): a layer that is a short convolution with a state
@@ -1478,6 +1548,7 @@ int main(void)
     k2_case(path);
     mova_case(path);
     hunyuan_case(path);
+    granite_case(path);
     lfm_case(path, "lfm3");
     lfm_case(path, "lfm2");
     if (!getenv("KEEP"))

@@ -21,6 +21,12 @@ static const struct janas_arch archs[] = {
      .gate_own = 1,
      .head_gate = 1,
      .post_norms = 1},
+    /* IBM's Granite 4 */
+    {.name = "granite",
+     .rec = JANAS_REC_NONE,
+     .no_qk_norm = 1,
+     .rope_adj = 1,
+     .scales_key = 1},
     /* Liquid AI's LFM2 and LFM2.5, the dense ones */
     {.name = "lfm2", .rec = JANAS_REC_SCONV, .out_norm_embd = 1},
     /* ... and their mixture (LFM2.5-24B-A2B): MiniCPM5's routing by

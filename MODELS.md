@@ -119,6 +119,15 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**Granite 4.2 3B** and **Granite 4.2 8B**, from [`ibm-granite/granite-4.2-3b-GGUF`](https://huggingface.co/ibm-granite/granite-4.2-3b-GGUF) (revision `c40945d7`) and [`ibm-granite/granite-4.2-8b-GGUF`](https://huggingface.co/ibm-granite/granite-4.2-8b-GGUF) (revision `40810e10`), IBM's own Q4_K_M, the first of the `granite` architecture here; Apache 2.0. Converted in one step each.
+
+```
+e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5  granite-4.2-3b-Q4_K_M.gguf
+be3418e92b95b118b8a21957af71793854804dc57d8c6088988f9487a1bad686  granite-4.2-3b-q4km.jns   (gguf2jns)
+16a9369d0805f80b7377d25d87f937a90c05dc04ad79173a52001e42c9aab311  granite-4.2-8b-Q4_K_M.gguf
+789181625c7251a0b8a88cc1072570de633b38708c0028371f83966eb59849d8  granite-4.2-8b-q4km.jns   (gguf2jns)
+```
+
 **LFM2.5-2.6B** and **LFM2.5-24B-A2B**, from [`LiquidAI/LFM2.5-2.6B-GGUF`](https://huggingface.co/LiquidAI/LFM2.5-2.6B-GGUF) (revision `e7caca5d`) and [`LiquidAI/LFM2.5-24B-A2B-GGUF`](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-GGUF) (revision `d790f111`), the first of the `lfm2` and `lfm2moe` architectures here. Converted in one step each; the mixture's two dense layers' feed-forwards stay whole beside the experts' slots. Both are under Liquid AI's **LFM Open License v1.0**, as LFM3 below (commercial use only under 10 million US dollars of yearly revenue), and their JNS are published under that same licence, with its text beside them.
 
 ```

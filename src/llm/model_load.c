@@ -1411,6 +1411,31 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         m->n_rot = m->head_dim; /* Inkling: no RoPE, the tables unused */
     if (m->a->swa_same)
         swa_same_geometry(m);
+    if (m->a->scales_key) { /* Granite's */
+        float es = 1.0f, rs = 1.0f, ls = 1.0f;
+        uint32_t rot = 1; /* its switch for the rotation: on, unless said */
+        meta_u32(m, "rope.scaling.finetuned", &rot);
+        if (!rot) {
+            snprintf(err, err_len,
+                     "a Granite without the rotation of positions "
+                     "(rope.scaling.finetuned false): not supported");
+            goto fail;
+        }
+        meta_f32(m, "attention.scale", &m->attn_scale);
+        meta_f32(m, "embedding_scale", &es);
+        meta_f32(m, "residual_scale", &rs);
+        meta_f32(m, "logit_scale", &ls);
+        /* (a scale of 0 is none said, as in llama.cpp; the logits are
+           divided by theirs, which 0 cannot be) */
+        if (!(m->attn_scale >= 0.0f) || (es != 1.0f && es != 0.0f) ||
+            (rs != 1.0f && rs != 0.0f) || ls != 1.0f) {
+            snprintf(err, err_len,
+                     "a Granite with an embedding, residual or logit scale "
+                     "that is not 1 (%g, %g, %g): not supported",
+                     (double)es, (double)rs, (double)ls);
+            goto fail;
+        }
+    }
     m->norm_groups = 1;
     if (m->a->group_norm) { /* K2-Horizon: said, or one */
         meta_u32(m, "attention.group_norm_groups", &m->norm_groups);
@@ -2148,6 +2173,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                                 janas_pool_size(m->compute), o->attn_scores);
     if (m->attn)
         janas_attn_set_kv(m->attn, m->kt, m->vt);
+    if (m->attn && m->attn_scale > 0.0f) /* Granite: the file's scale */
+        janas_attn_set_scale(m->attn, m->attn_scale);
     if (m->attn && m->a->swa) {
         /* Gemma 4: the q and k norms scale the scores; the sliding-window
            layers have an attention of their own */

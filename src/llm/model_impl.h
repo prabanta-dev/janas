@@ -307,6 +307,9 @@ struct janas_llm_model {
     /* 1 while a draft head's block runs: its weights are its own, not
        rotated (the model's embedding and output head still are) */
     int hd_off;
+    /* Granite: the attention's scores times this (the file's
+       attention.scale); 0: 1 / sqrt(head), as everywhere else */
+    float attn_scale;
     /* LFM3: each layer's KV heads, as the file has them (0: a short
        convolution); NULL elsewhere */
     const int32_t *kv_layer;

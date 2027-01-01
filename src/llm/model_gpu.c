@@ -1153,8 +1153,9 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .qk_post_rope = m->a->qk_post_rope,
         .sconv = m->a->rec == JANAS_REC_SCONV,
         /* Gemma 4: the q and k norms scale the scores */
-        .attn_scale =
-            m->a->swa && !m->a->swa_same ? 1.0f : 1.0f / sqrtf((float)hd),
+        .attn_scale = m->attn_scale > 0.0f           ? m->attn_scale
+                      : m->a->swa && !m->a->swa_same ? 1.0f
+                                                     : 1.0f / sqrtf((float)hd),
         .gelu = m->a->gelu,
         .kt = m->kt,
         .vt = m->vt,

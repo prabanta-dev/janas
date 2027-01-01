@@ -172,6 +172,37 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "a078852eb64d15142e8c56ee8b6a66e7e6f5c091bab6342569b992540d4f1836",
      .ram_gb = 4},
+    /* IBM's Granite 4.2 (granite): Llama's layers, the attention's scale
+       said in the file. Apache 2.0. Against llama.cpp 288 and 295 of 300
+       (31 Dec 2026) */
+    {.name = "granite-4.2-3b",
+     .what = "Granite 4.2 3B, IBM's small dense model - reasoning on "
+             "request, tools; Apache 2.0",
+     .repo = "ibm-granite/granite-4.2-3b-GGUF",
+     .parts = {"granite-4.2-3b-Q4_K_M.gguf"},
+     .part_sha =
+         {"e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5"},
+     .gguf_gb = 2.24,
+     .out = "granite-4.2-3b-q4km.jns",
+     .jns_repo = "prabanta-dev/granite-4.2-3b-JNS",
+     .jns_gb = 2.24,
+     .flat_sha =
+         "be3418e92b95b118b8a21957af71793854804dc57d8c6088988f9487a1bad686",
+     .ram_gb = 4},
+    {.name = "granite-4.2-8b",
+     .what = "Granite 4.2 8B, IBM's dense model - reasoning on request, "
+             "tools; Apache 2.0",
+     .repo = "ibm-granite/granite-4.2-8b-GGUF",
+     .parts = {"granite-4.2-8b-Q4_K_M.gguf"},
+     .part_sha =
+         {"16a9369d0805f80b7377d25d87f937a90c05dc04ad79173a52001e42c9aab311"},
+     .gguf_gb = 5.35,
+     .out = "granite-4.2-8b-q4km.jns",
+     .jns_repo = "prabanta-dev/granite-4.2-8b-JNS",
+     .jns_gb = 5.35,
+     .flat_sha =
+         "789181625c7251a0b8a88cc1072570de633b38708c0028371f83966eb59849d8",
+     .ram_gb = 8},
     /* Liquid AI's LFM2.5 (lfm2, lfm2moe): LFM3's short convolutions beside
        plain attention; the mixture, 64 experts a layer and 4 a token past
        two dense layers. Under Liquid's LFM Open License v1.0, as LFM3

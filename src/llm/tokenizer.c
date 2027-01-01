@@ -296,8 +296,9 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
                 t->o200k || t->num3;
     /* Mellum 2's: every digit apart first, then GPT-2's expression */
     t->num1 = strcmp(pre, "mellum2") == 0;
-    t->gpt2 =
-        strcmp(pre, "whisper") == 0 || strcmp(pre, "gpt-2") == 0 || t->num1;
+    /* (Granite's "granite-docling" is GPT-2's expression too) */
+    t->gpt2 = strcmp(pre, "whisper") == 0 || strcmp(pre, "gpt-2") == 0 ||
+              strcmp(pre, "granite-docling") == 0 || t->num1;
     /* DeepSeek-V3's, and V4's, which llama.cpp calls joyai-llm */
     uint32_t unk = 0;
     t->unk =
