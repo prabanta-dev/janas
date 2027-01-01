@@ -192,6 +192,8 @@ static int write_gguf(const char *path, const struct shape *s)
        32 numbers with positions and 96 without, values of 64 */
     int ling = !strcmp(s->arch, "bailingmoe3");
     int flint = !strcmp(s->arch, "flint");
+    /* DeepSeek-V2's layer: Ling's attention from a latent, with no gate */
+    int ds2 = !strcmp(s->arch, "deepseek2");
     if (ling && !ling_attn) {
         static const char *const m5[5] = {"attn_q", "attn_k", "attn_v",
                                           "ssm_f_a", "ssm_g_a"};
@@ -212,7 +214,7 @@ static int write_gguf(const char *path, const struct shape *s)
         T("blk.0.ssm_a", 1, 4, F32);
         T("blk.0.ssm_norm.weight", 64, 0, F32);
         T("blk.0.attn_output.weight", 256, dm, Q8_0);
-    } else if (ling) {
+    } else if (ling || ds2) {
         T("blk.0.attn_q_a.weight", dm, 256, Q8_0);
         T("blk.0.attn_q_a_norm.weight", 256, 0, F32);
         T("blk.0.attn_q_b.weight", 256, 4 * 128, Q8_0);
@@ -224,7 +226,8 @@ static int write_gguf(const char *path, const struct shape *s)
         t[nt - 1].d2 = 4, t[nt - 1].place0 = 59;
         T("blk.0.attn_v_b.weight", 256, 64, Q8_0);
         t[nt - 1].d2 = 4, t[nt - 1].place0 = 4021;
-        T("blk.0.attn_gate.weight", dm, 4, Q8_0);
+        if (ling)
+            T("blk.0.attn_gate.weight", dm, 4, Q8_0);
         T("blk.0.attn_output.weight", 256, dm, Q8_0);
     } else if (lfm) {
         T("blk.0.shortconv.in_proj.weight", dm, 3 * dm, Q8_0);
@@ -247,7 +250,7 @@ static int write_gguf(const char *path, const struct shape *s)
             t[nt - 1].place0 = sp ? (uint64_t)(qd + kd) * (dm / 32) : 0;
         }
     }
-    if (!lfm && !ling)
+    if (!lfm && !ling && !ds2)
         T("blk.0.attn_output.weight", qd, dm, Q8_0);
     if (sp) /* ... and a gate a head on the attention's output */
         T("blk.0.attn_gate.weight", dm, heads, BF16);
@@ -271,12 +274,13 @@ static int write_gguf(const char *path, const struct shape *s)
         t[nt - 1].d2 = s->experts;
         T("blk.0.ffn_down_exps.weight", FF, dm, s->ffn_type);
         t[nt - 1].d2 = s->experts;
-        if (mova || ling || flint) {
+        if (mova || ling || flint || ds2) {
             T("blk.0.ffn_gate_shexp.weight", dm, FF, Q8_0);
             T("blk.0.ffn_up_shexp.weight", dm, FF, Q8_0);
             T("blk.0.ffn_down_shexp.weight", FF, dm, Q8_0);
         }
-        if (mova || ling) /* (Flint's files have no bias of the choice) */
+        if (mova || ling ||
+            ds2) /* (Flint's files have no bias of the choice) */
             T("blk.0.exp_probs_b.bias", s->experts, 0, F32);
     } else {
         T("blk.0.ffn_gate.weight", dm, FF, s->ffn_type);
@@ -1013,6 +1017,57 @@ static void flint_case(const char *path)
     CHECK(write_gguf(path, &s) == 0 && !opens(path, err, sizeof err),
           "a Flint that rotates a layer without a window was not refused");
     sink_value = 0, q8_mix = 0;
+}
+
+/* DeepSeek-V2's layers (deepseek2: Z.ai's GLM-4.7-Flash): the attention
+   from a latent in every layer, with no gate a head, before a mixture of
+   8 experts. One layer: it opens, the tokens before are seen - the last of
+   four gives other logits than the same token alone - and a block gives
+   its tokens' logits one by one. */
+static void deepseek2_case(const char *path)
+{
+    static float blk[NV], one[NV], alone[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const keys[] = {
+        "attention.key_length_mla=u:128", "attention.value_length_mla=u:64",
+        "attention.kv_lora_rank=u:256",   "attention.q_lora_rank=u:256",
+        "rope.dimension_count=u:32",      "expert_weights_norm=t:1",
+        "expert_weights_scale=f:1.8",     NULL};
+    struct shape s = {"deepseek2", 4, 1, Q8_0, Q8_0, 8, 0, 0, keys};
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    char err[512] = "";
+    q8_mix = 1;
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, blk, err, sizeof err);
+    struct janas_llm_model *m =
+        ok ? janas_llm_model_load(path, &o, err, sizeof err) : NULL;
+    ok = ok && m != NULL;
+    for (uint32_t j = 0; ok && j < 4; j++)
+        ok = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+    if (m)
+        janas_llm_model_free(m);
+    m = ok ? janas_llm_model_load(path, &o, err, sizeof err) : NULL;
+    ok = ok && m && janas_llm_model_forward(m, tok + 3, 1, 0, alone, 0) == 0;
+    if (m)
+        janas_llm_model_free(m);
+    q8_mix = 0;
+    CHECK(ok, "a DeepSeek-V2 layer: no logits (%s)", err);
+    if (!ok)
+        return;
+    for (uint32_t v = 0; v < NV; v++)
+        CHECK(isfinite(blk[v]), "a DeepSeek-V2 layer's logit %u is %g", v,
+              blk[v]);
+    CHECK(!memcmp(one, blk, sizeof one),
+          "a DeepSeek-V2 layer: a block's logits differ from its tokens' one "
+          "by one");
+    CHECK(memcmp(alone, blk, sizeof alone) != 0,
+          "a DeepSeek-V2 layer does not see the tokens before");
 }
 
 /* Ling 3.0 (bailingmoe3), its two kinds of layer one at a time, each before
@@ -1778,6 +1833,7 @@ int main(void)
     hunyuan_case(path);
     granite_case(path);
     flint_case(path);
+    deepseek2_case(path);
     ling_case(path, 0);
     ling_case(path, 1);
     lfm_case(path, "lfm3");

@@ -84,7 +84,12 @@ int janas_m_mla_load(struct janas_llm_model *m, const struct janas_jns *j,
     MLA(kn, "attn_kv_a_norm.weight", 1, r, 0, 0)
     MLA(kb, "attn_k_b.weight", 0, np, r, nh)
     MLA(a->v_b, "attn_v_b.weight", 0, r, m->mla_vd, nh)
-    MLA(a->gate, "attn_gate.weight", 0, dm, nh, 0)
+    /* a gate a head: Ling 3.0's; DeepSeek-V2's layers have none */
+    char gname[64];
+    snprintf(gname, sizeof(gname), "blk.%u.attn_gate.weight", l);
+    if (janas_jns_tensor(j, gname)) {
+        MLA(a->gate, "attn_gate.weight", 0, dm, nh, 0)
+    }
     MLA(ly->wo, "attn_output.weight", 0, (uint64_t)nh * m->mla_vd, dm, 0)
 #undef MLA
     a->q_a_norm = f32(m, qn);
@@ -181,8 +186,8 @@ static void heads_worker(void *arg, int tid, int n_threads)
  * attn_q_b gives them (n_head heads of nope + n_rot a token), in m->vv the
  * values as attn_v_b does (n_head x vd a token, no gaps); lat: the
  * normalized latents, ls floats apart; kpe: the keys' positional parts, ks
- * apart; gt: n_head gates a token. Leaves in m->att each token's n_head x
- * vd outputs, gated, a token after the other with no gaps.
+ * apart; gt: n_head gates a token, or NULL (no gates). Leaves in m->att each
+ * token's n_head x vd outputs, gated, a token after the other with no gaps.
  */
 void janas_m_mla_core(struct janas_llm_model *m, const struct layer *ly,
                       uint32_t n, uint32_t pos0, const float *lat, size_t ls,
@@ -209,7 +214,7 @@ void janas_m_mla_core(struct janas_llm_model *m, const struct layer *ly,
         for (uint32_t h = 0; h < nh; h++) {
             const float *s = m->att + (size_t)j * qd + (size_t)h * hd;
             float *o = m->att + (size_t)j * od + (size_t)h * vd;
-            float g = sigmoid(gt[(size_t)j * nh + h]);
+            float g = gt ? sigmoid(gt[(size_t)j * nh + h]) : 1.0f;
             for (uint32_t i = 0; i < vd; i++)
                 o[i] = s[i] * g;
         }
@@ -242,14 +247,16 @@ void janas_m_mla_layer(struct janas_llm_model *m, const struct layer *ly,
                                       .rows = r + rot,
                                       .cols = dm,
                                       .n_vec = n},
-                                     {.type = (int)a->gate->type,
-                                      .w = data(m, a->gate),
+                                     {.type = a->gate ? (int)a->gate->type : 0,
+                                      .w = a->gate ? data(m, a->gate) : NULL,
                                       .x = m->xq,
                                       .y = gt,
                                       .rows = nh,
                                       .cols = dm,
                                       .n_vec = n}};
-    janas_m_products(m, janas_m_gpu(m, 0), t, 3);
+    janas_m_products(m, janas_m_gpu(m, 0), t, a->gate ? 3 : 2);
+    if (!a->gate) /* DeepSeek-V2's: the heads as they are */
+        gt = NULL;
     for (uint32_t j = 0; j < n; j++) {
         float *q = qa + (size_t)j * qr, *l = lat + (size_t)j * (r + rot);
         rms_norm(q, q, a->q_a_norm, qr, m->eps);
@@ -311,7 +318,8 @@ void janas_m_mla_gpu_layer(const struct janas_llm_model *m,
     g->mla_qb = TASK(a->q_b, qd, m->mla_qrank);
     g->mla_kva = TASK(a->kv_a, r + ly->n_rot, dm);
     g->mla_vb = TASK(a->v_b, od, r);
-    g->agate = TASK(a->gate, nh, dm);
+    if (a->gate)
+        g->agate = TASK(a->gate, nh, dm);
     g->wo = TASK(ly->wo, dm, od);
 #undef TASK
     /* the attention's shaders ask whether the layer has queries, keys and

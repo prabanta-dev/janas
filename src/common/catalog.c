@@ -321,6 +321,24 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "dce86cd77cabc3682bfae638a6ca1334cd4c25ed09e13bd300555e17d776d655",
      .ram_gb = 16},
+    /* Z.ai's GLM-4.7-Flash (deepseek2): DeepSeek-V2's attention from a
+       latent in every layer, 64 experts a layer and 4 a token past a dense
+       first layer; Unsloth's Q4_K_M. Against llama.cpp 296 of 300 (1 Jan
+       2027) */
+    {.name = "glm-4.7-flash",
+     .what = "GLM-4.7-Flash, 64 experts a layer, 4 a token - reasoning, "
+             "tools, code",
+     .repo = "unsloth/GLM-4.7-Flash-GGUF",
+     .parts = {"GLM-4.7-Flash-Q4_K_M.gguf"},
+     .part_sha =
+         {"29837ed2c0fc5f51981adf8ac8083fcf80743c598381f13e9f06cbad0498b174"},
+     .gguf_gb = 18.31,
+     .out = "glm-4.7-flash-q4km.jns",
+     .jns_repo = "prabanta-dev/GLM-4.7-Flash-JNS",
+     .jns_gb = 18.31,
+     .flat_sha =
+         "e2241062e6c8766fd852605105bb6162a6e2a96757926d7212f6eb9a496b96fe",
+     .ram_gb = 16},
     /* Recursive's Flint (flint): Qwen3's attention with a sink a head and
        windows in three layers of four, 256 experts a layer and 6 a token
        past two dense layers; Unsloth's three-bit file (experts in IQ2_S,

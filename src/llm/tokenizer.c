@@ -275,7 +275,10 @@ struct janas_tokenizer *janas_tokenizer_create(const struct janas_jns *j,
        alternative, is Llama 3's - and a pre-token that is in the
        vocabulary taken whole (llama.cpp's ignore_merges) */
     /* (LFM's "lfm2" is Llama 3's with its pre-tokens taken whole too) */
-    t->whole = strcmp(pre, "minicpm5") == 0 || strcmp(pre, "lfm2") == 0;
+    /* (and GLM's "glm4": llama.cpp's Llama 3 expression, merges ignored
+       for a pre-token that is a token) */
+    t->whole = strcmp(pre, "minicpm5") == 0 || strcmp(pre, "lfm2") == 0 ||
+               strcmp(pre, "glm4") == 0;
     t->digits =
         strcmp(pre, "llama-bpe") == 0 || t->whole || t->marks == 2 ? 3 : 1;
     t->spm = strcmp(model, "gemma4") == 0 || by_score;

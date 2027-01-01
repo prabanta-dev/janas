@@ -151,11 +151,38 @@ static int narrow_refused(const struct janas_llm_model *m)
    as heads. The frame's channels: q, k and v through the convolution, then
    the decays, which go with them in the log of a call; big holds the
    output gates after. */
+/* The attention from a latent alone (model_mla.c): DeepSeek-V2's, in every
+   layer of a deepseek2 file (GLM-4.7-Flash) and in some of Ling 3.0's. Read
+   as plain heads of their own keys and values: key_length_mla wide, as
+   many KV heads as heads. */
+static int load_mla(struct janas_llm_model *m)
+{
+    uint32_t hk = 0;
+    if (meta_u32(m, "attention.key_length_mla", &hk) ||
+        meta_u32(m, "attention.value_length_mla", &m->mla_vd) ||
+        meta_u32(m, "attention.kv_lora_rank", &m->mla_rank) ||
+        meta_u32(m, "attention.q_lora_rank", &m->mla_qrank) ||
+        meta_u32(m, "rope.dimension_count", &m->n_rot))
+        return -1;
+    if (m->n_head == 0 || m->n_head > 4096 || hk > 1024 || hk % 8 ||
+        m->n_rot == 0 || m->n_rot % 2 || m->n_rot >= hk || m->mla_vd == 0 ||
+        m->mla_vd > hk || m->mla_rank == 0 || m->mla_rank > 8192 ||
+        m->mla_rank % JANAS_QK || m->mla_qrank == 0 || m->mla_qrank > 8192 ||
+        m->mla_qrank % JANAS_QK || (m->n_head * m->mla_vd) % JANAS_QK)
+        return -1;
+    m->mla_nope = hk - m->n_rot;
+    m->head_dim = hk;
+    m->n_head_kv = m->n_head;
+    return 0;
+}
+
 static int load_kda_mla(struct janas_llm_model *m)
 {
     char key[128];
     uint64_t nk = 0;
-    uint32_t safe = 1, hk = 0;
+    uint32_t safe = 1;
+    if (m->a->rec != JANAS_REC_KDA) /* deepseek2: the attention alone */
+        return load_mla(m);
     snprintf(key, sizeof(key), "%.32s.attention.head_count_kv", m->j.h.arch);
     if (janas_jns_meta_ints(&m->j, key, &nk, &m->kv_layer) || nk < m->n_layer)
         return -1;
@@ -168,24 +195,11 @@ static int load_kda_mla(struct janas_llm_model *m)
     meta_u32(m, "kda.safe_gate", &safe);
     if (meta_u32(m, "ssm.conv_kernel", &m->d_conv) ||
         meta_u32(m, "kda.head_dim", &m->ds) ||
-        meta_f32(m, "kda.gate_lower_bound", &m->kda_lb) ||
-        meta_u32(m, "attention.key_length_mla", &hk) ||
-        meta_u32(m, "attention.value_length_mla", &m->mla_vd) ||
-        meta_u32(m, "attention.kv_lora_rank", &m->mla_rank) ||
-        meta_u32(m, "attention.q_lora_rank", &m->mla_qrank) ||
-        meta_u32(m, "rope.dimension_count", &m->n_rot))
+        meta_f32(m, "kda.gate_lower_bound", &m->kda_lb) || load_mla(m))
         return -1;
     if (!safe || !(m->kda_lb < 0.0f) || m->d_conv < 2 || m->d_conv > MAX_CONV ||
-        m->ds == 0 || m->ds % SSM_ROWS || m->ds > MAX_SSM_DIM ||
-        m->n_head == 0 || m->n_head > 4096 || hk > 1024 || hk % 8 ||
-        m->n_rot == 0 || m->n_rot % 2 || m->n_rot >= hk || m->mla_vd == 0 ||
-        m->mla_vd > hk || m->mla_rank == 0 || m->mla_rank > 8192 ||
-        m->mla_rank % JANAS_QK || m->mla_qrank == 0 || m->mla_qrank > 8192 ||
-        m->mla_qrank % JANAS_QK || (m->n_head * m->mla_vd) % JANAS_QK)
+        m->ds == 0 || m->ds % SSM_ROWS || m->ds > MAX_SSM_DIM)
         return -1;
-    m->mla_nope = hk - m->n_rot;
-    m->head_dim = hk;
-    m->n_head_kv = m->n_head;
     m->n_kh = m->n_vh = m->n_head;
     m->d_inner = m->n_head * m->ds;
     if (m->d_inner % JANAS_QK)

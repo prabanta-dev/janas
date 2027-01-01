@@ -129,8 +129,9 @@ int janas_gt_mla_prep(struct janas_gpu *g, struct janas_gpu_tok *t,
             0 ||
         janas_gt_rec_product(g, t, bound, &lat, 0, M + o[M_LAT], n, r) != 0 ||
         janas_gt_rec_product(g, t, bound, &kpe, 0, M + o[M_KPE], n, rot) != 0 ||
-        janas_gt_rec_product(g, t, bound, &ly->agate, 0, B + t->o_gate, n,
-                             nh) != 0)
+        /* (the gate a head is Ling 3.0's; DeepSeek-V2's layers have none) */
+        (ly->agate.type && janas_gt_rec_product(g, t, bound, &ly->agate, 0,
+                                                B + t->o_gate, n, nh) != 0))
         return -1;
     janas_g_compute_barrier(g);
     /* the query's half normalized and quantized, then the queries */

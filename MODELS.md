@@ -119,6 +119,13 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**GLM-4.7-Flash**, from [`unsloth/GLM-4.7-Flash-GGUF`](https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF) (revision `0d32489e`), Unsloth's Q4_K_M of Z.ai's GLM-4.7-Flash (made with an importance matrix, its metadata says), the first of the `deepseek2` architecture here; MIT, as the original model's card says. Converted in one step; its first layer's dense feed-forward stays whole beside the experts' slots.
+
+```
+29837ed2c0fc5f51981adf8ac8083fcf80743c598381f13e9f06cbad0498b174  GLM-4.7-Flash-Q4_K_M.gguf
+e2241062e6c8766fd852605105bb6162a6e2a96757926d7212f6eb9a496b96fe  glm-4.7-flash-q4km.jns   (gguf2jns)
+```
+
 **Flint Preview**, from [`unsloth/flint-GGUF`](https://huggingface.co/unsloth/flint-GGUF) (revision `20468edf`), Unsloth's dynamic Q3_K_XL of Recursive's Flint (made with an importance matrix, its metadata says: the experts in IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS, the attention in Q8_0, Q5_K and Q6_K), the first of the `flint` architecture here; Apache 2.0. Converted in one step; its two first layers' dense feed-forwards stay whole beside the experts' slots.
 
 ```

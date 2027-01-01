@@ -174,16 +174,20 @@ static void mla_chain(struct npu_ir *ir, struct janas_llm_model *m,
     int vf = product_f(
         ir, janas_npu_deq_matrix(m, (int)vb->type, data(m, vb), od, r), od, r,
         nm[4], npu_ir_convert(ir, "latn16", ln, "f16"), ok);
-    int g = product_f(
-        ir, janas_npu_deq_matrix(m, (int)gt->type, data(m, gt), m->n_head, d),
-        m->n_head, d, nm[5], h16, ok);
+    /* the gate a head is Ling 3.0's; DeepSeek-V2's layers have none */
+    int g = gt ? product_f(ir,
+                           janas_npu_deq_matrix(m, (int)gt->type, data(m, gt),
+                                                m->n_head, d),
+                           m->n_head, d, nm[5], h16, ok)
+               : -1;
     if (!*ok)
         return;
     npu_ir_result(ir, qf);
     npu_ir_result(ir, ln);
     npu_ir_result(ir, kpe);
     npu_ir_result(ir, vf);
-    npu_ir_result(ir, g);
+    if (gt)
+        npu_ir_result(ir, g);
 }
 
 static struct janas_npu_mm *made(struct janas_m_npu *n, struct npu_ir *ir,
@@ -274,7 +278,8 @@ static struct janas_npu_mm *graph1(struct janas_llm_model *m,
             ra[s][rn] = z->kpe[s], rr[rn] = B, rc[rn++] = (int)ly->n_rot;
             ra[s][rn] = z->v[s], rr[rn] = B,
             rc[rn++] = (int)(m->n_head * m->mla_vd);
-            ra[s][rn] = z->gt[s], rr[rn] = B, rc[rn++] = (int)m->n_head;
+            if (janas_m_mla_tensor(ly, 6)) /* its gates, if it has them */
+                ra[s][rn] = z->gt[s], rr[rn] = B, rc[rn++] = (int)m->n_head;
         }
         return made(n, &ir, rn, ra, rr, rc, l, err, len);
     }
@@ -684,8 +689,9 @@ int janas_m_npu_cpm(struct janas_llm_model *m, uint32_t nt, uint32_t pos0)
             if (ly->v_exps)
                 routed_values(m, z, ly, s, c[s]);
             if (ly->mla) /* the heads laid, the attention, its gates */
-                janas_m_mla_core(m, ly, c[s], p0, z->lat[s], m->mla_rank,
-                                 z->kpe[s], ly->n_rot, z->gt[s], ta);
+                janas_m_mla_core(
+                    m, ly, c[s], p0, z->lat[s], m->mla_rank, z->kpe[s],
+                    ly->n_rot, janas_m_mla_tensor(ly, 6) ? z->gt[s] : NULL, ta);
             else
                 janas_m_attn_core(m, ly, c[s], p0, ta);
             *rc_ -= ro, *rs_ -= ro;

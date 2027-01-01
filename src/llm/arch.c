@@ -29,6 +29,16 @@ static const struct janas_arch archs[] = {
      .cpm = 1,
      .npu_pair = 1,
      .sinks = 1},
+    /* DeepSeek-V2's layers, as Z.ai's GLM-4.7-Flash has them: the attention
+       from a latent in every layer (model_mla.c, with no gate a head), the
+       rotation on adjacent pairs, MiniCPM5's feed-forwards */
+    {.name = "deepseek2",
+     .rec = JANAS_REC_NONE,
+     .no_qk_norm = 1,
+     .rope_adj = 1,
+     .cpm = 1,
+     .npu_pair = 1,
+     .mla = 1},
     /* Ant Group's Ling 3.0 */
     {.name = "bailingmoe3",
      .rec = JANAS_REC_KDA,
