@@ -96,6 +96,16 @@ enum janas_tool_dialect {
        the message's header (recipient.h), then the body as
        "f\n{...}" (janas_tools_parse) */
     JANAS_TOOLS_HARMONY,
+    /* Phi-4-mini's: the tools are a JSON list of functions (name,
+       description, parameters) in the system message, which its template
+       writes between <|tool|> and <|/tool|> from the message's own
+       "tools" (api_template.c gives it, and a system message where the
+       conversation has none); the calls of a reply are a JSON list of
+       {"name": f, "arguments": {...}} between the tokens <|tool_call|> and
+       <|/tool_call|>, written again as the message's text in the turns
+       after; an answer is a message of the role "tool". Read as the reply
+       goes, without a grammar (janas_tools_jsonlist_next) */
+    JANAS_TOOLS_PHI,
 };
 
 /* The dialect of a chat template (NONE when it has no tools). */
@@ -147,6 +157,18 @@ void janas_tools_assistant(struct janas_buf *out, enum janas_tool_dialect d,
 int janas_tools_parse(enum janas_tool_dialect d, const struct janas_toolset *t,
                       const char *body, size_t n, struct janas_buf *name,
                       struct janas_buf *args);
+
+/*
+ * Phi's list of calls, one call at a time: s (n bytes) is what stands
+ * between the two tokens - a JSON list of {"name", "arguments"}, or one
+ * such object - and *at the call to read (0 at first; moved to the next).
+ * 1 with the call's name and its arguments as a JSON object, 0 at the
+ * list's end, -1 when what is there is no such list or names a function
+ * not offered.
+ */
+int janas_tools_jsonlist_next(const struct janas_toolset *t, const char *s,
+                              size_t n, size_t *at, struct janas_buf *name,
+                              struct janas_buf *args);
 
 /*
  * LFM2's list of calls, one call at a time: s (n bytes) is what stands

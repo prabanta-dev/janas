@@ -76,6 +76,9 @@ enum janas_tool_dialect janas_tools_dialect(const char *tmpl)
     if (tmpl && strstr(tmpl, "[AVAILABLE_TOOLS]") &&
         strstr(tmpl, "[TOOL_CALLS]") && strstr(tmpl, "[ARGS]"))
         return JANAS_TOOLS_MISTRAL;
+    /* Phi's: the system message's own "tools" between two marks */
+    if (tmpl && strstr(tmpl, "'<|tool|>' + message['tools'] + '<|/tool|>'"))
+        return JANAS_TOOLS_PHI;
     /* LFM2's: a Python list of calls between two tokens */
     if (tmpl && strstr(tmpl, "<|tool_call_start|>["))
         return JANAS_TOOLS_PYLIST;
@@ -910,6 +913,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
     case JANAS_TOOLS_ATEM:    /* its template writes the tools */
     case JANAS_TOOLS_MISTRAL: /* and Mistral's */
     case JANAS_TOOLS_HARMONY: /* and gpt-oss's */
+    case JANAS_TOOLS_PHI:     /* Phi's, in the system message's "tools" */
     case JANAS_TOOLS_NONE:
         if (sys)
             plain(out, sys, sys_n);
@@ -1591,6 +1595,47 @@ static int parse_mistral(const struct janas_toolset *t, const char *s, size_t n,
     if (rc == 0) {
         janas_buf_put(name, f, (size_t)(fe - f));
         janas_json_write(args, root);
+    }
+    janas_json_free(d);
+    return rc;
+}
+
+int janas_tools_jsonlist_next(const struct janas_toolset *t, const char *s,
+                              size_t n, size_t *at, struct janas_buf *name,
+                              struct janas_buf *args)
+{
+    struct janas_json_doc *d = janas_json_parse(s, n, NULL, 0);
+    const struct janas_json *root = janas_json_root(d);
+    int rc = -1;
+    if (root &&
+        (root->type == JANAS_JSON_ARRAY || root->type == JANAS_JSON_OBJECT)) {
+        const struct janas_json *c =
+            root->type == JANAS_JSON_ARRAY ? root->child : root;
+        size_t left = root->type == JANAS_JSON_ARRAY ? root->n : 1;
+        for (size_t i = 0; i < *at && c; i++)
+            c = c->next;
+        if (*at >= left || !c) {
+            rc = *at ? 0 : -1; /* an empty list is no call */
+        } else if (c->type == JANAS_JSON_OBJECT) {
+            /* (an item as OpenAI writes a call, the function inside it,
+               is read too) */
+            const struct janas_json *in = janas_json_get(c, "function");
+            if (in && in->type == JANAS_JSON_OBJECT)
+                c = in;
+            const struct janas_json *nm = janas_json_get(c, "name"),
+                                    *ar = janas_json_get(c, "arguments");
+            if (nm && nm->type == JANAS_JSON_STRING &&
+                janas_toolset_find(t, nm->s, nm->n) >= 0 &&
+                (!ar || ar->type == JANAS_JSON_OBJECT)) {
+                janas_buf_put(name, nm->s, nm->n);
+                if (ar)
+                    janas_json_write(args, ar);
+                else
+                    janas_buf_puts(args, "{}");
+                (*at)++;
+                rc = 1;
+            }
+        }
     }
     janas_json_free(d);
     return rc;

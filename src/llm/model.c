@@ -200,6 +200,15 @@ static void rope_scale(const struct janas_llm_model *m, float *cs, float *sn,
 
 static void set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
 {
+    /* Phi: the long factors once the sequence is past the model's original
+       context, the short ones until then (model_load.c load_phi_rope) */
+    if (m->phi_long) {
+        uint32_t end = pos0 + n;
+        for (uint32_t i = 0; !janas_m_on_cur(m) && i < m->n_parts; i++)
+            if (m->parts[i].pos0 + m->parts[i].n > end)
+                end = m->parts[i].pos0 + m->parts[i].n;
+        m->rope_freqs = end > m->phi_orig ? m->phi_long : m->phi_short;
+    }
     if (janas_m_on_cur(m) && m->cur->n_media &&
         (m->mrope[0] || m->mrope[1] || m->mrope[2]))
         rope_media(m, n, pos0);

@@ -184,6 +184,15 @@ struct janas_arch {
        attention and the experts on the CPU between them (model_npu_cpm.c):
        MiniCPM5's, Mellum 2's */
     int npu_pair;
+    /* Microsoft's Phi-3 and Phi-4 (phi3): Llama's dense layers whose
+       rotation turns a part of the head (rope.dimension_count) by factors
+       the file gives twice - rope_factors_long once a sequence is past
+       the model's original context, rope_factors_short until then - with
+       a magnitude on the rotated pairs (rope.scaling.attn_factor);
+       the output's matrix is the embeddings'. Its queries, keys and values
+       come fused, and so do its feed-forward's gate and up: read apart
+       (jns_gguf.c) */
+    int phi;
     /* OpenAI's gpt-oss (gpt-oss, model_oai.c): Llama's attention with a
        bias on its four products (qkv_bias, and the output's), a sink a
        head (sinks), a window in the even layers - the file names no

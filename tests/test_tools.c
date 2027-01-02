@@ -698,6 +698,62 @@ static void test_harmony(void)
     janas_toolset_free(t);
 }
 
+/* Phi's calls: a JSON list of {"name", "arguments"} between two tokens,
+   read one at a time; an item as OpenAI writes a call; one object alone;
+   a function not offered, arguments that are no object, an empty list and
+   what is no JSON refused */
+static void test_phi(void)
+{
+    struct janas_toolset *t = tools();
+    if (!t)
+        return;
+    CHECK(janas_tools_dialect("{{ '<|tool|>' + message['tools'] + "
+                              "'<|/tool|>' + '<|end|>' }}") == JANAS_TOOLS_PHI,
+          "phi's dialect");
+    const char *two = "[{\"name\": \"get_weather\", \"arguments\": {\"city\": "
+                      "\"Rome\", \"days\": 2}}, {\"type\": \"function\", "
+                      "\"function\": {\"name\": \"get_weather\", "
+                      "\"arguments\": {\"city\": \"Oslo\"}}}]";
+    size_t at = 0;
+    struct janas_buf name = {0}, args = {0};
+    CHECK(janas_tools_jsonlist_next(t, two, strlen(two), &at, &name, &args) ==
+                  1 &&
+              at == 1 && !strncmp(name.p, "get_weather", name.n) &&
+              strstr(args.p, "Rome"),
+          "phi: the first call of two");
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    CHECK(janas_tools_jsonlist_next(t, two, strlen(two), &at, &name, &args) ==
+                  1 &&
+              at == 2 && strstr(args.p, "Oslo"),
+          "phi: the second call, written as OpenAI's");
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    CHECK(janas_tools_jsonlist_next(t, two, strlen(two), &at, &name, &args) ==
+              0,
+          "phi: the list's end");
+    const char *one = "{\"name\": \"get_weather\"}";
+    at = 0;
+    CHECK(janas_tools_jsonlist_next(t, one, strlen(one), &at, &name, &args) ==
+                  1 &&
+              !strcmp(args.p, "{}"),
+          "phi: one object, no arguments");
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *bad[] = {"[{\"name\": \"nope\", \"arguments\": {}}]",
+                         "[{\"name\": \"get_weather\", \"arguments\": [1]}]",
+                         "[]", "[{\"name\": \"get_weather\"", "get_weather()"};
+    for (int i = 0; i < 5; i++) {
+        at = 0;
+        CHECK(janas_tools_jsonlist_next(t, bad[i], strlen(bad[i]), &at, &name,
+                                        &args) == -1,
+              "phi, not a call (%d)", i);
+        janas_buf_free(&name);
+        janas_buf_free(&args);
+    }
+    janas_toolset_free(t);
+}
+
 int main(void)
 {
     test_dsml();
@@ -707,6 +763,7 @@ int main(void)
     test_pylist();
     test_mistral();
     test_harmony();
+    test_phi();
     test_dialects();
     test_system();
     test_assistant();

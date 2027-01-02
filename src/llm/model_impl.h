@@ -378,6 +378,11 @@ struct janas_llm_model {
     const uint8_t *swa_pat;
     uint32_t swa_pat_n;
     uint8_t *swa_own; /* a pattern the file does not name (gpt-oss) */
+    /* Phi (load_phi_rope): the rotation's factors of a sequence past the
+       original context (phi_orig positions) and of one within it; NULL
+       elsewhere. rope_freqs is the one of the pass being run */
+    const float *phi_long, *phi_short;
+    uint32_t phi_orig;
     /* gpt-oss (model_oai.c): the layer whose experts are being run, and
        an expert's width */
     const struct layer *oai_ly;

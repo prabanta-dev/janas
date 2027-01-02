@@ -401,6 +401,46 @@ static int load_yarn(struct janas_llm_model *m)
     return 0;
 }
 
+/*
+ * Phi's rotation (arch.h phi): two sets of factors, for a sequence longer
+ * than the model's original context and for a shorter one, and a magnitude
+ * on either. Which set a pass takes is said by the positions it reaches
+ * (janas_m_set_rope), as the model's own code chooses - transformers'
+ * Phi-3: the long factors once the sequence is past the original length -
+ * and not by the context the model is opened with, as llama.cpp chooses:
+ * with the long factors on a short conversation Phi-4-mini wrote a tool's
+ * call as prose, with the short ones as its tokens (2 Jan 2027). A file
+ * without the factors is plain RoPE. JANAS_PHI_ROPE=long|short takes one
+ * set for every pass (a reference made otherwise). 0, or -1.
+ */
+static int load_phi_rope(struct janas_llm_model *m)
+{
+    const struct janas_jns_tensor *lg = janas_jns_tensor(
+                                      &m->j, "rope_factors_long.weight"),
+                                  *sh = janas_jns_tensor(
+                                      &m->j, "rope_factors_short.weight");
+    if (!lg && !sh)
+        return 0;
+    uint32_t orig = 0, half = m->n_rot / 2;
+    if (!lg || !sh || lg->type != 0 || sh->type != 0 || lg->dims[0] != half ||
+        sh->dims[0] != half ||
+        meta_u32(m, "rope.scaling.original_context_length", &orig) || !orig)
+        return -1;
+    m->phi_long = f32(m, lg);
+    m->phi_short = f32(m, sh);
+    m->phi_orig = orig;
+    const char *e = getenv("JANAS_PHI_ROPE");
+    if (e && !strcmp(e, "long"))
+        m->phi_short = m->phi_long;
+    else if (e && !strcmp(e, "short"))
+        m->phi_long = m->phi_short;
+    m->rope_freqs = m->phi_short;
+    float mag = 1.0f;
+    if (meta_f32(m, "rope.scaling.attn_factor", &mag) == 0 && mag > 0.0f)
+        m->rope_mscale = mag;
+    return 0;
+}
+
 static int load_swa_params(struct janas_llm_model *m, const uint8_t **pat)
 {
     char key[128];
@@ -2003,6 +2043,12 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
         m->rope_freqs = rf ? f32(m, rf) : NULL;
         m->rope_mscale = 1.0f;
+        if (m->a->phi && !rf && load_phi_rope(m) != 0) {
+            snprintf(err, err_len,
+                     "the rotation's long and short factors: "
+                     "missing or unexpected");
+            goto fail;
+        }
         if (m->a->yarn && !rf && load_yarn(m) != 0) {
             snprintf(err, err_len,
                      "the rotation's YaRN scaling: keys "

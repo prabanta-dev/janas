@@ -34,6 +34,7 @@ int main(void)
 #include "llm/jns.h"
 #include "llm/lamq.h"
 #include "llm/model.h"
+#include "llm/model_impl.h" /* Phi: which rotation factors a pass took */
 
 static int failures;
 
@@ -136,6 +137,8 @@ static int spark_split;
 static int ling_attn;
 /* a toy Flint's sinks: this logit for every head */
 static float sink_value;
+/* a Phi's long rotation factors (its short ones are 1) */
+static float rope_long_value = 1.f;
 /* not 0: the model's width, and its queries as wide as its heads say */
 static uint32_t narrow_dm;
 /* not 0: of a model narrow_dm wide only this many dimensions are in use -
@@ -157,7 +160,7 @@ static int write_gguf(const char *path, const struct shape *s)
     int nt = 0;
     /* (Hunyuan's dense models have Qwen3's tensors) */
     int q3 = !strncmp(s->arch, "qwen3", 5) || !strcmp(s->arch, "hunyuan-dense"),
-        q2 = !strcmp(s->arch, "qwen2");
+        q2 = !strcmp(s->arch, "qwen2"), phi = !strcmp(s->arch, "phi3");
     uint32_t heads = s->heads, kv = s->kv;
     /* the shapes of a model of 4 heads of 64 and 2 KV heads, whatever the
        metadata says (the cases say wrong counts) */
@@ -176,7 +179,12 @@ static int write_gguf(const char *path, const struct shape *s)
     T(!strcmp(s->arch, "lfm2") ? "token_embd_norm.weight"
                                : "output_norm.weight",
       dm, 0, F32);
-    T("output.weight", dm, NV, Q8_0);
+    if (!phi) /* Phi: the embeddings' matrix is the output's too */
+        T("output.weight", dm, NV, Q8_0);
+    if (phi) { /* ... and its rotation's two sets of factors */
+        T("rope_factors_long.weight", HD / 2, 0, F32);
+        T("rope_factors_short.weight", HD / 2, 0, F32);
+    }
     T("blk.0.attn_norm.weight", dm, 0, F32);
     int sp = !strcmp(s->arch, "spark2_5");
     /* K2-Horizon's mixture: an output gate, the values routed among VE
@@ -234,7 +242,8 @@ static int write_gguf(const char *path, const struct shape *s)
         T("blk.0.shortconv.in_proj.weight", dm, 3 * dm, Q8_0);
         T("blk.0.shortconv.conv.weight", 3, dm, F32);
         T("blk.0.shortconv.out_proj.weight", dm, dm, Q8_0);
-    } else if (sp && !spark_split) /* Spark-X: q, k and v in one matrix */
+    } else if ((sp && !spark_split) || phi) /* Spark-X: q, k and v in one
+                                               matrix; Phi's too */
         T("blk.0.attn_qkv.weight", dm, qd + 2 * kd, Q8_0);
     else {
         T("blk.0.attn_q.weight", dm, qd, s->attn_type);
@@ -292,6 +301,9 @@ static int write_gguf(const char *path, const struct shape *s)
         if (mova || ling ||
             ds2) /* (Flint's files have no bias of the choice) */
             T("blk.0.exp_probs_b.bias", s->experts, 0, F32);
+    } else if (phi) { /* gate and up one matrix, the gate's rows first */
+        T("blk.0.ffn_up.weight", dm, 2 * FF, s->ffn_type);
+        T("blk.0.ffn_down.weight", FF, dm, s->ffn_type);
     } else {
         T("blk.0.ffn_gate.weight", dm, FF, s->ffn_type);
         T("blk.0.ffn_up.weight", dm, FF, s->ffn_type);
@@ -418,6 +430,8 @@ static int write_gguf(const char *path, const struct shape *s)
                                           : 0.f;
                 if (strstr(t[i].name, "attn_sinks"))
                     one = sink_value;
+                if (strstr(t[i].name, "rope_factors_long"))
+                    one = rope_long_value;
                 /* the heads' norms with weights that differ: a rotation
                    does not commute with them */
                 if (head_norm_vary && strstr(t[i].name, "_norm.weight") &&
@@ -1027,6 +1041,97 @@ static void flint_case(const char *path)
     CHECK(write_gguf(path, &s) == 0 && !opens(path, err, sizeof err),
           "a Flint that rotates a layer without a window was not refused");
     sink_value = 0, q8_mix = 0;
+}
+
+/* the logits after each of four tokens, one call a token: 1 or 0 */
+static int step_logits(const char *path, float out[4][NV], char *err,
+                       size_t len)
+{
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m = janas_llm_model_load(path, &o, err, len);
+    int ok = m != NULL;
+    for (uint32_t j = 0; ok && j < 4; j++)
+        ok = janas_llm_model_forward(m, tok + j, 1, j, out[j], 0) == 0;
+    if (m)
+        janas_llm_model_free(m);
+    return ok;
+}
+
+/* Microsoft's Phi (phi3): Llama's dense layers from a file with no output
+   matrix (the embeddings'), the queries, keys and values in one matrix,
+   the feed-forward's gate and up in one, and two sets of rotation factors.
+   One layer: it opens; both sets and the magnitude are read; the factors
+   are chosen by the positions a pass reaches - with an original context of
+   2 positions, the first two tokens take the short ones, the third and
+   fourth the long - and within the original context a block gives its
+   tokens' logits one by one. */
+static void phi_case(const char *path)
+{
+    static float one[NV], blk[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const keys[] = {
+        "rope.scaling.original_context_length=u:2",
+        "rope.scaling.attn_factor=f:1.5", NULL};
+    struct shape s = {"phi3", 4, 2, Q8_0, Q8_0, 0, 0, 0, keys};
+    char err[512] = "";
+    q8_mix = 1;
+    rope_long_value = 3.f;
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, blk, err, sizeof err);
+    CHECK(ok, "a Phi of one layer: no logits (%s)", err);
+    for (uint32_t v = 0; ok && v < NV; v++)
+        CHECK(isfinite(blk[v]), "a Phi's logit %u is %g", v, blk[v]);
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m =
+        ok ? janas_llm_model_load(path, &o, err, sizeof err) : NULL;
+    CHECK(!ok || m, "a Phi does not open again: %s", err);
+    if (m) {
+        CHECK(m->phi_long && m->phi_short && m->phi_long != m->phi_short &&
+                  m->phi_long[0] == 3.f && m->phi_short[0] == 1.f &&
+                  m->phi_orig == 2,
+              "a Phi's two sets of rotation factors were not read");
+        CHECK(m->rope_mscale == 1.5f, "a Phi's rotation magnitude is %g",
+              (double)m->rope_mscale);
+        /* token by token: the sequence is within the original context for
+           two tokens, then past it */
+        int fw = 1;
+        for (uint32_t j = 0; fw && j < 4; j++) {
+            fw = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+            CHECK(!fw || m->rope_freqs == (j < 2 ? m->phi_short : m->phi_long),
+                  "a Phi: token %u turned by the %s factors", j,
+                  m->rope_freqs == m->phi_long ? "long" : "short");
+        }
+        CHECK(fw, "a Phi: a token's pass failed");
+        /* (the block above reached past it: the long factors for all four,
+           the tokens' short ones for the first two - other logits) */
+        janas_llm_model_free(m);
+    }
+    /* a sequence that stays within the original context: a block gives
+       its tokens' logits one by one */
+    static const char *const within[] = {
+        "rope.scaling.original_context_length=u:16", NULL};
+    s.extra = within;
+    static float tk[4][NV];
+    ok = ok && write_gguf(path, &s) == 0 &&
+         last_logits(path, blk, err, sizeof err) &&
+         step_logits(path, tk, err, sizeof err);
+    CHECK(ok && !memcmp(blk, tk[3], sizeof blk),
+          "a Phi: a block's logits differ from its tokens' one by one");
+    rope_long_value = 1.f;
+    q8_mix = 0;
 }
 
 /* OpenAI's gpt-oss: Llama's attention with a bias on its four products
@@ -1966,6 +2071,7 @@ int main(void)
     flint_case(path);
     deepseek2_case(path);
     gpt_oss_case(path);
+    phi_case(path);
     ling_case(path, 0);
     ling_case(path, 1);
     lfm_case(path, "lfm3");

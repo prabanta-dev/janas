@@ -119,6 +119,13 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**Phi-4-mini**, from [`unsloth/Phi-4-mini-instruct-GGUF`](https://huggingface.co/unsloth/Phi-4-mini-instruct-GGUF) (revision `78eb92a4`), Unsloth's Q4_K_M, the first of the `phi3` architecture here; MIT. Converted in one step: the file's queries, keys and values, one matrix, are read apart, and so are its feed-forward's gate and up (the same bytes).
+
+```
+88c00229914083cd112853aab84ed51b87bdf6b9ce42f532d8c85c7c63b1730a  Phi-4-mini-instruct-Q4_K_M.gguf
+bde9eb9096180c5ea168f9fd9a64df12be11147aebb4aa0162d25c946f58c3f9  phi-4-mini-q4km.jns   (gguf2jns)
+```
+
 **gpt-oss-20b**, from [`ggml-org/gpt-oss-20b-GGUF`](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF) (revision `41e8a94d`), the file of OpenAI's own precisions (the experts in MXFP4, the other matrices in Q8_0), the first of the `gpt-oss` architecture here; Apache 2.0, with OpenAI's usage policy beside the licence. Converted in one step. The converted file is larger than the GGUF: the model is 2,880 wide, no multiple of 256, and each row of its experts' gate and up matrices is padded with zero weights to 3,072, so that a row begins on a 4-byte word for the GPU's shaders (a row of 2,880 MXFP4 weights is 1,530 bytes); the experts' own rows, 2,880 an expert, are padded to 3,072 with rows of zeros as Gemma 4's are.
 
 ```

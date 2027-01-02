@@ -486,6 +486,16 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
             else
                 llm->call_open = llm->call_close = -1;
         }
+        /* Phi's calls: a JSON list between two tokens; the template
+           writes the tools from the system message */
+        if (janas_tools_dialect(tmpl) == JANAS_TOOLS_PHI) {
+            llm->call_open = janas_tokenizer_find(llm->tok, "<|tool_call|>");
+            llm->call_close = janas_tokenizer_find(llm->tok, "<|/tool_call|>");
+            if (llm->call_open >= 0 && llm->call_close >= 0)
+                llm->tools = JANAS_TOOLS_PHI;
+            else
+                llm->call_open = llm->call_close = -1;
+        }
         /* Mistral's calls (NemoChonk): [TOOL_CALLS]f[ARGS]{...}, its two
            marks tokens; the template writes the tools and the answers */
         if (janas_tools_dialect(tmpl) == JANAS_TOOLS_MISTRAL &&

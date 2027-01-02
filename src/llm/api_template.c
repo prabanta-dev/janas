@@ -521,6 +521,52 @@ static const struct janas_tool_call *answered_call(const janas_llm_chat *c,
                                                                  : NULL;
 }
 
+/* Phi: a message's calls as the model writes them, a JSON list between
+   its two marks (tools.h JANAS_TOOLS_PHI) */
+static void phi_calls_text(const struct cmsg *m, struct janas_buf *out)
+{
+    janas_buf_puts(out, "<|tool_call|>[");
+    for (size_t k = 0; k < m->n_calls; k++) {
+        const struct janas_tool_call *t = &m->calls[k];
+        janas_buf_puts(out, k ? ", {\"name\": " : "{\"name\": ");
+        janas_json_write_str(out, t->name, t->name_n);
+        janas_buf_puts(out, ", \"arguments\": ");
+        if (t->args_n)
+            janas_buf_put(out, t->args, t->args_n);
+        else
+            janas_buf_puts(out, "{}");
+        janas_buf_puts(out, "}");
+    }
+    janas_buf_puts(out, "]<|/tool_call|>");
+}
+
+/* Phi: the chat's tools as its system message carries them - a JSON list
+   of the functions themselves (name, description, parameters), as text */
+static void phi_tools_text(const janas_llm_chat *c, struct janas_buf *out)
+{
+    janas_buf_puts(out, "[");
+    const char *lists[2] = {c->tools_json, c->more_json};
+    int any = 0;
+    for (int i = 0; i < 2; i++) {
+        struct janas_json_doc *d =
+            lists[i] ? janas_json_parse(lists[i], strlen(lists[i]), NULL, 0)
+                     : NULL;
+        const struct janas_json *root = janas_json_root(d);
+        for (const struct janas_json *it =
+                 root && root->type == JANAS_JSON_ARRAY ? root->child : NULL;
+             it; it = it->next) {
+            const struct janas_json *fn = it->type == JANAS_JSON_OBJECT
+                                              ? janas_json_get(it, "function")
+                                              : NULL;
+            if (any++)
+                janas_buf_puts(out, ", ");
+            janas_json_write(out, fn ? fn : it);
+        }
+        janas_json_free(d);
+    }
+    janas_buf_puts(out, "]");
+}
+
 static void put_message(const janas_llm_chat *c, const struct cmsg *m,
                         struct janas_buf *d)
 {
@@ -543,6 +589,14 @@ static void put_message(const janas_llm_chat *c, const struct cmsg *m,
         janas_buf_puts(d, "{\"type\": \"text\", \"text\": ");
         put_str(d, m->text, m->n);
         janas_buf_puts(d, "}]");
+    } else if (c->llm->tools == JANAS_TOOLS_PHI && m->n_calls) {
+        /* Phi: its template writes a message's text alone - the calls as
+           the model wrote them, after what it said */
+        struct janas_buf tx = {0};
+        janas_buf_put(&tx, m->text, m->n);
+        phi_calls_text(m, &tx);
+        put_str(d, tx.p, tx.n);
+        janas_buf_free(&tx);
     } else {
         put_str(d, m->text, m->n);
     }
@@ -591,10 +645,35 @@ int janas_api_template_vars(const janas_llm_chat *c, size_t upto, int gen,
 {
     const janas_llm *llm = c->llm;
     janas_buf_puts(data, "{\"messages\": [");
-    for (size_t i = 0; i < upto && i < c->n_msgs; i++) {
-        janas_buf_puts(data, i ? ", " : "");
-        put_message(c, &c->msgs[i], data);
+    /* Phi: the tools go in the system message's own "tools", a text - the
+       conversation's first message, or one made for them */
+    int phi = tools && llm->tools == JANAS_TOOLS_PHI && has_tools(c);
+    struct janas_buf pt = {0};
+    if (phi) {
+        struct janas_buf list = {0};
+        phi_tools_text(c, &list);
+        janas_buf_puts(&pt, ", \"tools\": ");
+        put_str(&pt, list.p ? list.p : "[]", list.n);
+        janas_buf_free(&list);
     }
+    int sys0 = upto && c->n_msgs && c->msgs[0].role == JANAS_LLM_ROLE_SYSTEM;
+    if (phi && !sys0) {
+        /* (the system message of its card's own example of tools) */
+        janas_buf_puts(data, "{\"role\": \"system\", \"content\": \"You are "
+                             "a helpful assistant with some tools.\"");
+        janas_buf_put(data, pt.p, pt.n);
+        janas_buf_puts(data, "}");
+    }
+    for (size_t i = 0; i < upto && i < c->n_msgs; i++) {
+        janas_buf_puts(data, i || (phi && !sys0) ? ", " : "");
+        put_message(c, &c->msgs[i], data);
+        if (phi && sys0 && i == 0 && data->n && data->p[data->n - 1] == '}') {
+            data->n--; /* the message's closing brace, after its tools */
+            janas_buf_put(data, pt.p, pt.n);
+            janas_buf_puts(data, "}");
+        }
+    }
+    janas_buf_free(&pt);
     janas_buf_puts(data, "]");
     if (tools && has_tools(c)) {
         /* those given and those added since, one list: the model sees

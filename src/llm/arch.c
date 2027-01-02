@@ -12,6 +12,15 @@ static const struct janas_arch archs[] = {
     /* Llama 3: Qwen3's dense layers without the heads' norms; its RoPE
        factors (rope_freqs, rope_scaling of type llama3) as Gemma 4's */
     {.name = "llama", .rec = JANAS_REC_NONE, .no_qk_norm = 1},
+    /* Microsoft's Phi-3 and Phi-4 (Phi-4-mini) */
+    /* (its keys and values at sixteen bits: 24 query heads on 8, and the
+       rotation's magnitude sharpens the scores; against llama.cpp the mean
+       logit difference is 0.14 at eight bits, 0.11 at sixteen) */
+    {.name = "phi3",
+     .rec = JANAS_REC_NONE,
+     .no_qk_norm = 1,
+     .kv16 = 1,
+     .phi = 1},
     /* Liquid AI's LFM3 */
     {.name = "lfm3",
      .rec = JANAS_REC_SCONV,

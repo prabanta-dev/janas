@@ -292,7 +292,8 @@ int janas_api_reply_setup(janas_llm_chat *c)
         llm->tools != JANAS_TOOLS_DSML && llm->tools != JANAS_TOOLS_ATEM &&
         llm->tools != JANAS_TOOLS_CPM && llm->tools != JANAS_TOOLS_ARGKV &&
         llm->tools != JANAS_TOOLS_PYLIST && llm->tools != JANAS_TOOLS_MISTRAL &&
-        llm->tools != JANAS_TOOLS_HARMONY && c->reply_at != UINT32_MAX;
+        llm->tools != JANAS_TOOLS_HARMONY && llm->tools != JANAS_TOOLS_PHI &&
+        c->reply_at != UINT32_MAX;
     int choice = tools ? c->tool_choice : JANAS_LLM_TOOLS_NONE;
     /* Inkling's calls follow a message mark and the function's name, which
        the grammar of a whole reply does not write: a call required is not
@@ -443,10 +444,45 @@ static void close_pylist(janas_llm_chat *c, struct janas_buf *text)
     c->in_call = 0;
 }
 
+/* Phi's block of calls in c->body read: each item of its JSON list a
+   call; a block with none, or one that does not read, goes to *text as it
+   was written. */
+static void close_jsonlist(janas_llm_chat *c, struct janas_buf *text)
+{
+    const char *p = c->body.p ? c->body.p : "";
+    size_t at = 0, before = c->n_calls;
+    int r = c->tools ? 1 : -1;
+    while (r == 1) {
+        struct janas_buf name = {0}, args = {0};
+        r = janas_tools_jsonlist_next(c->tools, p, c->body.n, &at, &name,
+                                      &args);
+        if (r == 1 && add_call(c, &name, &args) != 0)
+            r = -1;
+        else if (r != 1)
+            janas_buf_free(&name), janas_buf_free(&args);
+    }
+    if (r < 0 || c->n_calls == before) {
+        for (size_t i = before; i < c->n_calls; i++) {
+            free(c->calls[i].name);
+            free(c->calls[i].args);
+        }
+        c->n_calls = before;
+        janas_buf_puts(text, "<|tool_call|>");
+        janas_buf_put(text, p, c->body.n);
+        janas_buf_puts(text, "<|/tool_call|>");
+    }
+    c->body.n = 0;
+    c->in_call = 0;
+}
+
 void janas_api_close_call(janas_llm_chat *c, struct janas_buf *text)
 {
     if (c->llm->tools == JANAS_TOOLS_PYLIST) {
         close_pylist(c, text);
+        return;
+    }
+    if (c->llm->tools == JANAS_TOOLS_PHI) {
+        close_jsonlist(c, text);
         return;
     }
     struct janas_buf name = {0}, args = {0};

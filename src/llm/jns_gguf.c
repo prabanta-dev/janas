@@ -459,6 +459,19 @@ static int plan_experts(struct janas_gg *g, int dense, int sparse,
                      (unsigned long long)(l + g->blk0), part_name[p]);
             struct gt *t = find(g, key);
             int half = 0; /* gate and up fused: this one's half of the rows */
+            /* Phi's dense feed-forward: no gate, and an up of twice the
+               rows - the gate's, then the up's (llama.cpp's swiglu) */
+            if (dense && p < 2) {
+                char gk[160];
+                snprintf(gk, sizeof gk, "blk.%llu.ffn_gate.weight",
+                         (unsigned long long)(l + g->blk0));
+                if (!find(g, gk) && !strcmp(g->arch, "phi3")) {
+                    snprintf(key, sizeof(key), "blk.%llu.ffn_up.weight",
+                             (unsigned long long)(l + g->blk0));
+                    t = find(g, key);
+                    half = 1;
+                }
+            }
             if (!t && !dense && p < 2) {
                 snprintf(key, sizeof(key), "blk.%llu.ffn_gate_up_exps.weight",
                          (unsigned long long)(l + g->blk0));
@@ -569,7 +582,10 @@ static int split_qkv(struct janas_gg *g, char *err, size_t len)
     static const char fused[] = ".attn_qkv.weight";
     static const char *const part[3] = {"attn_q.weight", "attn_k.weight",
                                         "attn_v.weight"};
-    if (strcmp(g->arch, "spark2_5") != 0)
+    /* (Phi's too: its files say no key length, a head is the width by
+       the heads) */
+    int phi = !strcmp(g->arch, "phi3");
+    if (strcmp(g->arch, "spark2_5") != 0 && !phi)
         return 0;
     const struct janas_gguf *g0 = &g->parts[0].g;
     uint64_t heads = 0, kv = 0, kl = 0;
@@ -579,7 +595,13 @@ static int split_qkv(struct janas_gg *g, char *err, size_t len)
     snprintf(key, sizeof key, "%s.attention.head_count_kv", g->arch);
     bad |= janas_gguf_uint(g0, key, &kv) != 0;
     snprintf(key, sizeof key, "%s.attention.key_length", g->arch);
-    bad |= janas_gguf_uint(g0, key, &kl) != 0;
+    if (janas_gguf_uint(g0, key, &kl) != 0) {
+        uint64_t dm = 0;
+        snprintf(key, sizeof key, "%s.embedding_length", g->arch);
+        bad |= !phi || janas_gguf_uint(g0, key, &dm) != 0 || !heads ||
+               dm % (heads ? heads : 1);
+        kl = bad ? 0 : dm / heads;
+    }
     if (bad || !heads || !kv || !kl || heads > 4096 || kv > heads || kl > 4096)
         return failf(err, len, "the attention's geometry, for a fused q|k|v");
     const uint64_t rows_of[3] = {heads * kl, kv * kl, kv * kl};

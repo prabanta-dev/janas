@@ -321,6 +321,23 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "dce86cd77cabc3682bfae638a6ca1334cd4c25ed09e13bd300555e17d776d655",
      .ram_gb = 16},
+    /* Microsoft's Phi-4-mini (phi3): Llama's dense layers, the rotation
+       by two sets of factors; Unsloth's Q4_K_M. Against llama.cpp 285 of
+       300 (2 Jan 2027) */
+    {.name = "phi-4-mini",
+     .what = "Microsoft Phi-4-mini-instruct, dense, 3.8 billion weights - "
+             "tools",
+     .repo = "unsloth/Phi-4-mini-instruct-GGUF",
+     .parts = {"Phi-4-mini-instruct-Q4_K_M.gguf"},
+     .part_sha =
+         {"88c00229914083cd112853aab84ed51b87bdf6b9ce42f532d8c85c7c63b1730a"},
+     .gguf_gb = 2.49,
+     .out = "phi-4-mini-q4km.jns",
+     .jns_repo = "prabanta-dev/Phi-4-mini-instruct-JNS",
+     .jns_gb = 2.49,
+     .flat_sha =
+         "bde9eb9096180c5ea168f9fd9a64df12be11147aebb4aa0162d25c946f58c3f9",
+     .ram_gb = 8},
     /* OpenAI's gpt-oss-20b (gpt-oss): 24 layers, each a mixture of 32
        experts, 4 a token, with biases and an activation of its own; the
        experts in MXFP4 as OpenAI released them (ggml-org's file). Against
