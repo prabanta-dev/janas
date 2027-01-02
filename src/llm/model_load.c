@@ -140,7 +140,9 @@ static int narrow_refused(const struct janas_llm_model *m)
         return 0;
     /* gpt-oss, 2880 wide: its windows and its mixture read it (its
        matrices are in blocks of 32, its queries 4096 wide) */
-    if (a->oai)
+    /* ... and Gemma 3's small ones (1B: 1152 wide, 270M: 640), whose
+       layers are plain but for the norms and the windows */
+    if (a->oai || a->rope_lin)
         return (m->n_head * m->head_dim) % JANAS_QK != 0;
     return a->rec != JANAS_REC_NONE || a->hc || a->nh || a->ds4 || a->ink ||
            a->nc || a->swa || a->sandwich || a->shared_expert || a->zaya ||
@@ -282,8 +284,10 @@ static void swa_same_geometry(struct janas_llm_model *m)
     m->head_swa = m->head_dim;
     m->n_rot_swa = m->n_rot;
     m->rope_base_swa = m->rope_base;
-    if (m->a->swa_rot) { /* Aion: the window layers' own base, if said;
-                            Spark-X: how much of a head they turn too */
+    if (m->a->swa_rot) {    /* Aion: the window layers' own base, if said;
+                               Spark-X: how much of a head they turn too */
+        if (m->a->rope_lin) /* Gemma 3's, where the file says none */
+            m->rope_base_swa = 10000.0f;
         meta_f32(m, "rope.freq_base_swa", &m->rope_base_swa);
         meta_u32(m, "rope.dimension_count_swa", &m->n_rot_swa);
         if (m->n_rot_swa == 0 || m->n_rot_swa % 2 || m->n_rot_swa > m->head_dim)
@@ -351,12 +355,15 @@ static int load_swa_rot(struct janas_llm_model *m, const uint8_t **pat)
     uint64_t np = 0;
     snprintf(key, sizeof(key), "%.32s.attention.sliding_window_pattern",
              m->j.h.arch);
-    if (m->a->oai && janas_jns_meta_bytes(&m->j, key, &np, pat)) {
-        /* gpt-oss's files name none: the even layers see the window */
+    if (m->a->swa_period && janas_jns_meta_bytes(&m->j, key, &np, pat)) {
+        /* a file that names none: the architecture's own - all layers of
+           a period but its last see the window (gpt-oss's even layers,
+           five of six in Gemma 3) */
+        uint32_t per = (uint32_t)m->a->swa_period;
         if (!(m->swa_own = malloc(m->n_layer ? m->n_layer : 1)))
             return -1;
         for (uint32_t l = 0; l < m->n_layer; l++)
-            m->swa_own[l] = l % 2 == 0;
+            m->swa_own[l] = l % per < per - 1;
         *pat = m->swa_own;
         np = m->n_layer;
     } else if (janas_jns_meta_bytes(&m->j, key, &np, pat)) {
@@ -398,6 +405,31 @@ static int load_yarn(struct janas_llm_model *m)
         return -1;
     m->rope_freqs = m->yarn_ff;
     m->rope_mscale = janas_yarn_magnitude(s);
+    return 0;
+}
+
+/*
+ * Gemma 3's scaling of the full layers' rotation (rope.scaling.type
+ * "linear"): every angle divided by the file's factor, which goes where a
+ * file's rope_freqs go. A file with no such scaling is plain RoPE. 0, or
+ * -1 (the factor missing or below 1, no memory).
+ */
+static int load_lin(struct janas_llm_model *m)
+{
+    char key[128], type[16] = "";
+    snprintf(key, sizeof key, "%.32s.rope.scaling.type", m->j.h.arch);
+    if (janas_jns_meta_str(&m->j, key, type, sizeof type) != 0 ||
+        strcmp(type, "linear") != 0)
+        return 0;
+    float s = 0;
+    uint32_t half = m->n_rot / 2;
+    if (meta_f32(m, "rope.scaling.factor", &s) || !(s >= 1.0f) || !half)
+        return -1;
+    if (!(m->yarn_ff = malloc(half * sizeof(float))))
+        return -1;
+    for (uint32_t i = 0; i < half; i++)
+        m->yarn_ff[i] = s;
+    m->rope_freqs = m->yarn_ff;
     return 0;
 }
 
@@ -2000,6 +2032,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         snprintf(key, sizeof key, "%.32s.rope.scaling.type", m->j.h.arch);
         m->rope_unread[0] = 0;
         if (!m->a->ds4 && !m->a->yarn && /* Aion's YaRN too (load_yarn) */
+            !m->a->rope_lin &&           /* Gemma 3's linear one (load_lin) */
             janas_jns_meta_str(&m->j, key, type, sizeof type) == 0 && type[0] &&
             strcmp(type, "none") != 0) {
             uint32_t orig = 0;
@@ -2047,6 +2080,12 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             snprintf(err, err_len,
                      "the rotation's long and short factors: "
                      "missing or unexpected");
+            goto fail;
+        }
+        if (m->a->rope_lin && !rf && load_lin(m) != 0) {
+            snprintf(err, err_len,
+                     "the rotation's linear scaling: its factor "
+                     "missing or out of range");
             goto fail;
         }
         if (m->a->yarn && !rf && load_yarn(m) != 0) {
@@ -2428,6 +2467,11 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                                 janas_pool_size(m->compute), o->attn_scores);
     if (m->attn)
         janas_attn_set_kv(m->attn, m->kt, m->vt);
+    /* Gemma 3 27B: its scores are scaled by the model's width over its
+       heads, not by a head's own (gemma_pytorch's config, which llama.cpp
+       follows by the count of layers too) */
+    if (m->a->rope_lin && m->n_layer == 62 && m->n_head)
+        m->attn_scale = 1.0f / sqrtf((float)(m->d_model / m->n_head));
     if (m->attn && m->attn_scale > 0.0f) /* Granite: the file's scale */
         janas_attn_set_scale(m->attn, m->attn_scale);
     if (m->attn && m->a->swa) {
@@ -2443,6 +2487,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             janas_attn_set_kv(m->attn_swa, m->kt, m->vt);
             if (!m->a->swa_same)
                 janas_attn_set_scale(m->attn_swa, 1.0f);
+            else if (m->attn_scale > 0.0f) /* one geometry, one scale */
+                janas_attn_set_scale(m->attn_swa, m->attn_scale);
             janas_attn_set_window(m->attn_swa, m->window);
         }
     }

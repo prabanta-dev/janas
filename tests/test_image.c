@@ -59,7 +59,8 @@ int main(void)
         }
         janas_image_free(&im);
     }
-    /* resized as Pillow's resize(BICUBIC) and resize(LANCZOS): up, down,
+    /* resized as Pillow's resize(BICUBIC), resize(LANCZOS) and
+       resize(BILINEAR): up, down,
        and stretched one way while shrunk the other */
     static const struct {
         int pic, w, h, filter;
@@ -68,7 +69,11 @@ int main(void)
               {4, 37, 21, JANAS_RESIZE_BICUBIC, 0xaf2f59852ea157f3ULL},
               {3, 13, 9, JANAS_RESIZE_LANCZOS, 0xfb67894b59d66ea1ULL},
               {4, 37, 21, JANAS_RESIZE_LANCZOS, 0x7ae47b8a609f1660ULL},
-              {4, 28, 56, JANAS_RESIZE_LANCZOS, 0x1cb9fa2a166ad029ULL}};
+              {4, 28, 56, JANAS_RESIZE_LANCZOS, 0x1cb9fa2a166ad029ULL},
+              /* ... and resize(BILINEAR), Gemma 3's pictures' */
+              {3, 13, 9, JANAS_RESIZE_BILINEAR, 0x3592cc9e851c3e7dULL},
+              {4, 37, 21, JANAS_RESIZE_BILINEAR, 0x65cee4a65580c7c3ULL},
+              {4, 28, 56, JANAS_RESIZE_BILINEAR, 0xae4422767b144633ULL}};
     for (size_t i = 0; i < sizeof RS / sizeof RS[0]; i++) {
         const struct pic *p = &PICS[RS[i].pic];
         struct janas_image im, out;

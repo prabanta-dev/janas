@@ -2,10 +2,13 @@
    Copyright (C) 2026 Maurizio Cammalleri */
 /*
  * test_vision_vit.c - the picture encoders made from an mmproj
- * (src/llm/vision_glim.c, vision_pixtral.c, on vision_vit.c), on two tiny
+ * (src/llm/vision_glim.c, vision_pixtral.c, on vision_vit.c; Gemma 3's
+ * SigLIP, vision_g3.c), on tiny
  * encoders written here with numbers from a generator: the grid a picture
  * is taken to, the same tokens with one thread and with four, a video's
- * pair of frames, the row breaks of Pixtral's sequence, and a few numbers
+ * pair of frames, the row breaks of Pixtral's sequence, Gemma 3's square
+ * whatever the picture's shape and the marks its template and processor
+ * put around a picture, and a few numbers
  * of each result against those the code gave when the real encoders
  * agreed with llama.cpp's (tests/vision_eval.c, 29 December 2026): within
  * a part in five hundred, so a change of the computation shows and a
@@ -22,6 +25,7 @@
 #include "common/image.h"
 #include "common/pool.h"
 #include "llm/jns_write.h"
+#include "llm/quant.h" /* janas_fp32_to_fp16 */
 #include "llm/vision.h"
 
 static int failures;
@@ -195,6 +199,69 @@ static void write_pixtral(const char *path)
     finish(path, "pixtral_vision");
 }
 
+/* a matrix of rows outputs and cols inputs in half precision, transposed
+   (an input's weights together), as tools/mmproj2jns.c writes Gemma 3's */
+static void mat16(const char *name, uint64_t rows, uint64_t cols)
+{
+    uint64_t n = rows * cols, dims[2] = {rows, cols};
+    uint16_t *x = malloc(2 * n);
+    float scale = 2.0f / sqrtf((float)cols);
+    for (uint64_t i = 0; x && i < n; i++)
+        x[i] = janas_fp32_to_fp16(rnd() * scale);
+    if (!x || janas_jw_tensor(&W, name, 1, 2, dims, x, 2 * n) != 0)
+        exit(1);
+}
+
+/* Gemma 3's shape: a square of 8 pixels, patches of 2 (4 x 4 of them, each
+   with its learned position), two blocks with biases, the patches averaged
+   2 x 2 into 4 tokens */
+static void write_g3(const char *path)
+{
+    seed = 23;
+    enum { FF3 = 24, SIDE = 8 };
+    common_meta("gemma3_vision", 2, FF3);
+    janas_jw_u32(&W, "vision.image_size", SIDE);
+    janas_jw_u32(&W, "vision.pool", 2);
+    janas_jw_str(&W, "vision.resize", "bilinear_pillow");
+    janas_jw_str(&W, "vision.token.image_text", "[multimodal]");
+    janas_jw_str(&W, "vision.token.start_text", "<start_of_image>");
+    janas_jw_str(&W, "vision.token.end_text", "<end_of_image>");
+    janas_jw_str(&W, "vision.token.place_text", "<start_of_image>");
+    janas_jw_str(&W, "vision.frame_text", "\n\n");
+    table("v.patch_embd", 3 * PATCH * PATCH, DIM);
+    vec("v.patch_embd.bias", DIM, 0);
+    table("v.position_embd", DIM, (SIDE / PATCH) * (SIDE / PATCH));
+    char s[64];
+    static const char *const A[] = {"attn_q", "attn_k", "attn_v", "attn_out"};
+    for (uint32_t l = 0; l < 2; l++) {
+        for (int i = 0; i < 4; i++) {
+            snprintf(s, sizeof s, "v.blk.%u.%s", l, A[i]);
+            mat16(s, DIM, DIM);
+            snprintf(s, sizeof s, "v.blk.%u.%s.bias", l, A[i]);
+            vec(s, DIM, 0);
+        }
+        snprintf(s, sizeof s, "v.blk.%u.fc1", l);
+        mat16(s, FF3, DIM);
+        snprintf(s, sizeof s, "v.blk.%u.fc1.bias", l);
+        vec(s, FF3, 0);
+        snprintf(s, sizeof s, "v.blk.%u.fc2", l);
+        mat16(s, DIM, FF3);
+        snprintf(s, sizeof s, "v.blk.%u.fc2.bias", l);
+        vec(s, DIM, 0);
+        for (int k = 1; k <= 2; k++) {
+            snprintf(s, sizeof s, "v.blk.%u.ln%d.weight", l, k);
+            vec(s, DIM, 1);
+            snprintf(s, sizeof s, "v.blk.%u.ln%d.bias", l, k);
+            vec(s, DIM, 0);
+        }
+    }
+    vec("v.post_ln.weight", DIM, 1);
+    vec("v.post_ln.bias", DIM, 0);
+    vec("mm.soft_emb_norm.weight", DIM, 1);
+    mat16("mm.input_projection", PROJ, DIM);
+    finish(path, "gemma3_vision");
+}
+
 /* ---- pictures ---- */
 
 static struct janas_image picture(int w, int h, unsigned salt)
@@ -356,6 +423,59 @@ static void test_pixtral(const char *path)
     janas_vision_close(v);
 }
 
+static void test_g3(const char *path)
+{
+    /* (kept on 2 January 2027, when the real encoder's tokens had a least
+       cosine of 0.99997 with llama.cpp's on two pictures) */
+    static const float TOK[] = {-0.630873f, -0.186896f, 1.383002f, 0.035727f,
+                                -0.473056f, -0.851587f, 1.706406f, 0.184200f,
+                                -0.218103f, -0.848223f, 1.268488f, -0.056581f,
+                                0.180833f,  0.467624f,  1.279240f, 0.512159f};
+    char err[300];
+    write_g3(path);
+    struct janas_vision *v = janas_vision_open(path, err, sizeof err);
+    CHECK(v != NULL, "gemma 3: %s", err);
+    if (!v)
+        return;
+    CHECK(janas_vision_place_text(v) &&
+              !strcmp(janas_vision_place_text(v), "<start_of_image>") &&
+              !strcmp(janas_vision_frame_text(v), "\n\n") &&
+              janas_vision_place(v) == -1,
+          "gemma 3: the mark of a picture's place, or the text around it");
+    CHECK(janas_vision_both_ways(v),
+          "gemma 3: a picture's tokens do not see one another");
+    /* whatever the picture, the model's square and its 2 x 2 tokens */
+    int rw, rh, nx, ny;
+    janas_vision_size(v, 13, 9, 0, &rw, &rh, &nx, &ny);
+    CHECK(rw == 8 && rh == 8 && nx == 2 && ny == 2,
+          "gemma 3: 13x9 to %dx%d pixels, %dx%d tokens", rw, rh, nx, ny);
+    janas_vision_size(v, 8, 8, 1, &rw, &rh, &nx, &ny);
+    CHECK(rw == 8 && rh == 8 && nx == 2 && ny == 2,
+          "gemma 3: a bound on the tokens changed the square");
+    struct janas_image im = picture(13, 9, 6), sq = picture(8, 8, 6);
+    float *e1 = encode(v, &im, NULL, 1, &nx, &ny);
+    float *e4 = encode(v, &im, NULL, 4, &nx, &ny);
+    float *es = encode(v, &sq, NULL, 1, &nx, &ny);
+    CHECK(nx == 2 && ny == 2, "gemma 3: %dx%d tokens", nx, ny);
+    if (e1 && e4 && es) {
+        CHECK(!memcmp(e1, e4, sizeof(float) * 4 * PROJ),
+              "gemma 3: four threads give other tokens than one");
+        CHECK(memcmp(e1, es, sizeof(float) * 4 * PROJ),
+              "gemma 3: two pictures give the same tokens");
+        int finite = 1;
+        for (int i = 0; i < 4 * PROJ; i++)
+            finite &= isfinite(e1[i]) != 0;
+        CHECK(finite, "gemma 3: a token that is no number");
+        golden("gemma 3", e1, 4 * PROJ, 3, TOK, sizeof TOK / sizeof TOK[0]);
+    }
+    free(e1);
+    free(e4);
+    free(es);
+    janas_image_free(&im);
+    janas_image_free(&sq);
+    janas_vision_close(v);
+}
+
 int main(int argc, char **argv)
 {
     print = argc > 1 && !strcmp(argv[1], "print");
@@ -372,6 +492,9 @@ int main(int argc, char **argv)
     unlink(path);
     snprintf(path, sizeof path, "%s/pixtral.vision.jns", dir);
     test_pixtral(path);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/g3.vision.jns", dir);
+    test_g3(path);
     unlink(path);
     rmdir(dir);
     if (failures) {

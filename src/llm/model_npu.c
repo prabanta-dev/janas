@@ -1751,6 +1751,8 @@ static int layers_fit(const struct janas_llm_model *m)
     /* LFM3's: its short convolutions the recurrent layers, the norms after
        each part Gemma's without the rest of Gemma */
     int sconv = a->rec == JANAS_REC_SCONV;
+    if (a->npu_products) /* a residual past half precision (arch.h) */
+        return 0;
     if ((a->rec != JANAS_REC_NONE && a->rec != JANAS_REC_Q35 && !sconv) ||
         (a->attn_gate && a->rec != JANAS_REC_Q35) || a->shared_expert ||
         a->hc || a->zaya ||

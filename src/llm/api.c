@@ -523,6 +523,10 @@ static int32_t find_format_in(janas_llm *llm, const struct janas_jns *j,
     if (janas_jns_meta_u32(j, "tokenizer.ggml.eom_token_id", &endt) == 0 &&
         endt <= INT32_MAX && (int32_t)endt != llm->rcp_eom)
         add_stop(llm, (int32_t)endt);
+    /* Gemma 3's files name no end of a turn: the mark its template closes
+       every turn with is one (llama.cpp takes it by its name too) */
+    if (llm->format == FORMAT_OTHER && strstr(tmpl, "<end_of_turn>"))
+        add_stop(llm, janas_tokenizer_find(llm->tok, "<end_of_turn>"));
     /* ... and the list of them, where the file has one */
     int32_t eog[JANAS_GEN_MAX_STOP];
     int n_eog = janas_api_file_stops(j, eog, JANAS_GEN_MAX_STOP);
@@ -983,7 +987,9 @@ int32_t janas_llm_open(const char *path, const struct janas_llm_params *pp,
           strcmp(pre, "k2-horizon") == 0)) ||
         strcmp(kind, "gemma4") == 0 ||
         /* SentencePiece's own, by scores (tokenizer_spm.h): Nanbeige */
-        (strcmp(kind, "llama") == 0 && strcmp(arch, "nanbeige") == 0);
+        /* ... and Gemma 3's, with no space before the text */
+        (strcmp(kind, "llama") == 0 &&
+         (strcmp(arch, "nanbeige") == 0 || strcmp(arch, "gemma3") == 0));
     if (!known)
         rc = janas_api_fail(JANAS_LLM_EMODEL, "tokenizer %s/%s not supported",
                             kind, pre);

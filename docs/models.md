@@ -38,6 +38,8 @@ Janas-LLM reads its own format, `.jns`, converted from a **Q4_K_M** GGUF (Q3_K, 
 | **ZAYA1.5-8B-Diffusion** (`zaya1.5-8b`) — Zyphra's mixture of 16 experts a layer, one taken a token (8.8 billion weights, 1.3 active), Zyphra's own Q4_K_M; its decoding by diffusion with the draft heads converted apart (`hf2jns_zaya`), asked for with `--mtp` | [Zyphra](https://huggingface.co/Zyphra/ZAYA1.5-8B-Diffusion-GGUF) | 5.6 GB | 5.6 GB | 8 GB |
 | **Mellum2.1-12B-A2.5B-Thinking** (`mellum2.1-12b`) — JetBrains' mixture for code, 64 experts a layer, 8 taken a token (12 billion weights, 2.5 active), JetBrains' own Q4_K_M with the MTP block in the file: its drafts come with it; reasons when asked to, calls tools | [JetBrains](https://huggingface.co/JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF) | 8.3 GB | 9.4 GB | 16 GB |
 | **Aion-1.0-Instruct-2.3B** (`aion-1.0-2.3b`) — Microsoft's small dense model for summaries, rewriting and chat, Xylolabs' Q4_K_M; most of its layers look at the last 2,048 positions only; calls tools | [Xylolabs](https://huggingface.co/Xylolabs/Aion-1.0-Instruct-2.3B-GGUF) | 1.6 GB | 1.6 GB | 4 GB |
+| **Gemma-3-4b** (`gemma-3-4b`) — Google's Gemma 3, text and pictures (its encoder, `gemma-3-4b-q4km.vision.jns`, is in the same repository: put it beside the model); Gemma Terms of Use | [ggml-org](https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF) | 2.5 GB | 2.5 GB | 8 GB |
+| **Gemma-3-1b** (`gemma-3-1b`) — the smallest Gemma 3 with a chat template, text alone; Gemma Terms of Use | [ggml-org](https://huggingface.co/ggml-org/gemma-3-1b-it-GGUF) | 0.8 GB | 0.8 GB | 4 GB |
 | **Phi-4-mini** (`phi-4-mini`) — Microsoft's small model, with tool calls: 3.8 billion weights; MIT | [Unsloth](https://huggingface.co/unsloth/Phi-4-mini-instruct-GGUF) | 2.5 GB | 2.5 GB | 8 GB |
 | **gpt-oss-20b** (`gpt-oss-20b`) — OpenAI's open-weight model, a mixture of 32 experts a layer (4 a token), with reasoning at three efforts and tool calls: 21 billion weights, some 3.6 a token; its experts in MXFP4 as OpenAI released them; Apache 2.0 | [ggml-org](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF) | 12.1 GB | 13.3 GB | 16 GB |
 | **Dory2.0-4B** (`dory-2.0-4b`) — NVIDIA's Nemotron Labs model that runs its middle layers one to four times (`--loops`), with reasoning and tool calls: 4 billion weights, NVIDIA's own BF16 file; OpenMDW-1.1 | [NVIDIA](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF) | 8.2 GB | 8.2 GB | 16 GB |
@@ -125,6 +127,14 @@ bin/x86_64-linux/hf2jns_vision models/hf/Qwen/Qwen3.5-0.8B \
 bin/x86_64-linux/hf2jns_vision models/hf/google/gemma-4-E2B-it \
     models/jns/gemma-4-e2b-it.vision.jns
 ```
+
+Gemma 3's encoder (4B and larger) comes from the `mmproj` file beside its GGUF instead, by `mmproj2jns`, as Muse-Glimmer's and Pixtral's do:
+
+```
+bin/x86_64-linux/mmproj2jns mmproj-model-f16.gguf models/jns/gemma-3-4b-q4km.vision.jns
+```
+
+It is 852 MB, its matrices in half precision as the file has them; a picture is stretched to the model's square of 896 pixels with Pillow's bilinear filter, as the model's own processor does, and becomes 256 tokens, which see one another in the language model. Against llama.cpp's encoder on two pictures of that size, the least cosine of a token is 0.99997 (llama.cpp keeps a picture's proportions and pads it to the square: on pictures of another shape the two engines show the model different pixels).
 
 The engine finds it beside the model: the `.vision.jns` whose name is the longest beginning of the model's (`qwen3.5-0.8b.vision.jns` serves `qwen3.5-0.8b-q4km.jns` and every other quantization of it). For Qwen3.5-0.8B it is 202 MB, its matrices kept in bfloat16 as the checkpoint has them. Its output against llama.cpp's (an mmproj made from the same checkpoint): cosine 0.999997 on average. Gemma 4 E2B's is 338 MB; a picture is made at most 280 tokens, as its processor does, and its output against llama.cpp's is at a cosine of 0.999999 on average, 0.99999 at worst, on pictures of 256 and 252 tokens. E4B is converted the same way and answers the same questions about the same pictures. The 26B-A4B too (1.1 GB, 27 blocks; cosine 0.999998 on average against llama.cpp): in its language model a picture's tokens see one another, the later ones too, so the engine, finding its encoder beside it, reads prompts in blocks that hold a picture whole (320 tokens). The 12B's has no blocks - a patch of 48x48 pixels normed, through one dense layer, plus its positions - 100 MB, at a cosine of 1.000000 against llama.cpp's, its pictures attended both ways as the 26B's.
 

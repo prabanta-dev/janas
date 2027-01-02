@@ -29,7 +29,7 @@
 #include "llm/jns_write.h"
 
 #define GGML_F32 0
-#define GGML_F16 1
+#define GGML_F16 1 /* (Gemma 3's matrices: kept in half precision) */
 #define GGML_BF16 30
 
 static _Noreturn void die(const char *msg, const char *arg)
@@ -368,6 +368,124 @@ static void pixtral(char *what, size_t what_len, uint32_t *width)
              z.dim, z.heads, z.patch, z.merge, z.proj);
 }
 
+/* A matrix of rows outputs and cols inputs in half precision, written
+   transposed - an input's weights for every output together, as the
+   engine's products read them (vision_kernels.c vk_matmul_f16) - under
+   dst. The GGUF has it an output a row (its dimensions the inputs first),
+   or, with `turned`, transposed already. */
+static void mat16(const char *src, const char *dst, uint64_t rows,
+                  uint64_t cols, int turned)
+{
+    const struct janas_gguf_tensor *t = need_tensor(src);
+    if (t->type != GGML_F16 || t->n_dims != 2 || t->bytes != 2 * rows * cols ||
+        t->dims[0] != (turned ? rows : cols) ||
+        t->dims[1] != (turned ? cols : rows))
+        die("not the half-precision matrix the file says", src);
+    uint16_t *raw = read_tensor(t, src), *o = raw;
+    if (!turned) {
+        o = malloc(2 * rows * cols);
+        if (!o)
+            die("out of memory", src);
+        for (uint64_t r = 0; r < rows; r++)
+            for (uint64_t c = 0; c < cols; c++)
+                o[c * rows + r] = raw[r * cols + c];
+        free(raw);
+    }
+    uint64_t dims[2] = {rows, cols};
+    put(dst, GGML_F16, 2, dims, o, 2 * rows * cols);
+}
+
+/* Gemma 3's encoder (SigLIP): learned positions, LayerNorms and linears
+   with biases, a feed-forward of two matrices with a GELU between them;
+   then an average over squares of patches, an RMS norm and one matrix to
+   the language model's width. Its matrices stay in half precision, its
+   patch matrix and positions in float. The GGUF names the feed-forward's
+   two matrices the other way round (ffn_down is the first, from the
+   encoder's width to the wider one): written here as fc1 and fc2. */
+static void gemma3(char *what, size_t what_len, uint32_t *width)
+{
+    struct sizes z = common_meta("gemma3_vision");
+    uint32_t side = need_u32("clip.vision.image_size");
+    if (side % z.patch || side / z.patch > 256)
+        die("a picture's side that is no whole number of patches", NULL);
+    uint32_t grid = side / z.patch,
+             pool = u32_or("clip.vision.projector.scale_factor", 4);
+    if (!pool || grid % pool)
+        die("a grid of patches the pooling does not divide", NULL);
+    uint64_t pd = 3ull * z.patch * z.patch;
+    const struct janas_gguf_tensor *pe = need_tensor("v.patch_embd.weight");
+    if (pe->type != GGML_F32 || pe->bytes != 4 * pd * z.dim)
+        die("not the float patch matrix the file says", "v.patch_embd.weight");
+    uint64_t pdims[2] = {pd, z.dim};
+    put("v.patch_embd", GGML_F32, 2, pdims,
+        read_tensor(pe, "v.patch_embd.weight"), 4 * pd * z.dim);
+    vec("v.patch_embd.bias", "v.patch_embd.bias", z.dim, 1);
+    table("v.position_embd.weight", "v.position_embd", z.dim,
+          (uint64_t)grid * grid);
+    char s[96], d[64];
+    static const char *const A[] = {"attn_q", "attn_k", "attn_v", "attn_out"};
+    for (uint32_t l = 0; l < z.n_block; l++) {
+        for (int i = 0; i < 4; i++) {
+            snprintf(s, sizeof s, "v.blk.%u.%s.weight", l, A[i]);
+            snprintf(d, sizeof d, "v.blk.%u.%s", l, A[i]);
+            mat16(s, d, z.dim, z.dim, 0);
+            snprintf(s, sizeof s, "v.blk.%u.%s.bias", l, A[i]);
+            vec(s, s, z.dim, 1);
+        }
+        /* the first of the two is the one whose inputs are the encoder's
+           width */
+        snprintf(s, sizeof s, "v.blk.%u.ffn_down.weight", l);
+        const struct janas_gguf_tensor *fd_ = need_tensor(s);
+        int swapped = fd_->n_dims == 2 && fd_->dims[0] == z.dim;
+        const char *first = swapped ? "ffn_down" : "ffn_up",
+                   *second = swapped ? "ffn_up" : "ffn_down";
+        snprintf(s, sizeof s, "v.blk.%u.%s.weight", l, first);
+        snprintf(d, sizeof d, "v.blk.%u.fc1", l);
+        mat16(s, d, z.ff, z.dim, 0);
+        snprintf(s, sizeof s, "v.blk.%u.%s.bias", l, first);
+        snprintf(d, sizeof d, "v.blk.%u.fc1.bias", l);
+        vec(s, d, z.ff, 1);
+        snprintf(s, sizeof s, "v.blk.%u.%s.weight", l, second);
+        snprintf(d, sizeof d, "v.blk.%u.fc2", l);
+        mat16(s, d, z.dim, z.ff, 0);
+        snprintf(s, sizeof s, "v.blk.%u.%s.bias", l, second);
+        snprintf(d, sizeof d, "v.blk.%u.fc2.bias", l);
+        vec(s, d, z.dim, 1);
+        for (int k = 1; k <= 2; k++) {
+            snprintf(s, sizeof s, "v.blk.%u.ln%d.weight", l, k);
+            vec(s, s, z.dim, 1);
+            snprintf(s, sizeof s, "v.blk.%u.ln%d.bias", l, k);
+            vec(s, s, z.dim, 1);
+        }
+    }
+    vec("v.post_ln.weight", "v.post_ln.weight", z.dim, 1);
+    vec("v.post_ln.bias", "v.post_ln.bias", z.dim, 1);
+    vec("mm.soft_emb_norm.weight", "mm.soft_emb_norm.weight", z.dim, 1);
+    /* (the GGUF holds this one transposed already) */
+    mat16("mm.input_projection.weight", "mm.input_projection", z.proj, z.dim,
+          1);
+    janas_jw_u32(&W, "vision.image_size", side);
+    janas_jw_u32(&W, "vision.pool", pool);
+    janas_jw_str(&W, "vision.resize", "bilinear_pillow");
+    /* (the model's own soft token, 262144, is past the vocabulary of its
+       files: the positions are held by the token the vocabulary has for
+       what is no text) */
+    janas_jw_str(&W, "vision.token.image_text", "[multimodal]");
+    janas_jw_str(&W, "vision.token.start_text", "<start_of_image>");
+    janas_jw_str(&W, "vision.token.end_text", "<end_of_image>");
+    /* the model's template marks a picture's place with the start mark,
+       and its processor writes a blank line before the picture's start
+       and after its end (transformers' Gemma3Processor) */
+    janas_jw_str(&W, "vision.token.place_text", "<start_of_image>");
+    janas_jw_str(&W, "vision.frame_text", "\n\n");
+    *width = z.dim;
+    snprintf(what, what_len,
+             "%u blocks of %u, %u heads, patch %u, %u x %u patches pooled by "
+             "%u -> %u tokens of %u",
+             z.n_block, z.dim, z.heads, z.patch, grid, grid, pool,
+             grid / pool * (grid / pool), z.proj);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
@@ -387,11 +505,16 @@ int main(int argc, char **argv)
         glimmer(what, sizeof what, &width);
     else if (!strcmp(kind, "pixtral"))
         pixtral(what, sizeof what, &width);
+    else if (!strcmp(kind, "gemma3"))
+        gemma3(what, sizeof what, &width);
     else
-        die("not a projector this converts (muse-glimmer-1.5, pixtral)", kind);
+        die("not a projector this converts (muse-glimmer-1.5, pixtral, "
+            "gemma3)",
+            kind);
     janas_jw_str(&W, "vision.projector_type", kind);
-    const char *arch =
-        !strcmp(kind, "pixtral") ? "pixtral_vision" : "muse_glimmer_vision";
+    const char *arch = !strcmp(kind, "pixtral")  ? "pixtral_vision"
+                       : !strcmp(kind, "gemma3") ? "gemma3_vision"
+                                                 : "muse_glimmer_vision";
     uint64_t file_bytes = 0;
     if (janas_jw_write(&W, argv[2], arch, width, &file_bytes, err,
                        sizeof err) != 0)

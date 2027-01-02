@@ -28,6 +28,14 @@ static double cubic(double x)
     return 0;
 }
 
+/* Pillow's BILINEAR: a triangle a sample wide each side */
+static double triangle(double x)
+{
+    if (x < 0)
+        x = -x;
+    return x < 1.0 ? 1.0 - x : 0.0;
+}
+
 /* sinc(x) sinc(x / 3) within three samples of the centre */
 static double lanczos3(double x)
 {
@@ -50,8 +58,9 @@ static int taps_make(struct taps *t, int in, int out, int filter)
 {
     double scale = (double)in / out;
     double fs = scale < 1 ? 1 : scale;
-    int lz = filter == JANAS_RESIZE_LANCZOS;
-    double support = (lz ? 3.0 : 2.0) * fs;
+    int lz = filter == JANAS_RESIZE_LANCZOS,
+        bl = filter == JANAS_RESIZE_BILINEAR;
+    double support = (lz ? 3.0 : bl ? 1.0 : 2.0) * fs;
     t->ksize = (int)ceil(support) * 2 + 1;
     t->first = malloc(sizeof(int) * (size_t)out);
     t->count = malloc(sizeof(int) * (size_t)out);
@@ -72,7 +81,7 @@ static int taps_make(struct taps *t, int in, int out, int filter)
         int n = hi - lo;
         for (int i = 0; i < n; i++) {
             double d = (i + lo - centre + 0.5) / fs;
-            k[i] = lz ? lanczos3(d) : cubic(d);
+            k[i] = lz ? lanczos3(d) : bl ? triangle(d) : cubic(d);
             sum += k[i];
         }
         for (int i = 0; i < n; i++) {

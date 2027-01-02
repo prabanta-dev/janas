@@ -100,6 +100,13 @@ static void named_tokens(struct janas_vision *v)
         "vision.token.video_start_text", "vision.token.video_end_text",
         "vision.token.video_sep_text"};
     v->tok_image = v->tok_start = v->tok_end = -1;
+    v->tok_place = -1;
+    if (janas_jns_meta_str(&v->j, "vision.token.place_text", v->place_text,
+                           sizeof v->place_text) != 0)
+        v->place_text[0] = 0;
+    if (janas_jns_meta_str(&v->j, "vision.frame_text", v->frame_text,
+                           sizeof v->frame_text) != 0)
+        v->frame_text[0] = 0;
     for (int k = 0; k < 4; k++)
         v->tok_video[k] = -1;
     for (int k = 0; k < VTOK_N; k++)
@@ -113,6 +120,26 @@ const char *janas_vision_token_text(const struct janas_vision *v, int which)
     return which >= 0 && which < VTOK_N && v->tok_text[which][0]
                ? v->tok_text[which]
                : NULL;
+}
+
+const char *janas_vision_place_text(const struct janas_vision *v)
+{
+    return v->place_text[0] ? v->place_text : NULL;
+}
+
+void janas_vision_set_place(struct janas_vision *v, int32_t token)
+{
+    v->tok_place = token;
+}
+
+int32_t janas_vision_place(const struct janas_vision *v)
+{
+    return v->tok_place;
+}
+
+const char *janas_vision_frame_text(const struct janas_vision *v)
+{
+    return v->frame_text;
 }
 
 void janas_vision_set_tokens(struct janas_vision *v, int32_t image,
@@ -159,6 +186,8 @@ struct janas_vision *janas_vision_open(const char *path, char *err,
                   ? VISION_GLIM
               : !strncmp(v->j.h.arch, "pixtral_vision", sizeof v->j.h.arch)
                   ? VISION_PIXTRAL
+              : !strncmp(v->j.h.arch, "gemma3_vision", sizeof v->j.h.arch)
+                  ? VISION_G3
                   : 0;
     if (!v->kind)
         why = "not a vision encoder this runs";
@@ -169,12 +198,14 @@ struct janas_vision *janas_vision_open(const char *path, char *err,
             why = janas_vg_open(v);
         goto opened;
     }
-    if (!why && (v->kind == VISION_GLIM || v->kind == VISION_PIXTRAL)) {
-        named_tokens(v); /* vision_glim.c, vision_pixtral.c */
+    if (!why && (v->kind == VISION_GLIM || v->kind == VISION_PIXTRAL ||
+                 v->kind == VISION_G3)) {
+        named_tokens(v); /* vision_glim.c, vision_pixtral.c, vision_g3.c */
         why = read_data(v);
         if (!why)
-            why =
-                v->kind == VISION_GLIM ? janas_vgl_open(v) : janas_vpx_open(v);
+            why = v->kind == VISION_GLIM      ? janas_vgl_open(v)
+                  : v->kind == VISION_PIXTRAL ? janas_vpx_open(v)
+                                              : janas_vg3_open(v);
         goto opened;
     }
     if (!why &&
@@ -326,6 +357,10 @@ void janas_vision_size(const struct janas_vision *v, int w, int h,
         janas_vpx_size(v, w, h, max_tokens, rw, rh, nx, ny);
         return;
     }
+    if (v->kind == VISION_G3) {
+        janas_vg3_size(v, w, h, max_tokens, rw, rh, nx, ny);
+        return;
+    }
     double f = (double)v->patch * v->merge;
     double maxp = v->max_pixels, minp = v->min_pixels;
     if (max_tokens > 0 && maxp > (double)max_tokens * f * f)
@@ -377,6 +412,9 @@ int janas_vision_encode(struct janas_vision *v, const struct janas_image *im,
                                 err_len);
     if (v->kind == VISION_PIXTRAL)
         return janas_vpx_encode(v, im, max_tokens, pool, out, nx, ny, err,
+                                err_len);
+    if (v->kind == VISION_G3)
+        return janas_vg3_encode(v, im, max_tokens, pool, out, nx, ny, err,
                                 err_len);
     *out = NULL;
     int rw, rh;

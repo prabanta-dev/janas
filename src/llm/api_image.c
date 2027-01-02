@@ -93,6 +93,10 @@ static int name_tokens(janas_llm *llm)
             id[k] = janas_tokenizer_find(llm->tok, text);
     }
     janas_vision_set_tokens(llm->vis, id[0], id[1], id[2]);
+    /* the template's own mark of a picture's place, where it is another */
+    const char *place = janas_vision_place_text(llm->vis);
+    janas_vision_set_place(llm->vis,
+                           place ? janas_tokenizer_find(llm->tok, place) : -1);
     /* a video's four: all of them, or the model takes no video */
     int32_t vid[4];
     for (int k = 0; k < 4; k++) {

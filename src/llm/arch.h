@@ -184,6 +184,23 @@ struct janas_arch {
        attention and the experts on the CPU between them (model_npu_cpm.c):
        MiniCPM5's, Mellum 2's */
     int npu_pair;
+    /* Google's Gemma 3 (gemma3): Gemma 4's sandwich norms, scaled
+       embeddings and GELU on one geometry of heads (swa, swa_same), every
+       layer rotated (swa_rot) - the window layers plainly, on a base of
+       their own (10,000 where the file says none), the full ones with
+       their positions divided by the file's factor (rope.scaling.type
+       "linear": rope_lin). Five layers of six see the window, the sixth
+       the whole context: the file names no pattern (swa_period 6; 2 is
+       gpt-oss's, its even layers) */
+    int rope_lin, swa_period;
+    /* the NPU takes the products of such a model, not its layers whole:
+       its residual does not fit the half precision the NPU computes in.
+       Gemma 3's grows to a norm of 77,000 by its last layers (gemma-3-4b),
+       where what a layer adds falls below a half float's eleven bits: with
+       its 34 layers whole on the NPU the most likely token agreed with
+       llama.cpp at 209 of 256 positions in blocks of 64, with the products
+       alone at 247, the CPU's count (2 Jan 2027) */
+    int npu_products;
     /* Microsoft's Phi-3 and Phi-4 (phi3): Llama's dense layers whose
        rotation turns a part of the head (rope.dimension_count) by factors
        the file gives twice - rope_factors_long once a sequence is past

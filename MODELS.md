@@ -119,6 +119,17 @@ eb89c15a0ae9712be2ee462bf43802de14200f20f93b73da6eb68c2ebdd28e4e  K2-Horizon-7B-
 bac8a712f0fe5561e6f62b6fce04ea5f3d1f23abeb47564017cf6bedbfef4f53  k2-horizon-7b-q4km.jns   (gguf2jns)
 ```
 
+**Gemma-3-4b and Gemma-3-1b**, from [`ggml-org/gemma-3-4b-it-GGUF`](https://huggingface.co/ggml-org/gemma-3-4b-it-GGUF) (revision `d0976223`) and [`ggml-org/gemma-3-1b-it-GGUF`](https://huggingface.co/ggml-org/gemma-3-1b-it-GGUF) (revision `f9c28bcd`), their Q4_K_M files, the first of the `gemma3` architecture here; under the Gemma Terms of Use, passed on with the models. Each converted in one step; the 4B's picture encoder from the `mmproj` file of the same repository, by `mmproj2jns`.
+
+```
+882e8d2db44dc554fb0ea5077cb7e4bc49e7342a1f0da57901c0802ea21a0863  gemma-3-4b-it-Q4_K_M.gguf
+59b8c2e8de7a561c05fd92923dfd00fedb58072b594c90d350132080a6e52c10  gemma-3-4b-q4km.jns          (gguf2jns)
+8c0fb064b019a6972856aaae2c7e4792858af3ca4561be2dbf649123ba6c40cb  mmproj-model-f16.gguf
+6f62be156056fd4c601b666639c8b798b889dbe31895f4615aee07b72252fb38  gemma-3-4b-q4km.vision.jns   (mmproj2jns)
+8ccc5cd1f1b3602548715ae25a66ed73fd5dc68a210412eea643eb20eb75a135  gemma-3-1b-it-Q4_K_M.gguf
+55f24dce94dfc8af8c53b98be7de6f8e88ae57b581700d83c6b6ec39ffdcf114  gemma-3-1b-q4km.jns          (gguf2jns)
+```
+
 **Phi-4-mini**, from [`unsloth/Phi-4-mini-instruct-GGUF`](https://huggingface.co/unsloth/Phi-4-mini-instruct-GGUF) (revision `78eb92a4`), Unsloth's Q4_K_M, the first of the `phi3` architecture here; MIT. Converted in one step: the file's queries, keys and values, one matrix, are read apart, and so are its feed-forward's gate and up (the same bytes).
 
 ```

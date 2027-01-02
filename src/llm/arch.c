@@ -12,6 +12,18 @@ static const struct janas_arch archs[] = {
     /* Llama 3: Qwen3's dense layers without the heads' norms; its RoPE
        factors (rope_freqs, rope_scaling of type llama3) as Gemma 4's */
     {.name = "llama", .rec = JANAS_REC_NONE, .no_qk_norm = 1},
+    /* Google's Gemma 3 (270M to 27B) */
+    {.name = "gemma3",
+     .rec = JANAS_REC_NONE,
+     .gelu = 1,
+     .sandwich = 1,
+     .swa = 1,
+     .swa_same = 1,
+     .swa_rot = 1,
+     .swa_period = 6,
+     .kv16 = 1, /* as Gemma 4's */
+     .rope_lin = 1,
+     .npu_products = 1},
     /* Microsoft's Phi-3 and Phi-4 (Phi-4-mini) */
     /* (its keys and values at sixteen bits: 24 query heads on 8, and the
        rotation's magnitude sharpens the scores; against llama.cpp the mean
@@ -44,6 +56,7 @@ static const struct janas_arch archs[] = {
      .kv16 = 1,
      .ff_narrow = 1,
      .npu_pair = 1,
+     .swa_period = 2,
      .oai = 1},
     /* RecursiveSI's Flint */
     {.name = "flint",

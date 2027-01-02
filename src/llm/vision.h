@@ -33,6 +33,15 @@ void janas_vision_tokens(const struct janas_vision *v, int32_t *image,
    start, 2 the end), NULL when the file numbers it or the model has none;
    and the numbers, once looked up (-1: none). */
 const char *janas_vision_token_text(const struct janas_vision *v, int which);
+/* A template that marks a picture's place with another token than the
+   picture's own (Gemma 3's: the start mark): that token's text (NULL:
+   none), its number once the caller has looked it up (-1: none), and the
+   text the model's processor writes before the picture's start mark and
+   after its end one ("" where it writes none). */
+const char *janas_vision_place_text(const struct janas_vision *v);
+void janas_vision_set_place(struct janas_vision *v, int32_t token);
+int32_t janas_vision_place(const struct janas_vision *v);
+const char *janas_vision_frame_text(const struct janas_vision *v);
 void janas_vision_set_tokens(struct janas_vision *v, int32_t image,
                              int32_t start, int32_t end);
 /* A video's tokens, named the same way (which 3 .. 6: where the template

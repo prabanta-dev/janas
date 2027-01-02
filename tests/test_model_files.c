@@ -112,7 +112,8 @@ struct shape {
     int mtp;          /* an MTP block's tensors too */
     uint32_t hd;      /* the key's width (key_length); 0: 64 */
     /* more keys, after the architecture's name: "name=u:123" or
-       "name=f:1.5" ("a:" an array of one u32, "b:" of one bool, "t:" a bool),
+       "name=f:1.5" ("a:" an array of one u32, "b:" of one bool, "t:" a bool,
+       "s:" a string),
        up to 24 */
     const char *const *extra;
 };
@@ -160,7 +161,8 @@ static int write_gguf(const char *path, const struct shape *s)
     int nt = 0;
     /* (Hunyuan's dense models have Qwen3's tensors) */
     int q3 = !strncmp(s->arch, "qwen3", 5) || !strcmp(s->arch, "hunyuan-dense"),
-        q2 = !strcmp(s->arch, "qwen2"), phi = !strcmp(s->arch, "phi3");
+        q2 = !strcmp(s->arch, "qwen2"), phi = !strcmp(s->arch, "phi3"),
+        g3 = !strcmp(s->arch, "gemma3");
     uint32_t heads = s->heads, kv = s->kv;
     /* the shapes of a model of 4 heads of 64 and 2 KV heads, whatever the
        metadata says (the cases say wrong counts) */
@@ -179,7 +181,8 @@ static int write_gguf(const char *path, const struct shape *s)
     T(!strcmp(s->arch, "lfm2") ? "token_embd_norm.weight"
                                : "output_norm.weight",
       dm, 0, F32);
-    if (!phi) /* Phi: the embeddings' matrix is the output's too */
+    if (!phi && !g3) /* Phi, Gemma 3: the embeddings' matrix is the
+                        output's too */
         T("output.weight", dm, NV, Q8_0);
     if (phi) { /* ... and its rotation's two sets of factors */
         T("rope_factors_long.weight", HD / 2, 0, F32);
@@ -264,9 +267,13 @@ static int write_gguf(const char *path, const struct shape *s)
         T("blk.0.attn_output.weight", qd, dm, Q8_0);
     if (sp) /* ... and a gate a head on the attention's output */
         T("blk.0.attn_gate.weight", dm, heads, BF16);
-    if (q3 || flint) {
+    if (q3 || flint || g3) {
         T("blk.0.attn_q_norm.weight", HD, 0, F32);
         T("blk.0.attn_k_norm.weight", HD, 0, F32);
+    }
+    if (g3) { /* Gemma's norms after each part */
+        T("blk.0.post_attention_norm.weight", dm, 0, F32);
+        T("blk.0.post_ffw_norm.weight", dm, 0, F32);
     }
     if (flint || oai) /* a logit a head in the softmax, with no value */
         T("blk.0.attn_sinks.weight", heads, 0, F32);
@@ -363,6 +370,8 @@ static int write_gguf(const char *path, const struct shape *s)
             uint8_t v = (uint8_t)strtoul(e + 3, NULL, 10);
             str(&b, k), u32(&b, 9), u32(&b, 7), u64(&b, 1);
             put(&b, &v, 1);
+        } else if (e[1] == 's') { /* a string */
+            kv_str(&b, k, e + 3);
         } else if (e[1] == 't') { /* a bool */
             uint8_t v = (uint8_t)strtoul(e + 3, NULL, 10);
             str(&b, k), u32(&b, 7);
@@ -1131,6 +1140,55 @@ static void phi_case(const char *path)
     CHECK(ok && !memcmp(blk, tk[3], sizeof blk),
           "a Phi: a block's logits differ from its tokens' one by one");
     rope_long_value = 1.f;
+    q8_mix = 0;
+}
+
+/* Google's Gemma 3: Gemma 4's norms after each part, on one geometry of
+   heads, from a file that names no pattern of windows and no output
+   matrix. One layer: it opens; the layer sees the window (the first five
+   of every six do), on a rotation base of 10,000 where the file says none;
+   the full layers' angles are divided by the file's linear factor; a block
+   gives its tokens' logits one by one. */
+static void gemma3_case(const char *path)
+{
+    static float blk[NV], tk[4][NV];
+    static const int cpus[2] = {0, 1};
+    static const char *const keys[] = {"attention.sliding_window=u:2",
+                                       "rope.scaling.type=s:linear",
+                                       "rope.scaling.factor=f:8", NULL};
+    struct shape s = {"gemma3", 4, 2, Q8_0, Q8_0, 0, 0, 0, keys};
+    char err[512] = "";
+    q8_mix = 1;
+    int ok = write_gguf(path, &s) == 0 &&
+             last_logits(path, blk, err, sizeof err) &&
+             step_logits(path, tk, err, sizeof err);
+    CHECK(ok, "a Gemma 3 of one layer: no logits (%s)", err);
+    for (uint32_t v = 0; ok && v < NV; v++)
+        CHECK(isfinite(blk[v]), "a Gemma 3's logit %u is %g", v, blk[v]);
+    CHECK(!ok || !memcmp(blk, tk[3], sizeof blk),
+          "a Gemma 3: a block's logits differ from its tokens' one by one");
+    struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                  .n_ctx = 64,
+                                  .compute_cpus = cpus,
+                                  .n_compute = 2,
+                                  .io_cpus = cpus,
+                                  .n_io = 1};
+    struct janas_llm_model *m =
+        ok ? janas_llm_model_load(path, &o, err, sizeof err) : NULL;
+    CHECK(!ok || m, "a Gemma 3 does not open again: %s", err);
+    if (m) {
+        CHECK(m->layers[0].swa && m->window == 2,
+              "a Gemma 3's first layer does not see the window (window %u)",
+              m->window);
+        CHECK(m->rope_base_swa == 10000.0f,
+              "a Gemma 3's window layers turn on a base of %g",
+              (double)m->rope_base_swa);
+        CHECK(m->rope_freqs && m->rope_freqs[0] == 8.0f &&
+                  m->rope_freqs[m->n_rot / 2 - 1] == 8.0f,
+              "a Gemma 3's full layers' angles are not divided by the "
+              "file's factor");
+        janas_llm_model_free(m);
+    }
     q8_mix = 0;
 }
 
@@ -2072,6 +2130,7 @@ int main(void)
     deepseek2_case(path);
     gpt_oss_case(path);
     phi_case(path);
+    gemma3_case(path);
     ling_case(path, 0);
     ling_case(path, 1);
     lfm_case(path, "lfm3");

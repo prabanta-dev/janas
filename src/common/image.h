@@ -35,8 +35,12 @@ void janas_image_free(struct janas_image *im);
 int janas_image_resize(const struct janas_image *in, int w, int h,
                        struct janas_image *out);
 
-/* the same with the filter named: Pillow's BICUBIC or LANCZOS */
-enum { JANAS_RESIZE_BICUBIC = 0, JANAS_RESIZE_LANCZOS = 1 };
+/* the same with the filter named: Pillow's BICUBIC, LANCZOS or BILINEAR */
+enum {
+    JANAS_RESIZE_BICUBIC = 0,
+    JANAS_RESIZE_LANCZOS = 1,
+    JANAS_RESIZE_BILINEAR = 2
+};
 int janas_image_resize_with(const struct janas_image *in, int w, int h,
                             int filter, struct janas_image *out);
 

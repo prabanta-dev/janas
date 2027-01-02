@@ -321,6 +321,38 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "dce86cd77cabc3682bfae638a6ca1334cd4c25ed09e13bd300555e17d776d655",
      .ram_gb = 16},
+    /* Google's Gemma 3 (gemma3): Gemma 4's norms and windows on one
+       geometry of heads; ggml-org's Q4_K_M files, under the Gemma Terms of
+       Use. Against llama.cpp 291 of 300 each (2 Jan 2027). The 4B reads
+       pictures with its encoder beside it, gemma-3-4b-q4km.vision.jns of
+       the same repository */
+    {.name = "gemma-3-4b",
+     .what = "Google Gemma-3-4b-it, dense - pictures with its encoder "
+             "beside it",
+     .repo = "ggml-org/gemma-3-4b-it-GGUF",
+     .parts = {"gemma-3-4b-it-Q4_K_M.gguf"},
+     .part_sha =
+         {"882e8d2db44dc554fb0ea5077cb7e4bc49e7342a1f0da57901c0802ea21a0863"},
+     .gguf_gb = 2.49,
+     .out = "gemma-3-4b-q4km.jns",
+     .jns_repo = "prabanta-dev/gemma-3-4b-it-JNS",
+     .jns_gb = 2.49,
+     .flat_sha =
+         "59b8c2e8de7a561c05fd92923dfd00fedb58072b594c90d350132080a6e52c10",
+     .ram_gb = 8},
+    {.name = "gemma-3-1b",
+     .what = "Google Gemma-3-1b-it, dense, text alone",
+     .repo = "ggml-org/gemma-3-1b-it-GGUF",
+     .parts = {"gemma-3-1b-it-Q4_K_M.gguf"},
+     .part_sha =
+         {"8ccc5cd1f1b3602548715ae25a66ed73fd5dc68a210412eea643eb20eb75a135"},
+     .gguf_gb = 0.81,
+     .out = "gemma-3-1b-q4km.jns",
+     .jns_repo = "prabanta-dev/gemma-3-1b-it-JNS",
+     .jns_gb = 0.81,
+     .flat_sha =
+         "55f24dce94dfc8af8c53b98be7de6f8e88ae57b581700d83c6b6ec39ffdcf114",
+     .ram_gb = 4},
     /* Microsoft's Phi-4-mini (phi3): Llama's dense layers, the rotation
        by two sets of factors; Unsloth's Q4_K_M. Against llama.cpp 285 of
        300 (2 Jan 2027) */

@@ -17,7 +17,13 @@
 
 #define MAX_BLOCKS 64
 
-enum { VISION_QWEN = 1, VISION_GEMMA = 2, VISION_GLIM = 3, VISION_PIXTRAL = 4 };
+enum {
+    VISION_QWEN = 1,
+    VISION_GEMMA = 2,
+    VISION_GLIM = 3,
+    VISION_PIXTRAL = 4,
+    VISION_G3 = 5 /* Gemma 3's SigLIP (vision_g3.c) */
+};
 
 /* the tokens a file names by their text: the picture's, its start, its end;
    then a video's: where the template puts it, its start, its end and what
@@ -62,9 +68,16 @@ struct janas_vision {
     float eps, theta, mean[3], stdv[3];
     int32_t tok_image, tok_start, tok_end;
     char tok_text[VTOK_N][48]; /* "": numbered in the file, or none */
-    int32_t tok_video[4];      /* VTOK_VIDEO .. VTOK_VSEP, numbered; -1: none */
-    uint32_t video_frames;     /* a video's frames at most; 0: no video */
-    void *own;                 /* the state of the kinds with their own file */
+    /* where a template marks a picture's place with another token than
+       the picture's own (Gemma 3's writes the start mark): that token's
+       text and number (-1: the picture's own), and the text the model's
+       processor puts before the start mark and after the end one ("":
+       none) */
+    char place_text[48], frame_text[16];
+    int32_t tok_place;
+    int32_t tok_video[4];  /* VTOK_VIDEO .. VTOK_VSEP, numbered; -1: none */
+    uint32_t video_frames; /* a video's frames at most; 0: no video */
+    void *own;             /* the state of the kinds with their own file */
     /* Qwen */
     const uint16_t *patch_w, *pos, *m_fc1, *m_fc2;
     const float *patch_b, *m_ln_w, *m_ln_b, *m_fc1_b, *m_fc2_b;
@@ -115,6 +128,13 @@ const char *janas_vpx_open(struct janas_vision *v);
 void janas_vpx_size(const struct janas_vision *v, int w, int h, int max_tokens,
                     int *rw, int *rh, int *nx, int *ny);
 int janas_vpx_encode(struct janas_vision *v, const struct janas_image *im,
+                     int max_tokens, struct janas_pool *pool, float **out,
+                     int *nx, int *ny, char *err, size_t err_len);
+/* vision_g3.c: the same for Gemma 3's (a SigLIP) */
+const char *janas_vg3_open(struct janas_vision *v);
+void janas_vg3_size(const struct janas_vision *v, int w, int h, int max_tokens,
+                    int *rw, int *rh, int *nx, int *ny);
+int janas_vg3_encode(struct janas_vision *v, const struct janas_image *im,
                      int max_tokens, struct janas_pool *pool, float **out,
                      int *nx, int *ny, char *err, size_t err_len);
 /* vision_gemma_u.c: the same for Gemma 4 12B's encoder without blocks */

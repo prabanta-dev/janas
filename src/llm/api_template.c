@@ -869,6 +869,11 @@ static int tids_picture(const janas_llm *llm, struct tids *o,
 {
     int32_t img, vs, ve;
     janas_vision_tokens(llm->vis, &img, &vs, &ve);
+    /* the text the model's processor puts around a picture (Gemma 3: a
+       blank line before its start mark and after its end one) */
+    const char *fr = janas_vision_frame_text(llm->vis);
+    if (fr[0] && tids_run(llm, o, fr, strlen(fr)))
+        return -1;
     /* a start the model has no token for (-1) is not written, nor an end */
     int framed = vs < 0 || (o->n && o->v[o->n - 1] == vs);
     if (!framed && tids_put(o, &vs, 1))
@@ -881,7 +886,9 @@ static int tids_picture(const janas_llm *llm, struct tids *o,
     for (uint32_t k = 0; k < pic->nx * pic->ny; k++)
         if (tids_put(o, &img, 1))
             return -1;
-    return framed || ve < 0 ? 0 : tids_put(o, &ve, 1);
+    if (!(framed || ve < 0) && tids_put(o, &ve, 1))
+        return -1;
+    return fr[0] ? tids_run(llm, o, fr, strlen(fr)) : 0;
 }
 
 /* A video where the template put its placeholder: its start, then each
@@ -925,6 +932,10 @@ static int32_t text_tokens(const janas_llm_chat *c, size_t upto,
     if (llm->vis) {
         janas_vision_tokens(llm->vis, &img, &vs, &ve);
         janas_vision_video(llm->vis, vid);
+        /* the template's own mark of a picture's place (Gemma 3's start
+           mark), where it is not the picture's token */
+        if (janas_vision_place(llm->vis) >= 0)
+            img = janas_vision_place(llm->vis);
     }
     size_t mi = 0, pi = 0; /* the next picture: message, index */
     int err = 0;
