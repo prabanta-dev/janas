@@ -245,6 +245,16 @@ static int take_recipient(janas_llm_chat *c, int32_t t)
         c->in_call = 1;
         c->body.n = 0;
     }
+    /* gpt-oss: the function's name from the header, then its arguments */
+    if (kind == JANAS_RCP_MESSAGE && c->rcp.tool && c->tools &&
+        llm->tools == JANAS_TOOLS_HARMONY) {
+        const char *fn = NULL;
+        size_t fl = janas_rcp_function(&c->rcp, &fn);
+        c->in_call = 1;
+        c->body.n = 0;
+        janas_buf_put(&c->body, fn ? fn : "", fl);
+        janas_buf_put(&c->body, "\n", 1);
+    }
     janas_api_record(c, t, JANAS_LLM_PART_MARK, "", 0);
     return 1;
 }
@@ -254,7 +264,10 @@ static int take_recipient(janas_llm_chat *c, int32_t t)
 static void end_call_message(janas_llm_chat *c)
 {
     struct janas_buf text = {0};
-    janas_api_close_atem(c, &text);
+    if (c->llm->tools == JANAS_TOOLS_HARMONY)
+        janas_api_close_call(c, &text);
+    else
+        janas_api_close_atem(c, &text);
     if (text.n) {
         janas_api_rtext_add(c, text.p, text.n);
         give(c, text.p, text.n);
@@ -279,14 +292,16 @@ static int take_call_message(janas_llm_chat *c, int32_t t)
     janas_buf_put(&c->body, tmp, k);
     janas_api_record(c, t, JANAS_LLM_PART_CALL, tmp, k);
     size_t e = sizeof(end) - 1;
-    if (c->body.n >= e && !memcmp(c->body.p + c->body.n - e, end, e))
+    if (llm->tools == JANAS_TOOLS_ATEM && c->body.n >= e &&
+        !memcmp(c->body.p + c->body.n - e, end, e))
         end_call_message(c);
     return 1;
 }
 
 void janas_api_end_calls(janas_llm_chat *c)
 {
-    if (!c->in_call || c->llm->tools != JANAS_TOOLS_MISTRAL)
+    if (!c->in_call || (c->llm->tools != JANAS_TOOLS_MISTRAL &&
+                        c->llm->tools != JANAS_TOOLS_HARMONY))
         return;
     struct janas_buf text = {0};
     janas_api_close_call(c, &text);

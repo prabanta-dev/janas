@@ -138,6 +138,10 @@ static int narrow_refused(const struct janas_llm_model *m)
     const struct janas_arch *a = m->a;
     if (m->d_model % JANAS_QK == 0 && (m->n_head * m->head_dim) % JANAS_QK == 0)
         return 0;
+    /* gpt-oss, 2880 wide: its windows and its mixture read it (its
+       matrices are in blocks of 32, its queries 4096 wide) */
+    if (a->oai)
+        return (m->n_head * m->head_dim) % JANAS_QK != 0;
     return a->rec != JANAS_REC_NONE || a->hc || a->nh || a->ds4 || a->ink ||
            a->nc || a->swa || a->sandwich || a->shared_expert || a->zaya ||
            a->attn_gate || a->gate_own || m->n_expert > 1;
@@ -347,8 +351,18 @@ static int load_swa_rot(struct janas_llm_model *m, const uint8_t **pat)
     uint64_t np = 0;
     snprintf(key, sizeof(key), "%.32s.attention.sliding_window_pattern",
              m->j.h.arch);
-    if (janas_jns_meta_bytes(&m->j, key, &np, pat) || np < m->n_layer ||
-        (m->swa_pat_n = (uint32_t)np) == 0 ||
+    if (m->a->oai && janas_jns_meta_bytes(&m->j, key, &np, pat)) {
+        /* gpt-oss's files name none: the even layers see the window */
+        if (!(m->swa_own = malloc(m->n_layer ? m->n_layer : 1)))
+            return -1;
+        for (uint32_t l = 0; l < m->n_layer; l++)
+            m->swa_own[l] = l % 2 == 0;
+        *pat = m->swa_own;
+        np = m->n_layer;
+    } else if (janas_jns_meta_bytes(&m->j, key, &np, pat)) {
+        return -1;
+    }
+    if (np < m->n_layer || (m->swa_pat_n = (uint32_t)np) == 0 ||
         meta_u32(m, "attention.head_count_kv", &m->n_head_kv) ||
         meta_u32(m, "attention.sliding_window", &m->window) || m->window == 0)
         return -1;
@@ -906,6 +920,11 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
             NEED_T(sk, "attn_sinks.weight", m->n_head)
             ly->sinks = f32(m, sk);
         }
+        if (m->a->oai) { /* gpt-oss: the output's bias too */
+            const struct janas_jns_tensor *ob;
+            NEED_T(ob, "attn_output.bias", dm)
+            ly->o_bias = f32(m, ob);
+        }
         if (m->a->qkv_bias) {
             NEED(q_bias, "attn_q.bias", T_F32, qd, 0)
             NEED(k_bias, "attn_k.bias", T_F32, kvd, 0)
@@ -1015,6 +1034,8 @@ static int load_layer(struct janas_llm_model *m, const struct janas_jns *j,
         }
         ly->router16 = h16;
     }
+    if (m->a->oai && janas_m_oai_layer(m, j, l, ly, err, err_len) != 0)
+        return -1;
     if (m->a->sandwich && ly->gate_inp) {
         /* Gemma 4's mixture: the dense feed-forward beside the experts (as
            wide as its file says, widened by gguf2jns), its norms, and the
@@ -1706,7 +1727,11 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             goto fail;
         }
         if (gt->type == 0 || r == 0 || (r != m->d_ff && m->n_expert > 1) ||
-            gt->cols != m->d_model || up->rows != r || up->cols != m->d_model ||
+            /* (gpt-oss's rows, which the converter pads to whole groups
+               with zeros) */
+            (gt->cols != m->d_model &&
+             !(m->a->oai && gt->cols == JANAS_QKN(m->d_model) * JANAS_QK)) ||
+            up->rows != r || up->cols != gt->cols ||
             (narrow &&
              (!m->a->hc || janas_qtype_row_bytes((int)dn->type, r) == 0)) ||
             (by_neuron ? dn->rows != r || dn->cols != m->d_model
@@ -2792,6 +2817,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     free(m->ks_off);
     free(m->kv_cap);
     free(m->yarn_ff);
+    free(m->swa_own);
     free(m->kv_ring);
     free(m->kv_swa);
     free(m->kv_hd);

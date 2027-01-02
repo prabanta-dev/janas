@@ -381,6 +381,12 @@ static struct janas_npu_mm *graph2(struct janas_llm_model *m,
         snprintf(err, len, "layer %u: a type the NPU does not take", l);
         return NULL;
     }
+    if (ly->o_bias) { /* gpt-oss: the output's bias */
+        int bd[2] = {1, d};
+        o = npu_ir_add(&ir, "ob", o,
+                       npu_ir_const(&ir, "wob", "f32", 2, bd, ly->o_bias,
+                                    (size_t)d * sizeof(float)));
+    }
     int x1 = npu_ir_add(&ir, "x1", lx, o);
     npu_ir_result(&ir, x1);
     npu_ir_result(&ir, npu_ir_rms_norm_g(&ir, "hf", x1, f32(m, ly->ffn_norm), d,

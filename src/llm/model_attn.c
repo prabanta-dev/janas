@@ -517,6 +517,9 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                                    .cols = qd,
                                    .n_vec = na};
     janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
+    if (ly->o_bias) /* gpt-oss: the output's bias */
+        for (uint32_t j = 0; j < na; j++)
+            add_bias(m->xn + (size_t)j * dm, ly->o_bias, dm);
     if (ly->post_attn)
         janas_m_post_norm(m, f32(m, ly->post_attn), n);
     if (m->a->zaya) /* its own: scaled by vectors */

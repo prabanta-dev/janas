@@ -21,6 +21,8 @@ layout(push_constant) uniform P { uvec2 dout, pw, inv, sh, shw, y; uint dm, k, h
 void main()
 {
     uint j = gl_WorkGroupID.y, d = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (d >= p.dm) /* a width that ends inside a block (gpt-oss's 2880) */
+        return;
     F DO = F(p.dout), PW = F(p.pw);
     U1 INV = U1(p.inv);
     float s = 0.0;

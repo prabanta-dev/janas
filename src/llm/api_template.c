@@ -187,6 +187,15 @@ void janas_api_template_levels(struct janas_tmpl *t, const char *src)
     }
     if (!t->n_levels)
         levels_compared(t, src);
+    /* gpt-oss's: the effort written as it is given ("Reasoning: " +
+       reasoning_effort), for a model made for three of them and none to
+       go without */
+    if (!t->n_levels && strstr(src, "\"Reasoning: \" + reasoning_effort")) {
+        static const char *const three[] = {"low", "medium", "high"};
+        for (int i = 0; i < 3; i++)
+            snprintf(t->levels[i], sizeof t->levels[i], "%s", three[i]);
+        t->n_levels = 3;
+    }
     /* its own default, where it sets one: set reasoning_effort = 'x' */
     t->def_level[0] = 0;
     const char *d = t->n_levels ? strstr(src, "set reasoning_effort = ") : NULL;
@@ -545,6 +554,12 @@ static void put_message(const janas_llm_chat *c, const struct cmsg *m,
             memo_reasoning(c, m, &r);
         if (r.n) {
             janas_buf_puts(d, ", \"reasoning_content\": ");
+            put_str(d, r.p, r.n);
+        }
+        /* gpt-oss's template reads it under this name, and takes it from
+           a message with calls alone (it raises on both that and text) */
+        if (r.n && c->llm->rcp_channels && !(m->n_calls && m->n)) {
+            janas_buf_puts(d, ", \"thinking\": ");
             put_str(d, r.p, r.n);
         }
         janas_buf_free(&r);
@@ -1006,7 +1021,10 @@ int32_t janas_api_template_build(janas_llm_chat *c, uint32_t *reply_off)
     c->in_think = c->in_turn = c->chan_label = 0;
     /* messages with a recipient: the prompt ends inside the reply's first
        header ("<|start|>assistant") */
-    janas_rcp_begin(&c->rcp);
+    if (c->llm->rcp_channels)
+        janas_rcp_begin_channels(&c->rcp);
+    else
+        janas_rcp_begin(&c->rcp);
     for (size_t i = *reply_off; i < c->n_ids; i++)
         if (janas_think_opens(llm, c->ids[i]))
             c->in_think = 1, c->think_kind = janas_think_opens(llm, c->ids[i]);

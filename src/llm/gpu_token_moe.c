@@ -31,6 +31,26 @@ void janas_gt_free_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
     *seg = NULL;
 }
 
+/* gpt-oss's biases (oai_bias.comp): a of w numbers added to n rows of y,
+   stride floats apart; or, with pairs, expert pe[q]'s w numbers of a to
+   row inv[q], for the n pairs q of the block */
+void janas_gt_rec_oai_bias(struct janas_gpu *g, struct janas_gpu_tok *t,
+                           VkPipeline *bound, VkDeviceAddress y, const float *a,
+                           size_t a_n, uint32_t w, uint32_t stride, uint32_t n,
+                           int pairs)
+{
+    struct push_ob p = {
+        .w = w, .stride = stride, .n = n, .mode = pairs ? 1u : 0u};
+    janas_g_push_addr(p.y, y);
+    janas_g_push_addr(p.a, janas_gt_addr_of(g, a, a_n * 4));
+    janas_g_push_addr(p.pe, t->buf.addr + t->o_pe);
+    janas_g_push_addr(p.inv, t->buf.addr + t->o_inv);
+    janas_gt_bind(g, bound, t->p_ob);
+    janas_gt_push(g, &p, sizeof(p));
+    g->vkCmdDispatch(g->cb, (w + 255) / 256, n, 1);
+    janas_g_compute_barrier(g);
+}
+
 /* A mixture's layer l up to its router's choice, on the block normalized
    in q256 and XNF: the shared expert into SH, the router's logits, then
    each token's experts and weights (PE, PW, SHW), for the CPU to read. */
@@ -55,6 +75,9 @@ int janas_gt_rec_router(struct janas_gpu *g, struct janas_gpu_tok *t,
                        B + (ly->pre_norm2 ? t->o_rin : t->o_xnf), B + t->o_r,
                        ne + (ly->sh_gate ? 1 : 0), md->dm, ne + 1, n, 1.0f);
     janas_g_compute_barrier(g);
+    if (ly->route_b) /* gpt-oss: a bias on the scores */
+        janas_gt_rec_oai_bias(g, t, bound, B + t->o_r, ly->route_b, ne, ne,
+                              ne + 1, n, 0);
     struct push_tk pk = {.ne = ne,
                          .rs = ne + 1,
                          .k = md->k,
@@ -146,7 +169,7 @@ void janas_gt_rec_experts(struct janas_gpu *g, struct janas_gpu_tok *t,
                           int part)
 {
     VkDeviceAddress B = t->buf.addr;
-    uint32_t np = n * md->k, nbd = md->dm / JANAS_QK, nbf = t->effp / JANAS_QK;
+    uint32_t np = n * md->k, nbd = JANAS_QKN(md->dm), nbf = t->effp / JANAS_QK;
     int dt = ly->down.type, gtp = ly->gate.type;
     if (part == 2)
         goto sum;
@@ -165,10 +188,18 @@ void janas_gt_rec_experts(struct janas_gpu *g, struct janas_gpu_tok *t,
                     : gtp == JANAS_Q3_K      ? g->pipe_id3
                     : gtp == JANAS_Q2_0      ? g->pipe_idb[2]
                                              : g->pipe_id4,
-                    B + t->o_tab1, md->eff, md->dm, nbd, t->tiles1, md->dm / 32,
-                    t->o_ind);
+                    B + t->o_tab1, md->eff, ly->gate.cols, nbd, t->tiles1,
+                    ly->gate.cols / 32, t->o_ind);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_GATEUP);
+    if (ly->eb_gate) { /* gpt-oss: each expert's bias on its gate and up */
+        size_t all = (size_t)md->n_expert * md->oai_ff;
+        janas_gt_rec_oai_bias(g, t, bound, B + t->o_egu, ly->eb_gate, all,
+                              md->oai_ff, t->effp, np, 1);
+        janas_gt_rec_oai_bias(g, t, bound,
+                              B + t->o_egu + (size_t)np * t->effp * 4,
+                              ly->eb_up, all, md->oai_ff, t->effp, np, 1);
+    }
     struct push_ac ac = {.blocks = np * nbf, .gelu = (uint32_t)t->gelu};
     janas_g_push_addr(ac.g, B + t->o_egu);
     janas_g_push_addr(ac.u, B + t->o_egu + (size_t)np * t->effp * 4);
@@ -195,6 +226,11 @@ void janas_gt_rec_experts(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (part == 1)
         return;
 sum:;
+    if (ly->eb_down) /* gpt-oss: each expert's bias on its output (the CPU's
+                        rows, computed without it, included) */
+        janas_gt_rec_oai_bias(g, t, bound, B + t->o_dout, ly->eb_down,
+                              (size_t)md->n_expert * md->dm, md->dm, md->dm, np,
+                              1);
     struct push_cb pc = {
         .dm = md->dm, .k = md->k, .has_sh = ly->sh_gate_w.type != 0};
     janas_g_push_addr(pc.dout, B + t->o_dout);
@@ -205,7 +241,7 @@ sum:;
     janas_g_push_addr(pc.y, YD);
     janas_gt_bind(g, bound, t->p_cb);
     janas_gt_push(g, &pc, sizeof(pc));
-    g->vkCmdDispatch(g->cb, md->dm / JANAS_QK, n, 1);
+    g->vkCmdDispatch(g->cb, JANAS_QKN(md->dm), n, 1);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_COMBINE);
 }
@@ -533,7 +569,7 @@ void janas_gt_rec_plan(struct janas_gpu *g, struct janas_gpu_tok *t,
                          .n = n,
                          .k = md->k,
                          .ne = md->n_expert,
-                         .nbd = md->dm / JANAS_QK,
+                         .nbd = JANAS_QKN(md->dm),
                          .nbf = t->effp / JANAS_QK,
                          .ep = t->effp,
                          .dm = md->dm,
@@ -597,7 +633,7 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
 {
     const struct janas_gpu_tok_layer *ly = &md->layers[l];
     uint32_t k = md->k, ne = md->n_expert, np = n * k, nd = 0;
-    uint32_t nbd = md->dm / JANAS_QK, nbf = t->effp / JANAS_QK, ep = t->effp;
+    uint32_t nbd = JANAS_QKN(md->dm), nbf = t->effp / JANAS_QK, ep = t->effp;
     host_side(g, t, t->o_pe, (size_t)np * 4, 0);
     const uint32_t *pe = (const uint32_t *)(t->buf.map + t->o_pe);
     uint32_t *cnt = t->cnt, *gt = (uint32_t *)(t->buf.map + t->o_gt),
@@ -699,7 +735,8 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
         r2 = by_rows(g, t, ly->down.type, n) != VK_NULL_HANDLE;
     uint32_t s1 = r1 ? MVID_NV : 16, s2 = r2 ? MVID_NV : 16;
     /* the matrices' bytes; a down matrix's rows may end inside a group */
-    size_t gb = (size_t)md->eff * janas_qtype_row_bytes(ly->gate.type, md->dm),
+    size_t gb = (size_t)md->eff *
+                janas_qtype_row_bytes(ly->gate.type, ly->gate.cols),
            db = (size_t)md->dm * janas_qtype_row_bytes(ly->down.type, md->eff) +
                 4,
            pb = (size_t)md->dm * nbf * JANAS_Q6KP_PLANE;

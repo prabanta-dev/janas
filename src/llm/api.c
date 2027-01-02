@@ -191,6 +191,28 @@ int janas_api_file_stops(const struct janas_jns *j, int32_t *out, int cap)
 static void find_recipients(janas_llm *llm, const char *tmpl)
 {
     llm->rcp_start = llm->rcp_message = llm->rcp_eom = -1;
+    llm->rcp_channels = 0;
+    if (llm->format == FORMAT_OTHER && strstr(tmpl, "<|channel|>analysis") &&
+        strstr(tmpl, "<|channel|>final<|message|>")) {
+        /* gpt-oss: messages by channel, ended by <|end|>; a call's by
+           <|call|>, where the reply stops as at <|return|> */
+        int32_t start = janas_tokenizer_find(llm->tok, "<|start|>"),
+                message = janas_tokenizer_find(llm->tok, "<|message|>"),
+                end = janas_tokenizer_find(llm->tok, "<|end|>"),
+                call = janas_tokenizer_find(llm->tok, "<|call|>");
+        if (start < 0 || message < 0 || end < 0)
+            return;
+        llm->rcp_start = start;
+        llm->rcp_message = message;
+        llm->rcp_eom = end;
+        llm->rcp_channels = 1;
+        add_stop(llm, janas_tokenizer_find(llm->tok, "<|return|>"));
+        if (call >= 0 && strstr(tmpl, "<|call|>")) {
+            add_stop(llm, call);
+            llm->tools = JANAS_TOOLS_HARMONY;
+        }
+        return;
+    }
     if (llm->format != FORMAT_OTHER ||
         !strstr(tmpl, "<|start|>assistant to=self<|message|>") ||
         !strstr(tmpl, "<|eom|>"))

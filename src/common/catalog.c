@@ -321,6 +321,24 @@ const struct janas_model_entry janas_catalog[] = {
      .flat_sha =
          "dce86cd77cabc3682bfae638a6ca1334cd4c25ed09e13bd300555e17d776d655",
      .ram_gb = 16},
+    /* OpenAI's gpt-oss-20b (gpt-oss): 24 layers, each a mixture of 32
+       experts, 4 a token, with biases and an activation of its own; the
+       experts in MXFP4 as OpenAI released them (ggml-org's file). Against
+       llama.cpp 286 of 300 (2 Jan 2027) */
+    {.name = "gpt-oss-20b",
+     .what = "OpenAI gpt-oss-20b, 32 experts a layer, 4 a token - reasoning "
+             "at three efforts, tools",
+     .repo = "ggml-org/gpt-oss-20b-GGUF",
+     .parts = {"gpt-oss-20b-MXFP4.gguf"},
+     .part_sha =
+         {"27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"},
+     .gguf_gb = 12.11,
+     .out = "gpt-oss-20b-mxfp4.jns",
+     .jns_repo = "prabanta-dev/gpt-oss-20b-JNS",
+     .jns_gb = 13.27,
+     .flat_sha =
+         "d8096b7127c7e72b617f3dce34339ac599859befa78f6923eed37449eb6af3c3",
+     .ram_gb = 16},
     /* NVIDIA's Dory 2.0 (dory2): a block of its layers run one to four
        times, gated delta products, attentions and feed-forwards; NVIDIA's
        own BF16 file, under the OpenMDW-1.1 of the Nemotrons below. Against

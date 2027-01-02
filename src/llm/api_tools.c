@@ -292,7 +292,7 @@ int janas_api_reply_setup(janas_llm_chat *c)
         llm->tools != JANAS_TOOLS_DSML && llm->tools != JANAS_TOOLS_ATEM &&
         llm->tools != JANAS_TOOLS_CPM && llm->tools != JANAS_TOOLS_ARGKV &&
         llm->tools != JANAS_TOOLS_PYLIST && llm->tools != JANAS_TOOLS_MISTRAL &&
-        c->reply_at != UINT32_MAX;
+        llm->tools != JANAS_TOOLS_HARMONY && c->reply_at != UINT32_MAX;
     int choice = tools ? c->tool_choice : JANAS_LLM_TOOLS_NONE;
     /* Inkling's calls follow a message mark and the function's name, which
        the grammar of a whole reply does not write: a call required is not
@@ -471,7 +471,8 @@ void janas_api_close_call(janas_llm_chat *c, struct janas_buf *text)
         c->calls[c->n_calls++] = (struct rcall){.name = name.p, .args = args.p};
     } else {
         /* not a call after all: it stays in the text as it was written */
-        int ink = c->llm->tools == JANAS_TOOLS_INK,
+        int ink = c->llm->tools == JANAS_TOOLS_INK ||
+                  c->llm->tools == JANAS_TOOLS_HARMONY, /* no marks of text */
             mis = c->llm->tools == JANAS_TOOLS_MISTRAL,
             cpm = c->llm->tools == JANAS_TOOLS_CPM;
         if (!ink)

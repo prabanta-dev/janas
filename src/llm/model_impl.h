@@ -49,6 +49,10 @@ struct layer {
     const struct zaya_layer *zyl; /* ZAYA's own weights (model_zaya.c) */
     struct mla_layer *mla;        /* Ling 3.0's attention (model_mla.c) */
     const float *sinks;           /* Flint: a sink a query head (n_head) */
+    /* gpt-oss (model_oai.c): the bias of the attention's output, of the
+       router's scores (n_expert), and of each expert's gate, up (its
+       width each) and down (d_model), expert after expert */
+    const float *o_bias, *route_b, *eb_gate, *eb_up, *eb_down;
     /* Ling 3.0's recurrent layers (JANAS_REC_KDA): q, k and v each from a
        matrix of its own (d_inner rows), the decay's product (ssm_f;
        the output gate's is ssm_z) */
@@ -373,6 +377,12 @@ struct janas_llm_model {
        none do), and how many it names */
     const uint8_t *swa_pat;
     uint32_t swa_pat_n;
+    uint8_t *swa_own; /* a pattern the file does not name (gpt-oss) */
+    /* gpt-oss (model_oai.c): the layer whose experts are being run, and
+       an expert's width */
+    const struct layer *oai_ly;
+    uint32_t oai_ff;
+    int oai_rows; /* rows computed for a GPU's pass (janas_m_expert_rows) */
     float *yarn_ff;
     float rope_mscale;
     /* pictures in the sequence (model_media.c): where each begins, its
@@ -1134,6 +1144,18 @@ void janas_m_sconv_layer(struct janas_llm_model *m, const struct layer *ly,
    out_proj into m->att, on m->cur's state */
 void janas_m_sconv_core(struct janas_llm_model *m, const struct layer *ly,
                         uint32_t n);
+
+/* gpt-oss's own (model_oai.c). janas_m_oai_layer: layer l's biases - the
+   router's, the experts' three - or -1 and err. janas_m_oai_act: expert
+   e's biases on a pair's gate and up (ff each) and their activation into
+   h. janas_m_oai_down_bias: expert e's bias on the outputs of its pairs
+   a .. b of the pair buffers. */
+int janas_m_oai_layer(struct janas_llm_model *m, const struct janas_jns *j,
+                      uint32_t l, struct layer *ly, char *err, size_t err_len);
+void janas_m_oai_act(const struct janas_llm_model *m, uint32_t e,
+                     const float *gate, const float *up, float *h, uint32_t ff);
+void janas_m_oai_down_bias(struct janas_llm_model *m, uint32_t e, uint32_t a,
+                           uint32_t b);
 
 /* K2-Horizon's routed values (model_mova.c). janas_m_mova_load: layer l's
    value experts, their router and bias into ly: 1 found, 0 the layer has

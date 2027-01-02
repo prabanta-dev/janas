@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2027 Maurizio Cammalleri */
+#version 450
+// OpenAI's gpt-oss in the whole token on the GPU (gpu_token_moe.c): its
+// biases, each an addition the CPU makes alone (model_oai.c, model_attn.c).
+//   0  y[j stride + r] += a[r]        r < w, rows j < n: the router's
+//                                     scores, the attention's output
+//   1  y[inv[q] stride + r] += a[pe[q] w + r]
+//                                     r < w, pairs q < n: an expert's bias
+//                                     on its pairs' rows - gate, up, down -
+//                                     pair q's expert pe[q], its row inv[q]
+// A workgroup 256 numbers of a row.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+
+layout(push_constant) uniform P { uvec2 y, a, pe, inv; uint w, stride, n, mode; } p;
+
+void main()
+{
+    uint j = gl_WorkGroupID.y, r = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (j >= p.n || r >= p.w)
+        return;
+    F Y = F(p.y), A = F(p.a);
+    uint row = j, at = r;
+    if (p.mode == 1u) {
+        row = U1(p.inv).v[j];
+        at = U1(p.pe).v[j] * p.w + r;
+    }
+    precise float s = Y.v[row * p.stride + r] + A.v[at];
+    Y.v[row * p.stride + r] = s;
+}

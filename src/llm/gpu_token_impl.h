@@ -171,6 +171,10 @@ struct push_ga {
     uint32_t src[2], dst[2], tok[2];
     uint32_t nb;
 };
+struct push_ob { /* oai_bias.comp */
+    uint32_t y[2], a[2], pe[2], inv[2];
+    uint32_t w, stride, n, mode;
+};
 struct push_cb {
     uint32_t dout[2], pw[2], inv[2], sh[2], shw[2], y[2];
     uint32_t dm, k, has_sh;
@@ -490,6 +494,8 @@ struct janas_gpu_tok {
     uint32_t gseg_age;
     VkShaderModule sm_tk, sm_ga, sm_cb, sm_sm;
     VkPipeline p_tk, p_ga, p_cb, p_sm;
+    VkShaderModule sm_ob; /* gpt-oss's biases (oai_bias.comp) */
+    VkPipeline p_ob;
     size_t o_r, o_pe, o_pw, o_shw, o_sh, o_xg, o_egu, o_eh, o_dout, o_gt, o_inv,
         o_tab1, o_tab2, o_ind;
     /* a dense layer's or a shared expert's activation as floats and in
@@ -831,6 +837,10 @@ void janas_gt_rec_zaya_router(struct janas_gpu *g, struct janas_gpu_tok *t,
                               VkPipeline *bound, uint32_t n);
 
 /* gpu_token_moe.c: a mixture's layers */
+void janas_gt_rec_oai_bias(struct janas_gpu *g, struct janas_gpu_tok *t,
+                           VkPipeline *bound, VkDeviceAddress y, const float *a,
+                           size_t a_n, uint32_t w, uint32_t stride, uint32_t n,
+                           int pairs);
 int janas_gt_rec_router(struct janas_gpu *g, struct janas_gpu_tok *t,
                         const struct janas_gpu_tok_model *md,
                         const struct janas_gpu_tok_layer *ly, uint32_t l,

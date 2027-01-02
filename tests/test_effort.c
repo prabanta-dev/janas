@@ -89,6 +89,19 @@ int main(void)
         fails++;
     }
     same("no list", janas_api_effort_level(&t, "low"), NULL);
+    /* gpt-oss's: the effort written as given, for a model of three and
+       none to go without: reasoning off is its lowest */
+    janas_api_template_levels(
+        &t, "{%- if reasoning_effort is not defined %}{%- set "
+            "reasoning_effort = \"medium\" %}{%- endif %}{{- \"Reasoning: \" "
+            "+ reasoning_effort + \"\\n\\n\" }}");
+    if (t.n_levels != 3) {
+        printf("FAIL gpt-oss's efforts: %d levels\n", t.n_levels);
+        fails++;
+    }
+    same("gpt-oss: off", janas_api_effort_level(&t, "off"), "low");
+    same("gpt-oss: xhigh", janas_api_effort_level(&t, "xhigh"), "high");
+    same("gpt-oss: medium", janas_api_effort_level(&t, "medium"), "medium");
     /* Hunyuan v3's: three levels, none of them called off, and a default
        of its own that is no reasoning - reasoning off is its no_think,
        and reasoning asked with no effort named goes to its middle level,

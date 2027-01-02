@@ -117,7 +117,8 @@ struct janas_arch {
     /* Microsoft's Aion (aion): Qwen3's dense layers, most of them seeing a
        window of the last positions (swa, swa_same: one geometry). Every
        layer is rotated (swa_rot): the window layers plainly, the full ones
-       with YaRN's frequencies and magnitude (rope.scaling, yarn) */
+       with YaRN's frequencies and magnitude (rope.scaling, yarn; yarn 2:
+       the window layers with them too, gpt-oss) */
     int swa_rot, yarn;
     /* XHToken's Spark-X 2.5 and 2.6 (spark2_5): Llama's dense layers with
        windows, each kind its own rotation (the full layers turn a part of
@@ -183,6 +184,14 @@ struct janas_arch {
        attention and the experts on the CPU between them (model_npu_cpm.c):
        MiniCPM5's, Mellum 2's */
     int npu_pair;
+    /* OpenAI's gpt-oss (gpt-oss, model_oai.c): Llama's attention with a
+       bias on its four products (qkv_bias, and the output's), a sink a
+       head (sinks), a window in the even layers - the file names no
+       pattern - with every layer rotated alike, YaRN included (yarn 2);
+       a mixture whose router has a bias on its scores, whose experts have
+       a bias on each of their three products, and whose activation is
+       min(g, 7) sigmoid(1.702 min(g, 7)) (clamp(u, -7, 7) + 1) */
+    int oai;
     int embd_norm; /* the embedding normalized without weights, not scaled;
                       the sandwich's output norms at epsilon 1e-8; the
                       logits times logit_scale before their soft cap */

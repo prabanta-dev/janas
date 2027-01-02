@@ -484,9 +484,13 @@ static int plan_experts(struct janas_gg *g, int dense, int sparse,
                 return failf(err, len, "%s: rows of unequal size", key);
             uint64_t rb = per / t->t->dims[1];
             /* widened to a multiple of 256: the rows of gate and up, the
-               row of down */
+               row of down; and, in a mixture, the row of gate and up where
+               the model itself is no multiple wide (gpt-oss's 2880: a row of
+               its MXFP4 blocks, 17 bytes each, would end off a 4-byte word,
+               where the GPU's shaders cannot read the next) */
             uint64_t new_rows = p < 2 && !keep_width ? wide(rows) : rows;
-            uint64_t new_cols = p < 2 || keep_width ? cols : wide(cols);
+            uint64_t new_cols =
+                keep_width || (p < 2 && dense) ? cols : wide(cols);
             if (new_cols != cols && (rb * new_cols) % cols)
                 return failf(err, len, "%s: cannot widen this type", key);
             if (keep_width &&

@@ -143,6 +143,10 @@ struct janas_gpu_tok_layer {
        leading layer that is dense in a model of mixtures (dense: no
        router, no experts; its feed-forward in dn_gate, dn_up, dn_down) */
     const float *exp_bias;
+    /* gpt-oss: the biases of the attention's output (d_model), of the
+       router's scores (n_expert) and of each expert's gate, up (the
+       model's oai_ff each) and down (d_model), expert after expert */
+    const float *o_bias, *route_b, *eb_gate, *eb_up, *eb_down;
     int dense;
     size_t off[3], poff[2];
     struct janas_matvec_task sh_gate_w, sh_up, sh_down;
@@ -241,6 +245,10 @@ struct janas_gpu_tok_model {
     const float *dy_loopv, *dy_alpha, *dy_entry_norm, *dy_update_b;
     const uint16_t *dy_update;
     float route_scale; /* MiniCPM5's weights' scale (layers' exp_bias) */
+    /* gpt-oss (model_oai.c): its biases in the layers, its experts' own
+       width (their matrices may be wider, with rows of zeros) */
+    int oai;
+    uint32_t oai_ff;
     /* Ling 3.0: the experts in route_groups groups, a token's from
        route_groups_used of them (0: no groups; at most 64) */
     uint32_t route_groups, route_groups_used;

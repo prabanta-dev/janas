@@ -37,6 +37,7 @@
 #include "gdn_kda.h"     /* janas_spv_gdn_kda */
 #include "moe_topk.h"    /* janas_spv_moe_topk */
 #include "moe_gather.h"  /* janas_spv_moe_gather */
+#include "oai_bias.h"    /* janas_spv_oai_bias */
 #include "moe_combine.h" /* janas_spv_moe_combine */
 #include "moe_plan.h"    /* janas_spv_moe_plan */
 #include "silu_mul.h"    /* janas_spv_silu_mul */
@@ -178,7 +179,11 @@ static const char *check_ffn(const struct janas_gpu *g,
         (md->eff % JANAS_QK && dt != JANAS_Q2_0 && dt != JANAS_Q5_0 &&
          dt != JANAS_Q5_1 && dt != JANAS_Q8_0) ||
         ly->gate.rows != md->eff || ly->up.rows != md->eff ||
-        ly->gate.cols != md->dm || ly->up.cols != md->dm ||
+        /* gate's and up's rows as wide as the model, in whole groups: a
+           converted gpt-oss's, padded with zeros (a row of 2880 MXFP4
+           weights ends off a word, and is left to the CPU) */
+        ly->gate.cols != JANAS_QKN(md->dm) * JANAS_QK ||
+        ly->up.cols != JANAS_QKN(md->dm) * JANAS_QK ||
         ly->down.rows != md->dm || ly->down.cols != md->eff)
         return "experts of a type or shape the GPU's shaders do not take";
     if (!ly->router16 && !ly->zaya) /* ZAYA's router: a network of its own */
@@ -338,9 +343,11 @@ static int check_model(const struct janas_gpu *g,
        layers alone, whose shaders pad the last group as the CPU does
        (norm_quant.comp, attn_merge.comp) */
     int narrow = md->dm % JANAS_QK || qd % JANAS_QK;
-    if (narrow &&
-        (md->dm % 32 || qd % 32 || md->n_rec || md->hc || md->n_expert ||
-         md->gated_q || md->ix_heads || md->vt == JANAS_KVT_Q4R))
+    /* ... and gpt-oss's mixture, 2880 wide: its experts' matrices are in
+       blocks of 32, the pairs' rows padded as the plain layers' */
+    if (narrow && (md->dm % 32 || qd % 32 || md->n_rec || md->hc ||
+                   (md->n_expert && !md->oai) || md->gated_q || md->ix_heads ||
+                   md->vt == JANAS_KVT_Q4R))
         return fail(err, len, "a shape the token's shaders do not take");
     if (md->ff % 32 || md->dm > 8192 || qd > 16384 || md->hd > 512 ||
         md->hd % 16 || md->n_rot > md->hd || md->n_kv == 0 ||
@@ -945,6 +952,9 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
                 janas_g_make_pipeline(g, janas_spv_moe_combine,
                                       sizeof(janas_spv_moe_combine), &t->sm_cb,
                                       &t->p_cb, 0) != VK_SUCCESS)) ||
+        (md->oai && janas_g_make_pipeline(g, janas_spv_oai_bias,
+                                          sizeof(janas_spv_oai_bias), &t->sm_ob,
+                                          &t->p_ob, 0) != VK_SUCCESS) ||
         (d32 && janas_g_make_pipeline(g, janas_spv_silu_mul,
                                       sizeof(janas_spv_silu_mul), &t->sm_sm,
                                       &t->p_sm, 0) != VK_SUCCESS)) {
@@ -1200,6 +1210,10 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
                             t->sm_gs, t->sm_gl,  t->sm_gr, t->sm_gg, t->sm_tk,
                             t->sm_ga, t->sm_cb,  t->sm_sm, t->sm_gb, t->sm_gx,
                             t->sm_pl, t->sm_at2, t->sm_pa, t->sm_hd, t->sm_att};
+    if (t->p_ob)
+        g->vkDestroyPipeline(g->dev, t->p_ob, NULL);
+    if (t->sm_ob)
+        g->vkDestroyShaderModule(g->dev, t->sm_ob, NULL);
     if (t->p_gk)
         g->vkDestroyPipeline(g->dev, t->p_gk, NULL);
     if (t->sm_gk)

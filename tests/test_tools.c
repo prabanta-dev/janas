@@ -669,6 +669,35 @@ static void test_mistral(void)
     janas_toolset_free(t);
 }
 
+/* gpt-oss's calls: the function's name, from the message's header, a new
+   line and the arguments as a JSON object; a function not offered,
+   arguments that are no object or no JSON, no name refused */
+static void test_harmony(void)
+{
+    struct janas_toolset *t = tools();
+    if (!t)
+        return;
+    struct janas_buf name = {0}, args = {0};
+    const char *a = "get_weather\n{\"city\":\"Rome\",\"days\":2}";
+    CHECK(janas_tools_parse(JANAS_TOOLS_HARMONY, t, a, strlen(a), &name,
+                            &args) == 0 &&
+              strcmp(name.p, "get_weather") == 0 &&
+              strcmp(args.p, "{\"city\": \"Rome\", \"days\": 2}") == 0,
+          "parse harmony: %s %s", name.p, args.p);
+    janas_buf_free(&name);
+    janas_buf_free(&args);
+    const char *bad[] = {"nope\n{}", "get_weather\n[1, 2]",
+                         "get_weather\n{\"city\": ", "\n{}", "get_weather{}"};
+    for (int i = 0; i < 5; i++) {
+        CHECK(janas_tools_parse(JANAS_TOOLS_HARMONY, t, bad[i], strlen(bad[i]),
+                                &name, &args) != 0,
+              "harmony, not a call (%d)", i);
+        janas_buf_free(&name);
+        janas_buf_free(&args);
+    }
+    janas_toolset_free(t);
+}
+
 int main(void)
 {
     test_dsml();
@@ -677,6 +706,7 @@ int main(void)
     test_argkv();
     test_pylist();
     test_mistral();
+    test_harmony();
     test_dialects();
     test_system();
     test_assistant();

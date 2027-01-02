@@ -88,6 +88,14 @@ enum janas_tool_dialect {
        it (True, False, None, numbers). Read as the reply goes, without a
        grammar (janas_tools_pylist_next) */
     JANAS_TOOLS_PYLIST,
+    /* gpt-oss's: the tools, the earlier calls and their answers written
+       by its chat template alone (a TypeScript namespace "functions" in
+       the developer message); a call is a message of the model's to
+       "functions.f", its body the arguments as a JSON object, ended by
+       <|call|>. Read as the reply goes, without a grammar: the name from
+       the message's header (recipient.h), then the body as
+       "f\n{...}" (janas_tools_parse) */
+    JANAS_TOOLS_HARMONY,
 };
 
 /* The dialect of a chat template (NONE when it has no tools). */

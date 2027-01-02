@@ -130,7 +130,9 @@ struct janas_llm {
        <|eot|>): the three marks, -1 where the model has no such replies.
        "self" is the reasoning; "user" and "commentary" are the text */
     int32_t rcp_start, rcp_message, rcp_eom;
-    int thinker; /* the template knows enable_thinking */
+    int rcp_channels; /* gpt-oss: the messages go by channel, <|end|> ends
+                         one (recipient.h) */
+    int thinker;      /* the template knows enable_thinking */
     /* the template's words at the top of the system message while the
        model reasons, at its default effort (Qwen3.8: "Reasoning effort is
        set to xhigh. ..."); empty where it has none */

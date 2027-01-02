@@ -4,7 +4,7 @@
 // The experts' activation on the GPU, bit for bit as the CPU does it
 // (src/llm/vmath.h janas_silu_mul_det, src/llm/quant.c
 // janas_q8k_quantize_det): h = SiLU(gate) * up (gelu: GELU's tanh form,
-// janas_gelu_mul_det, Gemma 4) with the deterministic e^x
+// janas_gelu_mul_det, Gemma 4; gelu 3: gpt-oss's, below) with the deterministic e^x
 // and reciprocal, then Q8_K quantization of h, written in the layout the
 // product shaders read (320 bytes a block: 256 quants, 16 pair sums, d).
 // KIND 1, for a down matrix in blocks of 32 (MXFP4): the layout of the
@@ -135,6 +135,18 @@ void main()
     precise float h = gs * uv;
     if (p.gelu == 2u) /* Spark-X: GELU's exact form */
         h = gelu_erf_mul_det(gv, uv);
+    if (p.gelu == 3u) {
+        /* gpt-oss (model_oai.c): x = min(g, 7), y = clamp(u, -7, 7),
+           x sigmoid(1.702 x) (y + 1); the biases are added before */
+        precise float ox = min(gv, 7.0);
+        precise float oy = clamp(uv, -7.0, 7.0);
+        precise float oa = 1.702 * ox;
+        precise float oe = exp_det(clamp(-oa, -88.0, 30.0));
+        precise float os = recip_det(1.0 + oe);
+        precise float oxs = ox * os;
+        precise float oy1 = oy + 1.0;
+        h = oxs * oy1;
+    }
     if (KIND == 2u) {
         X.v[blk * 256u + t] = floatBitsToUint(h);
         return;

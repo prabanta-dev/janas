@@ -215,15 +215,24 @@ static void set_rope(struct janas_llm_model *m, uint32_t n, uint32_t pos0)
                    m->rope_freqs);
         rope_scale(m, m->rope_cos, m->rope_sin, n);
     }
+    /* gpt-oss: YaRN's factors and magnitude in the window layers too
+       (one geometry: n_rot_swa is n_rot) */
+    const float *wf = m->a->yarn == 2 ? m->rope_freqs : NULL;
     if (m->a->swa && !janas_m_on_cur(m)) /* the sliding layers' too */
         for (uint32_t i = 0; i < m->n_parts; i++) {
             size_t r = (size_t)m->part_row0[i] * (m->n_rot_swa / 2);
             rope_table(m->rope_cos_swa + r, m->rope_sin_swa + r, m->parts[i].n,
-                       m->parts[i].pos0, m->n_rot_swa, m->rope_base_swa, NULL);
+                       m->parts[i].pos0, m->n_rot_swa, m->rope_base_swa, wf);
+            if (wf)
+                rope_scale(m, m->rope_cos_swa + r, m->rope_sin_swa + r,
+                           m->parts[i].n);
         }
-    else if (m->a->swa)
+    else if (m->a->swa) {
         rope_table(m->rope_cos_swa, m->rope_sin_swa, n, pos0, m->n_rot_swa,
-                   m->rope_base_swa, NULL);
+                   m->rope_base_swa, wf);
+        if (wf)
+            rope_scale(m, m->rope_cos_swa, m->rope_sin_swa, n);
+    }
 }
 
 /* Gemma 4, after the FFN: x = (xres + rms_norm(x) * post_ffn) * out_scale,
@@ -405,7 +414,7 @@ int janas_llm_model_shift(struct janas_llm_model *m, uint32_t keep,
                                : m->n_rot;
         uint32_t half = n_rot / 2;
         float base = swa ? m->rope_base_swa : m->rope_base;
-        const float *ff = swa ? NULL : m->rope_freqs;
+        const float *ff = swa && m->a->yarn != 2 ? NULL : m->rope_freqs;
         for (uint32_t i = 0; i < half; i++) {
             float theta =
                 (float)drop * janas_powf(base, -2.0f * (float)i / (float)n_rot);

@@ -11,6 +11,16 @@
  * "commentary" is text for the reader; one to any other name is a call of
  * the function so named; the marks and the headers are none of these. This
  * follows the tokens of such a reply and says which is which.
+ *
+ * OpenAI's gpt-oss (its "harmony" format) writes its messages by channel:
+ *   <|start|>assistant<|channel|>analysis<|message|>its reasoning<|end|>
+ *   <|start|>assistant<|channel|>commentary to=functions.f <|constrain|>json
+ *       <|message|>{"the": "arguments"}<|call|>
+ *   <|start|>assistant<|channel|>final<|message|>the answer<|return|>
+ * (the recipient may come before the channel). There the "analysis"
+ * channel is the reasoning, a message with a recipient is a call of the
+ * function named after "functions.", and any other is text
+ * (janas_rcp_begin_channels).
  */
 #ifndef JANAS_LLM_RECIPIENT_H
 #define JANAS_LLM_RECIPIENT_H
@@ -26,17 +36,25 @@ enum janas_rcp_token {
 };
 
 struct janas_rcp {
-    int head;    /* inside a header */
-    int think;   /* inside a message to "self" */
-    int tool;    /* inside a message to neither "self", "user" nor
-                    "commentary": to a function, a call */
-    int said;    /* a message of text has begun in this reply */
-    char to[48]; /* the header's text so far */
+    int head;     /* inside a header */
+    int think;    /* inside a message to "self" */
+    int tool;     /* inside a message to neither "self", "user" nor
+                     "commentary": to a function, a call */
+    int said;     /* a message of text has begun in this reply */
+    int channels; /* gpt-oss's headers: by channel, as above */
+    char to[160]; /* the header's text so far */
     size_t n;
 };
 
 /* A reply begins: inside its first header, nothing said. */
 void janas_rcp_begin(struct janas_rcp *r);
+/* ... of a model that writes by channel (gpt-oss) */
+void janas_rcp_begin_channels(struct janas_rcp *r);
+
+/* The function a call's header names (gpt-oss: what follows "to=", without
+   "functions."), its length returned: 0 where it names none. Valid until
+   the next header. */
+size_t janas_rcp_function(const struct janas_rcp *r, const char **name);
 
 /*
  * One token. Returns 1 if it is a mark or a header's (not part of the

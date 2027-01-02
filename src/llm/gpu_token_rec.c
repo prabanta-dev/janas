@@ -596,6 +596,9 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (janas_gt_rec_product(g, t, bound, &ly->wo, 0, YWO, n, 0) != 0)
         return -1;
     janas_g_compute_barrier(g);
+    if (ly->o_bias) /* gpt-oss: the output's bias */
+        janas_gt_rec_oai_bias(g, t, bound, YWO, ly->o_bias, md->dm, md->dm,
+                              md->dm, n, 0);
     janas_gt_stamp(g, t, PH_WO);
     /* Gemma 4: the output normalized before the residual, into o_post */
     if (ly->post_attn)

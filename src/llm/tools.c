@@ -909,6 +909,7 @@ void janas_tools_system(struct janas_buf *out, enum janas_tool_dialect d,
     case JANAS_TOOLS_CPM:     /* MiniCPM5's template too */
     case JANAS_TOOLS_ATEM:    /* its template writes the tools */
     case JANAS_TOOLS_MISTRAL: /* and Mistral's */
+    case JANAS_TOOLS_HARMONY: /* and gpt-oss's */
     case JANAS_TOOLS_NONE:
         if (sys)
             plain(out, sys, sys_n);
@@ -1595,12 +1596,37 @@ static int parse_mistral(const struct janas_toolset *t, const char *s, size_t n,
     return rc;
 }
 
+/* gpt-oss's call: the function's name, a new line, its arguments as a
+   JSON object (tools.h). 0 with the name and the arguments, else -1. */
+static int parse_harmony(const struct janas_toolset *t, const char *body,
+                         size_t n, struct janas_buf *name,
+                         struct janas_buf *args)
+{
+    const char *nl = memchr(body, '\n', n);
+    if (!nl || nl == body)
+        return -1;
+    size_t fn = (size_t)(nl - body);
+    if (janas_toolset_find(t, body, fn) < 0)
+        return -1;
+    struct janas_json_doc *d = janas_json_parse(nl + 1, n - fn - 1, NULL, 0);
+    const struct janas_json *root = janas_json_root(d);
+    int rc = root && root->type == JANAS_JSON_OBJECT ? 0 : -1;
+    if (rc == 0) {
+        janas_buf_put(name, body, fn);
+        janas_json_write(args, root);
+    }
+    janas_json_free(d);
+    return rc;
+}
+
 int janas_tools_parse(enum janas_tool_dialect d, const struct janas_toolset *t,
                       const char *body, size_t n, struct janas_buf *name,
                       struct janas_buf *args)
 {
     if (d == JANAS_TOOLS_MISTRAL)
         return parse_mistral(t, body, n, name, args);
+    if (d == JANAS_TOOLS_HARMONY)
+        return parse_harmony(t, body, n, name, args);
     if (d == JANAS_TOOLS_DSML)
         return parse_dsml(t, body, n, name, args);
     if (d == JANAS_TOOLS_ATEM)

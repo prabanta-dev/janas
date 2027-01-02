@@ -192,6 +192,7 @@ static int write_gguf(const char *path, const struct shape *s)
        32 numbers with positions and 96 without, values of 64 */
     int ling = !strcmp(s->arch, "bailingmoe3");
     int flint = !strcmp(s->arch, "flint");
+    int oai = !strcmp(s->arch, "gpt-oss");
     /* DeepSeek-V2's layer: Ling's attention from a latent, with no gate */
     int ds2 = !strcmp(s->arch, "deepseek2");
     if (ling && !ling_attn) {
@@ -258,14 +259,23 @@ static int write_gguf(const char *path, const struct shape *s)
         T("blk.0.attn_q_norm.weight", HD, 0, F32);
         T("blk.0.attn_k_norm.weight", HD, 0, F32);
     }
-    if (flint) /* a logit a head in the softmax, with no value */
+    if (flint || oai) /* a logit a head in the softmax, with no value */
         T("blk.0.attn_sinks.weight", heads, 0, F32);
-    if (q2) { /* Qwen2: a bias on q, k and v, and no key_length said */
+    if (oai) /* gpt-oss: the output's bias too */
+        T("blk.0.attn_output.bias", dm, 0, F32);
+    if (q2 || oai) { /* Qwen2: a bias on q, k and v, and no key_length said */
         T("blk.0.attn_q.bias", qd, 0, F32);
         T("blk.0.attn_k.bias", kd, 0, F32);
         T("blk.0.attn_v.bias", kd, 0, F32);
     }
-    T("blk.0.ffn_norm.weight", dm, 0, F32);
+    T(oai ? "blk.0.post_attention_norm.weight" : "blk.0.ffn_norm.weight", dm, 0,
+      F32);
+    if (oai) { /* gpt-oss: a bias on the router and on every expert's three */
+        T("blk.0.ffn_gate_inp.bias", s->experts, 0, F32);
+        T("blk.0.ffn_gate_exps.bias", FF, s->experts, F32);
+        T("blk.0.ffn_up_exps.bias", FF, s->experts, F32);
+        T("blk.0.ffn_down_exps.bias", dm, s->experts, F32);
+    }
     if (s->experts) {
         T("blk.0.ffn_gate_inp.weight", dm, s->experts, F32);
         T("blk.0.ffn_gate_exps.weight", dm, FF, s->ffn_type);
@@ -1019,6 +1029,67 @@ static void flint_case(const char *path)
     sink_value = 0, q8_mix = 0;
 }
 
+/* OpenAI's gpt-oss: Llama's attention with a bias on its four products
+   and a sink a head, a window in the even layers though the file names no
+   pattern, a mixture whose router and experts have biases and an
+   activation of their own. One layer of 8 experts: it opens; a block gives
+   its tokens' logits one by one; the biases reach the logits (twice the
+   biases, other logits). Its sinks are Flint's (above, and
+   test_attention.c): here the experts' output is so much larger than the
+   attention's that a sink does not show. */
+static void gpt_oss_case(const char *path)
+{
+    static float one_b[NV], two_b[NV], one[NV];
+    static const int cpus[2] = {0, 1};
+    static const int32_t tok[4] = {1, 7, 3, 300};
+    static const char *const keys[] = {"attention.sliding_window=u:8", NULL};
+    struct shape s = {"gpt-oss", 4, 2, Q8_0, Q8_0, 8, 0, 0, keys};
+    char err[512] = "";
+    q8_mix = 1;
+    bias_value = 0.05f;
+    sink_value = -1e4f;
+    int ok =
+        write_gguf(path, &s) == 0 && last_logits(path, one_b, err, sizeof err);
+    CHECK(ok, "a gpt-oss of one layer: no logits (%s)", err);
+    if (ok) {
+        struct janas_llm_options o = {.cache_bytes = 64u << 20,
+                                      .n_ctx = 64,
+                                      .compute_cpus = cpus,
+                                      .n_compute = 2,
+                                      .io_cpus = cpus,
+                                      .n_io = 1};
+        struct janas_llm_model *m =
+            janas_llm_model_load(path, &o, err, sizeof err);
+        int fw = m != NULL;
+        for (uint32_t j = 0; fw && j < 4; j++)
+            fw = janas_llm_model_forward(m, tok + j, 1, j, one, 0) == 0;
+        CHECK(fw && !memcmp(one, one_b, sizeof one),
+              "a gpt-oss: a block's logits differ from its tokens' one by "
+              "one");
+        if (m)
+            janas_llm_model_free(m);
+    }
+    double mag = 0;
+    for (uint32_t v = 0; ok && v < NV; v++) {
+        CHECK(isfinite(one_b[v]), "a gpt-oss's logit %u is %g", v, one_b[v]);
+        mag = fmax(mag, fabs((double)one_b[v]));
+    }
+    bias_value = 0.1f;
+    if (ok && write_gguf(path, &s) == 0 &&
+        last_logits(path, two_b, err, sizeof err)) {
+        double apart = 0;
+        for (uint32_t v = 0; v < NV; v++)
+            apart = fmax(apart, fabs((double)one_b[v] - two_b[v]));
+        CHECK(mag > 0 && apart > 1e-3 * mag,
+              "a gpt-oss's biases do not reach the logits (%g apart, "
+              "largest %g)",
+              apart, mag);
+    } else {
+        CHECK(!ok, "a gpt-oss with other biases: no logits (%s)", err);
+    }
+    sink_value = 0, q8_mix = 0, bias_value = 1.f;
+}
+
 /* DeepSeek-V2's layers (deepseek2: Z.ai's GLM-4.7-Flash): the attention
    from a latent in every layer, with no gate a head, before a mixture of
    8 experts. One layer: it opens, the tokens before are seen - the last of
@@ -1335,6 +1406,66 @@ static int jns_opens(const char *path, char *err, size_t len)
         return 0;
     janas_jns_close(&j);
     return 1;
+}
+
+/* A gpt-oss whose width is no multiple of 256 (320), converted: the rows
+   of its experts' gate and up come out in whole groups (512 weights, the
+   tail zeros), as the GPU's shaders read them - a row of 2880 MXFP4
+   weights ends off a 4-byte word - and the file gives the GGUF's logits
+   but for the last group's rounding. */
+static void gpt_oss_jns_case(const char *dir)
+{
+    static float direct[NV], conv[NV];
+    static const char *const keys[] = {"attention.sliding_window=u:8", NULL};
+    char exe[4096], tool[4200], gg[600], js[600], cmd[6000], err[512] = "";
+    ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (el <= 0)
+        return;
+    exe[el] = 0;
+    *strrchr(exe, '/') = 0;
+    snprintf(tool, sizeof tool, "%s/gguf2jns", exe);
+    if (access(tool, X_OK) != 0)
+        return; /* said by jns_cases */
+    snprintf(gg, sizeof gg, "%s/janas-test-oai-%d.gguf", dir, (int)getpid());
+    snprintf(js, sizeof js, "%s/janas-test-oai-%d.jns", dir, (int)getpid());
+    snprintf(cmd, sizeof cmd, "'%s' '%s' '%s' >/dev/null 2>&1", tool, gg, js);
+    struct shape s = {"gpt-oss", 4, 2, Q8_0, Q8_0, 8, 0, 0, keys};
+    q8_mix = 1, bias_value = 0.05f, narrow_dm = 320;
+    int ok =
+        write_gguf(gg, &s) == 0 && last_logits(gg, direct, err, sizeof err);
+    CHECK(ok, "a gpt-oss 320 wide: no logits (%s)", err);
+    ok = ok && system(cmd) == 0;
+    CHECK(ok, "a gpt-oss 320 wide not converted to JNS");
+    struct janas_jns j;
+    if (ok && janas_jns_open(js, &j, err, sizeof err) == 0) {
+        CHECK(j.layers[0].m[JANAS_JNS_GATE].cols == 512 &&
+                  j.layers[0].m[JANAS_JNS_UP].cols == 512 &&
+                  j.layers[0].m[JANAS_JNS_DOWN].rows == 320,
+              "a gpt-oss 320 wide: gate's rows %u wide, up's %u, down of %u "
+              "rows (512, 512, 320)",
+              j.layers[0].m[JANAS_JNS_GATE].cols,
+              j.layers[0].m[JANAS_JNS_UP].cols,
+              j.layers[0].m[JANAS_JNS_DOWN].rows);
+        janas_jns_close(&j);
+    } else {
+        CHECK(!ok, "the gpt-oss converted does not open: %s", err);
+    }
+    if (ok && last_logits(js, conv, err, sizeof err)) {
+        double worst = 0, mag = 0;
+        for (uint32_t v = 0; v < NV; v++) {
+            mag = fmax(mag, fabs((double)direct[v]));
+            worst = fmax(worst, fabs((double)direct[v] - conv[v]));
+        }
+        CHECK(mag > 0 && worst <= 2e-2 * mag,
+              "a gpt-oss 320 wide, converted: %g from the GGUF's logits "
+              "(largest %g)",
+              worst, mag);
+    } else {
+        CHECK(!ok, "the gpt-oss converted: no logits (%s)", err);
+    }
+    q8_mix = 0, bias_value = 1.f, narrow_dm = 0;
+    remove(gg);
+    remove(js);
 }
 
 static void jns_cases(const char *dir)
@@ -1834,6 +1965,7 @@ int main(void)
     granite_case(path);
     flint_case(path);
     deepseek2_case(path);
+    gpt_oss_case(path);
     ling_case(path, 0);
     ling_case(path, 1);
     lfm_case(path, "lfm3");
@@ -1841,6 +1973,7 @@ int main(void)
     if (!getenv("KEEP"))
         remove(path);
     jns_cases(dir);
+    gpt_oss_jns_case(dir);
     hyper_cases(dir);
     ple_case(dir);
     fingerprint_case(dir);

@@ -187,8 +187,8 @@ static uint32_t act_parts(const struct janas_llm_model *m, uint32_t n)
 {
     uint32_t b = m->hd.block, most = 0;
     if (!b || m->hd_off || m->moe_gu_scale || m->swiglu_limit > 0.0f ||
-        m->a->nh || m->a->ink || m->n_obs || m->ana_tok || m->ana_mode ||
-        m->ana_frame || m->nskipq ||
+        m->a->oai || m->a->nh || m->a->ink || m->n_obs || m->ana_tok ||
+        m->ana_mode || m->ana_frame || m->nskipq ||
         n >= (uint32_t)janas_pool_active(m->compute))
         return 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -227,7 +227,10 @@ static void act_worker(void *arg, int tid, int n_threads)
         /* deterministic operations only, so that a GPU computing an
            expert gives the same bits */
         uint32_t r = 0;
-        if (m->a->nh && m->relu_clamp > 0.0f) {
+        if (m->a->oai) { /* gpt-oss: its biases and its activation */
+            janas_m_oai_act(m, m->pair_exp[m->order[g]], gt, u, h, ff);
+            r = ff;
+        } else if (m->a->nh && m->relu_clamp > 0.0f) {
             /* NemoChonk's: of c tanh(up / c), as model_nh.c's */
             float c = m->relu_clamp, ic = 1.0f / c;
             for (; r < ff; r++) {
@@ -493,6 +496,13 @@ static void run_experts(struct janas_llm_model *m,
     EX_T(ex_t2, janas_m_neuron_down(m, nr, nn));
     if (n2)
         EX_T(ex_t2, janas_m_products(m, janas_m_gpu(m, 1), t2, n2));
+    if (m->a->oai && !m->oai_rows) /* gpt-oss: each expert's bias on its
+                                      output (not for a GPU's pass, which
+                                      adds it to every row) */
+        for (uint32_t r = 0; r < n_runs; r++)
+            if (runs[r].expert >= 0)
+                janas_m_oai_down_bias(m, (uint32_t)runs[r].expert, runs[r].a,
+                                      runs[r].b);
     /* the Ana-Net probe: neurons kept at fewer bits, their down corrected */
     for (uint32_t r = 0; m->ana_level && r < n_runs; r++)
         janas_m_ana_grade(m, runs[r].base[2] + runs[r].mx[2].offset,
@@ -524,6 +534,8 @@ int janas_m_expert_rows(struct janas_llm_model *m, uint32_t l, uint32_t n,
        submissions */
     int off = m->gpu_off;
     m->gpu_off = 1;
+    m->oai_ly = &m->layers[l];
+    m->oai_rows = 1;
     for (uint32_t c0 = 0; c0 < nd; c0 += EXPERT_CHUNK) {
         struct expert_run runs[EXPERT_CHUNK];
         uint32_t cn = nd - c0 < EXPERT_CHUNK ? nd - c0 : EXPERT_CHUNK;
@@ -535,6 +547,10 @@ int janas_m_expert_rows(struct janas_llm_model *m, uint32_t l, uint32_t n,
             }
             for (uint32_t r = ra[i]; r < rb[i]; r++)
                 m->pair_tok[r] = tok[r], m->order[r] = r;
+            /* gpt-oss: the rows' expert, for its biases on gate and up
+               (down's is the GPU's, for its rows and these) */
+            for (uint32_t r = ra[i]; m->a->oai && r < rb[i]; r++)
+                m->pair_exp[r] = ids[i];
             const uint8_t *pl[2] = {NULL, NULL};
             for (int q = 0; q < m->exp_level - 1; q++)
                 if (jl->plane[q].type)
@@ -549,6 +565,7 @@ int janas_m_expert_rows(struct janas_llm_model *m, uint32_t l, uint32_t n,
         run_experts(m, runs, cn);
     }
     m->gpu_off = off;
+    m->oai_rows = 0;
     for (uint32_t i = 0; i < nd; i++)
         memcpy(out + (size_t)ra[i] * dm, m->dout + (size_t)ra[i] * dm,
                (size_t)(rb[i] - ra[i]) * dm * sizeof(float));
@@ -866,6 +883,7 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
     m->moe_w = dm;
     m->moe_xq = m->xq;
     m->moe_out = m->x;
+    m->oai_ly = ly;
     if (ly->lat_down) {
         uint32_t L = m->moe_lat;
         struct janas_matvec_task t = {.type = (int)ly->lat_down->type,
@@ -908,6 +926,10 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
                                 .n = n,
                                 .ne = ly->n_exp ? ly->n_exp : m->n_expert};
         janas_pool_run(m->compute, router_worker, &rj);
+        if (ly->route_b) /* gpt-oss: a bias on the scores */
+            for (uint32_t jj = 0; jj < n; jj++)
+                for (uint32_t e = 0; e < ne; e++)
+                    m->router[(size_t)jj * ne + e] += ly->route_b[e];
         if (janas_m_exp_tracing())
             t_route = now();
 
